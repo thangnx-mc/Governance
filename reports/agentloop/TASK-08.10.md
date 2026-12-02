@@ -9,7 +9,8 @@ This document is the **final, implementation-ready** isolated test plan for **Ph
   2. **`chrome.storage.session`:** Accurately defined as **extension-session-scoped in-memory storage** shared across **trusted extension contexts** (Popup + Service Worker under default `TRUSTED_CONTEXTS`), persisting across SW suspension, cleared on browser exit/extension reload, and inaccessible to content scripts/mock-page JS.
   3. **`P3-05` idempotency:** Replaced DOM-marker claims with a **stable `idempotencyKey`** + **mock server deduplication map & `mockSubmitCount`** tested across both crash boundaries (no claim of absolute "exactly-once execution").
   4. **Quota overflow:** Replaced `507` with deterministic **HTTP `429`** back-pressure when `50` non-terminal tasks or the `1 MB` `state/` quota is reached (never auto-deleting `RUNNING`, `CANCELLING`, or `INTERRUPTED` tasks).
-  5. **STOP confirmation:** Separated `Stop request issued`, `Cancellation acknowledged`, `UI indicates stopped` (explicitly insufficient alone), `Execution termination confirmed`, and `Broker records CANCELLED`.
+  5. **STOP evidence & Antigravity limitation:** Enforced a 4-stage STOP model where `cancel-ack` requires actual worker cessation, UI signals alone never prove termination, and tasks without independently verified termination remain `CANCELLING` or move to `INTERRUPTED` (never `CANCELLED`).
+  6. **MCP tool & test-count consistency:** Aligned all `broker-mcp` tool names (`broker_task_state`, `broker_next_task`, `broker_heartbeat`, `broker_report_result`, `broker_cancel_ack`, `broker_cancel_confirm` — all **unverified design proposals** until Phase 1) and reconciled counts (**16 mandatory + 1 optional = 17 total**).
 
 Planning-only task: no code, configurations, MCP registrations, or tests were modified or executed.
 
@@ -28,7 +29,7 @@ Planning-only task: no code, configurations, MCP registrations, or tests were mo
 | `QUEUED` | `RUNNING` | Worker/Ext pulls (only if `!paused`) | No | `executionGen += 1`, `leaseExpiresAt = now + 120s` |
 | `RUNNING` | `COMPLETED` | Worker/Ext submits result (`POST /tasks/:id/result`) | No | Requires `state === 'RUNNING'` & `executionGen` match; else `409` |
 | `RUNNING` | `CANCELLING` | Owner requests `STOP` (`POST /tasks/:id/cancel`) | **Yes** | Repeated `STOP` -> `200` no-op |
-| `CANCELLING` | `CANCELLED` | Worker sends `cancel-ack` then `cancel-confirm` | No | Requires `executionGen` match; stale `result` -> `409` |
+| `CANCELLING` | `CANCELLED` | `broker_cancel_ack` + independently verified termination (`broker_cancel_confirm` / HTTP) | No | Requires `executionGen` match & authoritative termination proof; else remains `CANCELLING` -> `INTERRUPTED` |
 | `RUNNING` / `CANCELLING` | `INTERRUPTED` | `120s` lease expiry or Broker restart | No | Never auto-retried |
 | `INTERRUPTED` | `QUEUED` | Owner re-approves retry | **Yes** | Preserves `taskId`; next pull increments `executionGen` |
 | `AWAITING_APPROVAL` / `INTERRUPTED` | `FAILED` / `CANCELLED` | Owner aborts | **Yes** | Terminal |
@@ -37,16 +38,27 @@ Planning-only task: no code, configurations, MCP registrations, or tests were mo
 
 ## 3. STOP Confirmation & Lease Recovery Semantics
 
-### Five-Stage STOP Model
-1. **Stop request issued:** Owner calls `POST /tasks/:id/cancel`; Broker sets `RUNNING -> CANCELLING`.
-2. **Cancellation acknowledged:** Worker/Extension calls `POST /tasks/:id/cancel-ack` (`{ taskId, executionGen }`), explicitly permitted in `CANCELLING`.
-3. **UI indicates generation stopped:** Extension observes `stop-button` gone in mock UI. *(Insufficient alone as proof of termination; background/server work could still be finishing.)*
-4. **Execution termination confirmed:** Extension confirms mock server/UI idle (or Antigravity turn exits / Owner clicks Stop in Antigravity UI, since `ConversationService` has **no** documented programmatic `CancelConversation` API) and sends `POST /tasks/:id/cancel-confirm` (`{ taskId, executionGen }`).
-5. **Broker records `CANCELLED`:** `CANCELLING -> CANCELLED`; any late `POST /tasks/:id/result` is rejected with `409 Conflict`.
+### Four-Stage STOP Evidence Model
+1. **Cancellation requested:** Owner issues `POST /tasks/:id/cancel`; Broker sets `RUNNING -> CANCELLING`. (Establishes `CANCELLING` only.)
+2. **Cancellation acknowledged by worker:** Worker ceases its task execution and calls `POST /tasks/:id/cancel-ack` (or `broker_cancel_ack`) with `{ taskId, executionGen }`. Receiving the request alone is insufficient; `cancel-ack` means execution has ceased.
+3. **Execution termination independently verified:**
+   - **UI indicators are insufficient:** Disappearance of a Stop button, UI turn completion, or the Owner clicking Stop in UI **must not** independently count as proof of termination.
+   - **Phase 3 (Mock environment):** Authoritative termination proof comes from the **mock server (`127.0.0.1:5762`) backend state** confirming no active generation/stream for `requestId`. *(Mock-server evidence proves mock behavior only and does **not** prove Antigravity runtime behavior.)*
+   - **Antigravity Desktop limitation:** Because Antigravity has **no documented programmatic cancellation API** (`ConversationService` lacks `CancelConversation`), an external Broker cannot independently verify backend turn termination.
+4. **Broker records `CANCELLED`:** Transitions `CANCELLING -> CANCELLED` **only** when execution termination is independently verified; any late `POST /tasks/:id/result` is rejected with `409 Conflict`. **If termination cannot be independently verified** (such as an unconfirmed Antigravity turn), the task **must remain `CANCELLING` or transition to `INTERRUPTED`** on `120s` lease expiry—never mark `CANCELLED` without required evidence.
 
 ### Lease & Stale Worker Rejection
-- `RUNNING` tasks hold a `120s` lease renewed via `30s` heartbeat (`POST /tasks/:id/heartbeat` with `{ executionGen }`).
-- Lease expiry or Broker restart moves `RUNNING -> INTERRUPTED`. Stale workers holding an old `executionGen` receive `409 Conflict` on heartbeat, `cancel-ack`, or `result`.
+- `RUNNING` tasks hold a `120s` lease renewed via `30s` heartbeat (`POST /tasks/:id/heartbeat` / `broker_heartbeat` with `{ taskId, executionGen }`).
+- Lease expiry or Broker restart moves `RUNNING` / `CANCELLING` -> `INTERRUPTED`. Stale workers holding an old `executionGen` receive `409 Conflict` on heartbeat, `cancel-ack`, `cancel-confirm`, or `result`.
+
+### `broker-mcp` Tool Inventory (Design Proposal — Unverified Until Phase 1)
+All `broker-mcp` tools below are **unverified design proposals** requiring implementation-time schema verification in `P1-04`:
+- `broker_task_state`: Read task/queue state (`paused`, `CANCELLING`, `executionGen`).
+- `broker_next_task`: Pull next `QUEUED` task (`-> RUNNING`, returns `taskId`, `executionGen`).
+- `broker_heartbeat`: Renew `120s` lease for `{ taskId, executionGen }`.
+- `broker_report_result`: Submit `COMPLETED` result for `{ taskId, executionGen }`.
+- `broker_cancel_ack`: Acknowledge cancellation after ceasing execution (`{ taskId, executionGen }`).
+- `broker_cancel_confirm`: Record independently verified termination (`{ taskId, executionGen }`). *(In Antigravity Phase 2, cannot be called without verified termination.)*
 
 ---
 
@@ -64,10 +76,10 @@ Planning-only task: no code, configurations, MCP registrations, or tests were mo
 
 ---
 
-## 5. Complete Phase 1–3 Test Matrix (17 Tests)
+## 5. Complete Phase 1–3 Test Matrix (16 Mandatory + 1 Optional = 17 Total)
 
 ### Dependency Graph
-`Phase 1 (P1-01..P1-06)` -> `Phase 2 (P2-01..P2-04, optional P2-05)` and `Phase 3 (P3-01..P3-06)` (Phase 2 and Phase 3 are independent once Phase 1 passes).
+`Phase 1 (P1-01..P1-06: 6 mandatory)` -> `Phase 2 (P2-01..P2-04: 4 mandatory; P2-05: 1 optional)` and `Phase 3 (P3-01..P3-06: 6 mandatory)` (Phase 2 and Phase 3 are independent once Phase 1 passes).
 
 ### Phase 1 — Broker + `broker-mcp` (`C:\PROJECT\broker-test`, `127.0.0.1:5761`)
 | ID | Preconditions | Steps | PASS / FAIL Criteria | Evidence & Cleanup | Approval |
@@ -75,7 +87,7 @@ Planning-only task: no code, configurations, MCP registrations, or tests were mo
 | **P1-01** | Port `5761` free; `5757`/`5758` untouched. | Start Broker on `127.0.0.1:5761`; inspect `Get-NetTCPConnection`; send `SIGINT`/EOF. | **PASS:** Binds `127.0.0.1:5761` only; exits cleanly. **FAIL:** `0.0.0.0` bind or orphan PID. | Netstat/PID log; stop Broker. | **Yes** |
 | **P1-02** | Broker running (`P1-01`). | Send bad/missing Bearer (`401`), bad `Host`/`Origin` (`403`), `>64 KB` body (`413`). | **PASS:** Exact `401`/`403`/`413`. **FAIL:** Any `2xx`. | HTTP status log; none. | **Yes** |
 | **P1-03** | Broker running. | Reject `DISCUSS`; run `AWAITING_APPROVAL -> QUEUED -> RUNNING -> COMPLETED`; replay `idempotencyKey`; fill `50` non-terminal tasks and send 51st. | **PASS:** Canonical transitions, `409` on replay, **`429`** on 51st non-terminal task. **FAIL:** Overwrites active task or allows duplicate. | `tasks.json` snapshot; prune test tasks. | **Yes** |
-| **P1-04** | Broker running. | Run `broker-mcp` `stdio` (`initialize`, `tools/list`, `broker_next_task`, `broker_report_result`, `cancel-ack`, `cancel-confirm`). | **PASS:** Valid JSON-RPC; only broker tools listed. **FAIL:** Non-JSON stdout. | JSON-RPC log; close `stdin`. | **Yes** |
+| **P1-04** | Broker running. | Run `broker-mcp` `stdio` (`initialize`, `tools/list`, `broker_task_state`, `broker_next_task`, `broker_heartbeat`, `broker_report_result`, `broker_cancel_ack`, `broker_cancel_confirm`). | **PASS:** Valid JSON-RPC; all 6 proposed broker tools listed and schema-verified. **FAIL:** Non-JSON stdout or missing tool. | JSON-RPC log; close `stdin`. | **Yes** |
 | **P1-05** | Task `RUNNING` (`executionGen=1`). | Restart Broker (`-> INTERRUPTED`); send stale `executionGen=1` result (`409`); Owner re-approves (`-> QUEUED`, `executionGen=2`). | **PASS:** No silent retry; stale `executionGen=1` rejected (`409`). **FAIL:** Auto-retry or stale write accepted. | Pre/post `tasks.json`; stop Broker. | **Yes** |
 | **P1-06** | Broker running. | Emit >64 KB synthetic logs; verify rotation (`<= 2` files, `<= 128 KB`); grep `state/` for token. | **PASS:** Bounded logs; zero token matches. **FAIL:** Unbounded growth or token leak. | File sizes + grep; reset test logs. | **Yes** |
 
@@ -84,7 +96,7 @@ Planning-only task: no code, configurations, MCP registrations, or tests were mo
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **P2-01** | `P1` passed; `mcp_config.json` backed up; `broker-mcp` added; app restarted. | Call `broker_task_state` from Antigravity chat *(tests `TASK-08.7` Area 1)*. | **PASS:** Reaches `127.0.0.1:5761`. **FAIL:** Refused/blocked. | Tool JSON; keep `agentloop-readonly` untouched. | **Yes** |
 | **P2-02** | `P2-01` passed; 1 `QUEUED` task. | Pull via `broker_next_task` (`QUEUED -> RUNNING`, `executionGen=1`), report via `broker_report_result` (`COMPLETED`). | **PASS:** Canonical `QUEUED -> RUNNING -> COMPLETED`. **FAIL:** Mismatch. | `tasks.json` + tool output; prune. | **Yes** |
-| **P2-03** | `P2-02` passed. | Test `PAUSE` (blocks pull), `STOP` (`RUNNING -> CANCELLING`), `cancel-ack` (`200`), stale `result` (`409`), `cancel-confirm` (`CANCELLED`). | **PASS:** `cancel-ack` works after `STOP`; stale `result` returns `409`. **FAIL:** `STOP` blocks `cancel-ack` or accepts stale result. | Broker log; reset. | **Yes** |
+| **P2-03** | `P2-02` passed. | Test `PAUSE` (blocks pull), `STOP` (`RUNNING -> CANCELLING`), `broker_cancel_ack` (`200`), stale `broker_report_result` (`409`), and verify task stays `CANCELLING` -> `INTERRUPTED` on lease expiry without unverified `CANCELLED`. | **PASS:** `broker_cancel_ack` works after `STOP`; stale result returns `409`; **does not** mark `CANCELLED` without verified termination. **FAIL:** `STOP` blocks `broker_cancel_ack`, accepts stale result, or marks `CANCELLED` from UI alone. | Broker log; reset. | **Yes** |
 | **P2-04** | `P2-02` passed. | Pull task (`RUNNING`), wait `120s` lease expiry (`-> INTERRUPTED`), verify `broker_next_task` returns empty until Owner re-approves. | **PASS:** Lease expires to `INTERRUPTED`; no silent redelivery. **FAIL:** Silent duplicate pull. | `tasks.json`; prune. | **Yes** |
 | **P2-05** *(Optional)* | `P2-01`–`P2-04` passed; disabled by default. | Enable `"builtin": "schedule"` sidecar; observe idle vs. closed Antigravity *(tests `TASK-08.7` Area 4)*. | **PASS:** Document observed behavior. **FAIL:** Uncontrolled spawn. | Sidecar log; disable & delete sidecar. | **Separate** |
 
@@ -110,6 +122,13 @@ Planning-only task: no code, configurations, MCP registrations, or tests were mo
 
 ## 7. Execution Order & Owner Approvals
 
-1. **Owner Approval 1** -> Implement test Broker + `broker-mcp` in `C:\PROJECT\broker-test` -> Execute **Phase 1 (`P1-01`..`P1-06`)** -> Governance report.
-2. **Owner Approval 2** -> Register `broker-mcp` -> Execute **Phase 2 (`P2-01`..`P2-04`)** -> Governance report. *(Optional **`P2-05`** requires **Owner Approval 2b**.)*
-3. **Owner Approval 3** -> Load mock-scoped MV3 extension in Edge -> Execute **Phase 3 (`P3-01`..`P3-06`)** -> Governance report.
+1. **Owner Approval 1** -> Implement test Broker + `broker-mcp` in `C:\PROJECT\broker-test` -> Execute **Phase 1 (`P1-01`..`P1-06`, 6 mandatory)** -> Governance report.
+2. **Owner Approval 2** -> Register `broker-mcp` -> Execute **Phase 2 (`P2-01`..`P2-04`, 4 mandatory)** -> Governance report. *(Optional **`P2-05`** requires **Owner Approval 2b**.)*
+3. **Owner Approval 3** -> Load mock-scoped MV3 extension in Edge -> Execute **Phase 3 (`P3-01`..`P3-06`, 6 mandatory)** -> Governance report.
+
+---
+
+## 8. Change Summary & Remaining Limitations (TASK-08.11)
+
+- **Change summary:** Updated `TASK-08.10.md` in place to enforce the 4-stage STOP evidence model (no `CANCELLED` from UI-only signals), scope Phase 3 mock termination evidence strictly to the mock server, add an explicit `broker-mcp` tool inventory marked as unverified until `P1-04`, and align test counts (`16` mandatory + `1` optional = `17` total).
+- **Remaining limitations:** Antigravity Desktop lacks a documented programmatic cancellation API (`CancelConversation`), so Antigravity turn termination cannot be independently verified by an external Broker (tasks remain `CANCELLING` or expire to `INTERRUPTED`); all `broker-mcp` schemas remain unverified until Phase 1 implementation.
