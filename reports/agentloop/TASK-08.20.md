@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-03
 - **Audit Scope:** Audit-only inspection of `C:\PROJECT\broker-test` (Phase 1) and Governance baseline. No source files, tests, or configurations were modified.
-- **Governance Baseline Observed:** `037b676e12491647b70cf63c658169a9926ca83b` (`TASK-08.18.md`). *(Discrepancy noted: prompt referenced `98e6ad43f44aca905cd4cb6603b290030e174ad9` and `TASK-08.19.md`, neither of which exists on Governance `main`.)*
+- **Governance Baseline Observed:** `98e6ad43f44aca905cd4cb6603b290030e174ad9` (`TASK-08.19.md`, merged from `origin/main`).
 
 ---
 
@@ -19,7 +19,7 @@ The Phase 1 Broker and `broker-mcp` implementation in `C:\PROJECT\broker-test` s
 - `C:\PROJECT\broker-test\src\store.js` (lines `1–455`)
 - `C:\PROJECT\broker-test\test\phase1.test.js` (lines `1–869`)
 - `C:\PROJECT\broker-test\README.md` (lines `1–15`)
-- `C:\PROJECT\Governance\reports\agentloop\TASK-08.10.md` through `TASK-08.18.md` (`TASK-08.19.md` absent)
+- `C:\PROJECT\Governance\reports\agentloop\TASK-08.10.md` through `TASK-08.19.md`
 
 ---
 
@@ -38,7 +38,6 @@ The Phase 1 Broker and `broker-mcp` implementation in `C:\PROJECT\broker-test` s
 | 1 MB peak quota & log cap | `persist()` enforces `currentStateDirBytes + temporaryFileBytes <= 1,048,576` before `.tmp` creation (`store.js:93-97`); `writeLog()` enforces `1 MB` + `<= 2 x 64 KB` (`store.js:59-88`) | **PASS** |
 | Secret exclusion | Ephemeral/env token never logged or written to `tasks.json` (`P1-06`) | **PASS** |
 | Restart recovery | `loadAndRecover()` reconciles `RUNNING`/`CANCELLING` to `INTERRUPTED` (`store.js:120-145`) | **PASS** |
-| Governance baseline discrepancy | Prompt cited `TASK-08.19.md` and `98e6ad43f44aca905cd4cb6603b290030e174ad9`; Governance `main` is at `037b676e12491647b70cf63c658169a9926ca83b` (`TASK-08.18.md`) | **NOTE** |
 
 ---
 
@@ -105,14 +104,14 @@ Cleanup verified: `mcpExitCode: 0`, port `5761` released, temporary state direct
 
 ---
 
-## 8. Governance Pet Compatibility Assessment
+## 8. Governance Pet Compatibility Assessment (vs. `TASK-08.19`)
 
-- **Existing read-only endpoints/tools:** `GET /tasks` (`{ paused, count, tasks: [{ id, state, executionGen }] }`), `GET /tasks/:id` (full task object), `GET /health` (`{ ok, paused, count }`), and MCP `broker_task_state` can provide coarse queue/task snapshots.
-- **Missing capabilities for a Pet Controller:**
-  - **Bounded event history:** No HTTP/MCP event log exists; `logs/broker.log` is internal disk text only.
-  - **Stable event IDs:** Log lines have timestamps only, no monotonic event IDs or cursors.
-  - **Separate Pet acknowledgement/read state:** Not present in `store.js`; keeping Pet read/ack state separate from task state will require either Pet-local state or a dedicated Broker read-only event/cursor endpoint.
-  - **Conclusion:** A new authenticated read-only endpoint (e.g., bounded event ring-buffer with monotonic `eventId` and `GET /events?since=<id>`) should be designed in the Governance Pet / Phase 2–3 phase if event-driven Pet notifications are required.
+- **Existing read-only endpoints/tools:** `GET /tasks` (`{ paused, count, tasks: [{ id, state, executionGen }] }`), `GET /tasks/:id` (full task object), `GET /health` (`{ ok, paused, count }`), and MCP `broker_task_state` can support a coarse read-only polling adapter for an initial Pet Controller prototype without modifying Broker.
+- **Gaps against `TASK-08.19` Sections 3 & 7:**
+  - **Bounded event history:** No HTTP/MCP event history endpoint exists; `logs/broker.log` is internal disk text only.
+  - **Stable event IDs:** Log lines carry timestamps only, not monotonic `eventId`s (`eventId + taskId/executionGen` required by `TASK-08.19` §7 to prevent duplicate tray entries across reconnects).
+  - **Separate Pet acknowledgement/read state:** Not present in `store.js`; Pet acknowledgement/read state must remain separate from Broker task state (either persisted by Pet Controller locally or via a dedicated non-mutating cursor).
+  - **Conclusion:** A new authenticated read-only event endpoint (e.g., bounded event ring-buffer with monotonic `eventId` and `GET /events?since=<id>`, or SSE/stream) will be needed in Workstream 5 (`Broker-Pet integration` in `TASK-08.19` §9) if event-level Pet notifications are required.
 
 ---
 
@@ -120,7 +119,6 @@ Cleanup verified: `mcpExitCode: 0`, port `5761` released, temporary state direct
 
 1. Hardware power-loss durability is **not** guaranteed (`fsync` not implemented).
 2. Graceful `SIGINT`/`SIGTERM` signal-handler execution on Windows could not be verified non-interactively via `child_process.kill()`.
-3. `TASK-08.19.md` and commit `98e6ad43f44aca905cd4cb6603b290030e174ad9` referenced in the prompt were not found in `C:\PROJECT\Governance`.
 
 ---
 
