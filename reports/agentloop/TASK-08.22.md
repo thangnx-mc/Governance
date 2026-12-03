@@ -1,9 +1,9 @@
 # TASK-08.22 — Shared Event Foundation Specification
 
 - **Date:** 2026-12-04
-- **Version:** `1.5` (Revised per `TASK-08.22e`)
+- **Version:** `1.6` (Revised per `TASK-08.22f`)
 - **Scope:** Specification and documentation only (`C:\PROJECT\Governance`). **No implementation, Broker source code, tests, runtime state, or configuration was changed.**
-- **Baseline:** `e2516ade8b19e48a9c3fa0ad60ff5cce76c93967` (`TASK-08.22d` v1.4), Phase 1 Broker in `C:\PROJECT\broker-test`
+- **Baseline:** `70eb84bd112f9620ddb71a56594152925e63678b` (`TASK-08.22e` v1.5), Phase 1 Broker in `C:\PROJECT\broker-test`
 
 ---
 
@@ -16,7 +16,8 @@
 | `1.2` | `TASK-08.22b` | Adopted prefix-only pruning; clarified consumer ACK trust model; added consumer/subscription recovery matrix; corrected shared quota accounting; tightened snapshot resync validation. |
 | `1.3` | `TASK-08.22c` | Enforced terminal-event retention safety; added explicit subscription lifecycle & transition table; settled `tasks.json` filename. |
 | `1.4` | `TASK-08.22d` | Added empty `ACTIVE` consumer set policy; added complete `subscriptions.json` fail-closed recovery matrix; tightened `EXPIRED` transition safety. |
-| `1.5` | `TASK-08.22e` | Settled `MAX_OFFLINE_DURATION = 72 hours`; added **`EXPIRATION_PENDING`** state with mandatory **Owner-authorized unpinning** (no automatic unpin on `410`, retry exhaustion, or 72h timeout); defined **audit tombstone** schema within `512 KB` budget; clarified post-unpin prefix pruning. |
+| `1.5` | `TASK-08.22e` | Settled `MAX_OFFLINE_DURATION = 72 hours`; added `EXPIRATION_PENDING` with mandatory Owner-authorized unpinning; defined audit tombstone schema within `512 KB` budget. |
+| `1.6` | `TASK-08.22f` | Protected **unresolved Owner-attention events** even when the entitled consumer set is empty; designated **`subscriptions.json`** as the single authoritative storage location for audit tombstones with write-order/recovery rules; clarified **HTTP `410 Gone`** transitions immediately to `EXPIRATION_PENDING` (never auto-unpinning even after 72h). |
 
 ---
 
@@ -24,7 +25,7 @@
 
 This specification defines a single **Shared Event Foundation** inside Broker serving **Broker / orchestration**, **Governance Pet / Activity Tray**, and **ChatGPT MCP Events** from one authoritative, bounded, monotonically sequenced event log.
 
-**Settled Architecture:** Persist `tasks` and contiguous `events` together in `tasks.json` (`schemaVersion: 2`) with **prefix-only pruning**, a durable `lastCommittedSeq` watermark, **terminal-event retention safety**, and **Owner-authorized subscription expiration** (`MAX_OFFLINE_DURATION = 72 hours` -> `EXPIRATION_PENDING` -> Owner-authorized `INACTIVE/EXPIRED` + compact audit tombstone), while keeping independent consumer cursors (`consumers.json`) and webhook subscriptions (`subscriptions.json`) in separate files within the **shared `1,048,576`-byte (`1 MB`) `state/` quota** (`<= 524,288` bytes / `512 KB` allocated to Event Foundation).
+**Settled Architecture:** Persist `tasks` and contiguous `events` together in `tasks.json` (`schemaVersion: 2`) with **prefix-only pruning**, a durable `lastCommittedSeq` watermark, **unresolved Owner-attention event protection** (even when no entitled consumers exist), **terminal-event retention safety**, and **Owner-authorized subscription expiration** (`72h` offline or HTTP `410 Gone` -> `EXPIRATION_PENDING` -> Owner-authorized `INACTIVE/EXPIRED` + authoritative audit tombstone in `subscriptions.json`), all within the **shared `1,048,576`-byte (`1 MB`) `state/` quota** (`<= 524,288` bytes / `512 KB` Event Foundation allocation).
 
 ---
 
@@ -35,7 +36,7 @@ This specification defines a single **Shared Event Foundation** inside Broker se
 Antigravity Agent ---> broker-mcp.js (stdio) ---> Broker Core (127.0.0.1:5761)
                                                     |-- tasks.json (v2 envelope: tasks + contiguous events + lastCommittedSeq)
                                                     |-- consumers.json (independent contiguous cursors/acks + lifecycle state)
-                                                    |-- subscriptions.json (ChatGPT MCP Events webhooks + audit tombstones)
+                                                    |-- subscriptions.json (AUTHORITATIVE webhooks + audit tombstones)
                                                     |-- logs/broker.log(.1) (<= 2 x 64 KB)
                                                     |   [All within shared 1,048,576 B state/ peak quota]
                                                     |
@@ -44,8 +45,8 @@ Antigravity Agent ---> broker-mcp.js (stdio) ---> Broker Core (127.0.0.1:5761)
             v                                                                               v
   Governance Pet Controller [NEW]                                                MCP Events Dispatcher [NEW]
     |-- Polls GET /events?sinceSeq=...                                             |-- Signs Standard Webhooks
-    |-- Contiguous ACK via POST /consumers/pet/ack                                 |-- Tracks lastDeliveredSeq (HTTP 2xx)
-    |-- Snapshot resync on CURSOR_EXPIRED                                          |-- 72h offline -> EXPIRATION_PENDING
+    |-- Contiguous ACK via POST /consumers/pet/ack                                 |-- 410 Gone -> EXPIRATION_PENDING
+    |-- Snapshot resync on CURSOR_EXPIRED                                          |-- 5xx/retry-exhausted -> OFFLINE (72h)
     |-- Displays expiration_pending Owner alerts                                   |-- Exposed via Secure MCP Tunnel
     |-- FORBIDDEN: approve/cancel/pause/mutate                                              |
                                                                                             v
@@ -64,70 +65,67 @@ Antigravity Agent ---> broker-mcp.js (stdio) ---> Broker Core (127.0.0.1:5761)
 
 ---
 
-## 3. Terminal-Event Retention, Prefix Pruning & Empty Consumer Policy
+## 3. Unresolved Owner-Attention Protection, Prefix Pruning & Empty Consumers (Decision A)
 
-- **Core Retention Invariant:** An event may be pruned **only** when **every** entitled consumer (`ACTIVE`, `OFFLINE`, or `EXPIRATION_PENDING`) has cumulatively ACKed it (`e.seq <= minEntitledAckedSeq`).
-- **Post-Owner-Authorization Pruning Behavior:**
-  1. When Owner authorizes unpinning a specific subscription, Broker marks **only that subscription** as no longer entitled to pin events and writes its compact audit tombstone.
-  2. Broker **does not** delete task records and **does not** immediately delete events.
-  3. Broker recalculates `minEntitledAckedSeq` across all **remaining** entitled consumers (`ACTIVE`, `OFFLINE`, `EXPIRATION_PENDING`).
-  4. If Governance Pet or any other entitled consumer has not ACKed an event, that event **must remain retained**.
-  5. Eligible prefix events (`events[0].seq <= minEntitledAckedSeq`) are pruned prefix-only (`oldestAvailableSeq = popped.seq + 1`) when retention or quota conditions require it.
-  6. If quota is exhausted and safe prefix pruning is impossible, Broker **fails closed with HTTP `429`** and cleans up `.tmp`.
-- **Empty Entitled Consumer Set Policy:** When zero entitled consumers exist, events are eligible for normal prefix-only retention pruning (`age > 7 days` or `events.length > 500`, or quota pressure), and newly registered consumers receive an authoritative **snapshot baseline** (`snapshotSeq === lastCommittedSeq`) rather than unlimited historical replay.
+### Protecting Unresolved Owner-Attention Events
+- **Task-State Persistence vs Event-Notification Retention:** `tasks` retains authoritative task state; `events` retains notification history. Snapshot resync restores current task state only and **never** recovers pruned historical notifications.
+- **Unresolved Owner-Attention Predicate (`isUnresolvedOwnerAttention(e)`):** An event `e` is unresolved for Owner attention if its associated task `t` in `tasks.json` is in:
+  - `AWAITING_APPROVAL`, `RUNNING`, `CANCELLING`, or `INTERRUPTED` (automatically resolved when `t` transitions to `COMPLETED`, `CANCELLED`, or resolved `FAILED`); **OR**
+  - `FAILED` with `t.ownerAttentionResolvedAt == null` (resolved when Owner explicitly acknowledges/reviews the failure via `POST /tasks/:id/ack-failure` or aborts/re-creates).
+  - *(Bounded metadata cost: one optional ISO timestamp `ownerAttentionResolvedAt` on `FAILED` tasks inside `tasks.json`, ~30 bytes per failed task, within the existing `8 KB` task limit and `1 MB` `state/` peak quota.)*
+
+### Prefix-Only Pruning & Empty Consumer Policy
+1. **Prefix-Only (`events[0]`):** `events` always holds a contiguous range `[oldestAvailableSeq, lastCommittedSeq]` (or `[]` when `oldestAvailableSeq === lastCommittedSeq + 1`).
+2. **Dual Pruning Gate:** `events[0]` may be popped (`oldestAvailableSeq = popped.seq + 1`) **only if BOTH**:
+   - **Consumer Pin Check:** `events[0].seq <= minEntitledAckedSeq` across all entitled consumers (`ACTIVE`, `OFFLINE`, `EXPIRATION_PENDING`), or the entitled consumer set is empty; **AND**
+   - **Owner-Attention Check:** `!isUnresolvedOwnerAttention(events[0])`.
+3. **Empty Entitled Consumer Set:** When zero entitled consumers exist, resolved events (`COMPLETED`, `CANCELLED`, or Owner-resolved `FAILED`) become eligible for normal prefix-only retention pruning (`age > 7 days` or `events.length > 500` or quota pressure). Unresolved Owner-attention events (`AWAITING_APPROVAL`, `RUNNING`, `CANCELLING`, `INTERRUPTED`, unresolved `FAILED`) **remain pinned** and cannot be pruned even when the entitled consumer set is empty. Newly registered consumers receive an authoritative **snapshot baseline** (`snapshotSeq === lastCommittedSeq`) rather than unlimited historical replay.
+4. **Fail-Closed on Quota Exhaustion:** If `events[0]` is blocked by either an unacked entitled consumer or `isUnresolvedOwnerAttention(events[0])`, prefix-only pruning **stops** (never skipping `events[0]` and never silently discarding unresolved events). On quota exhaustion (`> 512 KB` event sub-cap or `> 1 MB` peak), Broker **fails closed with HTTP `429`** and cleans up `.tmp`.
 
 ---
 
-## 4. Subscription Lifecycle & Owner-Authorized Expiration (72-Hour Rule)
+## 4. Subscription Lifecycle & HTTP `410 Gone` Policy (Decision C)
 
 `MAX_OFFLINE_DURATION = 72 hours` (`259,200,000 ms`).
 
 | State / Transition | Trigger / Condition | Cursor Pins Events? | Replay Possible? | Snapshot Resync Required? | Owner Approval Required? |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`ACTIVE`** | Registered & operating normally | **Yes** | **Yes** (`sinceSeq`) | No | On initial ChatGPT `events/subscribe` |
-| **`ACTIVE -> OFFLINE`** | Transient delivery failure, `MAX_RETRY_EXHAUSTION` (`8` retries), `410 Gone` delivery suspension, or liveness timeout | **Yes** (pins up to 72h) | **Yes** (on reconnect) | No | No |
+| **`ACTIVE -> OFFLINE`** | Transient network failure, `MAX_RETRY_EXHAUSTION` (`8` retries), or liveness timeout | **Yes** (pins up to 72h) | **Yes** (on reconnect) | No | No |
 | **`OFFLINE -> ACTIVE`** | Consumer reconnects / recovers within `72 hours` | **Yes** | **Yes** | No | No |
-| **`OFFLINE -> EXPIRATION_PENDING`** | Offline duration reaches **`72 hours`** (or `410 Gone` awaiting Owner confirmation) | **Yes** (preserves all data; no auto-unpin) | **Yes** (until Owner unpins) | No (until unpinned) | Notifies Owner (`requiresOwnerAction: true`) |
+| **`OFFLINE -> EXPIRATION_PENDING`** | Offline duration reaches **`72 hours`** | **Yes** (preserves all data; no auto-unpin) | **Yes** (until Owner unpins) | No (until unpinned) | Notifies Owner (`requiresOwnerAction: true`) |
+| **`ACTIVE / OFFLINE -> EXPIRATION_PENDING` (HTTP `410 Gone`)** | Remote callback returns **HTTP `410 Gone`** | **Yes** (immediately suspends delivery; continues pinning; never auto-unpins even after 72h) | **Yes** (until Owner unpins) | No (until unpinned) | Notifies Owner (`requiresOwnerAction: true`) |
 | **`EXPIRATION_PENDING -> INACTIVE/EXPIRED`** | **Explicit Owner authorization** to unpin the specific subscription | **No** (releases pin for this sub only; writes tombstone) | **No** for pruned events | **Yes** on future re-registration | **YES (Mandatory)** |
 | **`EXPIRED -> RE_REGISTERED`** | New subscription registration (`events/subscribe` / Pet re-register) | **Yes** (`lastAckedSeq = snapshotSeq`) | **Yes** for `> snapshotSeq` | **Yes** (mandatory snapshot baseline) | Yes for ChatGPT `events/subscribe`; No for Pet |
 
-- **Owner Authorization Semantics:** Authorizing unpinning grants permission to stop preserving events **solely for that specific subscription**. It does **not** authorize deleting all events or task records.
-- **No Automatic Unpinning:** HTTP `410 Gone`, `MAX_RETRY_EXHAUSTION`, `expiresAt`, or reaching `72 hours` offline **never** automatically unpin events; they suspend delivery / enter `EXPIRATION_PENDING` and await explicit Owner authorization. Other consumers (including Governance Pet) remain completely independent and unaffected.
+- **Owner Authorization Semantics:** Authorizing unpinning grants permission to stop preserving events **solely for that specific subscription**. It does **not** authorize deleting all events or task records. Other consumers (including Governance Pet) remain unaffected.
 
 ---
 
-## 5. Audit Tombstone Schema & Quota Impact
+## 5. Authoritative Tombstone Storage & Recovery (Decision B)
 
-Upon Owner-authorized `EXPIRATION_PENDING -> INACTIVE/EXPIRED`, Broker records a compact audit tombstone inside `subscriptions.json` / `consumers.json`:
-
-```json
-{
-  "subscriptionId": "sub-chatgpt-01",
-  "consumerId": "chatgpt-work-1",
-  "previousState": "EXPIRATION_PENDING",
-  "lastAckedSeq": 42,
-  "expirationPendingAt": "2026-12-06T12:00:00.000Z",
-  "ownerAuthorizedAt": "2026-12-06T13:15:00.000Z",
-  "authorizationReason": "owner_confirmed_work_chat_retired",
-  "unpinnedAt": "2026-12-06T13:15:00.000Z"
-}
-```
-
-- **Quota Impact:** Each tombstone is ~`250–350` bytes and counts inside `eventFoundationBytes = eventArrayBytes + size(consumers.json) + size(subscriptions.json) <= 524,288 B` (`512 KB`) within the shared `1,048,576 B` (`1 MB`) `state/` peak quota. No external audit service or additional storage budget is introduced.
+- **Single Source of Truth:** **`subscriptions.json`** is the **sole authoritative storage location** for subscription audit tombstones (`tombstones` array). `consumers.json` stores independent consumer cursors and may hold at most a non-authoritative `subscriptionId` reference.
+- **Tombstone Fields:** `subscriptionId`, `consumerId`, `previousState`, `lastAckedSeq`, `expirationPendingAt`, `ownerAuthorizedAt`, `authorizationReason`, `unpinnedAt` (~`250–350` bytes each).
+- **Write Ordering & Failure Behavior:**
+  1. Validate Owner authorization and shared quota (`eventFoundationBytes <= 512 KB`, peak `<= 1 MB`).
+  2. Atomically persist `subscriptions.json` (updated subscription `INACTIVE/EXPIRED` + compact tombstone) via `.subscriptions.<pid>.<rand>.tmp` + `fs.renameSync`.
+  3. Only after `subscriptions.json` commits, update `consumers.json` if needed. If `consumers.json` write fails, `subscriptions.json` remains authoritative.
+- **Startup Recovery:**
+  - Never silently recreate or discard a valid tombstone in `subscriptions.json`.
+  - If `subscriptions.json` holds a valid tombstone for `consumerId` while `consumers.json` is stale (e.g., still marks `consumerId` active), `subscriptions.json` is authoritative for unpinning if unambiguous; if `subscriptions.json` is missing on non-empty state, corrupted, has invalid tombstone fields, or conflicts with an active subscription sharing the same `subscriptionId`, Broker **fails closed** until explicit Owner recovery.
 
 ---
 
-## 6. Recovery, Snapshot Resync, Webhook & Phase 1 Invariants
+## 6. Shared Quota Accounting, Snapshot Resync & Preserved Invariants
 
-- **`subscriptions.json` & `consumers.json` Recovery:** Leftover `.tmp` unlinked on start; missing `subscriptions.json` on non-empty state, corrupted JSON/schema, or cursor/subscription mismatch **fails closed** until explicit Owner recovery.
-- **Snapshot Resync:** `CURSOR_EXPIRED` returns synchronous `{ snapshotSeq: lastCommittedSeq, paused, tasks }` (restoring current task state only, never pruned historical notifications). Validated `POST /consumers/:id/resync` rejects `409` on forward jump, stale snapshot, or rewind.
-- **Webhook Delivery vs Processing:** HTTP `2xx` updates `lastDeliveredSeq` only; OpenAI MCP Events has no app-level `events/ack`. ChatGPT Work-chat MCP Events eligibility remains **UNVERIFIED**.
-- **Preserved Invariants:** `tasks.json` envelope, Phase 1 8-state machine, Owner Approval gate, STOP fail-closed verifier boundary, `executionGen` fencing, `120s` lease, `<= 2 x 64 KB` logs, Pet strictly read-only (except own ACK/resync), and existing 6 stdio MCP tools.
+- **Quota (`1,048,576 B` Total / `524,288 B` Event Sub-Cap):** `eventFoundationBytes = eventArrayBytes + size(consumers.json) + size(subscriptions.json) <= 524,288 B` (including tombstones), within `currentStateDirBytes + incomingTmpBytes <= 1,048,576 B` at persistence peak, and `logs <= 2 x 64 KB`.
+- **Snapshot Resync & Webhook Semantics:** `CURSOR_EXPIRED` returns synchronous `{ snapshotSeq: lastCommittedSeq, paused, tasks }` (current state only). HTTP `2xx` updates `lastDeliveredSeq` only (no app-level `events/ack`). ChatGPT Work-chat MCP Events eligibility remains **UNVERIFIED**.
+- **Preserved Invariants:** `tasks.json` authoritative envelope, monotonic `lastCommittedSeq`, prefix-only pruning, independent Pet/ChatGPT cursors, Pet strictly read-only (except own ACK/resync), Owner Approval gate, STOP fail-closed verifier boundary, `executionGen` fencing, `120s` lease, Phase 1 8-state machine, and existing 6 stdio MCP tools.
 
 ---
 
 ## 7. Consistency Cross-Check & Remaining Owner Decisions
 
-- **Cross-Check (`v1.5`):** `72h` offline -> `EXPIRATION_PENDING` (still pins) -> Owner authorization -> tombstone + unpin for that subscription only -> prefix pruning recalculates `minEntitledAckedSeq` across remaining entitled consumers -> Pet unacked events remain pinned -> quota exhaustion fails closed (`429`). Zero contradictions.
+- **Cross-Check (`v1.6`):** Empty consumer set + unresolved Owner-attention event -> pinned by `isUnresolvedOwnerAttention`, `429` on quota exhaustion; HTTP `410 Gone` -> immediately `EXPIRATION_PENDING` (pins until explicit Owner authorization, even past 72h); `subscriptions.json` is sole tombstone source of truth; zero contradictions.
 - **Remaining Unresolved Owner Decisions:**
   1. **ChatGPT Plan / Workspace Eligibility:** Owner confirmation of Work-chat MCP Events and write-tool eligibility (**UNVERIFIED**).
