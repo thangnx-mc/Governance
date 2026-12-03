@@ -1,9 +1,9 @@
 # TASK-08.22 — Shared Event Foundation Specification
 
 - **Date:** 2026-12-03
-- **Version:** `1.2` (Revised per `TASK-08.22b`)
-- **Scope:** Specification and documentation only (`C:\PROJECT\Governance`). No Broker source code, tests, or configurations were modified.
-- **Baseline:** `62ab3a1b1bb39433f1d44e86ca5bfb9b96d81c5d` (`TASK-08.22a` v1.1), Phase 1 Broker in `C:\PROJECT\broker-test`
+- **Version:** `1.3` (Revised per `TASK-08.22c`)
+- **Scope:** Specification and documentation only (`C:\PROJECT\Governance`). **No implementation, Broker source code, tests, runtime state, or configuration was changed.**
+- **Baseline:** `669967195b976ddfdb8190548977e6dddf0aaf9d` (`TASK-08.22b` v1.2), Phase 1 Broker in `C:\PROJECT\broker-test`
 
 ---
 
@@ -12,8 +12,9 @@
 | Version | Task | Changes |
 | :--- | :--- | :--- |
 | `1.0` | `TASK-08.22` | Initial Shared Event Foundation specification. |
-| `1.1` | `TASK-08.22a` | Incorporated binding Owner decisions (shared `1 MB` quota with `512 KB` event allocation, strictly read-only Pet, independent ChatGPT/Pet consumers) and technical corrections (contiguous cumulative ACK, `CURSOR_EXPIRED` + snapshot resync, single-envelope atomic Task+Event persistence, webhook delivery vs processing ACK distinction, durable `lastCommittedSeq`, and `FAILED` event preservation). |
-| `1.2` | `TASK-08.22b` | Resolved selective pruning vs internal gap conflict by adopting **prefix-only pruning**; clarified **consumer ACK trust model** (assertion vs proof); added **consumer/subscription recovery matrix**; corrected **shared quota accounting** with numerical example (no double-counting); tightened **snapshot resync validation**. |
+| `1.1` | `TASK-08.22a` | Incorporated binding Owner decisions (shared `1 MB` quota with `512 KB` event allocation, strictly read-only Pet, independent ChatGPT/Pet consumers) and technical corrections (contiguous ACK, `CURSOR_EXPIRED` + snapshot resync, single-envelope `tasks.json` persistence, webhook delivery vs processing ACK, durable `lastCommittedSeq`, `FAILED` preservation). |
+| `1.2` | `TASK-08.22b` | Adopted prefix-only pruning; clarified consumer ACK trust model; added consumer/subscription recovery matrix; corrected shared quota accounting (no double-counting); tightened snapshot resync validation. |
+| `1.3` | `TASK-08.22c` | Enforced **terminal-event retention safety** (events cannot be pruned solely because their task is terminal; requires cumulative ACK by all `ACTIVE` entitled consumers); added explicit **subscription lifecycle & transition table** (`ACTIVE`, `OFFLINE`, `INACTIVE`, `EXPIRED`, `RE_REGISTERED`); settled `tasks.json` filename; separated settled requirements from unresolved Owner decisions. |
 
 ---
 
@@ -21,7 +22,7 @@
 
 This specification defines a single **Shared Event Foundation** inside Broker serving **Broker / orchestration**, **Governance Pet / Activity Tray**, and **ChatGPT MCP Events** from one authoritative, bounded, monotonically sequenced event log.
 
-**Recommendation:** Persist `tasks` and `events` together in a **single authoritative state envelope** (`tasks.json` v2) with **prefix-only pruning** and a durable `lastCommittedSeq` watermark, while keeping independent consumer cursors (`consumers.json`) and webhook subscriptions (`subscriptions.json`) in separate files within the **existing shared `1 MB` `state/` quota** (`<= 512 KB` allocated to Event Foundation).
+**Settled Architecture:** Persist `tasks` and contiguous `events` together in the existing authoritative `tasks.json` envelope (`schemaVersion: 2`) with **prefix-only pruning**, a durable `lastCommittedSeq` watermark, and **terminal-event retention safety** (no event is pruned until every `ACTIVE` entitled consumer has cumulatively ACKed it), while keeping independent consumer cursors (`consumers.json`) and webhook subscriptions (`subscriptions.json`) in separate files within the **shared `1,048,576`-byte (`1 MB`) `state/` quota** (`<= 524,288` bytes / `512 KB` allocated to Event Foundation).
 
 ---
 
@@ -30,9 +31,9 @@ This specification defines a single **Shared Event Foundation** inside Broker se
 ```text
                        [Verified Phase 1]                  [Proposed Event Foundation]
 Antigravity Agent ---> broker-mcp.js (stdio) ---> Broker Core (127.0.0.1:5761)
-                                                    |-- tasks.json (v2 single envelope: tasks + contiguous events + lastCommittedSeq)
-                                                    |-- consumers.json (independent contiguous cursors/acks)
-                                                    |-- subscriptions.json (ChatGPT MCP Events webhooks)
+                                                    |-- tasks.json (v2 envelope: tasks + contiguous events + lastCommittedSeq)
+                                                    |-- consumers.json (independent contiguous cursors/acks + lifecycle state)
+                                                    |-- subscriptions.json (ChatGPT MCP Events webhooks + lifecycle state)
                                                     |-- logs/broker.log(.1) (<= 2 x 64 KB)
                                                     |   [All within shared 1,048,576 B state/ peak quota]
                                                     |
@@ -54,143 +55,97 @@ Antigravity Agent ---> broker-mcp.js (stdio) ---> Broker Core (127.0.0.1:5761)
 
 ## 2. Canonical Event Contract
 
-### Required Fields
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `schemaVersion` | `integer` (`1`) | Event schema version. |
-| `seq` | `integer` (`>= 1`) | Strictly monotonic, contiguous sequence number from durable `lastCommittedSeq`. |
-| `eventId` | `string` | Globally unique stable ID (`evt-<seq>-<8hex>`), preserved across retries/replays. |
-| `eventType` | `string` | `task.created`, `task.approved`, `task.aborted`, `task.started`, `task.completed`, `task.failed`, `task.interrupted`, `task.cancel_requested`, `task.cancel_acked`, `task.cancelled`, `broker.paused`, `broker.resumed`. |
-| `taskId` | `string \| null` | Authoritative task ID (`null` for broker-level events). |
-| `executionGen` | `integer \| null` | Task `executionGen` at commit (`null` for broker-level events). |
-| `timestamp` | `string` (ISO-8601) | UTC timestamp of atomic commit. |
-| `payload` | `object` | Minimal safe metadata (`{ state, previousState, interruptedReason, safeSummary }`, capped `<= 512` bytes). |
-
-### Optional Fields
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `correlationId` | `string \| null` | Originating `task.requestId`. |
-| `causationId` | `string \| null` | Prior event/action identifier. |
-| `severity` | `string` | `info \| success \| warning \| action_required \| error` (UI hint only). |
-| `requiresOwnerAction` | `boolean` | `true` for `AWAITING_APPROVAL`, `INTERRUPTED`, `FAILED` intervention cues. |
-
-**Minimization Rule:** Events must **never** contain Bearer tokens, `whsec_` secrets, full prompts, full result reports, or raw logs.
+- **Required Fields:** `schemaVersion` (`1`), `seq` (`>= 1`, monotonic from `lastCommittedSeq`), `eventId` (`evt-<seq>-<8hex>`), `eventType` (`task.created`, `task.approved`, `task.aborted`, `task.started`, `task.completed`, `task.failed`, `task.interrupted`, `task.cancel_requested`, `task.cancel_acked`, `task.cancelled`, `broker.paused`, `broker.resumed`), `taskId` (`string | null`), `executionGen` (`integer | null`), `timestamp` (ISO-8601 UTC), `payload` (`<= 512` bytes minimal safe metadata).
+- **Optional Fields:** `correlationId` (`requestId`), `causationId`, `severity` (`info | success | warning | action_required | error`), `requiresOwnerAction` (`boolean` for `AWAITING_APPROVAL`, `INTERRUPTED`, `FAILED`).
+- **Minimization Rule:** Never include Bearer tokens, `whsec_` secrets, full prompts, full result reports, or raw logs.
 
 ---
 
 ## 3. Consumer ACK Trust Model & Contiguous Cursor Contract
 
-### ACK Trust Model
-- **Consumer Assertion, Not Proof:** Broker validates ACK sequence progression (`ackSeq`, `expectedPrevSeq`), **not** whether the consumer actually processed the event. `expectedPrevSeq` prevents concurrent/stale cursor races, not unverified local processing.
-- **Durable Local Processing Before ACK:** Consumers must durably persist their own local side effect (e.g., Pet Activity Tray state) **before** calling `POST /consumers/:id/ack`.
-- **Consumer-Side Idempotency:** Consumers must deduplicate by `eventId` / `seq <= localProcessedSeq`.
-- **Crash Between Local Processing and ACK:** On restart, `lastAckedSeq` on Broker reflects the prior ACK; Broker replays `[lastAckedSeq + 1 .. highWatermarkSeq]` at-least-once, and the consumer safely ignores already-applied events without duplicate notifications or side effects.
-- **Independence:** Pet (`consumers.json["pet"]`) and ChatGPT (`subscriptions.json`) maintain completely separate progress; neither advances the other.
-
-### Contiguous Cumulative ACK Rules (`POST /consumers/:id/ack`)
-- **Request:** `{ ackSeq: <integer>, expectedPrevSeq?: <integer> }`
-- **Cumulative Guarantee:** `ackSeq` asserts all events in `(lastAckedSeq, ackSeq]` were contiguously processed. Out-of-order events (e.g., `10` before `9`) are buffered locally and `ackSeq: 10` is sent only after `9` is processed.
-- **Validation:**
-  1. `ackSeq <= lastAckedSeq` -> idempotent `200 { ok: true, duplicate: true, lastAckedSeq }`.
-  2. `ackSeq > lastCommittedSeq` -> `409 { error: 'INVALID_ACK_SEQ' }`.
-  3. `expectedPrevSeq !== undefined && expectedPrevSeq !== lastAckedSeq` -> `409 { error: 'ACK_SEQUENCE_GAP' }`.
-  4. `lastAckedSeq < oldestAvailableSeq - 1` -> `410 { error: 'CURSOR_EXPIRED', resyncRequired: true }`.
+- **Consumer Assertion, Not Proof:** Broker validates ACK sequence progression (`ackSeq`, `expectedPrevSeq`), **not** whether the consumer actually processed the event. `expectedPrevSeq` guards against concurrent cursor races, not unverified local processing.
+- **Durable Local Processing Before ACK:** Consumers must persist their local side effect (e.g., Pet Activity Tray state) **before** calling `POST /consumers/:id/ack`.
+- **Idempotent Replay:** Consumers deduplicate by `eventId` / `seq <= localProcessedSeq`. On crash between local processing and ACK, Broker replays `[lastAckedSeq + 1 .. lastCommittedSeq]` at-least-once and the consumer safely ignores already-applied events.
+- **Contiguous Cumulative ACK (`POST /consumers/:id/ack`):**
+  - Request: `{ ackSeq, expectedPrevSeq? }`. Out-of-order events (e.g., `10` before `9`) are buffered locally until `9` is processed.
+  - Validation: `ackSeq <= lastAckedSeq` -> idempotent `200`; `ackSeq > lastCommittedSeq` -> `409 INVALID_ACK_SEQ`; `expectedPrevSeq !== lastAckedSeq` -> `409 ACK_SEQUENCE_GAP`; `lastAckedSeq < oldestAvailableSeq - 1` -> `410 CURSOR_EXPIRED`.
+- **Independence:** Pet and ChatGPT maintain separate cursors/states; neither advances the other.
 
 ---
 
-## 4. Prefix-Only Pruning, Sequence Durability & Replay Algorithm
+## 4. Terminal-Event Retention Safety & Prefix-Only Pruning (P0)
 
-### Design Selection: Option A — Prefix-Only Pruning (Contiguous Range)
-- **Why Option A:** Selective middle-pruning creates internal sequence gaps that conflict with corruption detection, while tombstones consume scarce `512 KB` budget. Prefix-only pruning guarantees `events` is **always contiguous**: `[oldestAvailableSeq, lastCommittedSeq]` (or `[]` when `oldestAvailableSeq === lastCommittedSeq + 1`).
-- **Durable Watermarks:** `lastCommittedSeq` and `oldestAvailableSeq` are persisted in `tasks.json` v2 and survive pruning, empty logs, restarts, and resyncs. `nextSeq = lastCommittedSeq + 1` is **never** reused.
-- **Internal Gap Validation (Startup & Pre-Commit):** Broker verifies `events[i].seq === oldestAvailableSeq + i` and `events[events.length - 1].seq === lastCommittedSeq` (or empty with `oldestAvailableSeq === lastCommittedSeq + 1`). Any internal gap or `lastCommittedSeq < max(events.seq)` is **fatal corruption** -> fail closed on startup.
+### Core Retention Invariant
+> **An event may be pruned ONLY when every `ACTIVE` (non-expired, non-inactive) consumer subscription entitled to receive that event has cumulatively ACKed it (`e.seq <= consumer.lastAckedSeq`).**
 
-### Prefix-Only Pruning Algorithm
-1. Under **normal retention** (`age > 7 days` or `events.length > 500`): pop `events[0]` **only** while `events[0]` belongs to a terminal `COMPLETED`/`CANCELLED` task (or an `ACKed` `FAILED` task), advancing `oldestAvailableSeq = popped.seq + 1`. Stop at the first unresolved-task event (`AWAITING_APPROVAL`, `RUNNING`, `CANCELLING`, `INTERRUPTED`, or unacknowledged `FAILED`).
-2. Under **hard quota pressure** (`eventFoundationBytes > 512 KB` or peak `> 1 MB`):
-   - Pop `events[0]` if terminal (`COMPLETED`/`CANCELLED`), advancing `oldestAvailableSeq`.
-   - If `events[0]` is unresolved (`AWAITING_APPROVAL`, `RUNNING`, `CANCELLING`, `INTERRUPTED`, `FAILED`), **do not skip over it** to prune `events[1]`. Pop `events[0]` only if acknowledged by all active consumers; otherwise **fail closed with HTTP `429`** (never silently dropping unacknowledged unresolved events and never deleting non-terminal tasks).
-3. **Replay:** `GET /events?sinceSeq=<C>` checks `C < oldestAvailableSeq - 1` -> returns `CURSOR_EXPIRED` (never silently skipping pruned events); otherwise returns contiguous slice `seq > C`.
+- **Terminal Task State ≠ Event Delivery or ACK:** A task transitioning to `COMPLETED`, `CANCELLED`, or `FAILED` does **not** make its event eligible for pruning. The event must remain retained in `tasks.json` while any `ACTIVE` entitled consumer has `lastAckedSeq < e.seq`.
+- **Task-State Retention vs Event-Notification Retention:**
+  - *Task-state retention* (`tasks` array): governed by Phase 1 FIFO/7-day terminal task retention, preserving all non-terminal tasks (`AWAITING_APPROVAL`, `RUNNING`, `CANCELLING`, `INTERRUPTED`).
+  - *Event-notification retention* (`events` array): governed by prefix-only pruning and `minActiveAckedSeq = min(c.lastAckedSeq for all ACTIVE entitled consumers)` (including `OFFLINE` consumers within their permitted offline window).
+- **Snapshot Resync ≠ Historical Notification Recovery:** Snapshot resync restores **current authoritative task state** (`snapshot.tasks` at `snapshotSeq`). It **must not** be treated as recovery of a historical transition notification that was already pruned.
+- **When Expired/Inactive Subscriptions Release Events:** When a lagging subscription validly transitions to `EXPIRED` (or `INACTIVE` per policy), it is excluded from `minActiveAckedSeq`, making older events eligible for prefix-only pruning once all remaining `ACTIVE` entitled consumers have ACKed them.
 
----
-
-## 5. Snapshot Resynchronization Protocol & Validation
-
-1. **Atomic Snapshot Generation:** `GET /events?sinceSeq=<C>` (when `C < oldestAvailableSeq - 1`) reads `{ paused, tasks, lastCommittedSeq, oldestAvailableSeq }` synchronously in a single JS event-loop turn from committed state, returning:
-   ```json
-   {
-     "resyncRequired": true,
-     "reason": "CURSOR_EXPIRED",
-     "oldestAvailableSeq": 45,
-     "highWatermarkSeq": 60,
-     "snapshot": { "snapshotSeq": 60, "paused": false, "tasks": [ ... ] }
-   }
-   ```
-   `snapshotSeq` equals `lastCommittedSeq` at that exact instant and is guaranteed atomic with `snapshot.tasks`.
-2. **Apply Before Resync:** Consumer replaces its local task/notification view from `snapshot.tasks` **before** calling `POST /consumers/:id/resync` with `{ snapshotSeq }`.
-3. **Server Validation (`POST /consumers/:id/resync`):**
-   - Reject `409` if `!Number.isInteger(snapshotSeq)` or `snapshotSeq > lastCommittedSeq` (prevents arbitrary forward jump).
-   - Reject `409` if `snapshotSeq < oldestAvailableSeq - 1` (stale snapshot).
-   - Reject `409` if `snapshotSeq < consumer.lastAckedSeq` (prevents cursor rewind; `snapshotSeq === consumer.lastAckedSeq` is idempotent `200`).
-4. **Crash Recovery:** If the consumer crashes after applying the snapshot locally but before `POST /consumers/:id/resync` completes, its Broker `lastAckedSeq` remains `< oldestAvailableSeq - 1`; on restart, `GET /events` returns `CURSOR_EXPIRED` + fresh `snapshot`, and the consumer idempotently re-applies and sends `resync`.
+### Prefix-Only Pruning & Replay Algorithm
+1. **Prefix-Only (`events[0]`):** `events` always holds a contiguous range `[oldestAvailableSeq, lastCommittedSeq]` (or `[]` when `oldestAvailableSeq === lastCommittedSeq + 1`).
+2. **Safe Pruning Condition:** Under normal retention (`age > 7 days` or `events.length > 500`) or quota pressure, Broker may pop `events[0]` **only if** `events[0].seq <= minActiveAckedSeq` (every `ACTIVE` entitled consumer has cumulatively ACKed it) **and** (under normal retention) it is not an unacknowledged unresolved-task event (`AWAITING_APPROVAL`, `RUNNING`, `CANCELLING`, `INTERRUPTED`, `FAILED`). Advance `oldestAvailableSeq = popped.seq + 1`.
+3. **Fail-Closed on Quota Exhaustion:** If `events[0].seq > minActiveAckedSeq` (an `ACTIVE` consumer has not ACKed `events[0]`), prefix-only pruning **stops** (never skipping `events[0]` and never silently dropping unacknowledged events). If the `512 KB` event sub-cap or `1 MB` peak quota is reached, Broker **fails closed with HTTP `429`** and cleans up `.tmp`.
+4. **Sequence Durability & Gap Validation:** `lastCommittedSeq` is persisted in `tasks.json`, never reused, and startup fails closed if `lastCommittedSeq < max(events.seq)` or any internal gap `events[i].seq !== oldestAvailableSeq + i` exists.
 
 ---
 
-## 6. Atomic Task + Event Persistence & Consumer/Subscription Recovery Matrix
+## 5. Consumer Subscription Lifecycle (P1)
 
-### Single Authoritative Envelope (`tasks.json` v2)
-- `tasks.json` v2 stores `{ schemaVersion: 2, paused, lastCommittedSeq, oldestAvailableSeq, tasks, events }`, committed by one candidate-state `persist()` (`writeFileSync(tmp)` + `renameSync(tmp, tasksPath)`).
-- **Commit Point:** `fs.renameSync(tmp, tasksPath)`. Task transition, event append, and `lastCommittedSeq` increment succeed or fail together.
-- **Durability Clarification:** Temp-file + `renameSync` provides **process-crash consistency** (atomic path replacement), **not** OS crash or hardware power-loss durability because `fsync` is not implemented.
+| State / Transition | Trigger / Condition | Cursor Pins Events? | Replay Possible? | Snapshot Resync Required? | Owner Approval Required? |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`ACTIVE`** | Registered & polling/delivering normally | **Yes** (included in `minActiveAckedSeq`) | **Yes** (`GET /events?sinceSeq=`) | No | On initial ChatGPT `events/subscribe` |
+| **`OFFLINE`** (Temporarily Offline) | No poll/delivery within short liveness window, but within `MAX_OFFLINE_DURATION` | **Yes** (still pins retained events) | **Yes** (replays on reconnect) | No (unless later expired) | No |
+| **`INACTIVE`** | Explicit `events/unsubscribe` / Pet disabled, OR `OFFLINE > MAX_OFFLINE_DURATION` *(see Owner Decision 1–2)* | **No** (excluded from `minActiveAckedSeq`) | Only if `lastAckedSeq >= oldestAvailableSeq - 1` | **Yes** on reactivation if `CURSOR_EXPIRED` | *Owner Decision 2* if timeout-driven |
+| **`EXPIRED`** | Past `expiresAt`, `410 Gone` received, or `MAX_RETRY_EXHAUSTION` | **No** (releases pinned events for prefix pruning) | **No** for pruned events; old cursor cannot be restored past `oldestAvailableSeq` | **Yes** (upon re-registration) | For ChatGPT re-subscription |
+| **`RE_REGISTERED`** | Consumer re-subscribes / Pet re-registers after `EXPIRED` | **Yes** (new baseline `lastAckedSeq = snapshotSeq`) | **Yes** for events `> snapshotSeq` | **Yes** (mandatory before `ACTIVE`) | Yes for ChatGPT `events/subscribe`; No for read-only Pet |
 
-### Consumer & Subscription Persistence Recovery Matrix
-
-| File / Artifact | Condition on Load / Runtime | Required Behavior |
-| :--- | :--- | :--- |
-| `.tasks.*.tmp`, `.consumers.*.tmp`, `.subscriptions.*.tmp` | Leftover after crash | Unlink/ignore on startup; prior committed `.json` file remains authoritative. |
-| `consumers.json` | Missing on clean start (`lastCommittedSeq === 0`) | Safe reinitialization to `{}`. |
-| `consumers.json` | Missing when `lastCommittedSeq > 0` | Reinitialize `{}` with **no** pre-advanced cursors; reconnecting consumer starts at `0` -> `CURSOR_EXPIRED` -> explicit snapshot resync. Never silently advance cursors. |
-| `consumers.json` | Corrupted JSON / invalid schema | **Fail closed** on startup (and reject consumer ACK writes with `500`) until explicit Owner recovery. |
-| `subscriptions.json` | Missing on clean start (no active subs) | Safe reinitialization to `{}`. |
-| `subscriptions.json` | Corrupted JSON / invalid schema | **Fail closed** on startup / halt webhook dispatcher (`500`) until explicit Owner recovery; never silently discard valid subscriptions. |
-| `consumers.json` / `subscriptions.json` | Crash during `persist()` | Prior file intact; `.tmp` cleaned; consumer replays idempotently from prior `lastAckedSeq`. |
+- **No Silent Abandoned-Pinning Without Bound:** To prevent a permanently abandoned consumer from pinning the `512 KB` event log forever, `OFFLINE` must transition to `INACTIVE`/`EXPIRED` after a bounded duration (`MAX_OFFLINE_DURATION`), whose exact value and automatic vs Owner-authorized transition rule are recorded in **Section 10 (Unresolved Owner Decisions)**.
 
 ---
 
-## 7. Webhook Delivery vs Processing Lifecycle (ChatGPT MCP Events)
+## 6. Snapshot Resynchronization Protocol & Validation
 
-1. `Committed` (`tasks.json` v2) -> 2. `Queued` -> 3. `Attempted` (Standard Webhooks HMAC-SHA256) -> 4. `HTTP 2xx Accepted` (`lastDeliveredSeq` updated) -> 5. `Validated` (OpenAI) -> 6. `Processed` (ChatGPT Work chat calls `broker_task_state`) -> 7. `App ACK` (**NOT SUPPORTED** by current OpenAI MCP Events).
-- HTTP `2xx` confirms transport acceptance only, **not** that ChatGPT read the report or decided the next action. Exhausted retries (`MAX_RETRIES = 8`, or `410`/`413`) expire the subscription without affecting Broker tasks or Pet.
-
----
-
-## 8. Shared Quota Accounting (No Double-Counting)
-
-- **Total `state/` Hard Cap:** `currentStateDirBytes + incomingTmpBytes <= 1,048,576` bytes (`1 MB`) at persistence peak.
-- **Event Foundation `512 KB` (`524,288 B`) Sub-Cap:**
-  - `tasksEnvelopeOverheadBytes = byteLength(JSON.stringify({ ...envelope, events: [] }))`
-  - `eventArrayBytes = byteLength(JSON.stringify(envelope)) - tasksEnvelopeOverheadBytes`
-  - `eventFoundationBytes = eventArrayBytes + size(consumers.json) + size(subscriptions.json) <= 524,288 B`
-  - `tasks.json` is counted **once** in `currentStateDirBytes`; `eventArrayBytes` is only the incremental event slice inside `tasks.json` for checking the `512 KB` sub-cap.
-- **Logs:** `logs/broker.log` + `logs/broker.log.1` remain `<= 2 x 64 KB` (`131,072 B`) and drop over-quota entries (`droppedLogCount`).
-- **Numerical Example:**
-  - Suppose `tasks.json` v2 = `180,000 B` (`tasks` overhead `100,000 B` + incremental `events` `80,000 B`), `consumers.json` = `500 B`, `subscriptions.json` = `1,500 B`, `logs/` = `120,000 B`.
-  - `eventFoundationBytes = 80,000 + 500 + 1,500 = 82,000 B <= 524,288 B`.
-  - `currentStateDirBytes = 180,000 + 500 + 1,500 + 120,000 = 302,000 B`.
-  - Next commit `.tmp` = `181,000 B` -> Peak = `302,000 + 181,000 = 483,000 B <= 1,048,576 B` (**ACCEPTED**).
-  - If `currentStateDirBytes = 900,000 B` and `.tmp = 181,000 B` -> Peak = `1,081,000 B > 1,048,576 B` (**REJECTED `429`** before `.tmp` creation; memory/disk unchanged).
+1. **Atomic Snapshot:** `GET /events?sinceSeq=<C>` with `C < oldestAvailableSeq - 1` returns `CURSOR_EXPIRED` + synchronous `{ snapshotSeq: lastCommittedSeq, paused, tasks }` (restoring current task state only, not pruned historical notifications).
+2. **Apply Before Resync:** Consumer applies `snapshot.tasks` locally **before** calling `POST /consumers/:id/resync` with `{ snapshotSeq }`.
+3. **Validation:** Reject `409` if `!Number.isInteger(snapshotSeq)`, `snapshotSeq > lastCommittedSeq`, `snapshotSeq < oldestAvailableSeq - 1`, or `snapshotSeq < consumer.lastAckedSeq`.
+4. **Crash Recovery:** Crash between local apply and `resync` leaves Broker `lastAckedSeq < oldestAvailableSeq - 1`; next poll receives `CURSOR_EXPIRED` again for idempotent re-resync.
 
 ---
 
-## 9. Governance Pet Read-Only Permission Matrix & Phase 1 Invariants
+## 7. Atomic Persistence, Recovery Matrix & Webhook Semantics
 
-- **Pet Permitted:** `GET /events`, `GET /tasks`, `GET /tasks/:id`, `GET /health`, local tray/sprite state, `POST /consumers/pet/ack`, `POST /consumers/pet/resync`.
-- **Pet Forbidden:** `approve`, `cancel`, `abort`, `pause`, `resume`, modifying task state, modifying Owner Approval, bypassing auth. Pet ACK never implies task approval.
-- **Preserved Phase 1 Invariants:** 8-state machine, Owner Approval gate, STOP fail-closed verifier boundary, `executionGen` fencing, `120s` lease, `127.0.0.1:5761` loopback + Bearer auth + Host/Origin checks, and existing 6 `broker-mcp.js` tools.
+- **Authoritative Envelope (`tasks.json`):** Keeps `tasks.json` filename for Phase 1 compatibility (`{ schemaVersion: 2, paused, lastCommittedSeq, oldestAvailableSeq, tasks, events }`), committed via single `.tmp` + `fs.renameSync(tmp, tasksPath)` (process-crash consistent; **not** `fsync` power-loss durable).
+- **Consumer/Subscription Recovery:** Leftover `.tmp` unlinked on start; corrupted `consumers.json` or `subscriptions.json` **fails closed** (`500`) until Owner recovery; missing `consumers.json` when `lastCommittedSeq > 0` reinitializes `{}` with no pre-advanced cursors (forcing `CURSOR_EXPIRED` -> snapshot resync).
+- **Webhook Delivery vs Processing:** HTTP `2xx` updates `lastDeliveredSeq` (transport acceptance only). OpenAI MCP Events does **not** provide an application-level `events/ack` proving ChatGPT read the report or decided the next action; ChatGPT Work-chat MCP Events eligibility remains **UNVERIFIED**.
 
 ---
 
-## 10. Failure Scenarios & Acceptance Criteria Verification
+## 8. Shared Quota Accounting & Pet Read-Only Invariants
 
-- **Failure Scenarios Covered:** (1) Crash mid-`persist()` -> `.tmp` cleaned, task+event unchanged; (2) Out-of-order `10` before `9` -> buffered locally until `9` processed; (3) Lagging cursor after prefix prune -> `CURSOR_EXPIRED` + atomic `snapshot` + validated `resync`; (4) Crash between snapshot apply and `resync` -> idempotent re-resync; (5) Corrupted `consumers.json`/`subscriptions.json` -> fail closed; (6) Quota exhaustion -> deterministic `429`, `.tmp` not created, non-terminal tasks preserved.
-- **Remaining Owner Decisions:** (1) Confirm Owner's ChatGPT plan/workspace eligibility (**UNVERIFIED**); (2) Confirm retaining `tasks.json` filename for v2 envelope vs `state.json`.
+- **Total `state/` Hard Cap:** `currentStateDirBytes + incomingTmpBytes <= 1,048,576` bytes (`1 MB`) at persistence peak (including `logs/broker.log(.1) <= 2 x 64 KB`).
+- **Event Foundation `512 KB` (`524,288 B`) Sub-Cap (No Double-Counting):**
+  `eventFoundationBytes = eventArrayBytes + size(consumers.json) + size(subscriptions.json) <= 524,288 B`, where `eventArrayBytes = size(tasksJsonV2) - size(tasksJsonV2_with_empty_events)`.
+- **Effect of Inactive/Expired Subscriptions:** `INACTIVE`/`EXPIRED` metadata in `consumers.json`/`subscriptions.json` still counts toward `eventFoundationBytes` until removed, but no longer pins `events` in `tasks.json`. Quota pressure is **never** solved by deleting unacknowledged events for `ACTIVE` consumers.
+- **Pet Read-Only:** Permitted (`GET /events`, `GET /tasks`, `GET /tasks/:id`, `GET /health`, `POST /consumers/pet/ack`, `POST /consumers/pet/resync`); Forbidden (`approve`, `cancel`, `abort`, `pause`, `resume`, task/approval mutation).
+
+---
+
+## 9. Consistency Cross-Check (v1.3)
+
+- **Retention vs Expiration:** Only `EXPIRED`/`INACTIVE` subscriptions stop pinning events; `ACTIVE` (and bounded `OFFLINE`) subscriptions always pin unacknowledged events even for terminal tasks.
+- **Prefix Pruning vs Cumulative ACK:** `events[0]` is pruned only when `events[0].seq <= minActiveAckedSeq`, preserving a contiguous `[oldestAvailableSeq, lastCommittedSeq]` range.
+- **Quota vs Fail-Closed:** If `events[0]` is unacknowledged by any `ACTIVE` consumer and quota is full, Broker fails closed (`429`) without dropping events or tasks.
+- **Snapshot Resync vs Historical Recovery:** Snapshot resync restores current task state only and explicitly does not recover pruned notifications.
+- **Pet Read-Only vs ACK:** Pet ACK updates `consumers.json["pet"]` only and never touches `tasks.json` or ChatGPT cursors.
+
+---
+
+## 10. Unresolved Owner Decisions (Separate from Settled Requirements)
+
+1. **Maximum Offline Duration (`MAX_OFFLINE_DURATION`):** Exact bounded duration (e.g., `24h` or `72h`) before an `OFFLINE` consumer transitions to `INACTIVE`/`EXPIRED` so an abandoned consumer cannot pin `512 KB` indefinitely.
+2. **Timeout Expiration Authority:** Whether `OFFLINE -> INACTIVE/EXPIRED` unpinning occurs automatically at `MAX_OFFLINE_DURATION` or requires explicit Owner authorization.
+3. **ChatGPT Plan / Workspace Eligibility:** Owner confirmation of Work-chat MCP Events and write-tool eligibility (**UNVERIFIED**).
