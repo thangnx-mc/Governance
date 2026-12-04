@@ -314,6 +314,16 @@ function createStore(stateDir, options = {}) {
     return attentionList.some((a) => a.attentionId === evt.attentionRel.attentionId && a.resolvedAt === null);
   }
 
+  function isEventPinnedByActiveUnpinTx(evt) {
+    if (subscriptionsState.unpinTransactions.length === 0) return false;
+    return subscriptionsState.unpinTransactions.some((tx) => {
+      if (evt.correlationId === tx.transactionId) return true;
+      if (evt.attentionRel && evt.attentionRel.attentionId === tx.attentionId) return true;
+      if (evt.eventKind === 'non_task' && evt.objectId === tx.subscriptionId) return true;
+      return false;
+    });
+  }
+
   function getMinEntitledWatermark(consumerMap = consumers, subMap = subscriptionsState.subscriptions) {
     let minSeq = null;
     for (const c of Object.values(consumerMap)) {
@@ -345,7 +355,7 @@ function createStore(stateDir, options = {}) {
 
     while (nextEvents.length > 0) {
       const head = nextEvents[0];
-      if (isOpeningEventPinnedByAttention(head, nextAttention)) {
+      if (isOpeningEventPinnedByAttention(head, nextAttention) || isEventPinnedByActiveUnpinTx(head)) {
         break;
       }
       // Fail closed when no entitled participants exist (minEntitled === null).
@@ -753,6 +763,9 @@ function createStore(stateDir, options = {}) {
       }
     }
     state = { ...state, tasks: nextTasks };
+    lastCommittedSeq = state.lastCommittedSeq;
+    loadConsumers();
+    loadSubscriptions(hasSubTmps);
 
     if (changed) {
       commitEnvelope(state);
@@ -765,8 +778,6 @@ function createStore(stateDir, options = {}) {
       events = state.events;
       ownerAttention = state.ownerAttention;
     }
-    loadConsumers();
-    loadSubscriptions(hasSubTmps);
     recoverPendingUnpinTransactions();
   }
 

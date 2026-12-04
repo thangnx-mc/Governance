@@ -2308,6 +2308,136 @@ async function run() {
 
       results['EF-4.2.1'] = 'PASS (all 9 identity-binding corruption scenarios fail closed without partial mutation)';
     }
+
+    // EF-4.2.2: Unpin Recovery vs Event Retention Compatibility
+    {
+      const s422Secret = 'whsec_ef422SecretKey_1234567890';
+
+      // Helper: create case with openingSeq at seq 1 (no earlier open attention) + unrelated open attention AFTER openingSeq
+      function setupPrefixPrunableCase(dirName, withRunningTask = false) {
+        const dir = path.join(baseTmp, dirName);
+        let hook = null;
+        const st = createStore(dir, { persistHook: (ctx) => { if (hook) hook(ctx); } });
+        st.registerConsumer('pet', 0);
+        st.registerConsumer('orch', 0);
+        const subTarget = st.registerSubscription({ consumerId: 'chatgpt-target', callbackUrl: 'https://example.com/t', secret: s422Secret });
+        st.transitionSubscription(subTarget.subscriptionId, 'EXPIRATION_PENDING', 'http_410'); // seq 1!
+        const openingSeq = st.getEventFoundationSnapshot().lastCommittedSeq;
+        assert.equal(openingSeq, 1);
+
+        for (let i = 0; i < 505; i++) {
+          st.setPaused(i % 2 === 0);
+        }
+        // Unrelated open task attention AFTER openingSeq (at seq 507)
+        const unrelatedTask = st.createTask({ idempotencyKey: `u-${dirName}`, summary: 'unrelated open task' });
+        const subActive = st.registerSubscription({ consumerId: 'chatgpt-active', callbackUrl: 'https://example.com/a', secret: s422Secret });
+        st.setPaused(false);
+        const curSeq1 = st.getEventFoundationSnapshot().lastCommittedSeq;
+        for (let s = 1; s <= curSeq1; s++) {
+          st.ackConsumer('pet', s);
+          st.ackConsumer('orch', s);
+        }
+        st.recordSubscriptionDelivery(subActive.subscriptionId, curSeq1);
+
+        if (withRunningTask) {
+          const rt = st.createTask({ idempotencyKey: `run-${dirName}`, summary: 'running task' });
+          st.approveTask(rt.id);
+          st.pullNextTask();
+          const curSeq2 = st.getEventFoundationSnapshot().lastCommittedSeq;
+          for (let s = curSeq1 + 1; s <= curSeq2; s++) {
+            st.ackConsumer('pet', s);
+            st.ackConsumer('orch', s);
+            st.recordSubscriptionDelivery(subActive.subscriptionId, s);
+          }
+        }
+
+        return { dir, store: st, subTarget, subActive, unrelatedTask, openingSeq, setHook: (fn) => { hook = fn; } };
+      }
+
+      function verifyFinalizedAndPrunable(dir, subTargetId, unrelatedTaskId, openingSeq, txId) {
+        const snapBeforePrune = JSON.parse(fs.readFileSync(path.join(dir, 'tasks.json'), 'utf8'));
+        const unpinnedEvts = snapBeforePrune.events.filter((e) => e.eventType === 'subscription.unpinned' && e.correlationId === txId);
+        assert.equal(unpinnedEvts.length, 1);
+        const unrelatedAtt = snapBeforePrune.ownerAttention.find((a) => a.kind === 'task' && a.taskId === unrelatedTaskId);
+        assert.ok(unrelatedAtt);
+        assert.equal(unrelatedAtt.resolvedAt, null);
+
+        // Now after finalization, a normal mutation triggers prefix pruning past openingSeq!
+        const st2 = createStore(dir);
+        st2.setPaused(true);
+        const snapAfterPrune = st2.getEventFoundationSnapshot();
+        assert.ok(snapAfterPrune.oldestAvailableSeq > openingSeq, `Expected oldestAvailableSeq (${snapAfterPrune.oldestAvailableSeq}) > openingSeq (${openingSeq}) after finalization`);
+        assert.equal(snapAfterPrune.ownerAttention.some((a) => a.objectId === subTargetId), false, 'Resolved attention must prune atomically after finalization');
+        assert.equal(snapAfterPrune.ownerAttention.some((a) => a.kind === 'task' && a.taskId === unrelatedTaskId && a.resolvedAt === null), true);
+      }
+
+      // Case A: Normal unpin with > 500 events and all watermarks advanced past openingSeq
+      {
+        const sc = setupPrefixPrunableCase('ef422-normal');
+        const res = sc.store.unpinSubscription(sc.subTarget.subscriptionId);
+        assert.equal(res.ok, true);
+        verifyFinalizedAndPrunable(sc.dir, sc.subTarget.subscriptionId, sc.unrelatedTask.id, sc.openingSeq, res.transactionId);
+      }
+
+      // Case B: Crash after Commit 2 event persistence (before ATTENTION_RESOLVED journal), WITH a RUNNING task on restart
+      {
+        const sc = setupPrefixPrunableCase('ef422-c2-running', true);
+        let sawTasks = false;
+        sc.setHook(({ tasksPath, subscriptionsPath }) => {
+          if (tasksPath) sawTasks = true;
+          if (subscriptionsPath && sawTasks) throw new Error('crash_after_commit2');
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.subTarget.subscriptionId), /crash_after_commit2/);
+        sc.setHook(null);
+        const midSub = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8'));
+        const txId = midSub.unpinTransactions[0].transactionId;
+        const midTasks = JSON.parse(fs.readFileSync(path.join(sc.dir, 'tasks.json'), 'utf8'));
+        assert.equal(midTasks.oldestAvailableSeq, 1, 'Opening event must remain pinned before finalization');
+        const seqAfterCommit2 = midTasks.lastCommittedSeq;
+
+        // Restart reconciles RUNNING -> INTERRUPTED (calls commitEnvelope!) AND recovers unpin tx
+        const rec = createStore(sc.dir);
+        // RUNNING -> INTERRUPTED added 1 event (+1 seq), no duplicate subscription.unpinned event
+        assert.equal(rec.getEventFoundationSnapshot().lastCommittedSeq, seqAfterCommit2 + 1);
+        verifyFinalizedAndPrunable(sc.dir, sc.subTarget.subscriptionId, sc.unrelatedTask.id, sc.openingSeq, txId);
+      }
+
+      // Case C: Crash after ATTENTION_RESOLVED journal persistence
+      {
+        const sc = setupPrefixPrunableCase('ef422-att-res');
+        sc.setHook(({ consumersPath }) => { if (consumersPath) throw new Error('crash_after_att_res'); });
+        assert.throws(() => sc.store.unpinSubscription(sc.subTarget.subscriptionId), /crash_after_att_res/);
+        sc.setHook(null);
+        const txId = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8')).unpinTransactions[0].transactionId;
+        const seqMid = JSON.parse(fs.readFileSync(path.join(sc.dir, 'tasks.json'), 'utf8')).lastCommittedSeq;
+        const rec = createStore(sc.dir);
+        assert.equal(rec.getEventFoundationSnapshot().lastCommittedSeq, seqMid);
+        verifyFinalizedAndPrunable(sc.dir, sc.subTarget.subscriptionId, sc.unrelatedTask.id, sc.openingSeq, txId);
+      }
+
+      // Case D: Crash after Commit 3 / before final journal removal (CONSUMERS_COMMITTED)
+      {
+        const sc = setupPrefixPrunableCase('ef422-cons-comm');
+        let seenCons = false;
+        let seenConsJournal = false;
+        sc.setHook(({ consumersPath, subscriptionsPath }) => {
+          if (consumersPath) seenCons = true;
+          if (subscriptionsPath && seenCons) {
+            if (!seenConsJournal) { seenConsJournal = true; return; }
+            throw new Error('crash_before_final_removal');
+          }
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.subTarget.subscriptionId), /crash_before_final_removal/);
+        sc.setHook(null);
+        const txId = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8')).unpinTransactions[0].transactionId;
+        const seqMid = JSON.parse(fs.readFileSync(path.join(sc.dir, 'tasks.json'), 'utf8')).lastCommittedSeq;
+        const rec = createStore(sc.dir);
+        assert.equal(rec.getEventFoundationSnapshot().lastCommittedSeq, seqMid);
+        verifyFinalizedAndPrunable(sc.dir, sc.subTarget.subscriptionId, sc.unrelatedTask.id, sc.openingSeq, txId);
+      }
+
+      results['EF-4.2.2'] = 'PASS (opening event & attention preserved across Commit 2/3/restart until finalization, then normal pruning resumes)';
+    }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
