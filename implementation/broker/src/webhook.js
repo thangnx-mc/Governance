@@ -152,12 +152,13 @@ function isProhibitedIp(ip) {
   if (inCidr6(v6, '::ffff:0:0', 96)) {
     return isProhibitedIpv4Int(Number(v6 & 0xffffffffn));
   }
-  // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+  // NAT64 well-known (64:ff9b::/96, IANA Globally Reachable=True but intentionally blocked to prevent NAT64 IPv4 SSRF) & local-use (64:ff9b:1::/48, Globally Reachable=False)
   if (inCidr6(v6, '64:ff9b::', 96) || inCidr6(v6, '64:ff9b:1::', 48)) return true;
   // Discard-only (100::/64)
   if (inCidr6(v6, '100::', 64)) return true;
-  // Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID (2001:10::/28, 2001:20::/28), Documentation (2001:db8::/32, 3fff::/20)
-  // Note: globally reachable special-purpose prefixes inside 2000::/3 (e.g. 2001:1::1/128, 2001:3::/32, 2001:4:112::/48, 2001:5::/32, 2620:4f:8000::/48) remain allowed.
+  // Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID (2001:10::/28, Globally Reachable=False),
+  // ORCHIDv2 (2001:20::/28, IANA Globally Reachable=True but intentionally blocked as conservative overlay block), Documentation (2001:db8::/32, 3fff::/20)
+  // Note: globally reachable special-purpose prefixes inside 2000::/3 (2001:1::1/128, 2001:3::/32, 2001:4:112::/48, 2001:5::/32, 2001:30::/28, 2620:4f:8000::/48) remain allowed.
   if (
     inCidr6(v6, '2001::', 32) ||
     inCidr6(v6, '2001:2::', 48) ||

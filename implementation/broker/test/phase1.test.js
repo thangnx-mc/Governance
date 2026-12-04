@@ -2967,6 +2967,24 @@ async function run() {
 
       results['EF-4.3.2'] = 'PASS (3fff::/20 & 5f00::/16 blocked, adjacent & globally-reachable IPv6 allowed, socket-IP & loopback guard enforced)';
     }
+
+    // EF-4.3.3: IANA IPv6 Reachability vs Broker Policy Regression Tests
+    {
+      // Intentional conservative blocks despite IANA Globally Reachable=True:
+      // 1. 64:ff9b::/96 (NAT64 well-known) blocked even when embedding a public IPv4 address
+      assert.equal(isProhibitedIp('64:ff9b::93.184.216.34'), true, '64:ff9b::/96 must remain blocked by Broker policy');
+      assert.equal(isProhibitedIp('64:ff9b::10.0.0.1'), true);
+      // 2. 2001:20::/28 (ORCHIDv2) blocked by Broker conservative policy
+      assert.equal(isProhibitedIp('2001:20::1'), true, '2001:20::/28 must remain blocked by Broker policy');
+      assert.equal(isProhibitedIp('2001:2f:ffff:ffff:ffff:ffff:ffff:ffff'), true);
+
+      // Globally reachable IANA special-purpose ranges that remain allowed:
+      // 2001:30::/28 (DETs, RFC 9374) + previously verified 2001:1::1, 2001:3::1, 2001:4:112::1, 2001:5::1, 2620:4f:8000::1
+      assert.equal(isProhibitedIp('2001:30::1'), false, '2001:30::/28 (DETs) is globally reachable and remains allowed');
+      assert.equal(isProhibitedIp('2001:3f:ffff:ffff:ffff:ffff:ffff:ffff'), false);
+
+      results['EF-4.3.3'] = 'PASS (64:ff9b::/96 & 2001:20::/28 conservative blocks locked, 2001:30::/28 DETs allowed)';
+    }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
