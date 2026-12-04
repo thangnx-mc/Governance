@@ -7,6 +7,12 @@ const { createStore, StoreError } = require('./store');
 
 const MAX_BODY_BYTES = 64 * 1024;
 
+const ROLE_TO_CONSUMER_ID = Object.freeze({
+  pet: 'pet',
+  worker: 'orch',
+  owner: 'owner',
+});
+
 function decodePathParam(raw) {
   try {
     return decodeURIComponent(raw);
@@ -197,8 +203,9 @@ function startBroker(options = {}) {
       if (req.method === 'POST' && cm) {
         requireRoles('owner', 'worker', 'pet');
         const consumerId = decodePathParam(cm[1]);
-        // Bind consumer cursor mutation strictly to the server-authenticated role identity.
-        if (consumerId !== role) {
+        const authorizedConsumerId = ROLE_TO_CONSUMER_ID[role];
+        // Bind consumer cursor mutation strictly to the server-authenticated role's consumer identity.
+        if (!authorizedConsumerId || consumerId !== authorizedConsumerId) {
           throw new StoreError(403, `Consumer identity mismatch: role '${role}' cannot modify '${consumerId}'.`);
         }
         if (cm[2] === 'ack') {

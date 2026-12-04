@@ -1259,7 +1259,7 @@ async function run() {
         assert.equal(evTail.json.events.length, 2);
         assert.equal(evTail.json.events[0].seq, 4);
 
-        // Cross-role consumer cursor isolation: Pet, Worker, and Owner can ONLY ACK/resync their own cursor
+        // Cross-role consumer cursor isolation: pet->pet, worker->orch, owner->owner only
         assert.equal((await httpReq(5761, 'POST', '/consumers/orch/ack', petAuth, { ackSeq: 1 })).statusCode, 403);
         assert.equal((await httpReq(5761, 'POST', '/consumers/worker/ack', petAuth, { ackSeq: 1 })).statusCode, 403);
         assert.equal((await httpReq(5761, 'POST', '/consumers/owner/ack', petAuth, { ackSeq: 1 })).statusCode, 403);
@@ -1267,8 +1267,10 @@ async function run() {
         assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', workerAuth, { ackSeq: 1 })).statusCode, 403);
         assert.equal((await httpReq(5761, 'POST', '/consumers/pet/resync', workerAuth, { snapshotSeq: 5 })).statusCode, 403);
         assert.equal((await httpReq(5761, 'POST', '/consumers/owner/ack', workerAuth, { ackSeq: 1 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/worker/ack', workerAuth, { ackSeq: 1 })).statusCode, 403);
         assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', ownerAuth, { ackSeq: 1 })).statusCode, 403);
         assert.equal((await httpReq(5761, 'POST', '/consumers/pet/resync', ownerAuth, { snapshotSeq: 5 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/orch/ack', ownerAuth, { ackSeq: 1 })).statusCode, 403);
         assert.equal((await httpReq(5761, 'POST', '/consumers/worker/ack', ownerAuth, { ackSeq: 1 })).statusCode, 403);
         assert.deepEqual(broker.store.getConsumers(), {});
 
@@ -1301,19 +1303,21 @@ async function run() {
         // ACK never deletes events directly
         assert.equal(broker.store.getEventFoundationSnapshot().events.length, 5);
 
-        // Independent second consumer ('owner') and third consumer ('worker') advance sequentially without affecting 'pet' (still at 3)
+        // Independent orchestration consumer ('orch' via workerAuth) and 'owner' consumer advance sequentially without affecting 'pet' (still at 3)
         for (let s = 1; s <= 5; s++) {
-          const r = await httpReq(5761, 'POST', '/consumers/owner/ack', ownerAuth, { ackSeq: s, expectedPrevSeq: s - 1 });
+          const r = await httpReq(5761, 'POST', '/consumers/orch/ack', workerAuth, { ackSeq: s, expectedPrevSeq: s - 1 });
           assert.equal(r.statusCode, 200);
         }
-        assert.equal((await httpReq(5761, 'POST', '/consumers/worker/ack', workerAuth, { ackSeq: 1, expectedPrevSeq: 0 })).statusCode, 200);
-        // Verify cross-role attempts after cursors exist still return 403 and leave all cursors unchanged
+        assert.equal((await httpReq(5761, 'POST', '/consumers/owner/ack', ownerAuth, { ackSeq: 1, expectedPrevSeq: 0 })).statusCode, 200);
+        // Verify cross-role attempts after cursors exist still return 403 and leave all cursors unchanged (orch remains orch, not worker)
         assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', workerAuth, { ackSeq: 4, expectedPrevSeq: 3 })).statusCode, 403);
         assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', ownerAuth, { ackSeq: 4, expectedPrevSeq: 3 })).statusCode, 403);
-        assert.equal((await httpReq(5761, 'POST', '/consumers/worker/ack', ownerAuth, { ackSeq: 2, expectedPrevSeq: 1 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/orch/ack', ownerAuth, { ackSeq: 6, expectedPrevSeq: 5 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/worker/ack', workerAuth, { ackSeq: 1, expectedPrevSeq: 0 })).statusCode, 403);
         assert.equal(broker.store.getConsumers().pet.lastAckedSeq, 3);
-        assert.equal(broker.store.getConsumers().owner.lastAckedSeq, 5);
-        assert.equal(broker.store.getConsumers().worker.lastAckedSeq, 1);
+        assert.equal(broker.store.getConsumers().orch.lastAckedSeq, 5);
+        assert.equal(broker.store.getConsumers().owner.lastAckedSeq, 1);
+        assert.equal(broker.store.getConsumers().worker, undefined);
 
         // Owner-only POST /tasks/:id/ack-failure
         const cFail = await httpReq(5761, 'POST', '/tasks', ownerAuth, { idempotencyKey: 'ef3-fail', summary: 'will fail' });
@@ -1340,12 +1344,12 @@ async function run() {
         await broker.close();
       }
 
-      // Restart preserves consumers.json cursors
+      // Restart preserves consumers.json cursors (pet=3, orch=5, owner=1)
       const bRestart = await startBroker({ port: 5761, stateDir: ef3Dir, token: workerToken, ownerToken, petToken });
       try {
         assert.equal(bRestart.store.getConsumers().pet.lastAckedSeq, 3);
-        assert.equal(bRestart.store.getConsumers().owner.lastAckedSeq, 5);
-        assert.equal(bRestart.store.getConsumers().worker.lastAckedSeq, 1);
+        assert.equal(bRestart.store.getConsumers().orch.lastAckedSeq, 5);
+        assert.equal(bRestart.store.getConsumers().owner.lastAckedSeq, 1);
       } finally {
         await bRestart.close();
       }
