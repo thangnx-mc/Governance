@@ -2900,6 +2900,73 @@ async function run() {
 
       results['EF-4.3.1'] = 'PASS (persisted retry/OFFLINE probe state, 413/4xx halt across restart, IPv6 CIDR/transition SSRF, Retry-After delta/HTTP-date/clamp)';
     }
+
+    // EF-4.3.2: IPv6 Special-Purpose Destination Coverage (3fff::/20, 5f00::/16, globally reachable vs non-reachable)
+    {
+      const EventEmitter = require('node:events');
+      const s432Secret = `whsec_${crypto.randomBytes(24).toString('base64')}`;
+
+      // 3fff::/20 Documentation prefix (RFC 9637) boundaries
+      for (const docV6 of ['3fff::', '3fff::1', '3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff']) {
+        assert.equal(isProhibitedIp(docV6), true, `Expected ${docV6} (3fff::/20) to be prohibited`);
+      }
+      // Adjacent public IPv6 addresses outside 3fff::/20 remain allowed
+      assert.equal(isProhibitedIp('3fff:1000::1'), false, '3fff:1000::1 is outside 3fff::/20 and within 2000::/3');
+      assert.equal(isProhibitedIp('3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff'), false, 'Adjacent address below 3fff::/20');
+
+      // 5f00::/16 Segment Routing SIDs (RFC 9602) boundaries
+      for (const srv6 of ['5f00::', '5f00::1', '5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff']) {
+        assert.equal(isProhibitedIp(srv6), true, `Expected ${srv6} (5f00::/16) to be prohibited`);
+      }
+
+      // Globally reachable IANA IPv6 special-purpose addresses remain allowed
+      for (const reachable of ['2001:1::1', '2001:3::1', '2001:4:112::1', '2001:5::1', '2620:4f:8000::1']) {
+        assert.equal(isProhibitedIp(reachable), false, `Globally reachable ${reachable} should not be blindly blocked`);
+      }
+
+      // Socket-level connected IP verification blocks 3fff::1 / 5f00::1 before sending request bytes; loopback restricted to mock flag
+      const d432 = path.join(baseTmp, 'ef432');
+      const st = createStore(d432);
+      const subDoc = st.registerSubscription({ consumerId: 'c-doc', callbackUrl: 'https://doc.example.test/hook', secret: s432Secret });
+      const subSr = st.registerSubscription({ consumerId: 'c-sr', callbackUrl: 'https://sr.example.test/hook', secret: s432Secret });
+      st.setPaused(true); // seq 1
+
+      for (const [subObj, badRemote] of [[subDoc, '3fff::1'], [subSr, '5f00::1']]) {
+        let sent = false;
+        const disp = createWebhookDispatcher(st, {
+          allowLoopbackMockCallbacksForTest: false,
+          dnsLookup: async () => [{ address: '2606:4700:4700::1111', family: 6 }],
+          httpRequestFn: () => {
+            const req = new EventEmitter();
+            req.setTimeout = () => {};
+            req.end = () => { sent = true; };
+            req.destroy = (e) => req.emit('error', e);
+            process.nextTick(() => {
+              const sock = new EventEmitter();
+              sock.connecting = false;
+              sock.remoteAddress = badRemote;
+              sock.destroy = (e) => req.emit('error', e);
+              req.emit('socket', sock);
+            });
+            return req;
+          },
+        });
+        const out = await disp.dispatchSubscription(st.getDeliverableSubscriptions().find((s) => s.subscriptionId === subObj.subscriptionId));
+        assert.equal(out.outcome, 'SSRF_BLOCKED');
+        assert.equal(sent, false);
+      }
+
+      // Loopback ::1 rejected without allowLoopbackMockCallbacksForTest
+      const subLoop = st.registerSubscription({ consumerId: 'c-loop', callbackUrl: 'https://loop.example.test/hook', secret: s432Secret });
+      st.setPaused(false); // seq 2
+      const dispNoMock = createWebhookDispatcher(st, {
+        allowLoopbackMockCallbacksForTest: false,
+        dnsLookup: async () => [{ address: '::1', family: 6 }],
+      });
+      assert.equal((await dispNoMock.dispatchSubscription(st.getDeliverableSubscriptions().find((s) => s.subscriptionId === subLoop.subscriptionId))).outcome, 'SSRF_BLOCKED');
+
+      results['EF-4.3.2'] = 'PASS (3fff::/20 & 5f00::/16 blocked, adjacent & globally-reachable IPv6 allowed, socket-IP & loopback guard enforced)';
+    }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }

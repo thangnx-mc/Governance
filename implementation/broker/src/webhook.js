@@ -156,18 +156,20 @@ function isProhibitedIp(ip) {
   if (inCidr6(v6, '64:ff9b::', 96) || inCidr6(v6, '64:ff9b:1::', 48)) return true;
   // Discard-only (100::/64)
   if (inCidr6(v6, '100::', 64)) return true;
-  // Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID (2001:10::/28, 2001:20::/28), Documentation (2001:db8::/32)
+  // Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID (2001:10::/28, 2001:20::/28), Documentation (2001:db8::/32, 3fff::/20)
+  // Note: globally reachable special-purpose prefixes inside 2000::/3 (e.g. 2001:1::1/128, 2001:3::/32, 2001:4:112::/48, 2001:5::/32, 2620:4f:8000::/48) remain allowed.
   if (
     inCidr6(v6, '2001::', 32) ||
     inCidr6(v6, '2001:2::', 48) ||
     inCidr6(v6, '2001:10::', 28) ||
     inCidr6(v6, '2001:20::', 28) ||
-    inCidr6(v6, '2001:db8::', 32)
+    inCidr6(v6, '2001:db8::', 32) ||
+    inCidr6(v6, '3fff::', 20)
   ) {
     return true;
   }
-  // 6to4 (2002::/16)
-  if (inCidr6(v6, '2002::', 16)) return true;
+  // 6to4 (2002::/16) and Segment Routing SIDs (5f00::/16, RFC 9602)
+  if (inCidr6(v6, '2002::', 16) || inCidr6(v6, '5f00::', 16)) return true;
   // ULA (fc00::/7), Link-local (fe80::/10), Site-local deprecated (fec0::/10), Multicast (ff00::/8)
   if (
     inCidr6(v6, 'fc00::', 7) ||
