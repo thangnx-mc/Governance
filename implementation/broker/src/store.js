@@ -345,7 +345,8 @@ function createStore(stateDir, options = {}) {
       if (isOpeningEventPinnedByAttention(head, nextAttention)) {
         break;
       }
-      if (minEntitled !== null && head.seq > minEntitled) {
+      // Fail closed when no entitled participants exist (minEntitled === null).
+      if (minEntitled === null || head.seq > minEntitled) {
         break;
       }
       const overCount = nextEvents.length > MAX_EVENTS;
@@ -524,14 +525,18 @@ function createStore(stateDir, options = {}) {
       throw new Error('Corrupt subscriptions.json: tombstones and unpinTransactions must be arrays.');
     }
     for (const [id, sub] of Object.entries(raw.subscriptions)) {
+      const idMatch = typeof id === 'string' ? /^sub-(\d+)-[0-9a-f]{16}$/.exec(id) : null;
       if (
-        !sub || typeof sub !== 'object' ||
+        !sub || typeof sub !== 'object' || Array.isArray(sub) ||
         sub.subscriptionId !== id ||
-        !/^sub-\d+-[0-9a-f]{16}$/.test(id) ||
+        !idMatch ||
+        !Number.isInteger(sub.regSeq) || sub.regSeq < 1 || sub.regSeq > raw.lastSubscriptionSeq || Number(idMatch[1]) !== sub.regSeq ||
         typeof sub.consumerId !== 'string' || !sub.consumerId ||
         !Object.hasOwn(SUBSCRIPTION_STATES, sub.state) ||
-        !Number.isInteger(sub.lastDeliveredSeq) || sub.lastDeliveredSeq < 0 ||
-        typeof sub.entitled !== 'boolean'
+        !Number.isInteger(sub.baselineSeq) || sub.baselineSeq < 0 || sub.baselineSeq > lastCommittedSeq ||
+        !Number.isInteger(sub.lastDeliveredSeq) || sub.lastDeliveredSeq < sub.baselineSeq || sub.lastDeliveredSeq > lastCommittedSeq ||
+        typeof sub.entitled !== 'boolean' ||
+        sub.entitled !== ENTITLED_STATES.has(sub.state)
       ) {
         throw new Error(`Corrupt subscriptions.json record for ${id}.`);
       }

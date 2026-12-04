@@ -570,7 +570,7 @@ async function run() {
         await httpReq(5761, 'GET', '/tasks/next', auth); // keep a RUNNING non-terminal task
 
         const currentUsed = broker.store.getStateBytes();
-        const targetRemaining = 5000;
+        const targetRemaining = 6500;
         const padSize = broker.store.MAX_STATE_BYTES - currentUsed - targetRemaining;
         assert.ok(padSize > 0, `Expected positive padSize, got ${padSize}`);
         fs.writeFileSync(path.join(stateDir, 'quota-pad.bin'), Buffer.alloc(padSize));
@@ -732,9 +732,9 @@ async function run() {
         await httpReq(5761, 'POST', `/tasks/${tRun.json.task.id}/approve`, auth, {});
         await httpReq(5761, 'GET', '/tasks/next', auth);
 
-        // Pad stateDir leaving tasks.json + 2200 bytes headroom (for atomic .tmp peak)
+        // Pad stateDir leaving tasks.json + 3500 bytes headroom (for atomic .tmp peak)
         const tasksJsonSize12 = fs.statSync(path.join(stateDir, 'tasks.json')).size;
-        const padSize = broker.store.MAX_STATE_BYTES - broker.store.getStateBytes() - (tasksJsonSize12 + 2200);
+        const padSize = broker.store.MAX_STATE_BYTES - broker.store.getStateBytes() - (tasksJsonSize12 + 3500);
         assert.ok(padSize > 0, `Expected positive padSize, got ${padSize}`);
         fs.writeFileSync(path.join(stateDir, 'q12-pad.bin'), Buffer.alloc(padSize));
 
@@ -1088,16 +1088,20 @@ async function run() {
       // 2c. Prefix-only pruning, Owner-attention pinning, and 512 KB Event Foundation sub-cap (429 fail-closed)
       const pruneDir = path.join(baseTmp, 'ef2-prune');
       const store = createStore(pruneDir);
-      // Create 502 non_task ordinary events (via setPaused) -> prefix-pruned to MAX_EVENTS=500, contiguous seq 3..502
+      store.registerConsumer('orch', 0);
+      // Create 502 non_task ordinary events (via setPaused) and ACK them -> prefix-pruned to MAX_EVENTS=500, contiguous seq 3..502
       for (let i = 0; i < 502; i++) {
+        const prev = i;
         store.setPaused(i % 2 === 0);
+        store.ackConsumer('orch', prev + 1, prev);
       }
+      store.setPaused(true); // seq 503 triggers prune -> 4..503
       let pSnap = store.getEventFoundationSnapshot();
-      assert.equal(pSnap.lastCommittedSeq, 502);
-      assert.equal(pSnap.oldestAvailableSeq, 3);
+      assert.equal(pSnap.lastCommittedSeq, 503);
+      assert.equal(pSnap.oldestAvailableSeq, 4);
       assert.equal(pSnap.events.length, 500);
-      assert.equal(pSnap.events[0].seq, 3);
-      assert.equal(pSnap.events[499].seq, 502);
+      assert.equal(pSnap.events[0].seq, 4);
+      assert.equal(pSnap.events[499].seq, 503);
 
       // Now open an unresolved Owner-attention event (AWAITING_APPROVAL) and push >500 ordinary events behind it:
       // Prefix-only pruning MUST stop when that unresolved opening event reaches events[0], then fail closed (429) on 512 KB cap!
@@ -1212,15 +1216,20 @@ async function run() {
       // Resolved attention + its opening event are pruned atomically together
       const atomicPruneDir = path.join(baseTmp, 'ef21-atomic-prune');
       const apStore = createStore(atomicPruneDir);
+      apStore.registerConsumer('orch', 0);
       const t = apStore.createTask({ idempotencyKey: 'ap-1', summary: 'atomic prune' }); // seq 1: opening att
       apStore.approveTask(t.id); // seq 2: resolves att from seq 1
+      apStore.ackConsumer('orch', 1, 0);
+      apStore.ackConsumer('orch', 2, 1);
       assert.equal(apStore.getEventFoundationSnapshot().ownerAttention.length, 1);
       for (let i = 0; i < 499; i++) {
-        apStore.setPaused(i % 2 === 0); // pushes total events to 501 -> prunes seq 1 + its resolved attention
+        apStore.setPaused(i % 2 === 0); // pushes total events to 501
+        apStore.ackConsumer('orch', i + 3, i + 2);
       }
+      apStore.setPaused(true); // seq 502 triggers prune -> seq 1 + its resolved attention pruned atomically
       const apSnap = apStore.getEventFoundationSnapshot();
-      assert.equal(apSnap.oldestAvailableSeq, 2);
-      assert.equal(apSnap.events[0].seq, 2);
+      assert.equal(apSnap.oldestAvailableSeq, 3);
+      assert.equal(apSnap.events[0].seq, 3);
       assert.equal(apSnap.ownerAttention.length, 0, 'Resolved ownerAttention must be pruned atomically with its opening event');
 
       results['EF-2.1'] = 'PASS (canonical schema, negative attentionRel/mixed-variant validation, ownerAttention ref integrity, atomic resolved-attention pruning)';
@@ -1415,11 +1424,13 @@ async function run() {
 
       const broker = await startBroker({ port: 5761, stateDir: ef34Dir, token: workerToken, ownerToken, petToken });
       try {
-        // Generate 502 events so prefix pruning advances oldestAvailableSeq to 3
+        // Generate 502 events with orch ACKing sequentially so prefix pruning advances oldestAvailableSeq to 3
         for (let i = 0; i < 502; i++) {
           const r = await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: i % 2 === 0 });
           assert.equal(r.statusCode, 200);
+          assert.equal((await httpReq(5761, 'POST', '/consumers/orch/ack', workerAuth, { ackSeq: i + 1, expectedPrevSeq: i })).statusCode, 200);
         }
+        await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: true }); // seq 503 triggers prune of 1..3
 
         // Obtain actually issued snapshot via GET /events?sinceSeq=0
         const evExpired = await httpReq(5761, 'GET', '/events?sinceSeq=0', petAuth);
@@ -1427,9 +1438,9 @@ async function run() {
         assert.equal(evExpired.json.resyncRequired, true);
         assert.equal(evExpired.json.reason, 'CURSOR_EXPIRED');
         const snapSeq = evExpired.json.snapshot.snapshotSeq;
-        assert.equal(snapSeq, 502);
+        assert.equal(snapSeq, 503);
 
-        // Cross-role resync attempts must return 403 and leave all cursors empty
+        // Cross-role resync attempts must return 403 and leave pet/owner absent
         for (const [badPath, badAuth] of [
           ['/consumers/pet/resync', workerAuth],
           ['/consumers/owner/resync', workerAuth],
@@ -1443,7 +1454,8 @@ async function run() {
         ]) {
           assert.equal((await httpReq(5761, 'POST', badPath, badAuth, { snapshotSeq: snapSeq })).statusCode, 403);
         }
-        assert.deepEqual(broker.store.getConsumers(), {});
+        assert.equal(broker.store.getConsumers().pet, undefined);
+        assert.equal(broker.store.getConsumers().owner, undefined);
 
         // Authorized HTTP resync for all 3 roles using exact issued snapshotSeq
         const orchResync = await httpReq(5761, 'POST', '/consumers/orch/resync', workerAuth, { snapshotSeq: snapSeq });
@@ -1647,6 +1659,129 @@ async function run() {
       assert.throws(() => createStore(orphanSubDir), /Missing authoritative subscriptions\.json/);
 
       results['EF-4.1'] = 'PASS (subscriptions.json v1, immutable sub-<regSeq>-<16hex>, lifecycle transitions, W1 watermark, secret redaction, 409 UNPIN_RECOVERY_IN_PROGRESS, fail-closed recovery)';
+    }
+
+    // EF-4.1.1: Fail-closed empty-entitled-set retention & strict persisted subscription validation
+    {
+      const subSecret = `whsec_${crypto.randomBytes(24).toString('base64url')}`;
+
+      // 1. Zero entitled participants: >500 events cannot be pruned
+      const emptyDir = path.join(baseTmp, 'ef411-empty');
+      const emptyStore = createStore(emptyDir);
+      for (let i = 0; i < 505; i++) emptyStore.setPaused(i % 2 === 0);
+      let eSnap = emptyStore.getEventFoundationSnapshot();
+      assert.equal(eSnap.oldestAvailableSeq, 1);
+      assert.equal(eSnap.events.length, 505);
+
+      // 2. Zero entitled participants: expired (>7d) events cannot be pruned
+      const expDir = path.join(baseTmp, 'ef411-expired');
+      fs.mkdirSync(expDir, { recursive: true });
+      fs.writeFileSync(path.join(expDir, 'tasks.json'), JSON.stringify({
+        schemaVersion: 2,
+        paused: false,
+        lastCommittedSeq: 1,
+        oldestAvailableSeq: 1,
+        tasks: [],
+        events: [{
+          schemaVersion: 1,
+          seq: 1,
+          eventId: 'evt-1-aaaaaaaa',
+          eventKind: 'non_task',
+          eventType: 'broker.paused',
+          taskId: null,
+          executionGen: null,
+          objectId: 'broker',
+          timestamp: '2020-01-01T00:00:00.000Z',
+          attentionRel: { role: 'none', attentionId: null },
+          payload: { paused: true },
+        }],
+        ownerAttention: [],
+      }));
+      const expStore = createStore(expDir);
+      expStore.setPaused(false);
+      assert.equal(expStore.getEventFoundationSnapshot().oldestAvailableSeq, 1);
+      assert.equal(expStore.getEventFoundationSnapshot().events.length, 2);
+
+      // 3. Zero entitled participants: quota pressure fails closed (429) without losing any event
+      let hit429Empty = false;
+      for (let i = 0; i < 1200; i++) {
+        try {
+          emptyStore.setPaused(i % 2 === 0);
+        } catch (err) {
+          assert.equal(err.statusCode, 429);
+          hit429Empty = true;
+          break;
+        }
+      }
+      assert.equal(hit429Empty, true);
+      assert.equal(emptyStore.getEventFoundationSnapshot().oldestAvailableSeq, 1);
+      assert.ok(emptyStore.getEventFoundationSnapshot().events.length > 505);
+
+      // 4. Valid entitled subscription pins events according to lastDeliveredSeq
+      const pinSubDir = path.join(baseTmp, 'ef411-subpin');
+      const psStore = createStore(pinSubDir);
+      psStore.registerConsumer('orch', 0);
+      const subRec = psStore.registerSubscription({ consumerId: 'chatgpt-pin', callbackUrl: 'https://example.com/p', secret: subSecret });
+      for (let i = 0; i < 505; i++) {
+        psStore.setPaused(i % 2 === 0);
+        psStore.ackConsumer('orch', i + 1, i);
+      }
+      psStore.recordSubscriptionDelivery(subRec.subscriptionId, 1);
+      psStore.recordSubscriptionDelivery(subRec.subscriptionId, 2);
+      psStore.setPaused(true); // seq 506 -> prunes 1..2 only; 3..506 stay pinned by subRec at lastDeliveredSeq=2
+      assert.equal(psStore.getEventFoundationSnapshot().oldestAvailableSeq, 3);
+
+      // 5-8. Persisted subscription watermark & state/entitled/regSeq validation failures
+      const makeSubState = (overrides = {}, lastSubscriptionSeq = 1) => ({
+        schemaVersion: 1,
+        lastSubscriptionSeq,
+        subscriptions: {
+          'sub-1-aaaaaaaaaaaaaaaa': {
+            subscriptionId: 'sub-1-aaaaaaaaaaaaaaaa',
+            regSeq: 1,
+            consumerId: 'c-val',
+            callbackUrl: 'https://example.com/v',
+            secret: subSecret,
+            state: 'ACTIVE',
+            entitled: true,
+            baselineSeq: 0,
+            lastDeliveredSeq: 0,
+            createdAt: '2026-12-04T00:00:00.000Z',
+            updatedAt: '2026-12-04T00:00:00.000Z',
+            ...overrides,
+          },
+        },
+        tombstones: [],
+        unpinTransactions: [],
+      });
+
+      const valDir = path.join(baseTmp, 'ef411-val');
+      const vStore = createStore(valDir);
+      vStore.setPaused(true); // lastCommittedSeq = 1
+
+      // 5. lastDeliveredSeq > lastCommittedSeq -> fail closed
+      fs.writeFileSync(path.join(valDir, 'subscriptions.json'), JSON.stringify(makeSubState({ lastDeliveredSeq: 2 })));
+      assert.throws(() => createStore(valDir), /Corrupt subscriptions\.json/);
+
+      // 6. baselineSeq > lastCommittedSeq -> fail closed
+      fs.writeFileSync(path.join(valDir, 'subscriptions.json'), JSON.stringify(makeSubState({ baselineSeq: 2, lastDeliveredSeq: 2 })));
+      assert.throws(() => createStore(valDir), /Corrupt subscriptions\.json/);
+
+      // 7. Inconsistent state / entitled -> fail closed
+      fs.writeFileSync(path.join(valDir, 'subscriptions.json'), JSON.stringify(makeSubState({ state: 'ACTIVE', entitled: false })));
+      assert.throws(() => createStore(valDir), /Corrupt subscriptions\.json/);
+      fs.writeFileSync(path.join(valDir, 'subscriptions.json'), JSON.stringify(makeSubState({ state: 'EXPIRED', entitled: true })));
+      assert.throws(() => createStore(valDir), /Corrupt subscriptions\.json/);
+
+      // 8. Invalid regSeq or mismatch with subscriptionId -> fail closed
+      fs.writeFileSync(path.join(valDir, 'subscriptions.json'), JSON.stringify(makeSubState({ regSeq: 0 })));
+      assert.throws(() => createStore(valDir), /Corrupt subscriptions\.json/);
+      fs.writeFileSync(path.join(valDir, 'subscriptions.json'), JSON.stringify(makeSubState({ regSeq: 2 }, 2)));
+      assert.throws(() => createStore(valDir), /Corrupt subscriptions\.json/);
+      fs.writeFileSync(path.join(valDir, 'subscriptions.json'), JSON.stringify(makeSubState({ regSeq: 2 }, 1)));
+      assert.throws(() => createStore(valDir), /Corrupt subscriptions\.json/);
+
+      results['EF-4.1.1'] = 'PASS (empty-entitled fail-closed >500/expired/429, sub lastDeliveredSeq pin, strict loadSubscriptions validation)';
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
