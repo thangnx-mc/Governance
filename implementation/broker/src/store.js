@@ -154,6 +154,7 @@ function createStore(stateDir, options = {}) {
   let events = [];
   let ownerAttention = [];
   let consumers = {};
+  let lastIssuedSnapshotSeq = null;
   let droppedLogCount = 0;
 
   function writeLog(event, detail = '') {
@@ -1071,6 +1072,7 @@ function createStore(stateDir, options = {}) {
       throw new StoreError(400, 'limit must be an integer between 1 and 500.');
     }
     if (sinceSeq < oldestAvailableSeq - 1) {
+      lastIssuedSnapshotSeq = lastCommittedSeq;
       return {
         resyncRequired: true,
         reason: 'CURSOR_EXPIRED',
@@ -1117,7 +1119,7 @@ function createStore(stateDir, options = {}) {
     if (expectedPrevSeq !== undefined && expectedPrevSeq !== prev) {
       throw new StoreError(409, 'ACK_SEQUENCE_GAP');
     }
-    if (expectedPrevSeq === undefined && ackSeq !== prev + 1) {
+    if (ackSeq !== prev + 1) {
       throw new StoreError(409, 'ACK_SEQUENCE_GAP');
     }
     const nowIso = new Date().toISOString();
@@ -1141,15 +1143,15 @@ function createStore(stateDir, options = {}) {
     if (!Number.isInteger(snapshotSeq) || snapshotSeq < 0) {
       throw new StoreError(400, 'snapshotSeq must be a non-negative integer.');
     }
-    if (snapshotSeq > lastCommittedSeq || snapshotSeq < oldestAvailableSeq - 1) {
-      throw new StoreError(409, 'INVALID_RESYNC_SEQ');
-    }
     const existing = consumers[consumerId];
     if (existing && snapshotSeq < existing.lastAckedSeq) {
       throw new StoreError(409, 'RESYNC_REWIND_FORBIDDEN');
     }
     if (existing && snapshotSeq === existing.lastAckedSeq) {
       return { duplicate: true, consumer: existing };
+    }
+    if (snapshotSeq !== lastCommittedSeq || lastIssuedSnapshotSeq !== snapshotSeq) {
+      throw new StoreError(409, 'INVALID_RESYNC_SEQ');
     }
     const nowIso = new Date().toISOString();
     const nextConsumers = {

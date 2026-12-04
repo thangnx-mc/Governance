@@ -1278,19 +1278,25 @@ async function run() {
         assert.equal(ack1Dup.statusCode, 200);
         assert.equal(ack1Dup.json.duplicate, true);
 
-        // Skipped expectedPrevSeq -> 409
+        // Skipped expectedPrevSeq -> 409, and skipping sequence even with valid expectedPrevSeq -> 409
         assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 4, expectedPrevSeq: 0 })).statusCode, 409);
-        // Valid cumulative batch ACK with expectedPrevSeq=1 -> 200
-        const ack3 = await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 3, expectedPrevSeq: 1 });
+        assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 3, expectedPrevSeq: 1 })).statusCode, 409);
+        // Strict sequential ACK 1 -> 2 -> 3 succeeds
+        const ack2 = await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 2, expectedPrevSeq: 1 });
+        assert.equal(ack2.statusCode, 200);
+        assert.equal(ack2.json.consumer.lastAckedSeq, 2);
+        const ack3 = await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 3, expectedPrevSeq: 2 });
         assert.equal(ack3.statusCode, 200);
         assert.equal(ack3.json.consumer.lastAckedSeq, 3);
 
         // ACK never deletes events directly
         assert.equal(broker.store.getEventFoundationSnapshot().events.length, 5);
 
-        // Independent second consumer ('orch') advances to 5 without affecting 'pet' (still at 3)
-        const orchAck = await httpReq(5761, 'POST', '/consumers/orch/ack', ownerAuth, { ackSeq: 5, expectedPrevSeq: 0 });
-        assert.equal(orchAck.statusCode, 200);
+        // Independent second consumer ('orch') advances sequentially to 5 without affecting 'pet' (still at 3)
+        for (let s = 1; s <= 5; s++) {
+          const r = await httpReq(5761, 'POST', '/consumers/orch/ack', ownerAuth, { ackSeq: s, expectedPrevSeq: s - 1 });
+          assert.equal(r.statusCode, 200);
+        }
         assert.equal(broker.store.getConsumers().pet.lastAckedSeq, 3);
         assert.equal(broker.store.getConsumers().orch.lastAckedSeq, 5);
 
@@ -1339,12 +1345,17 @@ async function run() {
       assert.equal(pcSnap.oldestAvailableSeq, 1);
       assert.equal(pcSnap.events.length, 510);
 
-      // Advance 'orch' to 510 while 'pet' stays at 2 -> events 1..2 pruned, 3..510 still pinned by 'pet'!
-      pcStore.ackConsumer('orch', 510, 0);
-      pcStore.ackConsumer('pet', 2, 0);
+      // Advance 'orch' sequentially to 510 while 'pet' advances sequentially to 2 -> events 1..2 pruned, 3..510 still pinned by 'pet'!
+      for (let s = 1; s <= 510; s++) pcStore.ackConsumer('orch', s, s - 1);
+      pcStore.ackConsumer('pet', 1, 0);
+      pcStore.ackConsumer('pet', 2, 1);
       pcStore.setPaused(false); // seq 511 triggers prune of 1..2 only
       pcSnap = pcStore.getEventFoundationSnapshot();
       assert.equal(pcSnap.oldestAvailableSeq, 3);
+
+      // Resync without an issued snapshot (or with arbitrary retained seq 250) must fail
+      assert.throws(() => pcStore.resyncConsumer('pet', 511), /INVALID_RESYNC_SEQ/);
+      assert.throws(() => pcStore.resyncConsumer('pet', 250), /INVALID_RESYNC_SEQ/);
 
       // Lagging reader with sinceSeq=0 gets CURSOR_EXPIRED + current task-state snapshot (never historical events)
       const expiredRes = pcStore.getEvents(0, 100);
@@ -1354,9 +1365,11 @@ async function run() {
       assert.equal(Array.isArray(expiredRes.snapshot.tasks), true);
       assert.equal(expiredRes.events, undefined);
 
-      // Resync validation: reject forward jump / stale / rewind; accept valid snapshotSeq
+      // Resync validation: reject forward jump / stale / arbitrary retained seq / rewind; accept exact issued snapshotSeq
       assert.throws(() => pcStore.resyncConsumer('pet', 999), /INVALID_RESYNC_SEQ/);
-      assert.throws(() => pcStore.resyncConsumer('pet', 1), /INVALID_RESYNC_SEQ/);
+      assert.throws(() => pcStore.resyncConsumer('pet', 1), /RESYNC_REWIND_FORBIDDEN/);
+      assert.throws(() => pcStore.resyncConsumer('pet', 250), /INVALID_RESYNC_SEQ/);
+      assert.throws(() => pcStore.resyncConsumer('pet', 510), /INVALID_RESYNC_SEQ/);
       const resyncOk = pcStore.resyncConsumer('pet', expiredRes.snapshot.snapshotSeq);
       assert.equal(resyncOk.consumer.lastAckedSeq, 511);
       assert.throws(() => pcStore.resyncConsumer('pet', 100), /RESYNC_REWIND_FORBIDDEN/);
