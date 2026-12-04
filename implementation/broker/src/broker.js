@@ -197,8 +197,9 @@ function startBroker(options = {}) {
       if (req.method === 'POST' && cm) {
         requireRoles('owner', 'worker', 'pet');
         const consumerId = decodePathParam(cm[1]);
-        if (role === 'pet' && consumerId !== 'pet') {
-          throw new StoreError(403, 'Pet may only access its own consumer cursor.');
+        // Bind consumer cursor mutation strictly to the server-authenticated role identity.
+        if (consumerId !== role) {
+          throw new StoreError(403, `Consumer identity mismatch: role '${role}' cannot modify '${consumerId}'.`);
         }
         if (cm[2] === 'ack') {
           const out = store.ackConsumer(consumerId, body.ackSeq, body.expectedPrevSeq);
