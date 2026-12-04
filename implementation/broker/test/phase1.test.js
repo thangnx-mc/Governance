@@ -2071,7 +2071,7 @@ async function run() {
         const subRaw = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8'));
         subRaw.tombstones = [];
         fs.writeFileSync(path.join(sc.dir, 'subscriptions.json'), JSON.stringify(subRaw, null, 2));
-        assert.throws(() => createStore(sc.dir), /failing closed/);
+        assert.throws(() => createStore(sc.dir), /Corrupt subscriptions\.json|failing closed/);
       }
 
       // HTTP routes, RBAC (403 Pet/Worker), duplicate after finalization, stale incarnation (410), collision check, re-registration
@@ -2150,6 +2150,163 @@ async function run() {
       }
 
       results['EF-4.2'] = 'PASS (all 11 crash-recovery cases, idempotent Commit 2, 4-pt check, txId collision, RBAC 403, stale 410, re-reg isolation)';
+    }
+
+    // EF-4.2.1: Unpin Identity-Binding & Recovery Integrity Tests (all 9 corruption scenarios)
+    {
+      const s421Secret = 'whsec_ef421SecretKey_1234567890';
+      function setupCorruptCase(dirName, stopAtPhase = 'TOMBSTONE_COMMITTED') {
+        const dir = path.join(baseTmp, dirName);
+        let hook = null;
+        const st = createStore(dir, { persistHook: (ctx) => { if (hook) hook(ctx); } });
+        st.registerConsumer('pet', 0);
+        st.registerConsumer('orch', 0);
+        const sub1 = st.registerSubscription({ consumerId: 'chatgpt-a', callbackUrl: 'https://example.com/a', secret: s421Secret });
+        const sub2 = st.registerSubscription({ consumerId: 'chatgpt-b', callbackUrl: 'https://example.com/b', secret: s421Secret });
+        const task = st.createTask({ idempotencyKey: `t-${dirName}`, summary: 'unrelated open task' });
+        st.transitionSubscription(sub1.subscriptionId, 'EXPIRATION_PENDING', 'http_410');
+        st.transitionSubscription(sub2.subscriptionId, 'EXPIRATION_PENDING', 'http_410');
+
+        if (stopAtPhase === 'TOMBSTONE_COMMITTED') {
+          hook = ({ tasksPath }) => { if (tasksPath) throw new Error('stop_commit1'); };
+        } else if (stopAtPhase === 'AFTER_COMMIT2_BEFORE_JOURNAL') {
+          let sawTasks = false;
+          hook = ({ tasksPath, subscriptionsPath }) => {
+            if (tasksPath) sawTasks = true;
+            if (subscriptionsPath && sawTasks) throw new Error('stop_after_commit2');
+          };
+        } else if (stopAtPhase === 'ATTENTION_RESOLVED') {
+          hook = ({ consumersPath }) => { if (consumersPath) throw new Error('stop_commit3'); };
+        }
+        assert.throws(() => st.unpinSubscription(sub1.subscriptionId));
+        hook = null;
+
+        const tasksBefore = fs.readFileSync(path.join(dir, 'tasks.json'), 'utf8');
+        const consBefore = fs.readFileSync(path.join(dir, 'consumers.json'), 'utf8');
+        return { dir, sub1, sub2, task, tasksBefore, consBefore };
+      }
+
+      function assertFailClosedUnmutated(c) {
+        assert.throws(() => createStore(c.dir));
+        assert.equal(fs.readFileSync(path.join(c.dir, 'tasks.json'), 'utf8'), c.tasksBefore, 'tasks.json must not mutate on fail-closed');
+        assert.equal(fs.readFileSync(path.join(c.dir, 'consumers.json'), 'utf8'), c.consBefore, 'consumers.json must not mutate on fail-closed');
+        const tasksObj = JSON.parse(c.tasksBefore);
+        const taskAtt = tasksObj.ownerAttention.find((a) => a.kind === 'task');
+        assert.equal(taskAtt.resolvedAt, null);
+        const sub2Att = tasksObj.ownerAttention.find((a) => a.kind === 'event' && a.objectId === c.sub2.subscriptionId);
+        assert.equal(sub2Att.resolvedAt, null);
+      }
+
+      // 1. Transaction attentionId changed to an unrelated open task attention
+      {
+        const c = setupCorruptCase('ef421-c1', 'TOMBSTONE_COMMITTED');
+        const tasksObj = JSON.parse(c.tasksBefore);
+        const taskAtt = tasksObj.ownerAttention.find((a) => a.kind === 'task');
+        const subObj = JSON.parse(fs.readFileSync(path.join(c.dir, 'subscriptions.json'), 'utf8'));
+        subObj.unpinTransactions[0].attentionId = taskAtt.attentionId;
+        fs.writeFileSync(path.join(c.dir, 'subscriptions.json'), JSON.stringify(subObj, null, 2));
+        assertFailClosedUnmutated(c);
+      }
+
+      // 2. Transaction attentionId changed to another subscription's attention
+      {
+        const c = setupCorruptCase('ef421-c2', 'TOMBSTONE_COMMITTED');
+        const tasksObj = JSON.parse(c.tasksBefore);
+        const sub2Att = tasksObj.ownerAttention.find((a) => a.kind === 'event' && a.objectId === c.sub2.subscriptionId);
+        const subObj = JSON.parse(fs.readFileSync(path.join(c.dir, 'subscriptions.json'), 'utf8'));
+        subObj.unpinTransactions[0].attentionId = sub2Att.attentionId;
+        fs.writeFileSync(path.join(c.dir, 'subscriptions.json'), JSON.stringify(subObj, null, 2));
+        assertFailClosedUnmutated(c);
+      }
+
+      // 3. Transaction consumerId changed to another consumer (e.g. 'pet')
+      {
+        const c = setupCorruptCase('ef421-c3', 'ATTENTION_RESOLVED');
+        const subObj = JSON.parse(fs.readFileSync(path.join(c.dir, 'subscriptions.json'), 'utf8'));
+        subObj.unpinTransactions[0].consumerId = 'pet';
+        fs.writeFileSync(path.join(c.dir, 'subscriptions.json'), JSON.stringify(subObj, null, 2));
+        assertFailClosedUnmutated(c);
+      }
+
+      // 4. Tombstone consumerId or regSeq mismatches the subscription
+      {
+        const c = setupCorruptCase('ef421-c4a', 'TOMBSTONE_COMMITTED');
+        const subObj = JSON.parse(fs.readFileSync(path.join(c.dir, 'subscriptions.json'), 'utf8'));
+        subObj.tombstones[0].consumerId = 'chatgpt-other';
+        fs.writeFileSync(path.join(c.dir, 'subscriptions.json'), JSON.stringify(subObj, null, 2));
+        assertFailClosedUnmutated(c);
+      }
+      {
+        const c = setupCorruptCase('ef421-c4b', 'TOMBSTONE_COMMITTED');
+        const subObj = JSON.parse(fs.readFileSync(path.join(c.dir, 'subscriptions.json'), 'utf8'));
+        subObj.tombstones[0].regSeq = c.sub2.regSeq;
+        fs.writeFileSync(path.join(c.dir, 'subscriptions.json'), JSON.stringify(subObj, null, 2));
+        assertFailClosedUnmutated(c);
+      }
+
+      // 5. Tombstone finalState mismatches the transaction
+      {
+        const c = setupCorruptCase('ef421-c5', 'TOMBSTONE_COMMITTED');
+        const subObj = JSON.parse(fs.readFileSync(path.join(c.dir, 'subscriptions.json'), 'utf8'));
+        subObj.tombstones[0].finalState = 'INACTIVE';
+        fs.writeFileSync(path.join(c.dir, 'subscriptions.json'), JSON.stringify(subObj, null, 2));
+        assertFailClosedUnmutated(c);
+      }
+
+      // 6. Subscription state mismatches transaction finalState
+      {
+        const c = setupCorruptCase('ef421-c6', 'TOMBSTONE_COMMITTED');
+        const subObj = JSON.parse(fs.readFileSync(path.join(c.dir, 'subscriptions.json'), 'utf8'));
+        subObj.subscriptions[c.sub1.subscriptionId].state = 'INACTIVE';
+        fs.writeFileSync(path.join(c.dir, 'subscriptions.json'), JSON.stringify(subObj, null, 2));
+        assertFailClosedUnmutated(c);
+      }
+
+      // 7. Existing resolution event has the wrong attentionRel.attentionId
+      {
+        const c = setupCorruptCase('ef421-c7', 'AFTER_COMMIT2_BEFORE_JOURNAL');
+        const tasksObj = JSON.parse(c.tasksBefore);
+        const sub2Att = tasksObj.ownerAttention.find((a) => a.kind === 'event' && a.objectId === c.sub2.subscriptionId);
+        const resEvt = tasksObj.events.find((e) => e.eventType === 'subscription.unpinned');
+        resEvt.attentionRel.attentionId = sub2Att.attentionId;
+        fs.writeFileSync(path.join(c.dir, 'tasks.json'), JSON.stringify(tasksObj, null, 2));
+        c.tasksBefore = fs.readFileSync(path.join(c.dir, 'tasks.json'), 'utf8');
+        assertFailClosedUnmutated(c);
+      }
+
+      // 8. Existing resolution event has the wrong objectId or consumer payload
+      {
+        const c = setupCorruptCase('ef421-c8a', 'AFTER_COMMIT2_BEFORE_JOURNAL');
+        const tasksObj = JSON.parse(c.tasksBefore);
+        const resEvt = tasksObj.events.find((e) => e.eventType === 'subscription.unpinned');
+        resEvt.objectId = c.sub2.subscriptionId;
+        fs.writeFileSync(path.join(c.dir, 'tasks.json'), JSON.stringify(tasksObj, null, 2));
+        c.tasksBefore = fs.readFileSync(path.join(c.dir, 'tasks.json'), 'utf8');
+        assertFailClosedUnmutated(c);
+      }
+      {
+        const c = setupCorruptCase('ef421-c8b', 'AFTER_COMMIT2_BEFORE_JOURNAL');
+        const tasksObj = JSON.parse(c.tasksBefore);
+        const resEvt = tasksObj.events.find((e) => e.eventType === 'subscription.unpinned');
+        resEvt.payload.consumerId = 'pet';
+        fs.writeFileSync(path.join(c.dir, 'tasks.json'), JSON.stringify(tasksObj, null, 2));
+        c.tasksBefore = fs.readFileSync(path.join(c.dir, 'tasks.json'), 'utf8');
+        assertFailClosedUnmutated(c);
+      }
+
+      // 9. Already-resolved attention references a different resolutionTxId
+      {
+        const c = setupCorruptCase('ef421-c9', 'TOMBSTONE_COMMITTED');
+        const tasksObj = JSON.parse(c.tasksBefore);
+        const sub1Att = tasksObj.ownerAttention.find((a) => a.kind === 'event' && a.objectId === c.sub1.subscriptionId);
+        sub1Att.resolvedAt = new Date().toISOString();
+        sub1Att.resolutionTxId = 'utx-9999888877776666';
+        fs.writeFileSync(path.join(c.dir, 'tasks.json'), JSON.stringify(tasksObj, null, 2));
+        c.tasksBefore = fs.readFileSync(path.join(c.dir, 'tasks.json'), 'utf8');
+        assertFailClosedUnmutated(c);
+      }
+
+      results['EF-4.2.1'] = 'PASS (all 9 identity-binding corruption scenarios fail closed without partial mutation)';
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });

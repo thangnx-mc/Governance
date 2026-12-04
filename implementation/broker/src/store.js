@@ -540,11 +540,15 @@ function createStore(stateDir, options = {}) {
         !Number.isInteger(sub.baselineSeq) || sub.baselineSeq < 0 || sub.baselineSeq > lastCommittedSeq ||
         !Number.isInteger(sub.lastDeliveredSeq) || sub.lastDeliveredSeq < sub.baselineSeq || sub.lastDeliveredSeq > lastCommittedSeq ||
         typeof sub.entitled !== 'boolean' ||
-        sub.entitled !== ENTITLED_STATES.has(sub.state)
+        sub.entitled !== ENTITLED_STATES.has(sub.state) ||
+        (sub.unpinTxId !== undefined && (typeof sub.unpinTxId !== 'string' || !/^utx-[0-9a-f]{16}$/.test(sub.unpinTxId) || sub.entitled !== false || (sub.state !== SUBSCRIPTION_STATES.EXPIRED && sub.state !== SUBSCRIPTION_STATES.INACTIVE)))
       ) {
         throw new Error(`Corrupt subscriptions.json record for ${id}.`);
       }
     }
+    const seenTombSubIds = new Set();
+    const seenTombTxIds = new Set();
+    const tombBySubId = new Map();
     for (const tomb of raw.tombstones) {
       const idMatch = tomb && typeof tomb.subscriptionId === 'string' ? /^sub-(\d+)-[0-9a-f]{16}$/.exec(tomb.subscriptionId) : null;
       if (
@@ -559,7 +563,37 @@ function createStore(stateDir, options = {}) {
       ) {
         throw new Error('Corrupt subscriptions.json tombstone record.');
       }
+      if (seenTombSubIds.has(tomb.subscriptionId) || seenTombTxIds.has(tomb.transactionId)) {
+        throw new Error('Corrupt subscriptions.json: duplicate tombstone subscriptionId or transactionId.');
+      }
+      seenTombSubIds.add(tomb.subscriptionId);
+      seenTombTxIds.add(tomb.transactionId);
+      tombBySubId.set(tomb.subscriptionId, tomb);
+
+      const sub = raw.subscriptions[tomb.subscriptionId];
+      if (sub) {
+        if (
+          sub.subscriptionId !== tomb.subscriptionId ||
+          sub.regSeq !== tomb.regSeq ||
+          sub.consumerId !== tomb.consumerId ||
+          sub.state !== tomb.finalState ||
+          sub.entitled !== false ||
+          sub.unpinTxId !== tomb.transactionId
+        ) {
+          throw new Error(`Corrupt subscriptions.json: tombstone/subscription mismatch for ${tomb.subscriptionId}.`);
+        }
+      }
     }
+    for (const sub of Object.values(raw.subscriptions)) {
+      if (sub.unpinTxId !== undefined) {
+        const tomb = tombBySubId.get(sub.subscriptionId);
+        if (!tomb || tomb.transactionId !== sub.unpinTxId) {
+          throw new Error(`Corrupt subscriptions.json: subscription ${sub.subscriptionId} has unpinTxId without matching tombstone.`);
+        }
+      }
+    }
+    const seenActiveTxIds = new Set();
+    const seenActiveTxSubIds = new Set();
     for (const tx of raw.unpinTransactions) {
       if (
         !tx || typeof tx !== 'object' || Array.isArray(tx) ||
@@ -572,6 +606,30 @@ function createStore(stateDir, options = {}) {
         'secret' in tx
       ) {
         throw new Error('Corrupt subscriptions.json unpinTransaction record.');
+      }
+      if (seenActiveTxIds.has(tx.transactionId) || seenActiveTxSubIds.has(tx.subscriptionId)) {
+        throw new Error('Corrupt subscriptions.json: duplicate unpinTransaction transactionId or subscriptionId.');
+      }
+      seenActiveTxIds.add(tx.transactionId);
+      seenActiveTxSubIds.add(tx.subscriptionId);
+
+      const sub = raw.subscriptions[tx.subscriptionId];
+      const tomb = tombBySubId.get(tx.subscriptionId);
+      if (
+        !sub ||
+        sub.subscriptionId !== tx.subscriptionId ||
+        sub.consumerId !== tx.consumerId ||
+        sub.unpinTxId !== tx.transactionId ||
+        sub.state !== tx.finalState ||
+        sub.entitled !== false ||
+        !tomb ||
+        tomb.subscriptionId !== tx.subscriptionId ||
+        tomb.consumerId !== sub.consumerId ||
+        tomb.regSeq !== sub.regSeq ||
+        tomb.transactionId !== tx.transactionId ||
+        tomb.finalState !== tx.finalState
+      ) {
+        throw new Error(`Corrupt subscriptions.json: unpinTransaction ${tx.transactionId} fails subscription/tombstone correspondence; failing closed.`);
       }
     }
     subscriptionsState = raw;
@@ -1578,25 +1636,101 @@ function createStore(stateDir, options = {}) {
     return txId;
   }
 
-  function verifyFourPointConsistency(tx) {
+  function validateUnpinTransactionIdentity(tx) {
     const sub = subscriptionsState.subscriptions[tx.subscriptionId];
-    const tombstone = subscriptionsState.tombstones.find((t) => t.subscriptionId === tx.subscriptionId);
-    if (!sub || sub.state !== tx.finalState || sub.entitled !== false || sub.unpinTxId !== tx.transactionId) {
-      throw new Error(`4-point consistency failure (subscription) for ${tx.transactionId}.`);
+    if (
+      !sub ||
+      sub.subscriptionId !== tx.subscriptionId ||
+      tx.consumerId !== sub.consumerId ||
+      sub.unpinTxId !== tx.transactionId ||
+      sub.state !== tx.finalState ||
+      sub.entitled !== false
+    ) {
+      throw new Error(`Unpin identity validation failed (subscription) for ${tx.transactionId}; failing closed.`);
     }
-    if (!tombstone || tombstone.transactionId !== tx.transactionId || tombstone.finalState !== tx.finalState) {
-      throw new Error(`4-point consistency failure (tombstone) for ${tx.transactionId}.`);
+
+    const matchingTombstones = subscriptionsState.tombstones.filter((t) => t.subscriptionId === tx.subscriptionId);
+    if (matchingTombstones.length !== 1) {
+      throw new Error(`Unpin identity validation failed (tombstone count) for ${tx.transactionId}; failing closed.`);
     }
+    const tomb = matchingTombstones[0];
+    if (
+      tomb.subscriptionId !== tx.subscriptionId ||
+      tomb.consumerId !== sub.consumerId ||
+      tomb.regSeq !== sub.regSeq ||
+      tomb.transactionId !== tx.transactionId ||
+      tomb.finalState !== tx.finalState
+    ) {
+      throw new Error(`Unpin identity validation failed (tombstone) for ${tx.transactionId}; failing closed.`);
+    }
+
+    const att = ownerAttention.find((a) => a.attentionId === tx.attentionId);
+    if (
+      !att ||
+      att.attentionId !== tx.attentionId ||
+      att.kind !== 'event' ||
+      att.objectId !== tx.subscriptionId
+    ) {
+      throw new Error(`Unpin identity validation failed (ownerAttention) for ${tx.transactionId}; failing closed.`);
+    }
+    const openingEvt = events.find(
+      (e) =>
+        e.eventId === att.openingEventId &&
+        e.seq === att.openingSeq &&
+        e.eventKind === 'non_task' &&
+        e.objectId === tx.subscriptionId &&
+        e.attentionRel &&
+        e.attentionRel.role === 'opening' &&
+        e.attentionRel.attentionId === tx.attentionId
+    );
+    if (!openingEvt) {
+      throw new Error(`Unpin identity validation failed (opening event) for ${tx.transactionId}; failing closed.`);
+    }
+    if (att.resolvedAt !== null && att.resolutionTxId !== tx.transactionId) {
+      throw new Error(`Unpin identity validation failed (resolutionTxId) for ${tx.transactionId}; failing closed.`);
+    }
+
+    return { sub, tomb, att };
+  }
+
+  function validateResolutionEventForTx(evt, tx) {
+    if (
+      !evt ||
+      evt.eventKind !== 'non_task' ||
+      evt.eventType !== 'subscription.unpinned' ||
+      evt.objectId !== tx.subscriptionId ||
+      evt.correlationId !== tx.transactionId ||
+      !evt.attentionRel ||
+      evt.attentionRel.role !== 'resolution' ||
+      evt.attentionRel.attentionId !== tx.attentionId ||
+      !evt.payload ||
+      evt.payload.subscriptionId !== tx.subscriptionId ||
+      evt.payload.consumerId !== tx.consumerId
+    ) {
+      throw new Error(`Contradictory resolution event for ${tx.transactionId}; failing closed.`);
+    }
+  }
+
+  function verifyFourPointConsistency(tx) {
+    const { sub } = validateUnpinTransactionIdentity(tx);
     const att = ownerAttention.find((a) => a.attentionId === tx.attentionId);
     if (!att || att.resolvedAt === null || att.resolutionTxId !== tx.transactionId) {
       throw new Error(`4-point consistency failure (ownerAttention) for ${tx.transactionId}.`);
     }
-    const evt = events.find((e) => e.eventType === 'subscription.unpinned' && e.objectId === tx.subscriptionId && e.correlationId === tx.transactionId);
-    if (!evt) {
-      throw new Error(`4-point consistency failure (event) for ${tx.transactionId}.`);
+    const matchingEvts = events.filter((e) => e.correlationId === tx.transactionId);
+    if (matchingEvts.length !== 1) {
+      throw new Error(`4-point consistency failure (event count) for ${tx.transactionId}.`);
     }
+    validateResolutionEventForTx(matchingEvts[0], tx);
+
     const cons = consumers[tx.consumerId];
-    if (!cons || cons.lastUnpinTxId !== tx.transactionId || cons.entitled !== false) {
+    if (
+      !cons ||
+      cons.consumerId !== sub.consumerId ||
+      cons.subscriptionId !== tx.subscriptionId ||
+      cons.lastUnpinTxId !== tx.transactionId ||
+      cons.entitled !== false
+    ) {
       throw new Error(`4-point consistency failure (consumer) for ${tx.transactionId}.`);
     }
   }
@@ -1606,26 +1740,20 @@ function createStore(stateDir, options = {}) {
     if (!tx) return;
 
     if (tx.txState === 'TOMBSTONE_COMMITTED') {
-      const sub = subscriptionsState.subscriptions[tx.subscriptionId];
-      const tomb = subscriptionsState.tombstones.find((t) => t.subscriptionId === tx.subscriptionId);
-      if (!sub || sub.unpinTxId !== tx.transactionId || sub.entitled !== false || !tomb || tomb.transactionId !== tx.transactionId) {
-        throw new Error(`Corrupt TOMBSTONE_COMMITTED state for ${tx.transactionId}; failing closed.`);
+      const { att } = validateUnpinTransactionIdentity(tx);
+
+      const corrEvts = events.filter((e) => e.correlationId === tx.transactionId);
+      if (corrEvts.length > 1) {
+        throw new Error(`Multiple events with correlationId ${tx.transactionId}; failing closed.`);
+      }
+      const unpinnedEvt = corrEvts[0] || null;
+      if (unpinnedEvt) {
+        validateResolutionEventForTx(unpinnedEvt, tx);
       }
 
-      const unpinnedEvt = events.find((e) => e.eventType === 'subscription.unpinned' && e.correlationId === tx.transactionId);
-      const att = ownerAttention.find((a) => a.attentionId === tx.attentionId);
-      if (!att) {
-        throw new Error(`Missing ownerAttention ${tx.attentionId} for ${tx.transactionId}; failing closed.`);
-      }
-      if (att.resolvedAt !== null && att.resolutionTxId !== tx.transactionId) {
-        throw new Error(`Contradictory ownerAttention resolutionTxId for ${tx.transactionId}; failing closed.`);
-      }
       const attResolvedForTx = att.resolvedAt !== null && att.resolutionTxId === tx.transactionId;
       if ((unpinnedEvt && !attResolvedForTx) || (!unpinnedEvt && attResolvedForTx)) {
         throw new Error(`Contradictory Commit 2 state for ${tx.transactionId}; failing closed.`);
-      }
-      if (unpinnedEvt && unpinnedEvt.objectId !== tx.subscriptionId) {
-        throw new Error(`Mismatched subscription.unpinned objectId for ${tx.transactionId}; failing closed.`);
       }
 
       const nowIso = new Date().toISOString();
@@ -1662,18 +1790,19 @@ function createStore(stateDir, options = {}) {
     }
 
     if (tx.txState === 'ATTENTION_RESOLVED') {
-      const att = ownerAttention.find((a) => a.attentionId === tx.attentionId);
-      const unpinnedEvt = events.find((e) => e.eventType === 'subscription.unpinned' && e.objectId === tx.subscriptionId && e.correlationId === tx.transactionId);
-      if (!att || att.resolvedAt === null || att.resolutionTxId !== tx.transactionId || !unpinnedEvt) {
-        throw new Error(`Corrupt ATTENTION_RESOLVED state for ${tx.transactionId}; failing closed.`);
+      const { sub, att } = validateUnpinTransactionIdentity(tx);
+      if (att.resolvedAt === null || att.resolutionTxId !== tx.transactionId) {
+        throw new Error(`Corrupt ATTENTION_RESOLVED attention state for ${tx.transactionId}; failing closed.`);
       }
-      const sub = subscriptionsState.subscriptions[tx.subscriptionId];
-      if (!sub) {
-        throw new Error(`Missing subscription ${tx.subscriptionId} for ${tx.transactionId}; failing closed.`);
+      const corrEvts = events.filter((e) => e.correlationId === tx.transactionId);
+      if (corrEvts.length !== 1) {
+        throw new Error(`Corrupt ATTENTION_RESOLVED event count for ${tx.transactionId}; failing closed.`);
       }
+      validateResolutionEventForTx(corrEvts[0], tx);
 
       const nowIso = new Date().toISOString();
-      const existingCons = consumers[tx.consumerId];
+      const targetConsumerId = sub.consumerId;
+      const existingCons = consumers[targetConsumerId];
       if (
         !existingCons ||
         existingCons.lastUnpinTxId !== tx.transactionId ||
@@ -1682,13 +1811,13 @@ function createStore(stateDir, options = {}) {
       ) {
         const nextConsumers = {
           ...consumers,
-          [tx.consumerId]: {
+          [targetConsumerId]: {
             ...(existingCons || {
-              consumerId: tx.consumerId,
+              consumerId: targetConsumerId,
               lastAckedSeq: sub.lastDeliveredSeq,
               registeredAt: sub.createdAt,
             }),
-            consumerId: tx.consumerId,
+            consumerId: targetConsumerId,
             subscriptionId: tx.subscriptionId,
             lastUnpinTxId: tx.transactionId,
             entitled: false,
