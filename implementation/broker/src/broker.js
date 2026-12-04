@@ -4,6 +4,7 @@ const http = require('node:http');
 const path = require('node:path');
 
 const { createStore, StoreError } = require('./store');
+const { createWebhookDispatcher } = require('./webhook');
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -106,6 +107,7 @@ function startBroker(options = {}) {
   }
 
   const store = createStore(stateDir, options);
+  const dispatcher = createWebhookDispatcher(store, options);
 
   function isAllowedHost(req) {
     const host = typeof req.headers?.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
@@ -328,11 +330,16 @@ function startBroker(options = {}) {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => {
       store.writeLog('broker_started', `port=${port}`);
+      if (options.autoDispatchWebhooks === true) {
+        dispatcher.start(options.webhookPollIntervalMs || 250);
+      }
       resolve({
         port,
         token,
         store,
+        dispatcher,
         close: () => new Promise((resClose) => {
+          dispatcher.stop();
           store.writeLog('broker_stopped');
           server.close(() => resClose());
         }),

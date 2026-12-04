@@ -1983,6 +1983,18 @@ function createStore(stateDir, options = {}) {
     };
   }
 
+  function getEventBySeq(seq) {
+    if (!Number.isInteger(seq) || seq < 1) return null;
+    return events.find((e) => e.seq === seq) || null;
+  }
+
+  function getDeliverableSubscriptions() {
+    const activeTxSubIds = new Set(subscriptionsState.unpinTransactions.map((t) => t.subscriptionId));
+    return Object.values(subscriptionsState.subscriptions)
+      .filter((s) => (s.state === SUBSCRIPTION_STATES.ACTIVE || s.state === SUBSCRIPTION_STATES.OFFLINE) && !activeTxSubIds.has(s.subscriptionId))
+      .map((s) => ({ ...s }));
+  }
+
   loadAndRecover();
 
   return {
@@ -2020,6 +2032,8 @@ function createStore(stateDir, options = {}) {
     transitionSubscription,
     recordSubscriptionDelivery,
     unpinSubscription,
+    getEventBySeq,
+    getDeliverableSubscriptions,
     getMinEntitledWatermark,
     writeLog,
     getStateBytes: () => dirSizeBytes(stateDir),

@@ -10,6 +10,7 @@ const path = require('node:path');
 const { startBroker } = require('../src/broker');
 const { createStore, validateEvent } = require('../src/store');
 const { TOOLS } = require('../src/broker-mcp');
+const { createWebhookDispatcher, signWebhookPayload, isProhibitedIp } = require('../src/webhook');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -2437,6 +2438,298 @@ async function run() {
       }
 
       results['EF-4.2.2'] = 'PASS (opening event & attention preserved across Commit 2/3/restart until finalization, then normal pruning resumes)';
+    }
+
+    // EF-4.3: Webhook Delivery (Local Mock)
+    {
+      const EventEmitter = require('node:events');
+      const ef43Secret = `whsec_${crypto.randomBytes(24).toString('base64')}`;
+      const ef43Secret2 = `whsec_${crypto.randomBytes(24).toString('base64')}`;
+
+      // 1. SSRF IP classification unit checks
+      for (const badIp of ['127.0.0.1', '10.0.0.1', '172.16.5.4', '192.168.1.1', '169.254.169.254', '0.0.0.0', '224.0.0.1', '240.0.0.1', '::1', 'fe80::1', 'fc00::1', '::ffff:169.254.169.254']) {
+        assert.equal(isProhibitedIp(badIp), true, `Expected ${badIp} to be prohibited`);
+      }
+      assert.equal(isProhibitedIp('93.184.216.34'), false);
+
+      // Helper: ephemeral local mock HTTP receiver
+      function startMockReceiver(handler) {
+        return new Promise((resolve) => {
+          const srv = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', (c) => chunks.push(c));
+            req.on('end', () => {
+              const rawBody = Buffer.concat(chunks).toString('utf8');
+              handler(req, rawBody, res);
+            });
+          });
+          srv.listen(0, '127.0.0.1', () => {
+            const addr = srv.address();
+            resolve({
+              port: addr.port,
+              url: `http://127.0.0.1:${addr.port}/webhook`,
+              close: () => new Promise((r) => srv.close(() => r())),
+            });
+          });
+        });
+      }
+
+      // 2. Sequential 1-event-per-POST delivery, Standard Webhooks HMAC-SHA256, W1 watermark isolation
+      {
+        const received = [];
+        let mode = '200';
+        const mock = await startMockReceiver((req, rawBody, res) => {
+          received.push({ headers: req.headers, body: JSON.parse(rawBody), rawBody });
+          if (mode === '200') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end('{"ok":true}');
+          } else if (mode === '503') {
+            res.writeHead(503);
+            res.end('unavailable');
+          } else if (mode === '429') {
+            res.writeHead(429, { 'retry-after': '0' });
+            res.end('rate limited');
+          } else if (mode === '413') {
+            res.writeHead(413);
+            res.end('too large');
+          } else if (mode === '403') {
+            res.writeHead(403);
+            res.end('forbidden');
+          } else if (mode === '410') {
+            res.writeHead(410);
+            res.end('gone');
+          } else if (mode === '302') {
+            res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data' });
+            res.end();
+          } else if (mode === 'timeout') {
+            // Delay longer than requestTimeoutMs
+            setTimeout(() => { try { res.writeHead(200); res.end('late'); } catch {} }, 400);
+          }
+        });
+
+        const dir43 = path.join(baseTmp, 'ef43-main');
+        const wTok = `tok_w43_${crypto.randomBytes(6).toString('hex')}`;
+        const oTok = `tok_o43_${crypto.randomBytes(6).toString('hex')}`;
+        const pTok = `tok_p43_${crypto.randomBytes(6).toString('hex')}`;
+        let nowMs = Date.now();
+        const b43 = await startBroker({
+          port: 5761,
+          stateDir: dir43,
+          token: wTok,
+          ownerToken: oTok,
+          petToken: pTok,
+          allowLoopbackMockCallbacksForTest: true,
+          baseBackoffMs: 0,
+          maxBackoffMs: 0,
+          requestTimeoutMs: 120,
+          nowFn: () => nowMs,
+        });
+        try {
+          b43.store.registerConsumer('pet', 0);
+          b43.store.registerConsumer('orch', 0);
+          const sub = b43.store.registerSubscription({ consumerId: 'chatgpt-43', callbackUrl: mock.url, secret: ef43Secret });
+
+          // Emit 3 events
+          b43.store.setPaused(true);  // seq 1
+          b43.store.createTask({ idempotencyKey: 'ef43-t1', summary: 'ef43 task' }); // seq 2 (opens ownerAttention)
+          b43.store.setPaused(false); // seq 3
+
+          // Dispatch one event per tick in strict ascending sequence
+          for (let expectedSeq = 1; expectedSeq <= 3; expectedSeq++) {
+            const out = await b43.dispatcher.dispatchOnce();
+            assert.equal(out[sub.subscriptionId].outcome, 'DELIVERED');
+            assert.equal(out[sub.subscriptionId].seq, expectedSeq);
+            assert.equal(b43.store.getSubscription(sub.subscriptionId).lastDeliveredSeq, expectedSeq);
+          }
+          assert.equal(received.length, 3);
+          assert.deepEqual(received.map((r) => r.body.seq), [1, 2, 3]);
+          // Verify Standard Webhooks HMAC signature on every delivered event
+          for (const item of received) {
+            const expectedSig = signWebhookPayload(ef43Secret, item.headers['webhook-id'], item.headers['webhook-timestamp'], item.rawBody);
+            assert.equal(item.headers['webhook-signature'], expectedSig);
+            assert.equal(item.headers['webhook-id'], item.body.eventId);
+          }
+          // W1 invariant: Pet/orch cursors and OwnerAttention remain untouched
+          assert.equal(b43.store.getConsumers().pet.lastAckedSeq, 0);
+          assert.equal(b43.store.getConsumers().orch.lastAckedSeq, 0);
+          assert.equal(b43.store.getEventFoundationSnapshot().ownerAttention[0].resolvedAt, null);
+
+          // 5xx retry -> same webhook-id across attempts, no watermark advancement, OFFLINE after 8 retries
+          mode = '503';
+          b43.store.setPaused(true); // seq 4
+          const before503 = received.length;
+          for (let attempt = 1; attempt <= 7; attempt++) {
+            const out = await b43.dispatcher.dispatchOnce();
+            assert.equal(out[sub.subscriptionId].outcome, 'RETRY_SCHEDULED');
+            assert.equal(b43.store.getSubscription(sub.subscriptionId).lastDeliveredSeq, 3);
+            assert.equal(b43.store.getSubscription(sub.subscriptionId).state, 'ACTIVE');
+          }
+          const out8 = await b43.dispatcher.dispatchOnce();
+          assert.equal(out8[sub.subscriptionId].outcome, 'OFFLINE');
+          assert.equal(b43.store.getSubscription(sub.subscriptionId).state, 'OFFLINE');
+          assert.equal(b43.store.getSubscription(sub.subscriptionId).lastDeliveredSeq, 3);
+          const attempts503 = received.slice(before503);
+          assert.equal(attempts503.length, 8);
+          assert.ok(attempts503.every((r) => r.headers['webhook-id'] === attempts503[0].headers['webhook-id']));
+
+          // Recovery when mock returns 200 again -> delivers seq 4 and transitions OFFLINE -> ACTIVE
+          mode = '200';
+          const recOut = await b43.dispatcher.dispatchOnce();
+          assert.equal(recOut[sub.subscriptionId].outcome, 'DELIVERED');
+          assert.equal(recOut[sub.subscriptionId].seq, 4);
+          assert.equal(b43.store.getSubscription(sub.subscriptionId).state, 'ACTIVE');
+          assert.equal(b43.store.getSubscription(sub.subscriptionId).lastDeliveredSeq, 4);
+
+          // 429 retry -> bounded retry -> OFFLINE, then recover on 200
+          mode = '429';
+          b43.store.setPaused(false); // seq 5
+          for (let i = 0; i < 8; i++) await b43.dispatcher.dispatchOnce();
+          assert.equal(b43.store.getSubscription(sub.subscriptionId).state, 'OFFLINE');
+          assert.equal(b43.store.getSubscription(sub.subscriptionId).lastDeliveredSeq, 4);
+
+          // 72h offline expiration -> EXPIRATION_PENDING + ownerAttention
+          nowMs += 72 * 60 * 60 * 1000 + 1000;
+          const exp72 = await b43.dispatcher.dispatchOnce();
+          assert.equal(exp72[sub.subscriptionId].outcome, 'EXPIRATION_PENDING');
+          assert.equal(b43.store.getSubscription(sub.subscriptionId).state, 'EXPIRATION_PENDING');
+          assert.equal(b43.store.getSubscription(sub.subscriptionId).entitled, true);
+
+          // Unpin sub via Owner route and register a new incarnation sub2 for further tests
+          const unpinRes = await httpReq(5761, 'POST', `/subscriptions/${sub.subscriptionId}/unpin`, { authorization: `Bearer ${oTok}` }, { reason: 'ef43_72h' });
+          assert.equal(unpinRes.statusCode, 200);
+          nowMs = Date.now();
+
+          // Test 413, permanent 403, timeout, redirect 302, and 410 on fresh subscriptions
+          const sub413 = b43.store.registerSubscription({ consumerId: 'c413', callbackUrl: mock.url, secret: ef43Secret2 });
+          const sub403 = b43.store.registerSubscription({ consumerId: 'c403', callbackUrl: mock.url, secret: ef43Secret2 });
+          const subTo = b43.store.registerSubscription({ consumerId: 'cto', callbackUrl: mock.url, secret: ef43Secret2 });
+          const sub302 = b43.store.registerSubscription({ consumerId: 'c302', callbackUrl: mock.url, secret: ef43Secret2 });
+          const sub410 = b43.store.registerSubscription({ consumerId: 'c410', callbackUrl: mock.url, secret: ef43Secret2 });
+          const baseSeq = b43.store.getEventFoundationSnapshot().lastCommittedSeq;
+          b43.store.setPaused(true); // baseSeq + 1
+
+          mode = '413';
+          const r413 = await b43.dispatcher.dispatchSubscription(b43.store.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub413.subscriptionId));
+          assert.equal(r413.outcome, 'OFFLINE_413');
+          assert.equal(b43.store.getSubscription(sub413.subscriptionId).state, 'OFFLINE');
+          assert.equal(b43.store.getSubscription(sub413.subscriptionId).lastDeliveredSeq, baseSeq);
+
+          mode = '403';
+          const r403 = await b43.dispatcher.dispatchSubscription(b43.store.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub403.subscriptionId));
+          assert.equal(r403.outcome, 'FAILED_CLOSED_4XX');
+          assert.equal(b43.store.getSubscription(sub403.subscriptionId).state, 'OFFLINE');
+          assert.equal(b43.store.getSubscription(sub403.subscriptionId).lastDeliveredSeq, baseSeq);
+
+          mode = '302';
+          const r302 = await b43.dispatcher.dispatchSubscription(b43.store.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub302.subscriptionId));
+          assert.equal(r302.outcome, 'SSRF_BLOCKED');
+          assert.equal(b43.store.getSubscription(sub302.subscriptionId).state, 'OFFLINE');
+          assert.equal(b43.store.getSubscription(sub302.subscriptionId).lastDeliveredSeq, baseSeq);
+
+          mode = 'timeout';
+          for (let i = 0; i < 8; i++) {
+            await b43.dispatcher.dispatchSubscription(b43.store.getDeliverableSubscriptions().find((s) => s.subscriptionId === subTo.subscriptionId));
+          }
+          assert.equal(b43.store.getSubscription(subTo.subscriptionId).state, 'OFFLINE');
+          assert.equal(b43.store.getSubscription(subTo.subscriptionId).lastDeliveredSeq, baseSeq);
+
+          mode = '410';
+          const r410 = await b43.dispatcher.dispatchSubscription(b43.store.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub410.subscriptionId));
+          assert.equal(r410.outcome, 'EXPIRATION_PENDING');
+          assert.equal(b43.store.getSubscription(sub410.subscriptionId).state, 'EXPIRATION_PENDING');
+          assert.equal(b43.store.getSubscription(sub410.subscriptionId).lastDeliveredSeq, baseSeq);
+          assert.equal(b43.store.getEventFoundationSnapshot().ownerAttention.some((a) => a.objectId === sub410.subscriptionId && a.resolvedAt === null), true);
+
+          // Zero secret leakage in tasks.json, consumers.json, and broker.log
+          assert.equal(fs.readFileSync(path.join(dir43, 'tasks.json'), 'utf8').includes(ef43Secret), false);
+          assert.equal(fs.readFileSync(path.join(dir43, 'consumers.json'), 'utf8').includes(ef43Secret), false);
+          assert.equal(fs.readFileSync(path.join(dir43, 'logs', 'broker.log'), 'utf8').includes(ef43Secret), false);
+        } finally {
+          await b43.close();
+          await mock.close();
+        }
+      }
+
+      // 3. DNS rebinding & actual connected socket.remoteAddress validation (zero bytes sent when connected IP is prohibited)
+      {
+        const ssrfDir = path.join(baseTmp, 'ef43-ssrf');
+        const st = createStore(ssrfDir);
+        const subRebind = st.registerSubscription({ consumerId: 'rebind-test', callbackUrl: 'https://callback.example.test/hook', secret: ef43Secret });
+        st.setPaused(true); // seq 1
+
+        // 3a. DNS returns a private IP -> blocked before socket connect
+        const dispDnsBad = createWebhookDispatcher(st, {
+          allowLoopbackMockCallbacksForTest: false,
+          dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
+        });
+        const dnsOut = await dispDnsBad.dispatchOnce();
+        assert.equal(dnsOut[subRebind.subscriptionId].outcome, 'SSRF_BLOCKED');
+        assert.equal(st.getSubscription(subRebind.subscriptionId).state, 'OFFLINE');
+
+        // Re-register active sub for 3b: DNS returns public IP, but connected socket.remoteAddress is 10.0.0.5!
+        const subSockBad = st.registerSubscription({ consumerId: 'sock-test', callbackUrl: 'https://callback.example.test/hook', secret: ef43Secret });
+        st.setPaused(false); // seq 2
+        let bodyWritten = false;
+        let socketDestroyed = false;
+        const dispSockBad = createWebhookDispatcher(st, {
+          allowLoopbackMockCallbacksForTest: false,
+          dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+          httpRequestFn: (_opts, _cb) => {
+            const req = new EventEmitter();
+            req.setTimeout = () => {};
+            req.end = () => { bodyWritten = true; };
+            req.destroy = (err) => { req.emit('error', err); };
+            process.nextTick(() => {
+              const fakeSocket = new EventEmitter();
+              fakeSocket.connecting = false;
+              fakeSocket.remoteAddress = '10.0.0.5';
+              fakeSocket.destroy = (err) => {
+                socketDestroyed = true;
+                req.emit('error', err);
+              };
+              req.emit('socket', fakeSocket);
+            });
+            return req;
+          },
+        });
+        const sockOut = await dispSockBad.dispatchOnce();
+        assert.equal(sockOut[subSockBad.subscriptionId].outcome, 'SSRF_BLOCKED');
+        assert.equal(socketDestroyed, true, 'Socket connected to prohibited IP must be destroyed');
+        assert.equal(bodyWritten, false, 'Zero bytes may be sent before connected IP verification');
+        assert.equal(st.getSubscription(subSockBad.subscriptionId).lastDeliveredSeq, 1);
+      }
+
+      // 4. Restart recovery during retries resumes from lastDeliveredSeq + 1 without duplicate advancement
+      {
+        const recDir = path.join(baseTmp, 'ef43-restart');
+        let return500 = true;
+        const mockRec = await startMockReceiver((_req, _raw, res) => {
+          if (return500) { res.writeHead(500); res.end('err'); }
+          else { res.writeHead(200); res.end('ok'); }
+        });
+        try {
+          const st1 = createStore(recDir, { allowLoopbackMockCallbacksForTest: true });
+          const sub = st1.registerSubscription({ consumerId: 'rec-sub', callbackUrl: mockRec.url, secret: ef43Secret });
+          st1.setPaused(true);  // seq 1
+          st1.setPaused(false); // seq 2
+          const d1 = createWebhookDispatcher(st1, { allowLoopbackMockCallbacksForTest: true, baseBackoffMs: 0, maxBackoffMs: 0 });
+          assert.equal((await d1.dispatchOnce())[sub.subscriptionId].outcome, 'RETRY_SCHEDULED');
+          assert.equal(st1.getSubscription(sub.subscriptionId).lastDeliveredSeq, 0);
+
+          // Simulate restart -> new store & dispatcher resume at seq 1, then seq 2
+          return500 = false;
+          const st2 = createStore(recDir, { allowLoopbackMockCallbacksForTest: true });
+          const d2 = createWebhookDispatcher(st2, { allowLoopbackMockCallbacksForTest: true, baseBackoffMs: 0, maxBackoffMs: 0 });
+          assert.equal((await d2.dispatchOnce())[sub.subscriptionId].seq, 1);
+          assert.equal((await d2.dispatchOnce())[sub.subscriptionId].seq, 2);
+          assert.equal(st2.getSubscription(sub.subscriptionId).lastDeliveredSeq, 2);
+          assert.equal((await d2.dispatchOnce())[sub.subscriptionId].outcome, 'IDLE');
+        } finally {
+          await mockRec.close();
+        }
+      }
+
+      results['EF-4.3'] = 'PASS (local mock 1-evt/POST, HMAC-SHA256, W1 isolation, 5xx/429/413/4xx/410/timeout/72h, SSRF/redirect/socket-IP check, restart recovery)';
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
