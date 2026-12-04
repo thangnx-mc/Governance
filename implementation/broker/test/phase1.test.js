@@ -1402,6 +1402,87 @@ async function run() {
 
       results['EF-3'] = 'PASS (independent consumers, Pet 403 isolation, contiguous ACK, CURSOR_EXPIRED + snapshot resync, consumer-aware pruning, Owner-only ack-failure, restart/corrupt fail-closed)';
     }
+
+    // EF-3.4: Positive & negative HTTP route coverage for role-bound consumer snapshot resync
+    {
+      const ef34Dir = path.join(baseTmp, 'ef34-resync');
+      const workerToken = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const petToken = crypto.randomBytes(32).toString('hex');
+      const ownerAuth = { authorization: `Bearer ${ownerToken}` };
+      const workerAuth = { authorization: `Bearer ${workerToken}` };
+      const petAuth = { authorization: `Bearer ${petToken}` };
+
+      const broker = await startBroker({ port: 5761, stateDir: ef34Dir, token: workerToken, ownerToken, petToken });
+      try {
+        // Generate 502 events so prefix pruning advances oldestAvailableSeq to 3
+        for (let i = 0; i < 502; i++) {
+          const r = await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: i % 2 === 0 });
+          assert.equal(r.statusCode, 200);
+        }
+
+        // Obtain actually issued snapshot via GET /events?sinceSeq=0
+        const evExpired = await httpReq(5761, 'GET', '/events?sinceSeq=0', petAuth);
+        assert.equal(evExpired.statusCode, 200);
+        assert.equal(evExpired.json.resyncRequired, true);
+        assert.equal(evExpired.json.reason, 'CURSOR_EXPIRED');
+        const snapSeq = evExpired.json.snapshot.snapshotSeq;
+        assert.equal(snapSeq, 502);
+
+        // Cross-role resync attempts must return 403 and leave all cursors empty
+        for (const [badPath, badAuth] of [
+          ['/consumers/pet/resync', workerAuth],
+          ['/consumers/owner/resync', workerAuth],
+          ['/consumers/worker/resync', workerAuth],
+          ['/consumers/orch/resync', petAuth],
+          ['/consumers/owner/resync', petAuth],
+          ['/consumers/worker/resync', petAuth],
+          ['/consumers/pet/resync', ownerAuth],
+          ['/consumers/orch/resync', ownerAuth],
+          ['/consumers/worker/resync', ownerAuth],
+        ]) {
+          assert.equal((await httpReq(5761, 'POST', badPath, badAuth, { snapshotSeq: snapSeq })).statusCode, 403);
+        }
+        assert.deepEqual(broker.store.getConsumers(), {});
+
+        // Authorized HTTP resync for all 3 roles using exact issued snapshotSeq
+        const orchResync = await httpReq(5761, 'POST', '/consumers/orch/resync', workerAuth, { snapshotSeq: snapSeq });
+        assert.equal(orchResync.statusCode, 200);
+        assert.equal(orchResync.json.duplicate, false);
+        assert.equal(orchResync.json.consumer.consumerId, 'orch');
+        assert.equal(orchResync.json.consumer.lastAckedSeq, snapSeq);
+
+        const petResync = await httpReq(5761, 'POST', '/consumers/pet/resync', petAuth, { snapshotSeq: snapSeq });
+        assert.equal(petResync.statusCode, 200);
+        assert.equal(petResync.json.duplicate, false);
+        assert.equal(petResync.json.consumer.consumerId, 'pet');
+        assert.equal(petResync.json.consumer.lastAckedSeq, snapSeq);
+
+        const ownerResync = await httpReq(5761, 'POST', '/consumers/owner/resync', ownerAuth, { snapshotSeq: snapSeq });
+        assert.equal(ownerResync.statusCode, 200);
+        assert.equal(ownerResync.json.duplicate, false);
+        assert.equal(ownerResync.json.consumer.consumerId, 'owner');
+        assert.equal(ownerResync.json.consumer.lastAckedSeq, snapSeq);
+
+        // Duplicate resync remains idempotent (200, duplicate: true)
+        assert.equal((await httpReq(5761, 'POST', '/consumers/orch/resync', workerAuth, { snapshotSeq: snapSeq })).json.duplicate, true);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/pet/resync', petAuth, { snapshotSeq: snapSeq })).json.duplicate, true);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/owner/resync', ownerAuth, { snapshotSeq: snapSeq })).json.duplicate, true);
+
+        // Cross-role resync after cursors exist still returns 403 and leaves cursors unchanged; no 'worker' cursor created
+        assert.equal((await httpReq(5761, 'POST', '/consumers/pet/resync', workerAuth, { snapshotSeq: snapSeq })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/orch/resync', ownerAuth, { snapshotSeq: snapSeq })).statusCode, 403);
+        const finalConsumers = broker.store.getConsumers();
+        assert.equal(finalConsumers.orch.lastAckedSeq, snapSeq);
+        assert.equal(finalConsumers.pet.lastAckedSeq, snapSeq);
+        assert.equal(finalConsumers.owner.lastAckedSeq, snapSeq);
+        assert.equal(finalConsumers.worker, undefined);
+
+        results['EF-3.4'] = `PASS (HTTP role-bound resync 200 for orch/pet/owner at snapshotSeq=${snapSeq}, duplicate idempotent, cross-role 403, no worker cursor)`;
+      } finally {
+        await broker.close();
+      }
+    }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
