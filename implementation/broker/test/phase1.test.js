@@ -1603,15 +1603,27 @@ async function run() {
 
       // .subscriptions.*.tmp cleanup on restart + registration guard (409 UNPIN_RECOVERY_IN_PROGRESS)
       fs.writeFileSync(path.join(ef41Dir, '.subscriptions.9999.abcd1234.tmp'), '{}');
-      const subFile = JSON.parse(fs.readFileSync(path.join(ef41Dir, 'subscriptions.json'), 'utf8'));
-      subFile.unpinTransactions.push({ transactionId: 'utx-1111222233334444', consumerId: 'chatgpt-3', subscriptionId: 'sub-99-0000000000000000', txState: 'TOMBSTONE_COMMITTED' });
-      fs.writeFileSync(path.join(ef41Dir, 'subscriptions.json'), JSON.stringify(subFile, null, 2));
-
-      const bRec = await startBroker({ port: 5761, stateDir: ef41Dir, token: workerToken, ownerToken, petToken });
+      let failSub1Commit2 = true;
+      const bRec = await startBroker({
+        port: 5761,
+        stateDir: ef41Dir,
+        token: workerToken,
+        ownerToken,
+        petToken,
+        persistHook: ({ tasksPath }) => {
+          if (failSub1Commit2 && tasksPath) {
+            failSub1Commit2 = false;
+            throw new Error('simulated_commit2_failure_for_409_guard');
+          }
+        },
+      });
       try {
         assert.deepEqual(fs.readdirSync(ef41Dir).filter((f) => f.endsWith('.tmp')), []);
+        const sub1Rec = bRec.store.listSubscriptions().find((s) => s.consumerId === 'chatgpt-1');
+        const failUnpin = await httpReq(5761, 'POST', `/subscriptions/${sub1Rec.subscriptionId}/unpin`, ownerAuth, { reason: 'guard_test' });
+        assert.equal(failUnpin.statusCode, 500);
         const blockedReg = await httpReq(5761, 'POST', '/subscriptions', ownerAuth, {
-          consumerId: 'chatgpt-3',
+          consumerId: 'chatgpt-1',
           callbackUrl: 'https://example.com/cb3',
           secret: subSecret1,
         });
@@ -1782,6 +1794,362 @@ async function run() {
       assert.throws(() => createStore(valDir), /Corrupt subscriptions\.json/);
 
       results['EF-4.1.1'] = 'PASS (empty-entitled fail-closed >500/expired/429, sub lastDeliveredSeq pin, strict loadSubscriptions validation)';
+    }
+
+    // EF-4.2: Unpin Transaction & Crash Recovery (all 11 scenarios + RBAC + collision + re-registration)
+    {
+      const ef42Dir = path.join(baseTmp, 'ef42');
+      const s42Secret = 'whsec_ef42SecretKey_1234567890';
+      const s42Secret2 = 'whsec_ef42SecretKey_abcdefghij';
+
+      // Helper to set up a fresh store with an EXPIRATION_PENDING subscription + unrelated open task attention + pet/orch cursors
+      function setupEf42Scenario(dirName, consumerId = 'chatgpt-42') {
+        const dir = path.join(baseTmp, dirName);
+        let hook = null;
+        let txGen = null;
+        const st = createStore(dir, {
+          persistHook: (ctx) => { if (hook) hook(ctx); },
+          txIdGenerator: () => (txGen ? txGen() : `utx-${crypto.randomBytes(8).toString('hex')}`),
+        });
+        st.registerConsumer('pet', 0);
+        st.registerConsumer('orch', 0);
+        const sub = st.registerSubscription({ consumerId, callbackUrl: 'https://example.com/ef42', secret: s42Secret });
+        const task = st.createTask({ idempotencyKey: `t-${dirName}`, summary: 'unrelated open attention' });
+        st.transitionSubscription(sub.subscriptionId, 'EXPIRATION_PENDING', 'http_410');
+        return {
+          dir,
+          store: st,
+          sub,
+          task,
+          setHook: (fn) => { hook = fn; },
+          setTxGen: (fn) => { txGen = fn; },
+        };
+      }
+
+      function assertEf42Finalized(dir, subId, consumerId, txId, expectedFinalState = 'EXPIRED') {
+        const subJson = JSON.parse(fs.readFileSync(path.join(dir, 'subscriptions.json'), 'utf8'));
+        const tasksJson = JSON.parse(fs.readFileSync(path.join(dir, 'tasks.json'), 'utf8'));
+        const consJson = JSON.parse(fs.readFileSync(path.join(dir, 'consumers.json'), 'utf8'));
+        assert.equal(subJson.unpinTransactions.length, 0);
+        assert.equal(subJson.subscriptions[subId].state, expectedFinalState);
+        assert.equal(subJson.subscriptions[subId].entitled, false);
+        assert.equal(subJson.subscriptions[subId].unpinTxId, txId);
+        const tomb = subJson.tombstones.find((t) => t.subscriptionId === subId);
+        assert.ok(tomb);
+        assert.equal(tomb.transactionId, txId);
+        assert.equal(tomb.finalState, expectedFinalState);
+        assert.equal('secret' in tomb, false);
+
+        const att = tasksJson.ownerAttention.find((a) => a.kind === 'event' && a.objectId === subId);
+        assert.ok(att);
+        assert.ok(att.resolvedAt !== null);
+        assert.equal(att.resolutionTxId, txId);
+
+        // Unrelated task attention must remain unresolved
+        const taskAtt = tasksJson.ownerAttention.find((a) => a.kind === 'task');
+        assert.ok(taskAtt);
+        assert.equal(taskAtt.resolvedAt, null);
+        assert.equal(taskAtt.resolutionTxId, null);
+
+        // Exactly one subscription.unpinned event with correlationId === txId
+        const unpinnedEvts = tasksJson.events.filter((e) => e.eventType === 'subscription.unpinned' && e.correlationId === txId);
+        assert.equal(unpinnedEvts.length, 1);
+        assert.equal(unpinnedEvts[0].objectId, subId);
+
+        assert.equal(consJson[consumerId].lastUnpinTxId, txId);
+        assert.equal(consJson[consumerId].entitled, false);
+        assert.equal(consJson.pet.entitled, true);
+        assert.equal(consJson.orch.entitled, true);
+        assert.equal(fs.readFileSync(path.join(dir, 'tasks.json'), 'utf8').includes(s42Secret), false);
+        assert.equal(fs.readFileSync(path.join(dir, 'consumers.json'), 'utf8').includes(s42Secret), false);
+        assert.equal(JSON.stringify(subJson.tombstones).includes(s42Secret), false);
+      }
+
+      // Scenario 1: Crash before Commit 1 -> EXPIRATION_PENDING intact, safe retry
+      {
+        const sc = setupEf42Scenario('ef42-sc1');
+        sc.setHook(() => { throw new Error('crash_before_commit1'); });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_before_commit1/);
+        sc.setHook(null);
+        const rec = createStore(sc.dir);
+        assert.equal(rec.getSubscription(sc.sub.subscriptionId).state, 'EXPIRATION_PENDING');
+        const res = rec.unpinSubscription(sc.sub.subscriptionId);
+        assert.equal(res.ok, true);
+        assert.equal(res.duplicate, false);
+        assert.match(res.transactionId, /^utx-[0-9a-f]{16}$/);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', res.transactionId);
+      }
+
+      // Scenario 2: Crash during Commit 1 .tmp -> orphan .subscriptions.*.tmp unlinked, safe retry
+      {
+        const sc = setupEf42Scenario('ef42-sc2');
+        let orphanTmpPath = null;
+        sc.setHook(({ subscriptionsPath, tmp }) => {
+          if (subscriptionsPath) {
+            orphanTmpPath = tmp.replace(/\.tmp$/, '.orphan.tmp');
+            fs.copyFileSync(tmp, path.join(sc.dir, '.subscriptions.8888.deadbeef.tmp'));
+            throw new Error('crash_commit1_tmp');
+          }
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_commit1_tmp/);
+        sc.setHook(null);
+        const rec = createStore(sc.dir);
+        assert.deepEqual(fs.readdirSync(sc.dir).filter((f) => f.endsWith('.tmp')), []);
+        assert.equal(rec.getSubscription(sc.sub.subscriptionId).state, 'EXPIRATION_PENDING');
+        const res = rec.unpinSubscription(sc.sub.subscriptionId);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', res.transactionId);
+      }
+
+      // Scenario 3: Crash after Commit 1 (TOMBSTONE_COMMITTED) -> startup recovers Commit 2, Commit 3, finalize
+      {
+        const sc = setupEf42Scenario('ef42-sc3');
+        let subsCommits = 0;
+        sc.setHook(({ subscriptionsPath, tasksPath }) => {
+          if (subscriptionsPath) subsCommits++;
+          if (tasksPath && subsCommits === 1) throw new Error('crash_after_commit1');
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_after_commit1/);
+        const mid = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8'));
+        assert.equal(mid.unpinTransactions.length, 1);
+        assert.equal(mid.unpinTransactions[0].txState, 'TOMBSTONE_COMMITTED');
+        const txId = mid.unpinTransactions[0].transactionId;
+        // Registration blocked while active tx
+        assert.throws(() => sc.store.registerSubscription({ consumerId: 'chatgpt-42', callbackUrl: 'https://example.com/n', secret: s42Secret2 }), /UNPIN_RECOVERY_IN_PROGRESS/);
+
+        sc.setHook(null);
+        const rec = createStore(sc.dir);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+        // Repeated restart idempotency: seq & events unchanged
+        const seqAfter1 = rec.getEventFoundationSnapshot().lastCommittedSeq;
+        const rec2 = createStore(sc.dir);
+        assert.equal(rec2.getEventFoundationSnapshot().lastCommittedSeq, seqAfter1);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+      }
+
+      // Scenario 4: Crash during Commit 2 .tmp -> .tasks.*.tmp unlinked, startup recovers Commit 2, Commit 3, finalize
+      {
+        const sc = setupEf42Scenario('ef42-sc4');
+        sc.setHook(({ tasksPath }) => {
+          if (tasksPath) {
+            fs.writeFileSync(path.join(sc.dir, '.tasks.7777.cafe1234.tmp'), '{}');
+            throw new Error('crash_commit2_tmp');
+          }
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_commit2_tmp/);
+        const txId = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8')).unpinTransactions[0].transactionId;
+        sc.setHook(null);
+        createStore(sc.dir);
+        assert.deepEqual(fs.readdirSync(sc.dir).filter((f) => f.endsWith('.tmp')), []);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+      }
+
+      // Scenario 5: Crash after Commit 2 (tasks.json committed) before journal advance -> idempotent Commit 2 skips seq/event
+      {
+        const sc = setupEf42Scenario('ef42-sc5');
+        let sawTasks = false;
+        sc.setHook(({ tasksPath, subscriptionsPath }) => {
+          if (tasksPath) sawTasks = true;
+          if (subscriptionsPath && sawTasks) throw new Error('crash_before_journal_attention_resolved');
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_before_journal_attention_resolved/);
+        const midSub = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8'));
+        assert.equal(midSub.unpinTransactions[0].txState, 'TOMBSTONE_COMMITTED');
+        const txId = midSub.unpinTransactions[0].transactionId;
+        const seqAfterCommit2 = JSON.parse(fs.readFileSync(path.join(sc.dir, 'tasks.json'), 'utf8')).lastCommittedSeq;
+
+        sc.setHook(null);
+        const rec = createStore(sc.dir);
+        assert.equal(rec.getEventFoundationSnapshot().lastCommittedSeq, seqAfterCommit2, 'Idempotent Commit 2 must not increment seq on replay');
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+      }
+
+      // Scenario 6: Crash after ATTENTION_RESOLVED -> startup runs Commit 3 and finalizes
+      {
+        const sc = setupEf42Scenario('ef42-sc6');
+        sc.setHook(({ consumersPath }) => {
+          if (consumersPath) throw new Error('crash_after_attention_resolved');
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_after_attention_resolved/);
+        const mid = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8'));
+        assert.equal(mid.unpinTransactions[0].txState, 'ATTENTION_RESOLVED');
+        const txId = mid.unpinTransactions[0].transactionId;
+        sc.setHook(null);
+        createStore(sc.dir);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+      }
+
+      // Scenario 7: Crash during Commit 3 .tmp -> .consumers.*.tmp unlinked, startup runs Commit 3 and finalizes
+      {
+        const sc = setupEf42Scenario('ef42-sc7');
+        sc.setHook(({ consumersPath }) => {
+          if (consumersPath) {
+            fs.writeFileSync(path.join(sc.dir, '.consumers.6666.beef1234.tmp'), '{}');
+            throw new Error('crash_commit3_tmp');
+          }
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_commit3_tmp/);
+        const txId = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8')).unpinTransactions[0].transactionId;
+        sc.setHook(null);
+        createStore(sc.dir);
+        assert.deepEqual(fs.readdirSync(sc.dir).filter((f) => f.endsWith('.tmp')), []);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+      }
+
+      // Scenario 8: Crash after Commit 3 (CONSUMERS_COMMITTED) before finalization -> 4-point check & clear tx
+      {
+        const sc = setupEf42Scenario('ef42-sc8');
+        let seenConsumers = false;
+        let seenConsumersJournal = false;
+        sc.setHook(({ consumersPath, subscriptionsPath }) => {
+          if (consumersPath) seenConsumers = true;
+          if (subscriptionsPath && seenConsumers) {
+            if (!seenConsumersJournal) {
+              seenConsumersJournal = true;
+              return; // allow CONSUMERS_COMMITTED journal write
+            }
+            throw new Error('crash_before_finalization');
+          }
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_before_finalization/);
+        const mid = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8'));
+        assert.equal(mid.unpinTransactions[0].txState, 'CONSUMERS_COMMITTED');
+        const txId = mid.unpinTransactions[0].transactionId;
+        sc.setHook(null);
+        createStore(sc.dir);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+      }
+
+      // Scenario 9: Crash during finalization .tmp -> .subscriptions.*.tmp unlinked, re-verify 4-point check & clear tx
+      {
+        const sc = setupEf42Scenario('ef42-sc9');
+        let seenConsumers = false;
+        let seenConsumersJournal = false;
+        sc.setHook(({ consumersPath, subscriptionsPath }) => {
+          if (consumersPath) seenConsumers = true;
+          if (subscriptionsPath && seenConsumers) {
+            if (!seenConsumersJournal) {
+              seenConsumersJournal = true;
+              return;
+            }
+            fs.writeFileSync(path.join(sc.dir, '.subscriptions.5555.aaaa1111.tmp'), '{}');
+            throw new Error('crash_finalization_tmp');
+          }
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /crash_finalization_tmp/);
+        const txId = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8')).unpinTransactions[0].transactionId;
+        sc.setHook(null);
+        createStore(sc.dir);
+        assert.deepEqual(fs.readdirSync(sc.dir).filter((f) => f.endsWith('.tmp')), []);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+      }
+
+      // Scenario 10: Duplicate Owner request during active recovery drives tx forward & returns duplicate: true
+      {
+        const sc = setupEf42Scenario('ef42-sc10');
+        sc.setHook(({ tasksPath }) => {
+          if (tasksPath) throw new Error('transient_commit2_fail');
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /transient_commit2_fail/);
+        const txId = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8')).unpinTransactions[0].transactionId;
+        sc.setHook(null);
+        const dupRes = sc.store.unpinSubscription(sc.sub.subscriptionId);
+        assert.equal(dupRes.ok, true);
+        assert.equal(dupRes.duplicate, true);
+        assert.equal(dupRes.transactionId, txId);
+        assertEf42Finalized(sc.dir, sc.sub.subscriptionId, 'chatgpt-42', txId);
+      }
+
+      // Scenario 11: Corrupt / contradictory state fails closed on startup
+      {
+        const sc = setupEf42Scenario('ef42-sc11');
+        sc.setHook(({ tasksPath }) => {
+          if (tasksPath) throw new Error('stop_at_tombstone_committed');
+        });
+        assert.throws(() => sc.store.unpinSubscription(sc.sub.subscriptionId), /stop_at_tombstone_committed/);
+        sc.setHook(null);
+        // Corrupt: remove tombstone while tx is TOMBSTONE_COMMITTED
+        const subRaw = JSON.parse(fs.readFileSync(path.join(sc.dir, 'subscriptions.json'), 'utf8'));
+        subRaw.tombstones = [];
+        fs.writeFileSync(path.join(sc.dir, 'subscriptions.json'), JSON.stringify(subRaw, null, 2));
+        assert.throws(() => createStore(sc.dir), /failing closed/);
+      }
+
+      // HTTP routes, RBAC (403 Pet/Worker), duplicate after finalization, stale incarnation (410), collision check, re-registration
+      {
+        const wTok42 = `tok_w42_${crypto.randomBytes(8).toString('hex')}`;
+        const oTok42 = `tok_o42_${crypto.randomBytes(8).toString('hex')}`;
+        const pTok42 = `tok_p42_${crypto.randomBytes(8).toString('hex')}`;
+        const ownerAuth = { authorization: `Bearer ${oTok42}` };
+        const workerAuth = { authorization: `Bearer ${wTok42}` };
+        const petAuth = { authorization: `Bearer ${pTok42}` };
+        let collided = false;
+        const collisionId = 'utx-deadbeef00001111';
+        const freshId = 'utx-abcdef1234567890';
+        const b42 = await startBroker({
+          port: 5761,
+          stateDir: ef42Dir,
+          token: wTok42,
+          ownerToken: oTok42,
+          petToken: pTok42,
+          txIdGenerator: () => {
+            if (!collided) {
+              collided = true;
+              return collisionId;
+            }
+            return freshId;
+          },
+        });
+        try {
+          // Seed an event with correlationId === collisionId so generateUniqueTxId must skip it
+          b42.store.createTask({ idempotencyKey: 'seed-collision', summary: 'seed', requestId: collisionId });
+          const s1 = (await httpReq(5761, 'POST', '/subscriptions', ownerAuth, {
+            consumerId: 'chatgpt-http',
+            callbackUrl: 'https://example.com/hook1',
+            secret: s42Secret,
+          })).json.subscription;
+          await httpReq(5761, 'POST', `/subscriptions/${s1.subscriptionId}/transition`, ownerAuth, { targetState: 'EXPIRATION_PENDING', reason: 'http_410' });
+
+          // Pet and Worker cannot unpin -> 403
+          assert.equal((await httpReq(5761, 'POST', `/subscriptions/${s1.subscriptionId}/unpin`, petAuth, {})).statusCode, 403);
+          assert.equal((await httpReq(5761, 'POST', `/subscriptions/${s1.subscriptionId}/unpin`, workerAuth, {})).statusCode, 403);
+          // Wrong subscriptionId -> 404
+          assert.equal((await httpReq(5761, 'POST', '/subscriptions/sub-999-0000000000000000/unpin', ownerAuth, {})).statusCode, 404);
+
+          // Owner unpins -> collisionId skipped, freshId used
+          const unpin1 = await httpReq(5761, 'POST', `/subscriptions/${s1.subscriptionId}/unpin`, ownerAuth, { finalState: 'INACTIVE', reason: 'owner_retired' });
+          assert.equal(unpin1.statusCode, 200);
+          assert.equal(unpin1.json.ok, true);
+          assert.equal(unpin1.json.duplicate, false);
+          assert.equal(unpin1.json.transactionId, freshId);
+          assert.equal(unpin1.json.subscription.state, 'INACTIVE');
+          assert.equal(unpin1.json.subscription.secret, undefined);
+
+          // Stale incarnation operations rejected with 410
+          assert.equal((await httpReq(5761, 'POST', `/subscriptions/${s1.subscriptionId}/transition`, ownerAuth, { targetState: 'ACTIVE' })).statusCode, 410);
+          assert.throws(() => b42.store.recordSubscriptionDelivery(s1.subscriptionId, 1), (e) => e.statusCode === 410);
+
+          // Re-register same consumerId -> new immutable subscriptionId + snapshot baseline
+          const s2 = (await httpReq(5761, 'POST', '/subscriptions', ownerAuth, {
+            consumerId: 'chatgpt-http',
+            callbackUrl: 'https://example.com/hook2',
+            secret: s42Secret2,
+          })).json.subscription;
+          assert.notEqual(s2.subscriptionId, s1.subscriptionId);
+          assert.equal(s2.state, 'ACTIVE');
+          assert.equal(s2.baselineSeq, b42.store.getEventFoundationSnapshot().lastCommittedSeq);
+
+          // Duplicate Owner unpin request on s1 returns 200 duplicate: true without affecting s2
+          const dupHttp = await httpReq(5761, 'POST', `/subscriptions/${s1.subscriptionId}/unpin`, ownerAuth, {});
+          assert.equal(dupHttp.statusCode, 200);
+          assert.equal(dupHttp.json.duplicate, true);
+          assert.equal(dupHttp.json.transactionId, freshId);
+          assert.equal(b42.store.getSubscription(s2.subscriptionId).state, 'ACTIVE');
+        } finally {
+          await b42.close();
+        }
+      }
+
+      results['EF-4.2'] = 'PASS (all 11 crash-recovery cases, idempotent Commit 2, 4-pt check, txId collision, RBAC 403, stale 410, re-reg isolation)';
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });

@@ -221,6 +221,19 @@ function startBroker(options = {}) {
         return;
       }
 
+      const um = /^\/subscriptions\/([^/]+)\/unpin$/.exec(p);
+      if (req.method === 'POST' && um) {
+        requireRoles('owner');
+        const subId = decodePathParam(um[1]);
+        const result = store.unpinSubscription(subId, {
+          finalState: body.finalState,
+          reason: body.reason,
+          actorId: 'owner',
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (req.method === 'POST' && p === '/pause') {
         requireRoles('owner');
         const paused = store.setPaused(body.paused);

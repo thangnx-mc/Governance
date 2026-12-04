@@ -334,6 +334,9 @@ function createStore(stateDir, options = {}) {
   }
 
   function pruneEventsAndAttention(state, now = Date.now(), forceQuota = false) {
+    if (subscriptionsState.unpinTransactions.length > 0) {
+      return state;
+    }
     const nextEvents = [...state.events];
     let nextAttention = [...state.ownerAttention];
     let nextOldest = state.oldestAvailableSeq;
@@ -402,6 +405,7 @@ function createStore(stateDir, options = {}) {
         resolvedAt: null,
         resolvedBy: null,
         resolutionReason: null,
+        resolutionTxId: null,
       });
     } else if (spec.attentionAction === 'relate' && spec.attentionId) {
       attentionRel = { role: 'related', attentionId: spec.attentionId };
@@ -410,7 +414,7 @@ function createStore(stateDir, options = {}) {
       attentionRel = { role: 'resolution', attentionId: spec.attentionId };
       nextAttention = nextAttention.map((a) => (
         a.attentionId === spec.attentionId && a.resolvedAt === null
-          ? { ...a, resolvedAt: timestamp, resolvedBy: spec.resolvedBy || 'system', resolutionReason: spec.resolutionReason || 'resolved' }
+          ? { ...a, resolvedAt: timestamp, resolvedBy: spec.resolvedBy || 'system', resolutionReason: spec.resolutionReason || 'resolved', resolutionTxId: spec.resolutionTxId || null }
           : a
       ));
     }
@@ -539,6 +543,35 @@ function createStore(stateDir, options = {}) {
         sub.entitled !== ENTITLED_STATES.has(sub.state)
       ) {
         throw new Error(`Corrupt subscriptions.json record for ${id}.`);
+      }
+    }
+    for (const tomb of raw.tombstones) {
+      const idMatch = tomb && typeof tomb.subscriptionId === 'string' ? /^sub-(\d+)-[0-9a-f]{16}$/.exec(tomb.subscriptionId) : null;
+      if (
+        !tomb || typeof tomb !== 'object' || Array.isArray(tomb) ||
+        !idMatch ||
+        !Number.isInteger(tomb.regSeq) || tomb.regSeq < 1 || tomb.regSeq > raw.lastSubscriptionSeq || Number(idMatch[1]) !== tomb.regSeq ||
+        typeof tomb.consumerId !== 'string' || !tomb.consumerId ||
+        typeof tomb.transactionId !== 'string' || !/^utx-[0-9a-f]{16}$/.test(tomb.transactionId) ||
+        (tomb.finalState !== SUBSCRIPTION_STATES.EXPIRED && tomb.finalState !== SUBSCRIPTION_STATES.INACTIVE) ||
+        typeof tomb.tombstonedAt !== 'string' || !tomb.tombstonedAt ||
+        'secret' in tomb
+      ) {
+        throw new Error('Corrupt subscriptions.json tombstone record.');
+      }
+    }
+    for (const tx of raw.unpinTransactions) {
+      if (
+        !tx || typeof tx !== 'object' || Array.isArray(tx) ||
+        typeof tx.transactionId !== 'string' || !/^utx-[0-9a-f]{16}$/.test(tx.transactionId) ||
+        typeof tx.subscriptionId !== 'string' || !/^sub-\d+-[0-9a-f]{16}$/.test(tx.subscriptionId) ||
+        typeof tx.consumerId !== 'string' || !tx.consumerId ||
+        typeof tx.attentionId !== 'string' || !tx.attentionId ||
+        !['TOMBSTONE_COMMITTED', 'ATTENTION_RESOLVED', 'CONSUMERS_COMMITTED'].includes(tx.txState) ||
+        (tx.finalState !== SUBSCRIPTION_STATES.EXPIRED && tx.finalState !== SUBSCRIPTION_STATES.INACTIVE) ||
+        'secret' in tx
+      ) {
+        throw new Error('Corrupt subscriptions.json unpinTransaction record.');
       }
     }
     subscriptionsState = raw;
@@ -676,6 +709,7 @@ function createStore(stateDir, options = {}) {
     }
     loadConsumers();
     loadSubscriptions(hasSubTmps);
+    recoverPendingUnpinTransactions();
   }
 
   function expireStaleLeases(now = Date.now()) {
@@ -1420,6 +1454,13 @@ function createStore(stateDir, options = {}) {
   function transitionSubscription(subscriptionId, targetState, reason = '') {
     const sub = subscriptionsState.subscriptions[subscriptionId];
     if (!sub) throw new StoreError(404, 'Subscription not found.');
+    if (
+      subscriptionsState.tombstones.some((t) => t.subscriptionId === subscriptionId) ||
+      sub.state === SUBSCRIPTION_STATES.EXPIRED ||
+      sub.state === SUBSCRIPTION_STATES.INACTIVE
+    ) {
+      throw new StoreError(410, 'SUBSCRIPTION_TOMBSTONED');
+    }
     if (!Object.hasOwn(SUBSCRIPTION_STATES, targetState)) {
       throw new StoreError(400, 'Invalid targetState.');
     }
@@ -1450,6 +1491,27 @@ function createStore(stateDir, options = {}) {
         [subscriptionId]: updated,
       },
     };
+    if (targetState === SUBSCRIPTION_STATES.EXPIRATION_PENDING) {
+      const hasOpenAtt = ownerAttention.some((a) => a.kind === 'event' && a.objectId === subscriptionId && a.resolvedAt === null);
+      if (!hasOpenAtt) {
+        const nextState = appendEvent(currentSnapshot(), {
+          eventKind: 'non_task',
+          eventType: 'subscription.expiration_pending',
+          objectId: subscriptionId,
+          timestamp: nowIso,
+          attentionAction: 'open',
+          stateAtEmit: SUBSCRIPTION_STATES.EXPIRATION_PENDING,
+          severity: 'action_required',
+          requiresOwnerAction: true,
+          payload: {
+            subscriptionId,
+            consumerId: sub.consumerId,
+            reason: typeof reason === 'string' && reason ? reason.slice(0, 64) : 'expiration_pending',
+          },
+        });
+        commitEnvelope(nextState);
+      }
+    }
     persistSubscriptions(nextSubState);
     subscriptionsState = nextSubState;
     writeLog('subscription_transition', `subscriptionId=${subscriptionId} from=${sub.state} to=${targetState}${reason ? ` reason=${String(reason).slice(0, 64)}` : ''}`);
@@ -1459,6 +1521,13 @@ function createStore(stateDir, options = {}) {
   function recordSubscriptionDelivery(subscriptionId, seq) {
     const sub = subscriptionsState.subscriptions[subscriptionId];
     if (!sub) throw new StoreError(404, 'Subscription not found.');
+    if (
+      subscriptionsState.tombstones.some((t) => t.subscriptionId === subscriptionId) ||
+      sub.state === SUBSCRIPTION_STATES.EXPIRED ||
+      sub.state === SUBSCRIPTION_STATES.INACTIVE
+    ) {
+      throw new StoreError(410, 'SUBSCRIPTION_TOMBSTONED');
+    }
     if (sub.state !== SUBSCRIPTION_STATES.ACTIVE && sub.state !== SUBSCRIPTION_STATES.OFFLINE) {
       throw new StoreError(409, `Cannot record delivery in state ${sub.state}.`);
     }
@@ -1489,6 +1558,289 @@ function createStore(stateDir, options = {}) {
     persistSubscriptions(nextSubState);
     subscriptionsState = nextSubState;
     return { duplicate: false, subscription: redactSubscription(updated) };
+  }
+
+  function generateUniqueTxId() {
+    const used = new Set([
+      ...subscriptionsState.unpinTransactions.map((t) => t.transactionId),
+      ...subscriptionsState.tombstones.map((t) => t.transactionId),
+      ...Object.values(subscriptionsState.subscriptions).map((s) => s.unpinTxId).filter(Boolean),
+      ...Object.values(consumers).map((c) => c.lastUnpinTxId).filter(Boolean),
+      ...events.map((e) => e.correlationId).filter(Boolean),
+      ...ownerAttention.map((a) => a.resolutionTxId).filter(Boolean),
+    ]);
+    let txId;
+    do {
+      txId = typeof options.txIdGenerator === 'function'
+        ? options.txIdGenerator()
+        : `utx-${crypto.randomBytes(8).toString('hex')}`;
+    } while (used.has(txId));
+    return txId;
+  }
+
+  function verifyFourPointConsistency(tx) {
+    const sub = subscriptionsState.subscriptions[tx.subscriptionId];
+    const tombstone = subscriptionsState.tombstones.find((t) => t.subscriptionId === tx.subscriptionId);
+    if (!sub || sub.state !== tx.finalState || sub.entitled !== false || sub.unpinTxId !== tx.transactionId) {
+      throw new Error(`4-point consistency failure (subscription) for ${tx.transactionId}.`);
+    }
+    if (!tombstone || tombstone.transactionId !== tx.transactionId || tombstone.finalState !== tx.finalState) {
+      throw new Error(`4-point consistency failure (tombstone) for ${tx.transactionId}.`);
+    }
+    const att = ownerAttention.find((a) => a.attentionId === tx.attentionId);
+    if (!att || att.resolvedAt === null || att.resolutionTxId !== tx.transactionId) {
+      throw new Error(`4-point consistency failure (ownerAttention) for ${tx.transactionId}.`);
+    }
+    const evt = events.find((e) => e.eventType === 'subscription.unpinned' && e.objectId === tx.subscriptionId && e.correlationId === tx.transactionId);
+    if (!evt) {
+      throw new Error(`4-point consistency failure (event) for ${tx.transactionId}.`);
+    }
+    const cons = consumers[tx.consumerId];
+    if (!cons || cons.lastUnpinTxId !== tx.transactionId || cons.entitled !== false) {
+      throw new Error(`4-point consistency failure (consumer) for ${tx.transactionId}.`);
+    }
+  }
+
+  function driveUnpinTransaction(initialTx) {
+    let tx = subscriptionsState.unpinTransactions.find((t) => t.transactionId === initialTx.transactionId);
+    if (!tx) return;
+
+    if (tx.txState === 'TOMBSTONE_COMMITTED') {
+      const sub = subscriptionsState.subscriptions[tx.subscriptionId];
+      const tomb = subscriptionsState.tombstones.find((t) => t.subscriptionId === tx.subscriptionId);
+      if (!sub || sub.unpinTxId !== tx.transactionId || sub.entitled !== false || !tomb || tomb.transactionId !== tx.transactionId) {
+        throw new Error(`Corrupt TOMBSTONE_COMMITTED state for ${tx.transactionId}; failing closed.`);
+      }
+
+      const unpinnedEvt = events.find((e) => e.eventType === 'subscription.unpinned' && e.correlationId === tx.transactionId);
+      const att = ownerAttention.find((a) => a.attentionId === tx.attentionId);
+      if (!att) {
+        throw new Error(`Missing ownerAttention ${tx.attentionId} for ${tx.transactionId}; failing closed.`);
+      }
+      if (att.resolvedAt !== null && att.resolutionTxId !== tx.transactionId) {
+        throw new Error(`Contradictory ownerAttention resolutionTxId for ${tx.transactionId}; failing closed.`);
+      }
+      const attResolvedForTx = att.resolvedAt !== null && att.resolutionTxId === tx.transactionId;
+      if ((unpinnedEvt && !attResolvedForTx) || (!unpinnedEvt && attResolvedForTx)) {
+        throw new Error(`Contradictory Commit 2 state for ${tx.transactionId}; failing closed.`);
+      }
+      if (unpinnedEvt && unpinnedEvt.objectId !== tx.subscriptionId) {
+        throw new Error(`Mismatched subscription.unpinned objectId for ${tx.transactionId}; failing closed.`);
+      }
+
+      const nowIso = new Date().toISOString();
+      if (!unpinnedEvt && !attResolvedForTx) {
+        const nextState = appendEvent(currentSnapshot(), {
+          eventKind: 'non_task',
+          eventType: 'subscription.unpinned',
+          objectId: tx.subscriptionId,
+          correlationId: tx.transactionId,
+          timestamp: nowIso,
+          attentionAction: 'resolve',
+          attentionId: tx.attentionId,
+          resolvedBy: tx.actorId || 'owner',
+          resolutionReason: tx.reason || 'owner_unpinned',
+          resolutionTxId: tx.transactionId,
+          payload: {
+            subscriptionId: tx.subscriptionId,
+            consumerId: tx.consumerId,
+            finalState: tx.finalState,
+            reason: tx.reason || 'owner_unpinned',
+          },
+        });
+        commitEnvelope(nextState);
+      }
+
+      const nextTx = { ...tx, txState: 'ATTENTION_RESOLVED', updatedAt: nowIso };
+      const nextSubState = {
+        ...subscriptionsState,
+        unpinTransactions: subscriptionsState.unpinTransactions.map((t) => (t.transactionId === tx.transactionId ? nextTx : t)),
+      };
+      persistSubscriptions(nextSubState);
+      subscriptionsState = nextSubState;
+      tx = nextTx;
+    }
+
+    if (tx.txState === 'ATTENTION_RESOLVED') {
+      const att = ownerAttention.find((a) => a.attentionId === tx.attentionId);
+      const unpinnedEvt = events.find((e) => e.eventType === 'subscription.unpinned' && e.objectId === tx.subscriptionId && e.correlationId === tx.transactionId);
+      if (!att || att.resolvedAt === null || att.resolutionTxId !== tx.transactionId || !unpinnedEvt) {
+        throw new Error(`Corrupt ATTENTION_RESOLVED state for ${tx.transactionId}; failing closed.`);
+      }
+      const sub = subscriptionsState.subscriptions[tx.subscriptionId];
+      if (!sub) {
+        throw new Error(`Missing subscription ${tx.subscriptionId} for ${tx.transactionId}; failing closed.`);
+      }
+
+      const nowIso = new Date().toISOString();
+      const existingCons = consumers[tx.consumerId];
+      if (
+        !existingCons ||
+        existingCons.lastUnpinTxId !== tx.transactionId ||
+        existingCons.entitled !== false ||
+        existingCons.subscriptionId !== tx.subscriptionId
+      ) {
+        const nextConsumers = {
+          ...consumers,
+          [tx.consumerId]: {
+            ...(existingCons || {
+              consumerId: tx.consumerId,
+              lastAckedSeq: sub.lastDeliveredSeq,
+              registeredAt: sub.createdAt,
+            }),
+            consumerId: tx.consumerId,
+            subscriptionId: tx.subscriptionId,
+            lastUnpinTxId: tx.transactionId,
+            entitled: false,
+            updatedAt: nowIso,
+          },
+        };
+        persistConsumers(nextConsumers);
+        consumers = nextConsumers;
+      }
+
+      const nextTx = { ...tx, txState: 'CONSUMERS_COMMITTED', updatedAt: nowIso };
+      const nextSubState = {
+        ...subscriptionsState,
+        unpinTransactions: subscriptionsState.unpinTransactions.map((t) => (t.transactionId === tx.transactionId ? nextTx : t)),
+      };
+      persistSubscriptions(nextSubState);
+      subscriptionsState = nextSubState;
+      tx = nextTx;
+    }
+
+    if (tx.txState === 'CONSUMERS_COMMITTED') {
+      verifyFourPointConsistency(tx);
+      const nextSubState = {
+        ...subscriptionsState,
+        unpinTransactions: subscriptionsState.unpinTransactions.filter((t) => t.transactionId !== tx.transactionId),
+      };
+      persistSubscriptions(nextSubState);
+      subscriptionsState = nextSubState;
+      writeLog('subscription_unpinned', `subscriptionId=${tx.subscriptionId} txId=${tx.transactionId} finalState=${tx.finalState}`);
+    }
+  }
+
+  function recoverPendingUnpinTransactions() {
+    for (const tx of [...subscriptionsState.unpinTransactions]) {
+      driveUnpinTransaction(tx);
+    }
+  }
+
+  function unpinSubscription(subscriptionId, optionsArg = {}) {
+    if (typeof subscriptionId !== 'string' || !/^sub-\d+-[0-9a-f]{16}$/.test(subscriptionId)) {
+      throw new StoreError(404, 'Subscription not found.');
+    }
+
+    const activeTx = subscriptionsState.unpinTransactions.find((t) => t.subscriptionId === subscriptionId);
+    if (activeTx) {
+      driveUnpinTransaction(activeTx);
+      const tombstone = subscriptionsState.tombstones.find((t) => t.subscriptionId === subscriptionId);
+      const sub = subscriptionsState.subscriptions[subscriptionId];
+      return {
+        ok: true,
+        duplicate: true,
+        transactionId: activeTx.transactionId,
+        tombstone,
+        subscription: sub ? redactSubscription(sub) : null,
+      };
+    }
+
+    const existingTombstone = subscriptionsState.tombstones.find((t) => t.subscriptionId === subscriptionId);
+    if (existingTombstone) {
+      const sub = subscriptionsState.subscriptions[subscriptionId];
+      return {
+        ok: true,
+        duplicate: true,
+        transactionId: existingTombstone.transactionId,
+        tombstone: existingTombstone,
+        subscription: sub ? redactSubscription(sub) : null,
+      };
+    }
+
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    if (!sub) {
+      throw new StoreError(404, 'Subscription not found.');
+    }
+    if (sub.state !== SUBSCRIPTION_STATES.EXPIRATION_PENDING) {
+      throw new StoreError(409, `INVALID_SUBSCRIPTION_STATE_FOR_UNPIN (${sub.state})`);
+    }
+    if (subscriptionsState.unpinTransactions.some((t) => t.consumerId === sub.consumerId)) {
+      throw new StoreError(409, 'UNPIN_RECOVERY_IN_PROGRESS');
+    }
+
+    const openAtt = ownerAttention.find((a) => a.kind === 'event' && a.objectId === subscriptionId && a.resolvedAt === null);
+    if (!openAtt) {
+      throw new StoreError(409, 'MISSING_OPEN_OWNER_ATTENTION');
+    }
+
+    let finalState = SUBSCRIPTION_STATES.EXPIRED;
+    if (optionsArg.finalState !== undefined) {
+      if (optionsArg.finalState !== SUBSCRIPTION_STATES.EXPIRED && optionsArg.finalState !== SUBSCRIPTION_STATES.INACTIVE) {
+        throw new StoreError(400, 'finalState must be EXPIRED or INACTIVE.');
+      }
+      finalState = optionsArg.finalState;
+    }
+
+    const reason = typeof optionsArg.reason === 'string' && optionsArg.reason.trim()
+      ? optionsArg.reason.trim().slice(0, 128)
+      : 'owner_unpinned';
+    const actorId = typeof optionsArg.actorId === 'string' && optionsArg.actorId.trim()
+      ? optionsArg.actorId.trim().slice(0, 64)
+      : 'owner';
+    const txId = generateUniqueTxId();
+    const nowIso = new Date().toISOString();
+
+    const updatedSub = {
+      ...sub,
+      state: finalState,
+      entitled: false,
+      unpinTxId: txId,
+      updatedAt: nowIso,
+    };
+    const tombstone = {
+      subscriptionId: sub.subscriptionId,
+      regSeq: sub.regSeq,
+      consumerId: sub.consumerId,
+      transactionId: txId,
+      finalState,
+      reason,
+      tombstonedAt: nowIso,
+    };
+    const tx = {
+      transactionId: txId,
+      subscriptionId: sub.subscriptionId,
+      consumerId: sub.consumerId,
+      attentionId: openAtt.attentionId,
+      txState: 'TOMBSTONE_COMMITTED',
+      finalState,
+      reason,
+      actorId,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const nextSubState = {
+      ...subscriptionsState,
+      subscriptions: {
+        ...subscriptionsState.subscriptions,
+        [subscriptionId]: updatedSub,
+      },
+      tombstones: [...subscriptionsState.tombstones, tombstone],
+      unpinTransactions: [...subscriptionsState.unpinTransactions, tx],
+    };
+    persistSubscriptions(nextSubState);
+    subscriptionsState = nextSubState;
+
+    driveUnpinTransaction(tx);
+
+    return {
+      ok: true,
+      duplicate: false,
+      transactionId: txId,
+      tombstone,
+      subscription: redactSubscription(subscriptionsState.subscriptions[subscriptionId]),
+    };
   }
 
   loadAndRecover();
@@ -1527,6 +1879,7 @@ function createStore(stateDir, options = {}) {
     getSubscription,
     transitionSubscription,
     recordSubscriptionDelivery,
+    unpinSubscription,
     getMinEntitledWatermark,
     writeLog,
     getStateBytes: () => dirSizeBytes(stateDir),
