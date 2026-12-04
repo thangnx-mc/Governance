@@ -1,0 +1,1255 @@
+// Task state store, v2 Event Foundation envelope, Owner attention, and bounded quota controls.
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const STATES = Object.freeze({
+  AWAITING_APPROVAL: 'AWAITING_APPROVAL',
+  QUEUED: 'QUEUED',
+  RUNNING: 'RUNNING',
+  CANCELLING: 'CANCELLING',
+  INTERRUPTED: 'INTERRUPTED',
+  COMPLETED: 'COMPLETED',
+  CANCELLED: 'CANCELLED',
+  FAILED: 'FAILED',
+});
+
+const TERMINAL_STATES = new Set([STATES.COMPLETED, STATES.CANCELLED, STATES.FAILED]);
+const ATTENTION_ROLES = new Set(['opening', 'related', 'resolution', 'none']);
+
+const ENVELOPE_SCHEMA_VERSION = 2;
+const EVENT_SCHEMA_VERSION = 1;
+const MAX_TASKS = 50;
+const MAX_TASK_BYTES = 8 * 1024;
+const MAX_EVENT_PAYLOAD_BYTES = 512;
+const MAX_EVENTS = 500;
+const MAX_EVENT_FOUNDATION_BYTES = 512 * 1024;
+const MAX_LOG_BYTES = 64 * 1024;
+const MAX_LOG_FILES = 2;
+const MAX_STATE_BYTES = 1024 * 1024;
+const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const LEASE_MS = 120 * 1000;
+
+class StoreError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
+function dirSizeBytes(dirPath) {
+  if (!fs.existsSync(dirPath)) return 0;
+  let total = 0;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) total += dirSizeBytes(full);
+    else if (entry.isFile()) total += fs.statSync(full).size;
+  }
+  return total;
+}
+
+function validateEvent(evt) {
+  if (!evt || typeof evt !== 'object' || Array.isArray(evt)) {
+    throw new Error('Corrupt event record: expected object.');
+  }
+  if (evt.schemaVersion !== EVENT_SCHEMA_VERSION) {
+    throw new Error(`Unsupported event schemaVersion: ${evt.schemaVersion}`);
+  }
+  if (!Number.isInteger(evt.seq) || evt.seq < 1) {
+    throw new Error(`Invalid event seq: ${evt.seq}`);
+  }
+  if (typeof evt.eventId !== 'string' || !new RegExp(`^evt-${evt.seq}-[0-9a-f]{8}$`).test(evt.eventId)) {
+    throw new Error(`Invalid eventId: ${evt.eventId}`);
+  }
+  if (typeof evt.eventType !== 'string' || !evt.eventType.trim()) {
+    throw new Error('Invalid eventType.');
+  }
+  if (typeof evt.timestamp !== 'string' || !evt.timestamp || !Number.isFinite(Date.parse(evt.timestamp))) {
+    throw new Error('Invalid event timestamp.');
+  }
+  if (!evt.attentionRel || typeof evt.attentionRel !== 'object' || Array.isArray(evt.attentionRel) || !ATTENTION_ROLES.has(evt.attentionRel.role)) {
+    throw new Error('Invalid event attentionRel.');
+  }
+  for (const key of Object.keys(evt.attentionRel)) {
+    if (key !== 'role' && key !== 'attentionId') {
+      throw new Error(`Unexpected attentionRel key: ${key}`);
+    }
+  }
+  if (evt.attentionRel.role === 'none' && evt.attentionRel.attentionId !== null) {
+    throw new Error('Ordinary event attentionRel.attentionId must be null.');
+  }
+  if (evt.attentionRel.role !== 'none' && (typeof evt.attentionRel.attentionId !== 'string' || !evt.attentionRel.attentionId)) {
+    throw new Error('Attention-linked event requires non-empty attentionId.');
+  }
+  if (evt.requiresOwnerAction === true && (typeof evt.attentionRel.attentionId !== 'string' || !evt.attentionRel.attentionId)) {
+    throw new Error('requiresOwnerAction event must reference a valid attentionId.');
+  }
+  if (!evt.payload || typeof evt.payload !== 'object' || Array.isArray(evt.payload)) {
+    throw new Error('Event payload must be a plain object.');
+  }
+  if (Buffer.byteLength(JSON.stringify(evt.payload), 'utf8') > MAX_EVENT_PAYLOAD_BYTES) {
+    throw new Error('Event payload exceeds 512 byte limit.');
+  }
+  if (evt.eventKind === 'task') {
+    if (typeof evt.taskId !== 'string' || !evt.taskId.trim()) {
+      throw new Error('Task event requires non-empty taskId.');
+    }
+    if (!Number.isInteger(evt.executionGen) || evt.executionGen < 0) {
+      throw new Error('Task event requires integer executionGen >= 0.');
+    }
+    if (evt.objectId !== undefined && evt.objectId !== null) {
+      throw new Error('Task event cannot set non-null objectId.');
+    }
+  } else if (evt.eventKind === 'non_task') {
+    if (evt.taskId !== null || evt.executionGen !== null) {
+      throw new Error('Non-task event must have taskId=null and executionGen=null.');
+    }
+    if (typeof evt.objectId !== 'string' || !evt.objectId.trim()) {
+      throw new Error('Non-task event requires non-empty objectId.');
+    }
+  } else {
+    throw new Error(`Invalid eventKind: ${evt.eventKind}`);
+  }
+}
+
+function validateAttentionConsistency(events, ownerAttention) {
+  const eventsBySeq = new Map(events.map((e) => [e.seq, e]));
+  const attentionById = new Map();
+  for (const a of ownerAttention) {
+    if (!a || typeof a !== 'object' || Array.isArray(a) || typeof a.attentionId !== 'string' || !a.attentionId) {
+      throw new Error('Corrupt ownerAttention record.');
+    }
+    attentionById.set(a.attentionId, a);
+    const opening = eventsBySeq.get(a.openingSeq);
+    if (!opening || opening.eventId !== a.openingEventId || opening.attentionRel?.role !== 'opening' || opening.attentionRel?.attentionId !== a.attentionId) {
+      throw new Error(`Corrupt ownerAttention reference for ${a.attentionId}.`);
+    }
+  }
+  for (const e of events) {
+    if (e.attentionRel.role === 'opening') {
+      const a = attentionById.get(e.attentionRel.attentionId);
+      if (!a || a.openingEventId !== e.eventId || a.openingSeq !== e.seq) {
+        throw new Error(`Opening event ${e.eventId} missing matching ownerAttention record.`);
+      }
+    }
+  }
+}
+
+function createStore(stateDir, options = {}) {
+  const logsDir = path.join(stateDir, 'logs');
+  const tasksPath = path.join(stateDir, 'tasks.json');
+  const consumersPath = path.join(stateDir, 'consumers.json');
+  const subscriptionsPath = path.join(stateDir, 'subscriptions.json');
+  const logPath = path.join(logsDir, 'broker.log');
+  const maxLogBytes = Number.isInteger(options.maxLogBytes) ? options.maxLogBytes : MAX_LOG_BYTES;
+  const leaseMs = Number.isInteger(options.leaseMs) ? options.leaseMs : LEASE_MS;
+  const persistHook = typeof options.persistHook === 'function' ? options.persistHook : null;
+
+  fs.mkdirSync(logsDir, { recursive: true });
+
+  let paused = false;
+  let lastCommittedSeq = 0;
+  let oldestAvailableSeq = 1;
+  let tasks = [];
+  let events = [];
+  let ownerAttention = [];
+  let consumers = {};
+  let droppedLogCount = 0;
+
+  function writeLog(event, detail = '') {
+    try {
+      fs.mkdirSync(logsDir, { recursive: true });
+      const line = `${new Date().toISOString()} ${event}${detail ? ` ${detail}` : ''}\n`;
+      const lineBytes = Buffer.byteLength(line, 'utf8');
+      if (lineBytes > maxLogBytes) {
+        droppedLogCount += 1;
+        return false;
+      }
+      const hasLog = fs.existsSync(logPath);
+      const currentLogSize = hasLog ? fs.statSync(logPath).size : 0;
+      const needsRotate = hasLog && currentLogSize + lineBytes > maxLogBytes;
+      const rotated = `${logPath}.1`;
+      const rotatedSize = needsRotate && fs.existsSync(rotated) ? fs.statSync(rotated).size : 0;
+      const projectedDirBytes = dirSizeBytes(stateDir) - rotatedSize + lineBytes;
+      if (projectedDirBytes > MAX_STATE_BYTES) {
+        droppedLogCount += 1;
+        return false;
+      }
+      if (needsRotate) {
+        if (fs.existsSync(rotated)) fs.unlinkSync(rotated);
+        fs.renameSync(logPath, rotated);
+      }
+      fs.appendFileSync(logPath, line, 'utf8');
+      return true;
+    } catch {
+      droppedLogCount += 1;
+      return false;
+    }
+  }
+
+  function buildEnvelope(nextState) {
+    return {
+      schemaVersion: ENVELOPE_SCHEMA_VERSION,
+      paused: nextState.paused,
+      lastCommittedSeq: nextState.lastCommittedSeq,
+      oldestAvailableSeq: nextState.oldestAvailableSeq,
+      tasks: nextState.tasks,
+      events: nextState.events,
+      ownerAttention: nextState.ownerAttention,
+    };
+  }
+
+  function computeEventFoundationBytes(envelope, nextConsumers = consumers) {
+    const fullBytes = Buffer.byteLength(JSON.stringify(envelope, null, 2) + '\n', 'utf8');
+    const overheadEnvelope = { ...envelope, events: [], ownerAttention: [] };
+    const overheadBytes = Buffer.byteLength(JSON.stringify(overheadEnvelope, null, 2) + '\n', 'utf8');
+    const eventAndAttentionBytes = fullBytes - overheadBytes;
+    const consumersBytes = fs.existsSync(consumersPath)
+      ? fs.statSync(consumersPath).size
+      : (Object.keys(nextConsumers).length > 0 ? Buffer.byteLength(JSON.stringify(nextConsumers, null, 2) + '\n', 'utf8') : 0);
+    const subscriptionsBytes = fs.existsSync(subscriptionsPath) ? fs.statSync(subscriptionsPath).size : 0;
+    return eventAndAttentionBytes + consumersBytes + subscriptionsBytes;
+  }
+
+  function persistConsumers(nextConsumers) {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const payload = JSON.stringify(nextConsumers, null, 2) + '\n';
+    const temporaryFileBytes = Buffer.byteLength(payload, 'utf8');
+    const envelope = buildEnvelope(currentSnapshot());
+    const fullTasksBytes = Buffer.byteLength(JSON.stringify(envelope, null, 2) + '\n', 'utf8');
+    const overheadBytes = Buffer.byteLength(JSON.stringify({ ...envelope, events: [], ownerAttention: [] }, null, 2) + '\n', 'utf8');
+    const subscriptionsBytes = fs.existsSync(subscriptionsPath) ? fs.statSync(subscriptionsPath).size : 0;
+    if ((fullTasksBytes - overheadBytes) + temporaryFileBytes + subscriptionsBytes > MAX_EVENT_FOUNDATION_BYTES) {
+      throw new StoreError(429, 'Event Foundation quota exceeded (512 KB).');
+    }
+    if (dirSizeBytes(stateDir) + temporaryFileBytes > MAX_STATE_BYTES) {
+      throw new StoreError(429, 'State directory quota exceeded (1 MB) during atomic persistence peak.');
+    }
+    const tmp = path.join(stateDir, `.consumers.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(tmp, payload, 'utf8');
+      if (persistHook) persistHook({ consumersPath, tmp, payload });
+      fs.renameSync(tmp, consumersPath);
+    } finally {
+      if (fs.existsSync(tmp)) {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    }
+  }
+
+  function persist(nextState) {
+    for (const evt of nextState.events) validateEvent(evt);
+    validateAttentionConsistency(nextState.events, nextState.ownerAttention);
+    fs.mkdirSync(stateDir, { recursive: true });
+    const envelope = buildEnvelope(nextState);
+    const payload = JSON.stringify(envelope, null, 2) + '\n';
+    const temporaryFileBytes = Buffer.byteLength(payload, 'utf8');
+    if (computeEventFoundationBytes(envelope) > MAX_EVENT_FOUNDATION_BYTES) {
+      throw new StoreError(429, 'Event Foundation quota exceeded (512 KB).');
+    }
+    const currentStateDirBytes = dirSizeBytes(stateDir);
+    if (currentStateDirBytes + temporaryFileBytes > MAX_STATE_BYTES) {
+      throw new StoreError(429, 'State directory quota exceeded (1 MB) during atomic persistence peak.');
+    }
+    const tmp = path.join(stateDir, `.tasks.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(tmp, payload, 'utf8');
+      if (persistHook) persistHook({ tasksPath, tmp, payload });
+      fs.renameSync(tmp, tasksPath);
+    } finally {
+      if (fs.existsSync(tmp)) {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    }
+  }
+
+  function isOpeningEventPinnedByAttention(evt, attentionList) {
+    if (!evt.attentionRel || evt.attentionRel.role !== 'opening') return false;
+    return attentionList.some((a) => a.attentionId === evt.attentionRel.attentionId && a.resolvedAt === null);
+  }
+
+  function getMinEntitledAckedSeq(consumerMap = consumers) {
+    let minSeq = null;
+    for (const c of Object.values(consumerMap)) {
+      if (c && c.entitled === true && (c.state === 'ACTIVE' || c.state === 'OFFLINE' || c.state === 'EXPIRATION_PENDING')) {
+        if (minSeq === null || c.lastAckedSeq < minSeq) {
+          minSeq = c.lastAckedSeq;
+        }
+      }
+    }
+    return minSeq;
+  }
+
+  function pruneEventsAndAttention(state, now = Date.now(), forceQuota = false) {
+    const nextEvents = [...state.events];
+    let nextAttention = [...state.ownerAttention];
+    let nextOldest = state.oldestAvailableSeq;
+    const cutoff = now - RETENTION_MS;
+    const minEntitled = getMinEntitledAckedSeq();
+
+    while (nextEvents.length > 0) {
+      const head = nextEvents[0];
+      if (isOpeningEventPinnedByAttention(head, nextAttention)) {
+        break;
+      }
+      if (minEntitled !== null && head.seq > minEntitled) {
+        break;
+      }
+      const overCount = nextEvents.length > MAX_EVENTS;
+      const expired = Date.parse(head.timestamp) < cutoff;
+      let overQuota = false;
+      if (forceQuota) {
+        const env = buildEnvelope({ ...state, events: nextEvents, ownerAttention: nextAttention, oldestAvailableSeq: nextOldest });
+        const tmpBytes = Buffer.byteLength(JSON.stringify(env, null, 2) + '\n', 'utf8');
+        overQuota = computeEventFoundationBytes(env) > MAX_EVENT_FOUNDATION_BYTES ||
+          dirSizeBytes(stateDir) + tmpBytes > MAX_STATE_BYTES;
+      }
+      if (!overCount && !expired && !overQuota) {
+        break;
+      }
+      const popped = nextEvents.shift();
+      nextOldest = popped.seq + 1;
+      nextAttention = nextAttention.filter((a) => a.openingSeq !== popped.seq);
+    }
+
+    return {
+      ...state,
+      oldestAvailableSeq: nextOldest,
+      events: nextEvents,
+      ownerAttention: nextAttention,
+    };
+  }
+
+  function appendEvent(state, spec) {
+    const seq = state.lastCommittedSeq + 1;
+    const eventId = `evt-${seq}-${crypto.randomBytes(4).toString('hex')}`;
+    const timestamp = spec.timestamp || new Date().toISOString();
+    const payload = spec.payload && typeof spec.payload === 'object' ? spec.payload : {};
+    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_EVENT_PAYLOAD_BYTES) {
+      throw new StoreError(413, 'Event payload exceeds 512 byte limit.');
+    }
+
+    let nextAttention = [...state.ownerAttention];
+    let attentionRel = { role: 'none', attentionId: null };
+
+    if (spec.attentionAction === 'open') {
+      const attentionId = `att-${seq}-${crypto.randomBytes(4).toString('hex')}`;
+      attentionRel = { role: 'opening', attentionId };
+      nextAttention.push({
+        attentionId,
+        kind: spec.eventKind === 'task' ? 'task' : 'event',
+        openingEventId: eventId,
+        openingSeq: seq,
+        latestRelatedSeq: seq,
+        taskId: spec.eventKind === 'task' ? spec.taskId : null,
+        executionGen: spec.eventKind === 'task' ? spec.executionGen : null,
+        objectId: spec.eventKind === 'non_task' ? spec.objectId : null,
+        stateAtEmit: spec.stateAtEmit || null,
+        resolvedAt: null,
+        resolvedBy: null,
+        resolutionReason: null,
+      });
+    } else if (spec.attentionAction === 'relate' && spec.attentionId) {
+      attentionRel = { role: 'related', attentionId: spec.attentionId };
+      nextAttention = nextAttention.map((a) => (a.attentionId === spec.attentionId ? { ...a, latestRelatedSeq: seq } : a));
+    } else if (spec.attentionAction === 'resolve' && spec.attentionId) {
+      attentionRel = { role: 'resolution', attentionId: spec.attentionId };
+      nextAttention = nextAttention.map((a) => (
+        a.attentionId === spec.attentionId && a.resolvedAt === null
+          ? { ...a, resolvedAt: timestamp, resolvedBy: spec.resolvedBy || 'system', resolutionReason: spec.resolutionReason || 'resolved' }
+          : a
+      ));
+    }
+
+    const evt = {
+      schemaVersion: EVENT_SCHEMA_VERSION,
+      seq,
+      eventId,
+      eventKind: spec.eventKind,
+      eventType: spec.eventType,
+      taskId: spec.eventKind === 'task' ? spec.taskId : null,
+      executionGen: spec.eventKind === 'task' ? spec.executionGen : null,
+      ...(spec.eventKind === 'non_task' ? { objectId: spec.objectId } : { objectId: null }),
+      timestamp,
+      attentionRel,
+      ...(spec.correlationId !== undefined ? { correlationId: spec.correlationId } : {}),
+      ...(spec.severity ? { severity: spec.severity } : {}),
+      ...(spec.requiresOwnerAction !== undefined ? { requiresOwnerAction: spec.requiresOwnerAction } : {}),
+      payload,
+    };
+
+    validateEvent(evt);
+
+    return {
+      ...state,
+      lastCommittedSeq: seq,
+      events: [...state.events, evt],
+      ownerAttention: nextAttention,
+    };
+  }
+
+  function findOpenTaskAttentionId(attentionList, taskId, executionGen) {
+    const found = attentionList.find(
+      (a) => a.kind === 'task' && a.taskId === taskId && a.executionGen === executionGen && a.resolvedAt === null
+    );
+    return found ? found.attentionId : null;
+  }
+
+  function resolveTaskAttentionInState(state, taskId, executionGen, resolvedAt, resolvedBy, resolutionReason) {
+    const id = findOpenTaskAttentionId(state.ownerAttention, taskId, executionGen);
+    if (!id) return { state, resolvedId: null };
+    const nextAttention = state.ownerAttention.map((a) => (
+      a.attentionId === id
+        ? { ...a, resolvedAt, resolvedBy, resolutionReason }
+        : a
+    ));
+    return { state: { ...state, ownerAttention: nextAttention }, resolvedId: id };
+  }
+
+  function currentSnapshot() {
+    return { paused, lastCommittedSeq, oldestAvailableSeq, tasks, events, ownerAttention };
+  }
+
+  function commitEnvelope(nextState) {
+    let candidate = pruneEventsAndAttention(nextState, Date.now(), false);
+    try {
+      persist(candidate);
+    } catch (err) {
+      if (err instanceof StoreError && err.statusCode === 429) {
+        candidate = pruneEventsAndAttention(candidate, Date.now(), true);
+        persist(candidate);
+      } else {
+        throw err;
+      }
+    }
+    paused = candidate.paused;
+    lastCommittedSeq = candidate.lastCommittedSeq;
+    oldestAvailableSeq = candidate.oldestAvailableSeq;
+    tasks = candidate.tasks;
+    events = candidate.events;
+    ownerAttention = candidate.ownerAttention;
+    return candidate;
+  }
+
+  function cleanupOrphanTmps() {
+    if (!fs.existsSync(stateDir)) return [];
+    const removed = [];
+    for (const entry of fs.readdirSync(stateDir, { withFileTypes: true })) {
+      if (entry.isFile() && /^\.(tasks|consumers)\.\d+\.[0-9a-f]+\.tmp$/i.test(entry.name)) {
+        fs.unlinkSync(path.join(stateDir, entry.name));
+        removed.push(entry.name);
+      }
+    }
+    return removed;
+  }
+
+  function loadConsumers() {
+    if (!fs.existsSync(consumersPath)) {
+      consumers = {};
+      return;
+    }
+    const raw = JSON.parse(fs.readFileSync(consumersPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('Corrupt consumers.json: expected object.');
+    }
+    for (const [id, rec] of Object.entries(raw)) {
+      if (!rec || typeof rec !== 'object' || rec.consumerId !== id || !Number.isInteger(rec.lastAckedSeq) || rec.lastAckedSeq < 0 || typeof rec.entitled !== 'boolean') {
+        throw new Error(`Corrupt consumers.json record for ${id}.`);
+      }
+    }
+    consumers = raw;
+  }
+
+  function loadAndRecover() {
+    const hasTasksFile = fs.existsSync(tasksPath);
+    const hasTaskTmps = fs.existsSync(stateDir) && fs.readdirSync(stateDir).some((n) => /^\.tasks\.\d+\.[0-9a-f]+\.tmp$/i.test(n));
+
+    if (!hasTasksFile) {
+      if (hasTaskTmps || fs.existsSync(consumersPath) || fs.existsSync(subscriptionsPath)) {
+        throw new Error('Missing authoritative tasks.json while state artifacts exist; failing closed.');
+      }
+      persist({ paused: false, lastCommittedSeq: 0, oldestAvailableSeq: 1, tasks: [], events: [], ownerAttention: [] });
+      return;
+    }
+
+    cleanupOrphanTmps();
+    const raw = JSON.parse(fs.readFileSync(tasksPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.tasks)) {
+      throw new Error('Corrupt tasks.json: invalid root structure.');
+    }
+
+    let state;
+    let migratedFromV1 = false;
+    if (raw.schemaVersion === undefined) {
+      migratedFromV1 = true;
+      state = {
+        paused: Boolean(raw.paused),
+        lastCommittedSeq: 0,
+        oldestAvailableSeq: 1,
+        tasks: raw.tasks,
+        events: [],
+        ownerAttention: [],
+      };
+    } else if (raw.schemaVersion === ENVELOPE_SCHEMA_VERSION) {
+      if (!Number.isInteger(raw.lastCommittedSeq) || raw.lastCommittedSeq < 0) {
+        throw new Error('Corrupt tasks.json v2: invalid lastCommittedSeq.');
+      }
+      if (!Number.isInteger(raw.oldestAvailableSeq) || raw.oldestAvailableSeq < 1) {
+        throw new Error('Corrupt tasks.json v2: invalid oldestAvailableSeq.');
+      }
+      if (!Array.isArray(raw.events) || !Array.isArray(raw.ownerAttention)) {
+        throw new Error('Corrupt tasks.json v2: events and ownerAttention must be arrays.');
+      }
+      if (raw.events.length === 0) {
+        if (raw.oldestAvailableSeq !== raw.lastCommittedSeq + 1) {
+          throw new Error('Corrupt tasks.json v2: empty events requires oldestAvailableSeq === lastCommittedSeq + 1.');
+        }
+      } else {
+        if (raw.events[0].seq !== raw.oldestAvailableSeq || raw.events[raw.events.length - 1].seq !== raw.lastCommittedSeq) {
+          throw new Error('Corrupt tasks.json v2: sequence watermark mismatch.');
+        }
+        for (let i = 0; i < raw.events.length; i++) {
+          validateEvent(raw.events[i]);
+          if (raw.events[i].seq !== raw.oldestAvailableSeq + i) {
+            throw new Error(`Corrupt tasks.json v2: internal sequence gap at index ${i}.`);
+          }
+        }
+      }
+      validateAttentionConsistency(raw.events, raw.ownerAttention);
+      state = {
+        paused: Boolean(raw.paused),
+        lastCommittedSeq: raw.lastCommittedSeq,
+        oldestAvailableSeq: raw.oldestAvailableSeq,
+        tasks: raw.tasks,
+        events: raw.events,
+        ownerAttention: raw.ownerAttention,
+      };
+    } else {
+      throw new Error(`Unsupported tasks.json schemaVersion: ${raw.schemaVersion}`);
+    }
+
+    const nowIso = new Date().toISOString();
+    let changed = migratedFromV1;
+    const nextTasks = [];
+    for (const task of state.tasks) {
+      if (task.state === STATES.RUNNING || task.state === STATES.CANCELLING) {
+        const updatedTask = {
+          ...task,
+          state: STATES.INTERRUPTED,
+          leaseExpiresAt: null,
+          updatedAt: nowIso,
+          interruptedReason: 'broker_restart',
+        };
+        nextTasks.push(updatedTask);
+        ({ state } = resolveTaskAttentionInState(state, task.id, task.executionGen, nowIso, 'system', 'broker_restart'));
+        state = appendEvent(state, {
+          eventKind: 'task',
+          eventType: 'task.interrupted',
+          taskId: task.id,
+          executionGen: task.executionGen,
+          timestamp: nowIso,
+          attentionAction: 'open',
+          stateAtEmit: STATES.INTERRUPTED,
+          severity: 'warning',
+          requiresOwnerAction: true,
+          payload: { state: STATES.INTERRUPTED, previousState: task.state, interruptedReason: 'broker_restart' },
+        });
+        changed = true;
+      } else {
+        nextTasks.push(task);
+      }
+    }
+    state = { ...state, tasks: nextTasks };
+
+    if (changed) {
+      commitEnvelope(state);
+      writeLog('recover', migratedFromV1 ? 'migrated_v1_to_v2_and_reconciled' : 'reconciled_running_tasks_to_interrupted');
+    } else {
+      paused = state.paused;
+      lastCommittedSeq = state.lastCommittedSeq;
+      oldestAvailableSeq = state.oldestAvailableSeq;
+      tasks = state.tasks;
+      events = state.events;
+      ownerAttention = state.ownerAttention;
+    }
+    loadConsumers();
+  }
+
+  function expireStaleLeases(now = Date.now()) {
+    let state = currentSnapshot();
+    let changed = false;
+    const expiredLogs = [];
+    const nowIso = new Date(now).toISOString();
+    const nextTasks = [];
+
+    for (const task of state.tasks) {
+      if (
+        (task.state === STATES.RUNNING || task.state === STATES.CANCELLING) &&
+        Number.isFinite(task.leaseExpiresAt) &&
+        task.leaseExpiresAt <= now
+      ) {
+        changed = true;
+        expiredLogs.push(`taskId=${task.id} gen=${task.executionGen}`);
+        nextTasks.push({
+          ...task,
+          state: STATES.INTERRUPTED,
+          leaseExpiresAt: null,
+          updatedAt: nowIso,
+          interruptedReason: 'lease_expired',
+        });
+        ({ state } = resolveTaskAttentionInState(state, task.id, task.executionGen, nowIso, 'system', 'lease_expired'));
+        state = appendEvent(state, {
+          eventKind: 'task',
+          eventType: 'task.interrupted',
+          taskId: task.id,
+          executionGen: task.executionGen,
+          timestamp: nowIso,
+          attentionAction: 'open',
+          stateAtEmit: STATES.INTERRUPTED,
+          severity: 'warning',
+          requiresOwnerAction: true,
+          payload: { state: STATES.INTERRUPTED, previousState: task.state, interruptedReason: 'lease_expired' },
+        });
+      } else {
+        nextTasks.push(task);
+      }
+    }
+
+    if (changed) {
+      commitEnvelope({ ...state, tasks: nextTasks });
+      for (const detail of expiredLogs) {
+        writeLog('lease_expired', detail);
+      }
+    }
+  }
+
+  function pruneTerminal(now = Date.now()) {
+    const cutoff = now - RETENTION_MS;
+    const candidateTasks = tasks.filter((t) => !(TERMINAL_STATES.has(t.state) && Date.parse(t.updatedAt) < cutoff));
+    while (candidateTasks.length >= MAX_TASKS) {
+      const idx = candidateTasks.findIndex((t) => TERMINAL_STATES.has(t.state));
+      if (idx === -1) break;
+      candidateTasks.splice(idx, 1);
+    }
+    if (candidateTasks.length !== tasks.length) {
+      commitEnvelope({ ...currentSnapshot(), tasks: candidateTasks });
+    }
+  }
+
+  function createTask(input) {
+    expireStaleLeases();
+    pruneTerminal();
+
+    if (!input || typeof input !== 'object') throw new StoreError(400, 'Invalid task payload.');
+    if (input.mode === 'DISCUSS') throw new StoreError(400, 'DISCUSS messages cannot create executable tasks.');
+    if (typeof input.idempotencyKey !== 'string' || !input.idempotencyKey.trim()) {
+      throw new StoreError(400, 'idempotencyKey is required.');
+    }
+
+    const dup = tasks.find((t) => t.idempotencyKey === input.idempotencyKey.trim());
+    if (dup) throw new StoreError(409, `Duplicate idempotencyKey (existing taskId=${dup.id}).`);
+
+    if (tasks.length >= MAX_TASKS) {
+      throw new StoreError(429, 'Task queue capacity reached (50 non-terminal tasks).');
+    }
+
+    const nowIso = new Date().toISOString();
+    const summary = typeof input.summary === 'string' ? input.summary.slice(0, 4096) : '';
+    const task = {
+      id: `tsk-${crypto.randomBytes(6).toString('hex')}`,
+      idempotencyKey: input.idempotencyKey.trim(),
+      requestId: typeof input.requestId === 'string' && input.requestId.trim() ? input.requestId.trim() : null,
+      state: STATES.AWAITING_APPROVAL,
+      executionGen: 0,
+      leaseExpiresAt: null,
+      cancelAckAt: null,
+      summary,
+      resultSummary: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (Buffer.byteLength(JSON.stringify(task), 'utf8') > MAX_TASK_BYTES) {
+      throw new StoreError(413, 'Task metadata exceeds 8 KB limit.');
+    }
+
+    let nextState = { ...currentSnapshot(), tasks: [...tasks, task] };
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.created',
+      taskId: task.id,
+      executionGen: 0,
+      timestamp: nowIso,
+      attentionAction: 'open',
+      stateAtEmit: STATES.AWAITING_APPROVAL,
+      correlationId: task.requestId,
+      severity: 'action_required',
+      requiresOwnerAction: true,
+      payload: { state: STATES.AWAITING_APPROVAL },
+    });
+
+    const projectedLogBytes = Buffer.byteLength(`${nowIso} task_created taskId=${task.id} state=${task.state}\n`, 'utf8');
+    const projectedEnvelope = buildEnvelope(pruneEventsAndAttention(nextState, Date.now(), true));
+    const projectedTmpBytes = Buffer.byteLength(JSON.stringify(projectedEnvelope, null, 2) + '\n', 'utf8');
+    if (dirSizeBytes(stateDir) + projectedTmpBytes + projectedLogBytes > MAX_STATE_BYTES) {
+      throw new StoreError(429, 'State directory quota exceeded (1 MB).');
+    }
+
+    commitEnvelope(nextState);
+    writeLog('task_created', `taskId=${task.id} state=${task.state}`);
+    return task;
+  }
+
+  function findTask(id) {
+    const task = tasks.find((t) => t.id === id);
+    if (!task) throw new StoreError(404, 'Task not found.');
+    return task;
+  }
+
+  function approveTask(id) {
+    expireStaleLeases();
+    const task = findTask(id);
+    if (task.state === STATES.QUEUED) return task;
+    if (task.state !== STATES.AWAITING_APPROVAL && task.state !== STATES.INTERRUPTED) {
+      throw new StoreError(409, `Cannot approve task in state ${task.state}.`);
+    }
+    const nowIso = new Date().toISOString();
+    const prevState = task.state;
+    const candidateTask = {
+      ...task,
+      state: STATES.QUEUED,
+      cancelAckAt: null,
+      interruptedReason: undefined,
+      updatedAt: nowIso,
+    };
+    const idx = tasks.indexOf(task);
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    const resolvedId = findOpenTaskAttentionId(nextState.ownerAttention, task.id, task.executionGen);
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.approved',
+      taskId: task.id,
+      executionGen: task.executionGen,
+      timestamp: nowIso,
+      attentionAction: resolvedId ? 'resolve' : 'none',
+      attentionId: resolvedId,
+      resolvedBy: 'owner',
+      resolutionReason: 'task_approved',
+      severity: 'info',
+      payload: { state: STATES.QUEUED, previousState: prevState },
+    });
+    commitEnvelope(nextState);
+    writeLog('task_approved', `taskId=${candidateTask.id} gen=${candidateTask.executionGen}`);
+    return candidateTask;
+  }
+
+  function abortTask(id, targetState = STATES.FAILED) {
+    expireStaleLeases();
+    const task = findTask(id);
+    if (task.state !== STATES.AWAITING_APPROVAL && task.state !== STATES.INTERRUPTED) {
+      throw new StoreError(409, `Cannot abort task in state ${task.state}.`);
+    }
+    const nowIso = new Date().toISOString();
+    const prevState = task.state;
+    const finalState = targetState === STATES.CANCELLED ? STATES.CANCELLED : STATES.FAILED;
+    const candidateTask = {
+      ...task,
+      state: finalState,
+      leaseExpiresAt: null,
+      updatedAt: nowIso,
+    };
+    const idx = tasks.indexOf(task);
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    if (finalState === STATES.FAILED) {
+      ({ state: nextState } = resolveTaskAttentionInState(nextState, task.id, task.executionGen, nowIso, 'owner', 'task_aborted_failed'));
+      nextState = appendEvent(nextState, {
+        eventKind: 'task',
+        eventType: 'task.failed',
+        taskId: task.id,
+        executionGen: task.executionGen,
+        timestamp: nowIso,
+        attentionAction: 'open',
+        stateAtEmit: STATES.FAILED,
+        severity: 'error',
+        requiresOwnerAction: true,
+        payload: { state: STATES.FAILED, previousState: prevState },
+      });
+    } else {
+      const resolvedId = findOpenTaskAttentionId(nextState.ownerAttention, task.id, task.executionGen);
+      nextState = appendEvent(nextState, {
+        eventKind: 'task',
+        eventType: 'task.aborted',
+        taskId: task.id,
+        executionGen: task.executionGen,
+        timestamp: nowIso,
+        attentionAction: resolvedId ? 'resolve' : 'none',
+        attentionId: resolvedId,
+        resolvedBy: 'owner',
+        resolutionReason: 'task_aborted',
+        severity: 'warning',
+        payload: { state: STATES.CANCELLED, previousState: prevState },
+      });
+    }
+    commitEnvelope(nextState);
+    writeLog('task_aborted', `taskId=${candidateTask.id} state=${candidateTask.state}`);
+    return candidateTask;
+  }
+
+  function pullNextTask() {
+    expireStaleLeases();
+    if (paused) return null;
+    const idx = tasks.findIndex((t) => t.state === STATES.QUEUED);
+    if (idx === -1) return null;
+
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const task = tasks[idx];
+    const candidateTask = {
+      ...task,
+      state: STATES.RUNNING,
+      executionGen: task.executionGen + 1,
+      leaseExpiresAt: now + leaseMs,
+      cancelAckAt: null,
+      updatedAt: nowIso,
+    };
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.started',
+      taskId: candidateTask.id,
+      executionGen: candidateTask.executionGen,
+      timestamp: nowIso,
+      attentionAction: 'open',
+      stateAtEmit: STATES.RUNNING,
+      severity: 'info',
+      payload: { state: STATES.RUNNING, previousState: STATES.QUEUED },
+    });
+    commitEnvelope(nextState);
+    writeLog('task_pulled', `taskId=${candidateTask.id} gen=${candidateTask.executionGen}`);
+    return candidateTask;
+  }
+
+  function heartbeat(id, executionGen) {
+    expireStaleLeases();
+    const task = findTask(id);
+    if (task.state !== STATES.RUNNING || task.executionGen !== executionGen) {
+      throw new StoreError(409, `Stale or invalid heartbeat (state=${task.state}, gen=${task.executionGen}).`);
+    }
+    const now = Date.now();
+    const candidateTask = {
+      ...task,
+      leaseExpiresAt: now + leaseMs,
+      updatedAt: new Date(now).toISOString(),
+    };
+    const idx = tasks.indexOf(task);
+    commitEnvelope({ ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) });
+    return candidateTask;
+  }
+
+  function reportResult(id, executionGen, resultSummary) {
+    expireStaleLeases();
+    const task = findTask(id);
+    if (task.state !== STATES.RUNNING || task.executionGen !== executionGen) {
+      throw new StoreError(409, `Rejected result (state=${task.state}, expectedGen=${task.executionGen}).`);
+    }
+    const nowIso = new Date().toISOString();
+    const candidateTask = {
+      ...task,
+      state: STATES.COMPLETED,
+      leaseExpiresAt: null,
+      resultSummary: typeof resultSummary === 'string' ? resultSummary.slice(0, 4096) : '',
+      updatedAt: nowIso,
+    };
+    if (Buffer.byteLength(JSON.stringify(candidateTask), 'utf8') > MAX_TASK_BYTES) {
+      throw new StoreError(413, 'Task metadata exceeds 8 KB limit.');
+    }
+    const idx = tasks.indexOf(task);
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    const resolvedId = findOpenTaskAttentionId(nextState.ownerAttention, task.id, executionGen);
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.completed',
+      taskId: task.id,
+      executionGen,
+      timestamp: nowIso,
+      attentionAction: resolvedId ? 'resolve' : 'none',
+      attentionId: resolvedId,
+      resolvedBy: 'worker',
+      resolutionReason: 'task_completed',
+      severity: 'success',
+      payload: { state: STATES.COMPLETED, previousState: STATES.RUNNING },
+    });
+    commitEnvelope(nextState);
+    writeLog('task_completed', `taskId=${candidateTask.id} gen=${candidateTask.executionGen}`);
+    return candidateTask;
+  }
+
+  function requestCancel(id) {
+    expireStaleLeases();
+    const task = findTask(id);
+    if (task.state === STATES.CANCELLING) return task;
+    if (task.state !== STATES.RUNNING) {
+      throw new StoreError(409, `Cannot request cancel in state ${task.state}.`);
+    }
+    const nowIso = new Date().toISOString();
+    const candidateTask = {
+      ...task,
+      state: STATES.CANCELLING,
+      updatedAt: nowIso,
+    };
+    const idx = tasks.indexOf(task);
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    const existingId = findOpenTaskAttentionId(nextState.ownerAttention, task.id, task.executionGen);
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.cancel_requested',
+      taskId: task.id,
+      executionGen: task.executionGen,
+      timestamp: nowIso,
+      attentionAction: existingId ? 'relate' : 'open',
+      attentionId: existingId,
+      stateAtEmit: STATES.CANCELLING,
+      severity: 'warning',
+      payload: { state: STATES.CANCELLING, previousState: STATES.RUNNING },
+    });
+    commitEnvelope(nextState);
+    writeLog('cancel_requested', `taskId=${candidateTask.id} gen=${candidateTask.executionGen}`);
+    return candidateTask;
+  }
+
+  function ackCancel(id, executionGen) {
+    expireStaleLeases();
+    const task = findTask(id);
+    if (task.state !== STATES.CANCELLING || task.executionGen !== executionGen) {
+      throw new StoreError(409, `Cannot ack cancel (state=${task.state}, expectedGen=${task.executionGen}).`);
+    }
+    const nowIso = new Date().toISOString();
+    const candidateTask = {
+      ...task,
+      cancelAckAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const idx = tasks.indexOf(task);
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    const existingId = findOpenTaskAttentionId(nextState.ownerAttention, task.id, executionGen);
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.cancel_acked',
+      taskId: task.id,
+      executionGen,
+      timestamp: nowIso,
+      attentionAction: existingId ? 'relate' : 'none',
+      attentionId: existingId,
+      severity: 'info',
+      payload: { state: STATES.CANCELLING },
+    });
+    commitEnvelope(nextState);
+    writeLog('cancel_acked', `taskId=${candidateTask.id} gen=${candidateTask.executionGen}`);
+    return candidateTask;
+  }
+
+  function confirmCancel(id, expectedGen, verifierResult) {
+    expireStaleLeases();
+    const task = findTask(id);
+
+    if (task.state !== STATES.CANCELLING) {
+      throw new StoreError(409, `Cannot confirm cancel in state ${task.state}.`);
+    }
+    if (task.executionGen !== expectedGen) {
+      throw new StoreError(409, `Stale executionGen ${expectedGen} (current=${task.executionGen}).`);
+    }
+    if (!verifierResult || typeof verifierResult !== 'object' || verifierResult.verified !== true || verifierResult.active !== false) {
+      throw new StoreError(409, 'Independent termination verifier did not confirm execution stopped.');
+    }
+    if (verifierResult.taskId !== task.id || verifierResult.executionGen !== task.executionGen) {
+      throw new StoreError(409, 'Verifier result does not match current taskId/executionGen.');
+    }
+    if (task.requestId && verifierResult.requestId !== task.requestId) {
+      throw new StoreError(409, 'Verifier result requestId mismatch.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const candidateTask = {
+      ...task,
+      state: STATES.CANCELLED,
+      leaseExpiresAt: null,
+      updatedAt: nowIso,
+    };
+    const idx = tasks.indexOf(task);
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    const resolvedId = findOpenTaskAttentionId(nextState.ownerAttention, task.id, expectedGen);
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.cancelled',
+      taskId: task.id,
+      executionGen: expectedGen,
+      timestamp: nowIso,
+      attentionAction: resolvedId ? 'resolve' : 'none',
+      attentionId: resolvedId,
+      resolvedBy: 'verifier',
+      resolutionReason: 'cancel_confirmed',
+      severity: 'info',
+      payload: { state: STATES.CANCELLED, previousState: STATES.CANCELLING },
+    });
+    commitEnvelope(nextState);
+    writeLog('cancel_confirmed', `taskId=${candidateTask.id} gen=${candidateTask.executionGen}`);
+    return candidateTask;
+  }
+
+  function setPaused(value) {
+    const nextPaused = Boolean(value);
+    const nowIso = new Date().toISOString();
+    let nextState = { ...currentSnapshot(), paused: nextPaused };
+    nextState = appendEvent(nextState, {
+      eventKind: 'non_task',
+      eventType: nextPaused ? 'broker.paused' : 'broker.resumed',
+      objectId: 'broker',
+      timestamp: nowIso,
+      attentionAction: 'none',
+      severity: 'info',
+      payload: { paused: nextPaused },
+    });
+    commitEnvelope(nextState);
+    writeLog('pause_set', `paused=${paused}`);
+    return paused;
+  }
+
+  function getState(id) {
+    expireStaleLeases();
+    if (id) return findTask(id);
+    return {
+      paused,
+      count: tasks.length,
+      tasks: tasks.map((t) => ({ id: t.id, state: t.state, executionGen: t.executionGen })),
+    };
+  }
+
+  function getEventFoundationSnapshot() {
+    return {
+      schemaVersion: ENVELOPE_SCHEMA_VERSION,
+      lastCommittedSeq,
+      oldestAvailableSeq,
+      events: [...events],
+      ownerAttention: [...ownerAttention],
+      eventFoundationBytes: computeEventFoundationBytes(buildEnvelope(currentSnapshot())),
+    };
+  }
+
+  function validateConsumerId(consumerId) {
+    if (typeof consumerId !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(consumerId)) {
+      throw new StoreError(400, 'Invalid consumerId.');
+    }
+  }
+
+  function registerConsumer(consumerId, initialSeq = lastCommittedSeq) {
+    validateConsumerId(consumerId);
+    if (consumers[consumerId]) return consumers[consumerId];
+    if (!Number.isInteger(initialSeq) || initialSeq < 0 || initialSeq > lastCommittedSeq) {
+      throw new StoreError(409, 'INVALID_CONSUMER_BASELINE');
+    }
+    const nextConsumers = {
+      ...consumers,
+      [consumerId]: {
+        consumerId,
+        entitled: true,
+        state: 'ACTIVE',
+        lastAckedSeq: initialSeq,
+        updatedAt: new Date().toISOString(),
+      },
+    };
+    persistConsumers(nextConsumers);
+    consumers = nextConsumers;
+    writeLog('consumer_registered', `consumerId=${consumerId} baseline=${initialSeq}`);
+    return consumers[consumerId];
+  }
+
+  function getEvents(sinceSeq = 0, limit = 100) {
+    if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
+      throw new StoreError(400, 'sinceSeq must be a non-negative integer.');
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new StoreError(400, 'limit must be an integer between 1 and 500.');
+    }
+    if (sinceSeq < oldestAvailableSeq - 1) {
+      return {
+        resyncRequired: true,
+        reason: 'CURSOR_EXPIRED',
+        oldestAvailableSeq,
+        highWatermarkSeq: lastCommittedSeq,
+        snapshot: {
+          snapshotSeq: lastCommittedSeq,
+          paused,
+          tasks: tasks.map((t) => ({ ...t })),
+        },
+      };
+    }
+    const slice = events.filter((e) => e.seq > sinceSeq).slice(0, limit);
+    return {
+      resyncRequired: false,
+      oldestAvailableSeq,
+      highWatermarkSeq: lastCommittedSeq,
+      events: slice,
+    };
+  }
+
+  function ackConsumer(consumerId, ackSeq, expectedPrevSeq) {
+    validateConsumerId(consumerId);
+    if (!Number.isInteger(ackSeq) || ackSeq < 0) {
+      throw new StoreError(400, 'ackSeq must be a non-negative integer.');
+    }
+    if (expectedPrevSeq !== undefined && (!Number.isInteger(expectedPrevSeq) || expectedPrevSeq < 0)) {
+      throw new StoreError(400, 'expectedPrevSeq must be a non-negative integer.');
+    }
+    const existing = consumers[consumerId];
+    const prev = existing ? existing.lastAckedSeq : 0;
+    if (prev < oldestAvailableSeq - 1) {
+      throw new StoreError(410, 'CURSOR_EXPIRED');
+    }
+    if (ackSeq <= prev) {
+      return {
+        duplicate: true,
+        consumer: existing || { consumerId, entitled: true, state: 'ACTIVE', lastAckedSeq: 0 },
+      };
+    }
+    if (ackSeq > lastCommittedSeq) {
+      throw new StoreError(409, 'INVALID_ACK_SEQ');
+    }
+    if (expectedPrevSeq !== undefined && expectedPrevSeq !== prev) {
+      throw new StoreError(409, 'ACK_SEQUENCE_GAP');
+    }
+    if (expectedPrevSeq === undefined && ackSeq !== prev + 1) {
+      throw new StoreError(409, 'ACK_SEQUENCE_GAP');
+    }
+    const nowIso = new Date().toISOString();
+    const nextConsumers = {
+      ...consumers,
+      [consumerId]: {
+        consumerId,
+        entitled: existing ? existing.entitled : true,
+        state: existing ? existing.state : 'ACTIVE',
+        lastAckedSeq: ackSeq,
+        updatedAt: nowIso,
+      },
+    };
+    persistConsumers(nextConsumers);
+    consumers = nextConsumers;
+    return { duplicate: false, consumer: consumers[consumerId] };
+  }
+
+  function resyncConsumer(consumerId, snapshotSeq) {
+    validateConsumerId(consumerId);
+    if (!Number.isInteger(snapshotSeq) || snapshotSeq < 0) {
+      throw new StoreError(400, 'snapshotSeq must be a non-negative integer.');
+    }
+    if (snapshotSeq > lastCommittedSeq || snapshotSeq < oldestAvailableSeq - 1) {
+      throw new StoreError(409, 'INVALID_RESYNC_SEQ');
+    }
+    const existing = consumers[consumerId];
+    if (existing && snapshotSeq < existing.lastAckedSeq) {
+      throw new StoreError(409, 'RESYNC_REWIND_FORBIDDEN');
+    }
+    if (existing && snapshotSeq === existing.lastAckedSeq) {
+      return { duplicate: true, consumer: existing };
+    }
+    const nowIso = new Date().toISOString();
+    const nextConsumers = {
+      ...consumers,
+      [consumerId]: {
+        consumerId,
+        entitled: existing ? existing.entitled : true,
+        state: existing ? existing.state : 'ACTIVE',
+        lastAckedSeq: snapshotSeq,
+        updatedAt: nowIso,
+      },
+    };
+    persistConsumers(nextConsumers);
+    consumers = nextConsumers;
+    writeLog('consumer_resynced', `consumerId=${consumerId} snapshotSeq=${snapshotSeq}`);
+    return { duplicate: false, consumer: consumers[consumerId] };
+  }
+
+  function ackFailure(id, executionGen, ownerActorId = 'owner', reason = 'owner_acknowledged_failure') {
+    expireStaleLeases();
+    const task = findTask(id);
+    if (task.state !== STATES.FAILED) {
+      throw new StoreError(409, `Cannot ack failure in state ${task.state}.`);
+    }
+    if (!Number.isInteger(executionGen) || task.executionGen !== executionGen) {
+      throw new StoreError(409, `Stale or invalid executionGen ${executionGen} (current=${task.executionGen}).`);
+    }
+    if (task.failureAudit && task.failureAudit.executionGen === executionGen) {
+      return { duplicate: true, task, audit: task.failureAudit };
+    }
+
+    const nowIso = new Date().toISOString();
+    const safeReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 256) : 'owner_acknowledged_failure';
+    const audit = {
+      taskId: task.id,
+      executionGen,
+      ownerActorId,
+      acknowledgedAt: nowIso,
+      reason: safeReason,
+    };
+    const candidateTask = {
+      ...task,
+      failureAudit: audit,
+      updatedAt: nowIso,
+    };
+    const idx = tasks.indexOf(task);
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    const resolvedId = findOpenTaskAttentionId(nextState.ownerAttention, task.id, executionGen);
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.failure_acknowledged',
+      taskId: task.id,
+      executionGen,
+      timestamp: nowIso,
+      attentionAction: resolvedId ? 'resolve' : 'none',
+      attentionId: resolvedId,
+      resolvedBy: ownerActorId,
+      resolutionReason: safeReason,
+      severity: 'info',
+      payload: { state: STATES.FAILED, ownerActorId },
+    });
+    commitEnvelope(nextState);
+    writeLog('failure_acknowledged', `taskId=${candidateTask.id} gen=${executionGen} actor=${ownerActorId}`);
+    return { duplicate: false, task: candidateTask, audit };
+  }
+
+  loadAndRecover();
+
+  return {
+    STATES,
+    MAX_TASKS,
+    MAX_TASK_BYTES,
+    MAX_EVENT_PAYLOAD_BYTES,
+    MAX_EVENTS,
+    MAX_EVENT_FOUNDATION_BYTES,
+    MAX_LOG_BYTES,
+    MAX_LOG_FILES,
+    MAX_STATE_BYTES,
+    createTask,
+    approveTask,
+    abortTask,
+    pullNextTask,
+    heartbeat,
+    reportResult,
+    requestCancel,
+    ackCancel,
+    confirmCancel,
+    setPaused,
+    getState,
+    getEventFoundationSnapshot,
+    registerConsumer,
+    getEvents,
+    ackConsumer,
+    resyncConsumer,
+    getConsumers: () => ({ ...consumers }),
+    ackFailure,
+    writeLog,
+    getStateBytes: () => dirSizeBytes(stateDir),
+    getDroppedLogCount: () => droppedLogCount,
+  };
+}
+
+module.exports = { createStore, StoreError, STATES, validateEvent };

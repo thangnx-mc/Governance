@@ -1,0 +1,1383 @@
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+
+const { startBroker } = require('../src/broker');
+const { createStore, validateEvent } = require('../src/store');
+const { TOOLS } = require('../src/broker-mcp');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function isPortOpen(port) {
+  return new Promise((resolve) => {
+    const s = net.createConnection({ host: '127.0.0.1', port });
+    s.setTimeout(500);
+    s.on('connect', () => { s.destroy(); resolve(true); });
+    s.on('timeout', () => { s.destroy(); resolve(false); });
+    s.on('error', () => resolve(false));
+  });
+}
+
+function httpReq(port, method, reqPath, headers = {}, bodyObj) {
+  return new Promise((resolve, reject) => {
+    const raw = bodyObj === undefined ? null : (typeof bodyObj === 'string' ? bodyObj : JSON.stringify(bodyObj));
+    const buf = raw === null ? null : Buffer.from(raw, 'utf8');
+    const finalHeaders = {
+      ...(headers.host !== undefined ? {} : { host: `127.0.0.1:${port}` }),
+      ...headers,
+      ...(buf ? { 'content-type': 'application/json', 'content-length': buf.length } : {}),
+    };
+    const req = http.request({ hostname: '127.0.0.1', port, path: reqPath, method, headers: finalHeaders, agent: false }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => {
+        let json = null;
+        try { json = text ? JSON.parse(text) : null; } catch {}
+        resolve({ statusCode: res.statusCode, json, text });
+      });
+    });
+    req.setTimeout(5000, () => req.destroy(new Error('HTTP timeout')));
+    req.on('error', reject);
+    req.end(buf || undefined);
+  });
+}
+
+async function startTestBroker(options = {}) {
+  const token = options.token || crypto.randomBytes(32).toString('hex');
+  const ownerToken = options.ownerToken || crypto.randomBytes(32).toString('hex');
+  const broker = await startBroker({ ...options, token, ownerToken });
+  return {
+    ...broker,
+    token,
+    ownerToken,
+    ownerAuth: { authorization: `Bearer ${ownerToken}` },
+    workerAuth: { authorization: `Bearer ${token}` },
+  };
+}
+
+async function run() {
+  const results = {};
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'broker-p1-'));
+
+  try {
+    // P1-01: Loopback binding (127.0.0.1:5761) and clean shutdown
+    {
+      const stateDir = path.join(baseTmp, 'p101');
+      assert.equal(await isPortOpen(5761), false);
+      const broker = await startTestBroker({ port: 5761, stateDir });
+      assert.equal(await isPortOpen(5761), true);
+      const h = await httpReq(5761, 'GET', '/health', broker.workerAuth);
+      assert.equal(h.statusCode, 200);
+      assert.equal(h.json.ok, true);
+      await broker.close();
+      assert.equal(await isPortOpen(5761), false);
+      results['P1-01'] = 'PASS (127.0.0.1:5761 bound, /health 200, closed cleanly)';
+    }
+
+    // P1-02: Auth, Host/Origin validation, and 64 KB body limit
+    {
+      const stateDir = path.join(baseTmp, 'p102');
+      const broker = await startTestBroker({ port: 5761, stateDir });
+      try {
+        const auth = broker.ownerAuth;
+        const noTok = await httpReq(5761, 'GET', '/health');
+        assert.equal(noTok.statusCode, 401);
+        const badTok = await httpReq(5761, 'GET', '/health', { authorization: 'Bearer wrong' });
+        assert.equal(badTok.statusCode, 401);
+        const badHost = await httpReq(5761, 'GET', '/health', { ...auth, host: 'evil.example:5761' });
+        assert.equal(badHost.statusCode, 403);
+        const badOrigin = await httpReq(5761, 'GET', '/health', { ...auth, origin: 'https://evil.example' });
+        assert.equal(badOrigin.statusCode, 403);
+        const bigBody = JSON.stringify({ idempotencyKey: 'k-big', summary: 'a'.repeat(65 * 1024) });
+        const tooBig = await httpReq(5761, 'POST', '/tasks', auth, bigBody);
+        assert.equal(tooBig.statusCode, 413);
+        results['P1-02'] = 'PASS (401 no/bad token, 403 bad Host/Origin, 413 >64KB)';
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-03: State transitions, approval gate, idempotency, 50-task capacity & 429, atomic STOP
+    {
+      const stateDir = path.join(baseTmp, 'p103');
+      const broker = await startTestBroker({ port: 5761, stateDir });
+      try {
+        const auth = broker.ownerAuth;
+        const discuss = await httpReq(5761, 'POST', '/tasks', auth, { mode: 'DISCUSS', idempotencyKey: 'k-disc' });
+        assert.equal(discuss.statusCode, 400);
+
+        const c1 = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'k-1', requestId: 'req-1', summary: 'synthetic 1' });
+        assert.equal(c1.statusCode, 201);
+        const t1Id = c1.json.task.id;
+        assert.equal(c1.json.task.state, 'AWAITING_APPROVAL');
+
+        // Cannot pull before Owner approval
+        const earlyPull = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(earlyPull.json.task, null);
+
+        // Replay returns 409
+        const replay = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'k-1' });
+        assert.equal(replay.statusCode, 409);
+
+        // Approve -> Pull -> Complete
+        const app = await httpReq(5761, 'POST', `/tasks/${t1Id}/approve`, auth, {});
+        assert.equal(app.json.task.state, 'QUEUED');
+        const pulled = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(pulled.json.task.id, t1Id);
+        assert.equal(pulled.json.task.state, 'RUNNING');
+        assert.equal(pulled.json.task.executionGen, 1);
+
+        const done = await httpReq(5761, 'POST', `/tasks/${t1Id}/result`, auth, { executionGen: 1, summary: 'done 1' });
+        assert.equal(done.json.task.state, 'COMPLETED');
+
+        // Atomic STOP in Phase 1 (no internal verifier): caller-forged evidence MUST fail closed (409)
+        const c2 = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'k-2', requestId: 'req-2', summary: 'stop test' });
+        const t2Id = c2.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${t2Id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        const stopReq = await httpReq(5761, 'POST', `/tasks/${t2Id}/cancel`, auth, {});
+        assert.equal(stopReq.json.task.state, 'CANCELLING');
+        const ack = await httpReq(5761, 'POST', `/tasks/${t2Id}/cancel-ack`, auth, { executionGen: 1 });
+        assert.equal(ack.statusCode, 200);
+        const forged = await httpReq(5761, 'POST', `/tasks/${t2Id}/cancel-confirm`, auth, {
+          executionGen: 1,
+          evidence: { verified: true, source: 'backend_verifier', taskId: t2Id, executionGen: 1, requestId: 'req-2' },
+        });
+        assert.equal(forged.statusCode, 409);
+        const afterForged = await httpReq(5761, 'GET', `/tasks/${t2Id}`, auth);
+        assert.equal(afterForged.json.task.state, 'CANCELLING');
+
+        // 50 non-terminal task capacity & 429 back-pressure (already 1 CANCELLING + 1 COMPLETED -> add 49 non-terminal)
+        for (let i = 0; i < 49; i++) {
+          const r = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: `cap-${i}`, summary: `cap ${i}` });
+          assert.equal(r.statusCode, 201);
+        }
+        const overCap = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'cap-51', summary: 'overflow' });
+        assert.equal(overCap.statusCode, 429);
+        results['P1-03'] = 'PASS (8-state transitions, 409 replay, fail-closed STOP without verifier, 50-task 429)';
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-04: broker-mcp stdio initialization, tools/list, and all 6 tool schemas
+    {
+      const stateDir = path.join(baseTmp, 'p104');
+      const token = crypto.randomBytes(32).toString('hex');
+      const broker = await startTestBroker({ port: 5761, stateDir, token });
+      try {
+        const mcp = spawn(process.execPath, [path.join(ROOT, 'src', 'broker-mcp.js')], {
+          cwd: ROOT,
+          env: { ...process.env, BROKER_PORT: '5761', BROKER_API_TOKEN: token },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let buf = '';
+        const pending = new Map();
+        mcp.stdout.setEncoding('utf8');
+        mcp.stdout.on('data', (c) => {
+          buf += c;
+          let idx;
+          while ((idx = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, idx).trim();
+            buf = buf.slice(idx + 1);
+            if (!line) continue;
+            const m = JSON.parse(line);
+            if (Object.hasOwn(m, 'id') && pending.has(m.id)) {
+              const res = pending.get(m.id);
+              pending.delete(m.id);
+              res(m);
+            }
+          }
+        });
+        const rpc = (id, method, params) => new Promise((resolve) => {
+          pending.set(id, resolve);
+          mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+
+        const init = await rpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'p104', version: '1.0' } });
+        assert.equal(init.result.serverInfo.name, 'broker-mcp');
+        mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+        const list = await rpc(2, 'tools/list', {});
+        const names = list.result.tools.map((t) => t.name);
+        assert.deepEqual(names, [
+          'broker_task_state',
+          'broker_next_task',
+          'broker_heartbeat',
+          'broker_report_result',
+          'broker_cancel_ack',
+          'broker_cancel_confirm',
+        ]);
+        assert.deepEqual(list.result.tools, TOOLS);
+
+        const stateCall = await rpc(3, 'tools/call', { name: 'broker_task_state', arguments: {} });
+        assert.equal(stateCall.result.structuredContent.count, 0);
+
+        await new Promise((resolve) => { mcp.once('exit', resolve); mcp.stdin.end(); });
+        results['P1-04'] = 'PASS (stdio initialize, 6 exact tools/list schemas, broker_task_state call)';
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-05: Broker restart, INTERRUPTED recovery, stale executionGen rejection, Owner re-approval
+    {
+      const stateDir = path.join(baseTmp, 'p105');
+      const token = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const auth = { authorization: `Bearer ${ownerToken}` };
+      const b1 = await startBroker({ port: 5761, stateDir, token, ownerToken });
+      const c = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'k-rec', summary: 'recover test' });
+      const tid = c.json.task.id;
+      await httpReq(5761, 'POST', `/tasks/${tid}/approve`, auth, {});
+      const pull1 = await httpReq(5761, 'GET', '/tasks/next', auth);
+      assert.equal(pull1.json.task.executionGen, 1);
+      await b1.close();
+
+      // Restart broker on same stateDir
+      const b2 = await startBroker({ port: 5761, stateDir, token, ownerToken });
+      try {
+        const afterRestart = await httpReq(5761, 'GET', `/tasks/${tid}`, auth);
+        assert.equal(afterRestart.json.task.state, 'INTERRUPTED');
+
+        // Stale gen=1 rejected
+        const stale = await httpReq(5761, 'POST', `/tasks/${tid}/result`, auth, { executionGen: 1, summary: 'stale' });
+        assert.equal(stale.statusCode, 409);
+
+        // No silent auto-retry
+        const noAuto = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(noAuto.json.task, null);
+
+        // Owner re-approves -> executionGen=2
+        await httpReq(5761, 'POST', `/tasks/${tid}/approve`, auth, {});
+        const pull2 = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(pull2.json.task.executionGen, 2);
+        const ok2 = await httpReq(5761, 'POST', `/tasks/${tid}/result`, auth, { executionGen: 2, summary: 'gen2 ok' });
+        assert.equal(ok2.json.task.state, 'COMPLETED');
+        results['P1-05'] = 'PASS (restart -> INTERRUPTED, stale gen=1 409, re-approval -> gen=2 COMPLETED)';
+      } finally {
+        await b2.close();
+      }
+    }
+
+    // P1-06: Log rotation (max 2 files x 64 KB) and token non-persistence
+    {
+      const stateDir = path.join(baseTmp, 'p106');
+      const token = crypto.randomBytes(32).toString('hex');
+      const broker = await startTestBroker({ port: 5761, stateDir, token });
+      try {
+        for (let i = 0; i < 1200; i++) {
+          broker.store.writeLog('synthetic_log', 'x'.repeat(100));
+        }
+        const logFiles = fs.readdirSync(path.join(stateDir, 'logs'));
+        assert.ok(logFiles.length <= 2, `Expected <=2 log files, got ${logFiles.length}`);
+        for (const f of logFiles) {
+          const full = path.join(stateDir, 'logs', f);
+          assert.ok(fs.statSync(full).size <= 64 * 1024 + 512);
+          assert.equal(fs.readFileSync(full, 'utf8').includes(token), false);
+        }
+        assert.equal(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8').includes(token), false);
+        results['P1-06'] = `PASS (logFiles=${logFiles.join(',')}, zero token persistence)`;
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-07: STOP atomic transition & race tests with controlled async internal verifier
+    {
+      const stateDir = path.join(baseTmp, 'p107');
+      const token = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const auth = { authorization: `Bearer ${ownerToken}` };
+      let verifierHook = null;
+      const broker = await startBroker({
+        port: 5761,
+        stateDir,
+        token,
+        ownerToken,
+        leaseMs: 80,
+        terminationVerifier: async (ctx) => verifierHook(ctx),
+      });
+      try {
+        // 7a. Two concurrent cancel-confirm requests: exactly one wins, second gets 409
+        const c1 = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'race-1', requestId: 'r-1', summary: 'race' });
+        const id1 = c1.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${id1}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${id1}/cancel`, auth, {});
+        verifierHook = async (ctx) => {
+          await new Promise((r) => setTimeout(r, 20));
+          return { verified: true, active: false, taskId: ctx.taskId, executionGen: ctx.executionGen, requestId: ctx.requestId };
+        };
+        const [rA, rB] = await Promise.all([
+          httpReq(5761, 'POST', `/tasks/${id1}/cancel-confirm`, auth, { executionGen: 1 }),
+          httpReq(5761, 'POST', `/tasks/${id1}/cancel-confirm`, auth, { executionGen: 1 }),
+        ]);
+        const codes = [rA.statusCode, rB.statusCode].sort();
+        assert.deepEqual(codes, [200, 409]);
+        const cur1 = await httpReq(5761, 'GET', `/tasks/${id1}`, auth);
+        assert.equal(cur1.json.task.state, 'CANCELLED');
+        assert.equal(cur1.json.task.executionGen, 1);
+
+        // 7b. Generation change during verification: old gen=1 verification must NOT cancel gen=2
+        const c2 = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'race-2', requestId: 'r-2', summary: 'gen race' });
+        const id2 = c2.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${id2}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${id2}/cancel`, auth, {});
+        let releaseGen1;
+        const gen1Gate = new Promise((r) => { releaseGen1 = r; });
+        verifierHook = async (ctx) => {
+          await gen1Gate;
+          return { verified: true, active: false, taskId: ctx.taskId, executionGen: 1, requestId: ctx.requestId };
+        };
+        const inflightGen1 = httpReq(5761, 'POST', `/tasks/${id2}/cancel-confirm`, auth, { executionGen: 1 });
+        // Wait for 80ms lease expiry -> INTERRUPTED, re-approve -> QUEUED, pull -> RUNNING gen=2, cancel -> CANCELLING gen=2
+        await new Promise((r) => setTimeout(r, 110));
+        await httpReq(5761, 'POST', `/tasks/${id2}/approve`, auth, {});
+        const pull2 = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(pull2.json.task.executionGen, 2);
+        await httpReq(5761, 'POST', `/tasks/${id2}/cancel`, auth, {});
+        releaseGen1();
+        const staleConfirm = await inflightGen1;
+        assert.equal(staleConfirm.statusCode, 409);
+        const cur2 = await httpReq(5761, 'GET', `/tasks/${id2}`, auth);
+        assert.equal(cur2.json.task.state, 'CANCELLING');
+        assert.equal(cur2.json.task.executionGen, 2);
+
+        // 7c. State changes to INTERRUPTED during verification -> 409, stays INTERRUPTED
+        const c3 = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'race-3', requestId: 'r-3', summary: 'state race' });
+        const id3 = c3.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${id3}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${id3}/cancel`, auth, {});
+        verifierHook = async (ctx) => {
+          await new Promise((r) => setTimeout(r, 110));
+          return { verified: true, active: false, taskId: ctx.taskId, executionGen: ctx.executionGen, requestId: ctx.requestId };
+        };
+        const expiredConfirm = await httpReq(5761, 'POST', `/tasks/${id3}/cancel-confirm`, auth, { executionGen: 1 });
+        assert.equal(expiredConfirm.statusCode, 409);
+        const cur3 = await httpReq(5761, 'GET', `/tasks/${id3}`, auth);
+        assert.equal(cur3.json.task.state, 'INTERRUPTED');
+
+        // 7d. Stale/mismatched requestId from verifier -> 409, stays CANCELLING
+        await httpReq(5761, 'POST', `/tasks/${id3}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${id3}/cancel`, auth, {});
+        verifierHook = async (ctx) => ({ verified: true, active: false, taskId: ctx.taskId, executionGen: ctx.executionGen, requestId: 'wrong-req' });
+        const badReqId = await httpReq(5761, 'POST', `/tasks/${id3}/cancel-confirm`, auth, { executionGen: 2 });
+        assert.equal(badReqId.statusCode, 409);
+        const cur3AfterReqMismatch = await httpReq(5761, 'GET', `/tasks/${id3}`, auth);
+        assert.equal(cur3AfterReqMismatch.json.task.state, 'CANCELLING');
+
+        // 7e. Task transitions to COMPLETED while termination verification is pending -> stale confirm rejected (409), stays COMPLETED
+        const c4 = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'race-4', requestId: 'r-4', summary: 'complete race' });
+        const id4 = c4.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${id4}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${id4}/cancel`, auth, {});
+        let enteredVerifier4;
+        const verifierEntered4 = new Promise((r) => { enteredVerifier4 = r; });
+        let releaseVerifier4;
+        const verifierGate4 = new Promise((r) => { releaseVerifier4 = r; });
+        verifierHook = async (ctx) => {
+          enteredVerifier4();
+          await verifierGate4;
+          return { verified: true, active: false, taskId: ctx.taskId, executionGen: 1, requestId: ctx.requestId };
+        };
+        const inflightCompleteRace = httpReq(5761, 'POST', `/tasks/${id4}/cancel-confirm`, auth, { executionGen: 1 });
+        await verifierEntered4;
+        // Lease expires -> INTERRUPTED, re-approved -> QUEUED, pulled -> RUNNING gen=2, result -> COMPLETED gen=2
+        await new Promise((r) => setTimeout(r, 110));
+        await httpReq(5761, 'POST', `/tasks/${id4}/approve`, auth, {});
+        const pull4 = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(pull4.json.task.executionGen, 2);
+        const res4 = await httpReq(5761, 'POST', `/tasks/${id4}/result`, auth, { executionGen: 2, summary: 'done-before-cancel' });
+        assert.equal(res4.statusCode, 200);
+        assert.equal(res4.json.task.state, 'COMPLETED');
+        releaseVerifier4();
+        const staleCancelAfterComplete = await inflightCompleteRace;
+        assert.equal(staleCancelAfterComplete.statusCode, 409);
+        const cur4 = await httpReq(5761, 'GET', `/tasks/${id4}`, auth);
+        assert.equal(cur4.json.task.state, 'COMPLETED');
+        assert.equal(cur4.json.task.executionGen, 2);
+
+        results['P1-07'] = 'PASS (concurrent 200/409->CANCELLED, gen-change 409, state-change 409, mismatched requestId 409->CANCELLING, completed-during-verify 409->COMPLETED)';
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-08: Storage & retention limits (8 KB task, 1 MB state dir, non-terminal preservation, <=2 x 64 KB logs)
+    {
+      const stateDir = path.join(baseTmp, 'p108');
+      const token = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const auth = { authorization: `Bearer ${ownerToken}` };
+      const broker = await startBroker({ port: 5761, stateDir, token, ownerToken, leaseMs: 60 });
+      try {
+        // 8a. >8 KB task metadata rejected with 413 (multi-byte UTF-8 summary <=4096 chars but >8 KB bytes)
+        const bigUtf8 = '\u2603'.repeat(3000); // 3000 chars * 3 bytes = 9000 bytes > 8192
+        const over8k = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'big-8k', summary: bigUtf8 });
+        assert.equal(over8k.statusCode, 413);
+
+        // 8b. Cleanup/pruning preserves RUNNING, CANCELLING, and INTERRUPTED tasks while pruning COMPLETED
+        const completed = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'keep-done', summary: 'done' });
+        await httpReq(5761, 'POST', `/tasks/${completed.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${completed.json.task.id}/result`, auth, { executionGen: 1, summary: 'ok' });
+
+        const interr = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'keep-int', summary: 'int' });
+        await httpReq(5761, 'POST', `/tasks/${interr.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await new Promise((r) => setTimeout(r, 85)); // expires to INTERRUPTED
+
+        const canc = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'keep-canc', summary: 'canc' });
+        await httpReq(5761, 'POST', `/tasks/${canc.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${canc.json.task.id}/cancel`, auth, {});
+
+        // Fill up to 50 (46 fill + 1 RUNNING right before prune), then add 1 more -> COMPLETED is pruned, RUNNING/INTERRUPTED/CANCELLING preserved
+        for (let i = 0; i < 46; i++) {
+          const r = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: `fill-${i}`, summary: `f${i}` });
+          assert.equal(r.statusCode, 201);
+        }
+        const runTask = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'keep-run', summary: 'run' });
+        await httpReq(5761, 'POST', `/tasks/${runTask.json.task.id}/approve`, auth, {});
+        const pulledRun = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(pulledRun.json.task.id, runTask.json.task.id);
+
+        const triggerPrune = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'trigger-prune', summary: 'p' });
+        assert.equal(triggerPrune.statusCode, 201);
+        const listAfter = await httpReq(5761, 'GET', '/tasks', auth);
+        const idsAfter = new Set(listAfter.json.tasks.map((t) => t.id));
+        const byIdAfter = new Map(listAfter.json.tasks.map((t) => [t.id, t]));
+        assert.equal(idsAfter.has(completed.json.task.id), false, 'COMPLETED task should be FIFO-pruned');
+        assert.equal(idsAfter.has(interr.json.task.id), true, 'INTERRUPTED task must be preserved');
+        assert.equal(idsAfter.has(canc.json.task.id), true, 'CANCELLING task must be preserved');
+        assert.equal(idsAfter.has(runTask.json.task.id), true, 'RUNNING task must be preserved');
+        assert.equal(byIdAfter.get(runTask.json.task.id).state, 'RUNNING');
+
+        // 8c. 1 MB state directory quota returns 429
+        fs.writeFileSync(path.join(stateDir, 'quota-fill.bin'), Buffer.alloc(1024 * 1024));
+        const over1mb = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'over-1mb', summary: 'x' });
+        assert.equal(over1mb.statusCode, 429);
+        const measuredBytes = broker.store.getStateBytes();
+
+        results['P1-08'] = `PASS (>8KB 413, non-terminal RUNNING/INTERRUPTED/CANCELLING preserved on FIFO prune, 1MB dir 429 at ${measuredBytes} bytes)`;
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-09: Persistence consistency & rollback-safe failure injection (oversized result, persist failure in reportResult & confirmCancel)
+    {
+      const stateDir = path.join(baseTmp, 'p109');
+      const token = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const auth = { authorization: `Bearer ${ownerToken}` };
+      let failNextPersist = false;
+      const broker = await startBroker({
+        port: 5761,
+        stateDir,
+        token,
+        ownerToken,
+        persistHook: () => {
+          if (failNextPersist) {
+            failNextPersist = false;
+            throw new Error('Injected persistence failure');
+          }
+        },
+        terminationVerifier: async (ctx) => ({
+          verified: true,
+          active: false,
+          taskId: ctx.taskId,
+          executionGen: ctx.executionGen,
+          requestId: ctx.requestId,
+        }),
+      });
+      try {
+        // 9a. Oversized result (>8 KB) rejected with 413; memory & disk stay RUNNING with resultSummary=null
+        const t1 = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'p9-oversize', summary: 'ok' });
+        const id1 = t1.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${id1}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        const bigResult = '\u2603'.repeat(3000); // 9000 bytes > 8192
+        const resOversize = await httpReq(5761, 'POST', `/tasks/${id1}/result`, auth, { executionGen: 1, summary: bigResult });
+        assert.equal(resOversize.statusCode, 413);
+        const mem1 = await httpReq(5761, 'GET', `/tasks/${id1}`, auth);
+        assert.equal(mem1.json.task.state, 'RUNNING');
+        assert.equal(mem1.json.task.resultSummary, null);
+        const disk1 = JSON.parse(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8')).tasks.find((t) => t.id === id1);
+        assert.equal(disk1.state, 'RUNNING');
+        assert.equal(disk1.resultSummary, null);
+
+        // 9b. Simulated persist() failure during reportResult() -> 500, memory & disk stay RUNNING, temp file cleaned up
+        failNextPersist = true;
+        const resFailPersist = await httpReq(5761, 'POST', `/tasks/${id1}/result`, auth, { executionGen: 1, summary: 'should-not-commit' });
+        assert.equal(resFailPersist.statusCode, 500);
+        const mem1AfterFail = await httpReq(5761, 'GET', `/tasks/${id1}`, auth);
+        assert.equal(mem1AfterFail.json.task.state, 'RUNNING');
+        assert.equal(mem1AfterFail.json.task.resultSummary, null);
+        const disk1AfterFail = JSON.parse(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8')).tasks.find((t) => t.id === id1);
+        assert.equal(disk1AfterFail.state, 'RUNNING');
+        assert.equal(disk1AfterFail.resultSummary, null);
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+
+        // 9c. Simulated persist() failure during confirmCancel() -> 500, memory & disk stay CANCELLING, temp file cleaned up
+        await httpReq(5761, 'POST', `/tasks/${id1}/cancel`, auth, {});
+        failNextPersist = true;
+        const cancelFailPersist = await httpReq(5761, 'POST', `/tasks/${id1}/cancel-confirm`, auth, { executionGen: 1 });
+        assert.equal(cancelFailPersist.statusCode, 500);
+        const mem1CancelFail = await httpReq(5761, 'GET', `/tasks/${id1}`, auth);
+        assert.equal(mem1CancelFail.json.task.state, 'CANCELLING');
+        const disk1CancelFail = JSON.parse(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8')).tasks.find((t) => t.id === id1);
+        assert.equal(disk1CancelFail.state, 'CANCELLING');
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+
+        // Retry confirmCancel() without failure -> succeeds (200) -> CANCELLED
+        const cancelOk = await httpReq(5761, 'POST', `/tasks/${id1}/cancel-confirm`, auth, { executionGen: 1 });
+        assert.equal(cancelOk.statusCode, 200);
+        assert.equal(cancelOk.json.task.state, 'CANCELLED');
+
+        results['P1-09'] = 'PASS (oversized result 413 + persist-failure rollback in reportResult & confirmCancel + tmp cleanup)';
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-10: 1 MB state directory quota hard-cap boundary tests (including logs & rotation)
+    {
+      const stateDir = path.join(baseTmp, 'p110');
+      const token = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const auth = { authorization: `Bearer ${ownerToken}` };
+      const broker = await startBroker({ port: 5761, stateDir, token, ownerToken });
+      try {
+        // Generate rotated logs so logs/broker.log + logs/broker.log.1 are included in quota accounting
+        for (let i = 0; i < 1200; i++) {
+          broker.store.writeLog('quota_log_fill', 'y'.repeat(100));
+        }
+        const seed = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'q-seed', summary: 'seed' });
+        assert.equal(seed.statusCode, 201);
+        await httpReq(5761, 'POST', `/tasks/${seed.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth); // keep a RUNNING non-terminal task
+
+        const currentUsed = broker.store.getStateBytes();
+        const targetRemaining = 5000;
+        const padSize = broker.store.MAX_STATE_BYTES - currentUsed - targetRemaining;
+        assert.ok(padSize > 0, `Expected positive padSize, got ${padSize}`);
+        fs.writeFileSync(path.join(stateDir, 'quota-pad.bin'), Buffer.alloc(padSize));
+
+        // 10a. Task that fits within remaining ~5000 bytes is accepted (201) and total state dir stays <= 1 MB
+        const fitSummary = 'a'.repeat(1500);
+        const fitRes = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'q-fit', summary: fitSummary });
+        assert.equal(fitRes.statusCode, 201);
+        const bytesAfterFit = broker.store.getStateBytes();
+        assert.ok(bytesAfterFit <= broker.store.MAX_STATE_BYTES, `Expected <= ${broker.store.MAX_STATE_BYTES}, got ${bytesAfterFit}`);
+
+        // 10b. Task that exceeds remaining quota is rejected with 429, total stays <= 1 MB, and RUNNING task is preserved
+        const exceedSummary = 'b'.repeat(4000);
+        const exceedRes = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'q-exceed', summary: exceedSummary });
+        assert.equal(exceedRes.statusCode, 429);
+        const bytesAfterExceed = broker.store.getStateBytes();
+        assert.ok(bytesAfterExceed <= broker.store.MAX_STATE_BYTES, `Expected <= ${broker.store.MAX_STATE_BYTES}, got ${bytesAfterExceed}`);
+
+        const runningCheck = await httpReq(5761, 'GET', `/tasks/${seed.json.task.id}`, auth);
+        assert.equal(runningCheck.statusCode, 200);
+        assert.equal(runningCheck.json.task.state, 'RUNNING');
+
+        results['P1-10'] = `PASS (1MB hard cap enforced: fit=201 at ${bytesAfterFit}B, exceed=429 at ${bytesAfterExceed}B, RUNNING preserved)`;
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-11: Deterministic persistence-failure rollback for pullNextTask, heartbeat, requestCancel, setPaused
+    {
+      const stateDir = path.join(baseTmp, 'p111');
+      const token = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const auth = { authorization: `Bearer ${ownerToken}` };
+      let failNextPersist = false;
+      const broker = await startBroker({
+        port: 5761,
+        stateDir,
+        token,
+        ownerToken,
+        leaseMs: 5000,
+        persistHook: () => {
+          if (failNextPersist) {
+            failNextPersist = false;
+            throw new Error('Injected persistence failure');
+          }
+        },
+      });
+      try {
+        const created = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'p11-1', summary: 'rollback-mutators' });
+        const id = created.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${id}/approve`, auth, {});
+
+        // 11a. pullNextTask persistence failure -> 500, stays QUEUED gen=0 in memory and on disk, no .tmp left
+        failNextPersist = true;
+        const pullFail = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(pullFail.statusCode, 500);
+        const memAfterPullFail = await httpReq(5761, 'GET', `/tasks/${id}`, auth);
+        assert.equal(memAfterPullFail.json.task.state, 'QUEUED');
+        assert.equal(memAfterPullFail.json.task.executionGen, 0);
+        const diskAfterPullFail = JSON.parse(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8')).tasks.find((t) => t.id === id);
+        assert.equal(diskAfterPullFail.state, 'QUEUED');
+        assert.equal(diskAfterPullFail.executionGen, 0);
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+
+        // Normal pull succeeds -> RUNNING gen=1
+        const pullOk = await httpReq(5761, 'GET', '/tasks/next', auth);
+        assert.equal(pullOk.statusCode, 200);
+        assert.equal(pullOk.json.task.state, 'RUNNING');
+        assert.equal(pullOk.json.task.executionGen, 1);
+        const leaseBeforeHbFail = pullOk.json.task.leaseExpiresAt;
+
+        // 11b. heartbeat persistence failure -> 500, leaseExpiresAt unchanged in memory and on disk
+        failNextPersist = true;
+        const hbFail = await httpReq(5761, 'POST', `/tasks/${id}/heartbeat`, auth, { executionGen: 1 });
+        assert.equal(hbFail.statusCode, 500);
+        const memAfterHbFail = await httpReq(5761, 'GET', `/tasks/${id}`, auth);
+        assert.equal(memAfterHbFail.json.task.leaseExpiresAt, leaseBeforeHbFail);
+        const diskAfterHbFail = JSON.parse(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8')).tasks.find((t) => t.id === id);
+        assert.equal(diskAfterHbFail.leaseExpiresAt, leaseBeforeHbFail);
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+
+        // 11c. requestCancel persistence failure -> 500, stays RUNNING in memory and on disk
+        failNextPersist = true;
+        const cancelFail = await httpReq(5761, 'POST', `/tasks/${id}/cancel`, auth, {});
+        assert.equal(cancelFail.statusCode, 500);
+        const memAfterCancelFail = await httpReq(5761, 'GET', `/tasks/${id}`, auth);
+        assert.equal(memAfterCancelFail.json.task.state, 'RUNNING');
+        const diskAfterCancelFail = JSON.parse(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8')).tasks.find((t) => t.id === id);
+        assert.equal(diskAfterCancelFail.state, 'RUNNING');
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+
+        // Normal requestCancel succeeds -> CANCELLING
+        const cancelOk = await httpReq(5761, 'POST', `/tasks/${id}/cancel`, auth, {});
+        assert.equal(cancelOk.statusCode, 200);
+        assert.equal(cancelOk.json.task.state, 'CANCELLING');
+
+        // 11d. setPaused persistence failure -> 500, paused stays false in memory and on disk
+        failNextPersist = true;
+        const pauseFail = await httpReq(5761, 'POST', '/pause', auth, { paused: true });
+        assert.equal(pauseFail.statusCode, 500);
+        const healthAfterPauseFail = await httpReq(5761, 'GET', '/health', auth);
+        assert.equal(healthAfterPauseFail.json.paused, false);
+        const diskAfterPauseFail = JSON.parse(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8'));
+        assert.equal(diskAfterPauseFail.paused, false);
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+
+        // Normal setPaused succeeds -> paused=true
+        const pauseOk = await httpReq(5761, 'POST', '/pause', auth, { paused: true });
+        assert.equal(pauseOk.statusCode, 200);
+        assert.equal(pauseOk.json.paused, true);
+
+        results['P1-11'] = 'PASS (persist-failure rollback verified in memory & disk for pullNextTask, heartbeat, requestCancel, setPaused)';
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-12: Complete 1 MB hard-cap boundary tests across tasks, log append, log rotation, failed persistence, and non-terminal preservation
+    {
+      const stateDir = path.join(baseTmp, 'p112');
+      const token = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const auth = { authorization: `Bearer ${ownerToken}` };
+      let failNextPersist = false;
+      const broker = await startBroker({
+        port: 5761,
+        stateDir,
+        token,
+        ownerToken,
+        leaseMs: 250,
+        persistHook: () => {
+          if (failNextPersist) {
+            failNextPersist = false;
+            throw new Error('Injected persistence failure near quota');
+          }
+        },
+      });
+      try {
+        // Fill logs to trigger rotation so both broker.log and broker.log.1 exist near 64 KB
+        for (let i = 0; i < 900; i++) {
+          broker.store.writeLog('q12_rotate', 'z'.repeat(100));
+        }
+        const logsDir = path.join(stateDir, 'logs');
+        assert.ok(fs.readdirSync(logsDir).length <= 2);
+
+        // Create INTERRUPTED, CANCELLING, and RUNNING tasks
+        const tInt = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'q12-int', summary: 'int' });
+        await httpReq(5761, 'POST', `/tasks/${tInt.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await new Promise((r) => setTimeout(r, 280)); // -> INTERRUPTED
+
+        const tCanc = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'q12-canc', summary: 'canc' });
+        await httpReq(5761, 'POST', `/tasks/${tCanc.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${tCanc.json.task.id}/cancel`, auth, {});
+
+        const tRun = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'q12-run', summary: 'run' });
+        await httpReq(5761, 'POST', `/tasks/${tRun.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+
+        // Pad stateDir leaving tasks.json + 2200 bytes headroom (for atomic .tmp peak)
+        const tasksJsonSize12 = fs.statSync(path.join(stateDir, 'tasks.json')).size;
+        const padSize = broker.store.MAX_STATE_BYTES - broker.store.getStateBytes() - (tasksJsonSize12 + 2200);
+        assert.ok(padSize > 0, `Expected positive padSize, got ${padSize}`);
+        fs.writeFileSync(path.join(stateDir, 'q12-pad.bin'), Buffer.alloc(padSize));
+
+        // 12a. Task creation near quota boundary: small fits (201), oversized exceeds (429)
+        const fitTask = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'q12-fit', summary: 'ok' });
+        assert.equal(fitTask.statusCode, 201);
+        assert.ok(broker.store.getStateBytes() <= broker.store.MAX_STATE_BYTES);
+
+        const overTask = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'q12-over', summary: 'w'.repeat(2500) });
+        assert.equal(overTask.statusCode, 429);
+        assert.ok(broker.store.getStateBytes() <= broker.store.MAX_STATE_BYTES);
+
+        // 12b. Failed persistence near quota boundary leaves memory/disk consistent and cleans up .tmp
+        failNextPersist = true;
+        const failRes = await httpReq(5761, 'POST', `/tasks/${tRun.json.task.id}/heartbeat`, auth, { executionGen: 1 });
+        assert.equal(failRes.statusCode, 500);
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+        assert.ok(broker.store.getStateBytes() <= broker.store.MAX_STATE_BYTES);
+
+        // 12c. Log append near quota boundary: leave 1000B headroom -> writes within quota, drops once exceeding 1 MB
+        const curPadSize = fs.statSync(path.join(stateDir, 'q12-pad.bin')).size;
+        const extraPad = broker.store.MAX_STATE_BYTES - broker.store.getStateBytes() - 1000;
+        if (extraPad > 0) {
+          fs.writeFileSync(path.join(stateDir, 'q12-pad.bin'), Buffer.alloc(curPadSize + extraPad));
+        }
+        const beforeDrops = broker.store.getDroppedLogCount();
+        let wrote = 0;
+        let dropped = 0;
+        for (let i = 0; i < 60; i++) {
+          if (broker.store.writeLog('q12_edge', 'L'.repeat(100))) wrote += 1;
+          else dropped += 1;
+        }
+        assert.ok(wrote > 0, 'Expected at least one log write within remaining quota');
+        assert.ok(dropped > 0, 'Expected log writes exceeding 1 MB quota to be safely dropped');
+        assert.equal(broker.store.getDroppedLogCount(), beforeDrops + dropped);
+        const finalBytes = broker.store.getStateBytes();
+        assert.ok(finalBytes <= broker.store.MAX_STATE_BYTES, `Expected <= ${broker.store.MAX_STATE_BYTES}, got ${finalBytes}`);
+
+        const logFiles = fs.readdirSync(logsDir);
+        assert.ok(logFiles.length <= 2);
+        for (const f of logFiles) {
+          assert.ok(fs.statSync(path.join(logsDir, f)).size <= broker.store.MAX_LOG_BYTES);
+        }
+
+        // 12d. Verify RUNNING, CANCELLING, and INTERRUPTED tasks were never deleted
+        const allTasks = await httpReq(5761, 'GET', '/tasks', auth);
+        const byId = new Map(allTasks.json.tasks.map((t) => [t.id, t]));
+        assert.equal(byId.get(tInt.json.task.id).state, 'INTERRUPTED');
+        assert.equal(byId.get(tCanc.json.task.id).state, 'CANCELLING');
+        assert.equal(byId.get(tRun.json.task.id).state, 'RUNNING');
+
+        results['P1-12'] = `PASS (hard cap ${finalBytes}B <= ${broker.store.MAX_STATE_BYTES}B, logs<=2x64KB, dropped=${dropped}, RUNNING/CANCELLING/INTERRUPTED preserved)`;
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // P1-13: Atomic persistence peak quota (currentStateDirBytes + temporaryFileBytes <= 1 MB)
+    {
+      const stateDir = path.join(baseTmp, 'p113');
+      const token = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const auth = { authorization: `Bearer ${ownerToken}` };
+      let failNextPersist = false;
+      let persistHookCalls = 0;
+      let maxObservedPeakBytes = 0;
+      const measureStateDir = (dir) => fs.readdirSync(dir, { withFileTypes: true }).reduce(
+        (sum, e) => sum + (e.isDirectory() ? measureStateDir(path.join(dir, e.name)) : e.isFile() ? fs.statSync(path.join(dir, e.name)).size : 0),
+        0
+      );
+      const broker = await startBroker({
+        port: 5761,
+        stateDir,
+        token,
+        ownerToken,
+        leaseMs: 300,
+        persistHook: ({ tmp }) => {
+          persistHookCalls += 1;
+          assert.equal(fs.existsSync(tmp), true, 'Temporary file must exist during persistHook');
+          const peakBytes = measureStateDir(stateDir);
+          if (peakBytes > maxObservedPeakBytes) maxObservedPeakBytes = peakBytes;
+          assert.ok(peakBytes <= 1024 * 1024, `Observed peak ${peakBytes} > 1048576`);
+          if (failNextPersist) {
+            failNextPersist = false;
+            throw new Error('Injected persistence failure after .tmp creation');
+          }
+        },
+      });
+      try {
+        // Seed INTERRUPTED, CANCELLING, and RUNNING tasks with ~4000B summary so tasks.json is ~5 KB
+        const tInt = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'p13-int', summary: 'x'.repeat(3500) });
+        await httpReq(5761, 'POST', `/tasks/${tInt.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await new Promise((r) => setTimeout(r, 330)); // -> INTERRUPTED
+
+        const tCanc = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'p13-canc', summary: 'canc' });
+        await httpReq(5761, 'POST', `/tasks/${tCanc.json.task.id}/approve`, auth, {});
+        await httpReq(5761, 'GET', '/tasks/next', auth);
+        await httpReq(5761, 'POST', `/tasks/${tCanc.json.task.id}/cancel`, auth, {});
+
+        const tRun = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'p13-run', summary: 'run' });
+        await httpReq(5761, 'POST', `/tasks/${tRun.json.task.id}/approve`, auth, {});
+        const pullRun = await httpReq(5761, 'GET', '/tasks/next', auth);
+        const runLeaseBefore = pullRun.json.task.leaseExpiresAt;
+
+        const tasksJsonBytes = fs.statSync(path.join(stateDir, 'tasks.json')).size;
+        assert.ok(tasksJsonBytes > 4000, `Expected tasks.json > 4000B, got ${tasksJsonBytes}`);
+
+        // 13a. Peak quota rejection: leave 2500B headroom (post-rename +300B task would fit, but existing + .tmp > 1 MB)
+        const padPath = path.join(stateDir, 'q13-pad.bin');
+        const padTight = broker.store.MAX_STATE_BYTES - broker.store.getStateBytes() - 2500;
+        assert.ok(padTight > 0);
+        fs.writeFileSync(padPath, Buffer.alloc(padTight));
+
+        const hookCallsBeforeReject = persistHookCalls;
+        const rejectRes = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'p13-reject', summary: 'small' });
+        assert.equal(rejectRes.statusCode, 429);
+        assert.equal(persistHookCalls, hookCallsBeforeReject, 'persistHook must not run and .tmp must not be created on peak rejection');
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+
+        // 13b. Peak quota acceptance: shrink padding to leave enough headroom for existing state + full .tmp
+        const padLoose = padTight - (tasksJsonBytes + 1500);
+        assert.ok(padLoose > 0);
+        fs.writeFileSync(padPath, Buffer.alloc(padLoose));
+
+        const acceptRes = await httpReq(5761, 'POST', '/tasks', auth, { idempotencyKey: 'p13-accept', summary: 'fits-peak' });
+        assert.equal(acceptRes.statusCode, 201);
+        assert.ok(persistHookCalls > hookCallsBeforeReject);
+        assert.ok(maxObservedPeakBytes <= broker.store.MAX_STATE_BYTES);
+
+        // 13c. Failure cleanup after .tmp creation: inject failure, verify 500, .tmp removed, RAM/disk consistent, <= 1 MB
+        failNextPersist = true;
+        const failHb = await httpReq(5761, 'POST', `/tasks/${tRun.json.task.id}/heartbeat`, auth, { executionGen: 1 });
+        assert.equal(failHb.statusCode, 500);
+        assert.deepEqual(fs.readdirSync(stateDir).filter((f) => f.endsWith('.tmp')), []);
+        const memRunAfterFail = await httpReq(5761, 'GET', `/tasks/${tRun.json.task.id}`, auth);
+        assert.equal(memRunAfterFail.json.task.leaseExpiresAt, runLeaseBefore);
+        const diskRunAfterFail = JSON.parse(fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8')).tasks.find((t) => t.id === tRun.json.task.id);
+        assert.equal(diskRunAfterFail.leaseExpiresAt, runLeaseBefore);
+        assert.ok(broker.store.getStateBytes() <= broker.store.MAX_STATE_BYTES);
+
+        // 13d. Preservation: RUNNING, CANCELLING, and INTERRUPTED tasks remain intact
+        const allTasks = await httpReq(5761, 'GET', '/tasks', auth);
+        const byId = new Map(allTasks.json.tasks.map((t) => [t.id, t]));
+        assert.equal(byId.get(tInt.json.task.id).state, 'INTERRUPTED');
+        assert.equal(byId.get(tCanc.json.task.id).state, 'CANCELLING');
+        assert.equal(byId.get(tRun.json.task.id).state, 'RUNNING');
+
+        results['P1-13'] = `PASS (peak-quota reject 429 before .tmp, accept 201 with observedPeak=${maxObservedPeakBytes}B <= ${broker.store.MAX_STATE_BYTES}B, fail-cleanup consistent, non-terminal preserved)`;
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // EF-1: Role-scoped authentication (Owner/Worker/Pet) and HTTP input hardening (400 on malformed URI / non-object JSON)
+    {
+      const stateDir = path.join(baseTmp, 'ef1');
+      const workerToken = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const petToken = crypto.randomBytes(32).toString('hex');
+      const ownerAuth = { authorization: `Bearer ${ownerToken}` };
+      const workerAuth = { authorization: `Bearer ${workerToken}` };
+      const petAuth = { authorization: `Bearer ${petToken}` };
+
+      // Missing Owner or Worker token, empty Pet token, or duplicate tokens must fail closed at startup
+      assert.throws(() => startBroker({ port: 5761, stateDir, token: workerToken }), /BROKER_OWNER_TOKEN/);
+      assert.throws(() => startBroker({ port: 5761, stateDir, ownerToken }), /BROKER_API_TOKEN/);
+      assert.throws(() => startBroker({ port: 5761, stateDir, token: '   ', ownerToken }), /BROKER_API_TOKEN/);
+      assert.throws(() => startBroker({ port: 5761, stateDir, token: workerToken, ownerToken: '   ' }), /BROKER_OWNER_TOKEN/);
+      assert.throws(() => startBroker({ port: 5761, stateDir, token: workerToken, ownerToken, petToken: '   ' }), /BROKER_PET_TOKEN/);
+      assert.throws(() => startBroker({ port: 5761, stateDir, token: workerToken, ownerToken: workerToken }));
+      assert.throws(() => startBroker({ port: 5761, stateDir, token: workerToken, ownerToken, petToken: ownerToken }));
+      assert.throws(() => startBroker({ port: 5761, stateDir, token: workerToken, ownerToken, petToken: workerToken }));
+
+      const broker = await startBroker({ port: 5761, stateDir, token: workerToken, ownerToken, petToken });
+      try {
+        // Missing/unknown token -> 401
+        assert.equal((await httpReq(5761, 'GET', '/health')).statusCode, 401);
+        assert.equal((await httpReq(5761, 'GET', '/health', { authorization: 'Bearer invalid-tok' })).statusCode, 401);
+
+        // Read-only routes: Owner, Worker, and Pet all allowed (200)
+        for (const a of [ownerAuth, workerAuth, petAuth]) {
+          assert.equal((await httpReq(5761, 'GET', '/health', a)).statusCode, 200);
+          assert.equal((await httpReq(5761, 'GET', '/tasks', a)).statusCode, 200);
+        }
+
+        // Owner-only POST /tasks: Worker and Pet rejected with 403; Owner succeeds (201)
+        assert.equal((await httpReq(5761, 'POST', '/tasks', workerAuth, { idempotencyKey: 'ef1-w', summary: 'no' })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/tasks', petAuth, { idempotencyKey: 'ef1-p', summary: 'no' })).statusCode, 403);
+        const c1 = await httpReq(5761, 'POST', '/tasks', ownerAuth, { idempotencyKey: 'ef1-1', summary: 'ef1 task' });
+        assert.equal(c1.statusCode, 201);
+        const t1 = c1.json.task.id;
+
+        const cAbort = await httpReq(5761, 'POST', '/tasks', ownerAuth, { idempotencyKey: 'ef1-abort', summary: 'abort' });
+        assert.equal(cAbort.statusCode, 201);
+        const tAbort = cAbort.json.task.id;
+
+        // Pet can read GET /tasks/:id (200)
+        assert.equal((await httpReq(5761, 'GET', `/tasks/${t1}`, petAuth)).statusCode, 200);
+
+        // Owner-only /pause, /approve, /abort: Worker & Pet rejected with 403
+        assert.equal((await httpReq(5761, 'POST', '/pause', workerAuth, { paused: true })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/pause', petAuth, { paused: true })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: true })).statusCode, 200);
+        assert.equal((await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: false })).statusCode, 200);
+
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/approve`, workerAuth, {})).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/approve`, petAuth, {})).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/approve`, ownerAuth, {})).statusCode, 200);
+
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tAbort}/abort`, workerAuth, {})).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tAbort}/abort`, petAuth, {})).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tAbort}/abort`, ownerAuth, {})).statusCode, 200);
+
+        // Pet strictly read-only on GET /tasks/next and Worker POST routes (403)
+        assert.equal((await httpReq(5761, 'GET', '/tasks/next', petAuth)).statusCode, 403);
+        const pull = await httpReq(5761, 'GET', '/tasks/next', workerAuth);
+        assert.equal(pull.statusCode, 200);
+        assert.equal(pull.json.task.id, t1);
+
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/heartbeat`, petAuth, { executionGen: 1 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/heartbeat`, workerAuth, { executionGen: 1 })).statusCode, 200);
+
+        // Owner-only /cancel: Worker & Pet rejected with 403; Owner succeeds (200)
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/cancel`, workerAuth, {})).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/cancel`, petAuth, {})).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/cancel`, ownerAuth, {})).statusCode, 200);
+
+        // Worker cancel-ack & cancel-confirm (fail-closed 409); Pet gets 403
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/cancel-ack`, petAuth, { executionGen: 1 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/cancel-ack`, workerAuth, { executionGen: 1 })).statusCode, 200);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/cancel-confirm`, petAuth, { executionGen: 1 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/cancel-confirm`, workerAuth, { executionGen: 1 })).statusCode, 409);
+
+        // Input hardening: malformed URI encoding -> 400
+        assert.equal((await httpReq(5761, 'GET', '/tasks/%ZZ', ownerAuth)).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', '/tasks/%E0%A4%A/approve', ownerAuth, {})).statusCode, 400);
+
+        // Input hardening: non-object JSON bodies -> 400
+        for (const badJson of ['null', '123', '"str"', 'true', '[]']) {
+          assert.equal((await httpReq(5761, 'POST', '/tasks', ownerAuth, badJson)).statusCode, 400);
+          assert.equal((await httpReq(5761, 'POST', '/pause', ownerAuth, badJson)).statusCode, 400);
+        }
+
+        // Zero token exposure on disk
+        const tasksText = fs.readFileSync(path.join(stateDir, 'tasks.json'), 'utf8');
+        const logText = fs.readFileSync(path.join(stateDir, 'logs', 'broker.log'), 'utf8');
+        for (const secret of [workerToken, ownerToken, petToken]) {
+          assert.equal(tasksText.includes(secret), false);
+          assert.equal(logText.includes(secret), false);
+        }
+
+        results['EF-1'] = 'PASS (Owner/Worker/Pet RBAC 403 boundaries, 401 invalid, 400 malformed URI & non-object JSON, zero token exposure)';
+      } finally {
+        await broker.close();
+      }
+    }
+
+    // EF-2: v2 envelope migration, Event Store, Owner attention, prefix-only pruning, 512 KB sub-cap, fail-closed recovery
+    {
+      // 2a. Legacy v1 -> v2 migration with RUNNING task reconciliation
+      const v1Dir = path.join(baseTmp, 'ef2-v1');
+      fs.mkdirSync(v1Dir, { recursive: true });
+      fs.writeFileSync(path.join(v1Dir, 'tasks.json'), JSON.stringify({
+        paused: false,
+        tasks: [
+          {
+            id: 'tsk-legacy1',
+            idempotencyKey: 'leg-1',
+            requestId: 'req-leg-1',
+            state: 'RUNNING',
+            executionGen: 1,
+            leaseExpiresAt: Date.now() + 60000,
+            cancelAckAt: null,
+            summary: 'legacy running',
+            resultSummary: null,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+        ],
+      }, null, 2));
+
+      const workerToken = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const ownerAuth = { authorization: `Bearer ${ownerToken}` };
+      const bMig = await startBroker({ port: 5761, stateDir: v1Dir, token: workerToken, ownerToken });
+      try {
+        const snap = bMig.store.getEventFoundationSnapshot();
+        assert.equal(snap.schemaVersion, 2);
+        assert.equal(snap.lastCommittedSeq, 1);
+        assert.equal(snap.oldestAvailableSeq, 1);
+        assert.equal(snap.events.length, 1);
+        assert.equal(snap.events[0].eventType, 'task.interrupted');
+        assert.equal(snap.events[0].taskId, 'tsk-legacy1');
+        assert.equal(snap.events[0].executionGen, 1);
+        assert.equal(snap.events[0].attentionRel.role, 'opening');
+        assert.equal(snap.ownerAttention.length, 1);
+        assert.equal(snap.ownerAttention[0].resolvedAt, null);
+        const migratedDisk = JSON.parse(fs.readFileSync(path.join(v1Dir, 'tasks.json'), 'utf8'));
+        assert.equal(migratedDisk.schemaVersion, 2);
+      } finally {
+        await bMig.close();
+      }
+
+      // 2b. Event schema, monotonic seq across restarts, (taskId, executionGen) attention isolation, non_task events
+      const ef2Dir = path.join(baseTmp, 'ef2-main');
+      const b1 = await startBroker({ port: 5761, stateDir: ef2Dir, token: workerToken, ownerToken, leaseMs: 60 });
+      try {
+        const c1 = await httpReq(5761, 'POST', '/tasks', ownerAuth, { idempotencyKey: 'ef2-1', requestId: 'r-ef2-1', summary: 'ef2' });
+        const t1 = c1.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${t1}/approve`, ownerAuth, {});
+        await httpReq(5761, 'GET', '/tasks/next', ownerAuth); // gen=1 RUNNING
+        await new Promise((r) => setTimeout(r, 85)); // lease expires -> INTERRUPTED (gen=1)
+        await httpReq(5761, 'GET', `/tasks/${t1}`, ownerAuth); // triggers expireStaleLeases -> INTERRUPTED event
+        await httpReq(5761, 'POST', `/tasks/${t1}/approve`, ownerAuth, {}); // resolves gen=1 INTERRUPTED
+        await httpReq(5761, 'GET', '/tasks/next', ownerAuth); // gen=2 RUNNING
+        await httpReq(5761, 'POST', `/tasks/${t1}/result`, ownerAuth, { executionGen: 2, summary: 'done' }); // COMPLETED
+        await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: true }); // non_task broker.paused
+
+        const snap1 = b1.store.getEventFoundationSnapshot();
+        assert.equal(snap1.lastCommittedSeq, 8);
+        assert.equal(snap1.events.length, 8);
+        for (let i = 0; i < snap1.events.length; i++) {
+          const e = snap1.events[i];
+          assert.equal(e.seq, i + 1);
+          assert.match(e.eventId, new RegExp(`^evt-${e.seq}-[0-9a-f]{8}$`));
+          assert.equal(e.schemaVersion, 1);
+          assert.ok(Buffer.byteLength(JSON.stringify(e.payload), 'utf8') <= 512);
+        }
+        const pauseEvt = snap1.events[7];
+        assert.equal(pauseEvt.eventKind, 'non_task');
+        assert.equal(pauseEvt.taskId, null);
+        assert.equal(pauseEvt.executionGen, null);
+        assert.equal(pauseEvt.objectId, 'broker');
+        assert.equal(pauseEvt.attentionRel.role, 'none');
+      } finally {
+        await b1.close();
+      }
+
+      // Restart preserves monotonic lastCommittedSeq (never resets or reuses seq)
+      const b2 = await startBroker({ port: 5761, stateDir: ef2Dir, token: workerToken, ownerToken });
+      try {
+        await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: false });
+        const snap2 = b2.store.getEventFoundationSnapshot();
+        assert.equal(snap2.lastCommittedSeq, 9);
+        assert.equal(snap2.events[8].seq, 9);
+      } finally {
+        await b2.close();
+      }
+
+      // 2c. Prefix-only pruning, Owner-attention pinning, and 512 KB Event Foundation sub-cap (429 fail-closed)
+      const pruneDir = path.join(baseTmp, 'ef2-prune');
+      const store = createStore(pruneDir);
+      // Create 502 non_task ordinary events (via setPaused) -> prefix-pruned to MAX_EVENTS=500, contiguous seq 3..502
+      for (let i = 0; i < 502; i++) {
+        store.setPaused(i % 2 === 0);
+      }
+      let pSnap = store.getEventFoundationSnapshot();
+      assert.equal(pSnap.lastCommittedSeq, 502);
+      assert.equal(pSnap.oldestAvailableSeq, 3);
+      assert.equal(pSnap.events.length, 500);
+      assert.equal(pSnap.events[0].seq, 3);
+      assert.equal(pSnap.events[499].seq, 502);
+
+      // Now open an unresolved Owner-attention event (AWAITING_APPROVAL) and push >500 ordinary events behind it:
+      // Prefix-only pruning MUST stop when that unresolved opening event reaches events[0], then fail closed (429) on 512 KB cap!
+      const pinnedDir = path.join(baseTmp, 'ef2-pin');
+      const pinStore = createStore(pinnedDir);
+      const pinnedTask = pinStore.createTask({ idempotencyKey: 'pin-1', summary: 'pinned-owner-attention' });
+      assert.equal(pinnedTask.state, 'AWAITING_APPROVAL');
+      let hit429 = false;
+      for (let i = 0; i < 1200; i++) {
+        try {
+          pinStore.setPaused(i % 2 === 0);
+        } catch (err) {
+          assert.equal(err.statusCode, 429);
+          hit429 = true;
+          break;
+        }
+      }
+      assert.equal(hit429, true, 'Expected 429 fail-closed when unresolved Owner-attention blocks prefix pruning under 512 KB cap');
+      const pinSnap = pinStore.getEventFoundationSnapshot();
+      assert.equal(pinSnap.oldestAvailableSeq, 1);
+      assert.equal(pinSnap.events[0].taskId, pinnedTask.id);
+      assert.equal(pinSnap.events[0].attentionRel.role, 'opening');
+      assert.ok(pinSnap.eventFoundationBytes <= pinStore.MAX_EVENT_FOUNDATION_BYTES);
+      assert.ok(pinStore.getStateBytes() <= pinStore.MAX_STATE_BYTES);
+      assert.deepEqual(fs.readdirSync(pinnedDir).filter((f) => f.endsWith('.tmp')), []);
+
+      // 2d. Corrupt or missing authoritative storage fails closed on startup
+      const corruptDir = path.join(baseTmp, 'ef2-corrupt');
+      fs.mkdirSync(corruptDir, { recursive: true });
+      fs.writeFileSync(path.join(corruptDir, 'tasks.json'), '{bad json');
+      assert.throws(() => createStore(corruptDir));
+
+      const gapDir = path.join(baseTmp, 'ef2-gap');
+      fs.mkdirSync(gapDir, { recursive: true });
+      fs.writeFileSync(path.join(gapDir, 'tasks.json'), JSON.stringify({
+        schemaVersion: 2,
+        paused: false,
+        lastCommittedSeq: 3,
+        oldestAvailableSeq: 1,
+        tasks: [],
+        events: [
+          { schemaVersion: 1, seq: 1, eventId: 'evt-1-aaaaaaaa', eventKind: 'non_task', eventType: 'broker.paused', taskId: null, executionGen: null, objectId: 'broker', timestamp: '2026-12-04T00:00:00.000Z', attentionRel: { role: 'none', attentionId: null }, payload: { paused: true } },
+          { schemaVersion: 1, seq: 3, eventId: 'evt-3-bbbbbbbb', eventKind: 'non_task', eventType: 'broker.resumed', taskId: null, executionGen: null, objectId: 'broker', timestamp: '2026-12-04T00:00:01.000Z', attentionRel: { role: 'none', attentionId: null }, payload: { paused: false } },
+        ],
+        ownerAttention: [],
+      }));
+      assert.throws(() => createStore(gapDir), /internal sequence gap/);
+
+      const orphanTmpDir = path.join(baseTmp, 'ef2-orphantmp');
+      fs.mkdirSync(orphanTmpDir, { recursive: true });
+      fs.writeFileSync(path.join(orphanTmpDir, '.tasks.1234.abcd1234.tmp'), '{}');
+      assert.throws(() => createStore(orphanTmpDir), /Missing authoritative tasks\.json/);
+
+      results['EF-2'] = `PASS (v1->v2 migration, schema/seq, (taskId,gen) attention, prefix-prune seq=${pSnap.oldestAvailableSeq}..${pSnap.lastCommittedSeq}, 512KB cap 429 fail-closed, corrupt/missing fail-closed)`;
+    }
+
+    // EF-2.1: Event schema conformance & negative validation tests + atomic resolved-attention pruning
+    {
+      const baseValidTaskEvent = {
+        schemaVersion: 1,
+        seq: 1,
+        eventId: 'evt-1-abcd1234',
+        eventKind: 'task',
+        eventType: 'task.created',
+        taskId: 'tsk-1',
+        executionGen: 0,
+        objectId: null,
+        timestamp: '2026-12-04T00:00:00.000Z',
+        attentionRel: { role: 'opening', attentionId: 'att-1-abcd1234' },
+        payload: { state: 'AWAITING_APPROVAL' },
+      };
+      validateEvent(baseValidTaskEvent);
+
+      // Missing required fields
+      for (const field of ['schemaVersion', 'seq', 'eventId', 'eventKind', 'eventType', 'timestamp', 'attentionRel', 'payload']) {
+        const clone = { ...baseValidTaskEvent };
+        delete clone[field];
+        assert.throws(() => validateEvent(clone), `Expected missing ${field} to throw`);
+      }
+
+      // Malformed attentionRel
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, attentionRel: [] }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, attentionRel: { role: 'bogus', attentionId: 'att-1' } }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, attentionRel: { role: 'opening', attentionId: null } }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, attentionRel: { role: 'none', attentionId: 'att-1' } }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, attentionRel: { role: 'none', attentionId: null, extra: 1 } }));
+
+      // Invalid eventKind & mixed conditional fields
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, eventKind: 'unknown' }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, taskId: null }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, executionGen: -1 }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, objectId: 'broker' }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, eventKind: 'non_task', taskId: 'tsk-1', executionGen: null, objectId: 'broker' }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, eventKind: 'non_task', taskId: null, executionGen: 0, objectId: 'broker' }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, eventKind: 'non_task', taskId: null, executionGen: null, objectId: '' }));
+      assert.throws(() => validateEvent({ ...baseValidTaskEvent, payload: { big: 'x'.repeat(600) } }));
+
+      // Invalid ownerAttention cross-references fail closed on startup
+      const badAttDir = path.join(baseTmp, 'ef21-bad-att');
+      fs.mkdirSync(badAttDir, { recursive: true });
+      fs.writeFileSync(path.join(badAttDir, 'tasks.json'), JSON.stringify({
+        schemaVersion: 2,
+        paused: false,
+        lastCommittedSeq: 1,
+        oldestAvailableSeq: 1,
+        tasks: [],
+        events: [baseValidTaskEvent],
+        ownerAttention: [], // missing matching ownerAttention for opening event
+      }));
+      assert.throws(() => createStore(badAttDir), /missing matching ownerAttention/);
+
+      // Resolved attention + its opening event are pruned atomically together
+      const atomicPruneDir = path.join(baseTmp, 'ef21-atomic-prune');
+      const apStore = createStore(atomicPruneDir);
+      const t = apStore.createTask({ idempotencyKey: 'ap-1', summary: 'atomic prune' }); // seq 1: opening att
+      apStore.approveTask(t.id); // seq 2: resolves att from seq 1
+      assert.equal(apStore.getEventFoundationSnapshot().ownerAttention.length, 1);
+      for (let i = 0; i < 499; i++) {
+        apStore.setPaused(i % 2 === 0); // pushes total events to 501 -> prunes seq 1 + its resolved attention
+      }
+      const apSnap = apStore.getEventFoundationSnapshot();
+      assert.equal(apSnap.oldestAvailableSeq, 2);
+      assert.equal(apSnap.events[0].seq, 2);
+      assert.equal(apSnap.ownerAttention.length, 0, 'Resolved ownerAttention must be pruned atomically with its opening event');
+
+      results['EF-2.1'] = 'PASS (canonical schema, negative attentionRel/mixed-variant validation, ownerAttention ref integrity, atomic resolved-attention pruning)';
+    }
+
+    // EF-3: Independent consumers, contiguous ACK, snapshot resync, consumer-aware pruning, Owner-only ack-failure
+    {
+      const ef3Dir = path.join(baseTmp, 'ef3-main');
+      const workerToken = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const petToken = crypto.randomBytes(32).toString('hex');
+      const ownerAuth = { authorization: `Bearer ${ownerToken}` };
+      const workerAuth = { authorization: `Bearer ${workerToken}` };
+      const petAuth = { authorization: `Bearer ${petToken}` };
+
+      const broker = await startBroker({ port: 5761, stateDir: ef3Dir, token: workerToken, ownerToken, petToken });
+      try {
+        // Generate 5 events via pause/unpause & task lifecycle
+        const c1 = await httpReq(5761, 'POST', '/tasks', ownerAuth, { idempotencyKey: 'ef3-1', summary: 'ef3' });
+        const t1 = c1.json.task.id; // seq 1: task.created
+        await httpReq(5761, 'POST', `/tasks/${t1}/approve`, ownerAuth, {}); // seq 2: task.approved
+        await httpReq(5761, 'GET', '/tasks/next', workerAuth); // seq 3: task.started (gen=1)
+        await httpReq(5761, 'POST', `/tasks/${t1}/result`, workerAuth, { executionGen: 1, summary: 'ok' }); // seq 4: task.completed
+        await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: true }); // seq 5: broker.paused
+
+        // Invalid GET /events params -> 400
+        assert.equal((await httpReq(5761, 'GET', '/events?sinceSeq=abc', petAuth)).statusCode, 400);
+        assert.equal((await httpReq(5761, 'GET', '/events?limit=0', petAuth)).statusCode, 400);
+
+        // Pet retrieves events from sinceSeq=0 and sinceSeq=3 (at-least-once replay)
+        const evAll = await httpReq(5761, 'GET', '/events?sinceSeq=0', petAuth);
+        assert.equal(evAll.statusCode, 200);
+        assert.equal(evAll.json.resyncRequired, false);
+        assert.equal(evAll.json.events.length, 5);
+        const evTail = await httpReq(5761, 'GET', '/events?sinceSeq=3', petAuth);
+        assert.equal(evTail.json.events.length, 2);
+        assert.equal(evTail.json.events[0].seq, 4);
+
+        // Pet cannot ACK or resync another consumer's cursor (403)
+        assert.equal((await httpReq(5761, 'POST', '/consumers/orch/ack', petAuth, { ackSeq: 1 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/orch/resync', petAuth, { snapshotSeq: 5 })).statusCode, 403);
+
+        // Contiguous ACK progression, duplicate ACK, and invalid/future/skipped ACK rejection
+        assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: -1 })).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 99 })).statusCode, 409); // future
+        assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 3 })).statusCode, 409); // skipped without expectedPrevSeq
+
+        const ack1 = await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 1 });
+        assert.equal(ack1.statusCode, 200);
+        assert.equal(ack1.json.duplicate, false);
+        assert.equal(ack1.json.consumer.lastAckedSeq, 1);
+
+        // Duplicate ACK -> idempotent 200
+        const ack1Dup = await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 1 });
+        assert.equal(ack1Dup.statusCode, 200);
+        assert.equal(ack1Dup.json.duplicate, true);
+
+        // Skipped expectedPrevSeq -> 409
+        assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 4, expectedPrevSeq: 0 })).statusCode, 409);
+        // Valid cumulative batch ACK with expectedPrevSeq=1 -> 200
+        const ack3 = await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 3, expectedPrevSeq: 1 });
+        assert.equal(ack3.statusCode, 200);
+        assert.equal(ack3.json.consumer.lastAckedSeq, 3);
+
+        // ACK never deletes events directly
+        assert.equal(broker.store.getEventFoundationSnapshot().events.length, 5);
+
+        // Independent second consumer ('orch') advances to 5 without affecting 'pet' (still at 3)
+        const orchAck = await httpReq(5761, 'POST', '/consumers/orch/ack', ownerAuth, { ackSeq: 5, expectedPrevSeq: 0 });
+        assert.equal(orchAck.statusCode, 200);
+        assert.equal(broker.store.getConsumers().pet.lastAckedSeq, 3);
+        assert.equal(broker.store.getConsumers().orch.lastAckedSeq, 5);
+
+        // Owner-only POST /tasks/:id/ack-failure
+        const cFail = await httpReq(5761, 'POST', '/tasks', ownerAuth, { idempotencyKey: 'ef3-fail', summary: 'will fail' });
+        const tFail = cFail.json.task.id;
+        await httpReq(5761, 'POST', `/tasks/${tFail}/abort`, ownerAuth, { targetState: 'FAILED' }); // FAILED at gen=0
+
+        // Worker, Pet, non-FAILED task, unknown task, and stale executionGen all rejected
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tFail}/ack-failure`, workerAuth, { executionGen: 0 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tFail}/ack-failure`, petAuth, { executionGen: 0 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1}/ack-failure`, ownerAuth, { executionGen: 1 })).statusCode, 409); // COMPLETED
+        assert.equal((await httpReq(5761, 'POST', '/tasks/tsk-missing/ack-failure', ownerAuth, { executionGen: 0 })).statusCode, 404);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tFail}/ack-failure`, ownerAuth, { executionGen: 1 })).statusCode, 409); // stale/wrong gen
+
+        // Owner ack-failure with exact (taskId, executionGen=0) succeeds and is idempotent
+        const ackFailOk = await httpReq(5761, 'POST', `/tasks/${tFail}/ack-failure`, ownerAuth, { executionGen: 0, reason: 'reviewed' });
+        assert.equal(ackFailOk.statusCode, 200);
+        assert.equal(ackFailOk.json.duplicate, false);
+        assert.equal(ackFailOk.json.audit.ownerActorId, 'owner');
+        assert.equal(ackFailOk.json.audit.executionGen, 0);
+        const ackFailDup = await httpReq(5761, 'POST', `/tasks/${tFail}/ack-failure`, ownerAuth, { executionGen: 0 });
+        assert.equal(ackFailDup.statusCode, 200);
+        assert.equal(ackFailDup.json.duplicate, true);
+      } finally {
+        await broker.close();
+      }
+
+      // Restart preserves consumers.json cursors
+      const bRestart = await startBroker({ port: 5761, stateDir: ef3Dir, token: workerToken, ownerToken, petToken });
+      try {
+        assert.equal(bRestart.store.getConsumers().pet.lastAckedSeq, 3);
+        assert.equal(bRestart.store.getConsumers().orch.lastAckedSeq, 5);
+      } finally {
+        await bRestart.close();
+      }
+
+      // Consumer-aware pruning + CURSOR_EXPIRED + Snapshot Resync
+      const pruneConsDir = path.join(baseTmp, 'ef3-prune');
+      const pcStore = createStore(pruneConsDir);
+      pcStore.registerConsumer('pet', 0);
+      pcStore.registerConsumer('orch', 0);
+      for (let i = 0; i < 510; i++) pcStore.setPaused(i % 2 === 0);
+      // Both consumers at 0 -> all 510 events pinned until they ACK (oldestAvailableSeq stays 1)
+      let pcSnap = pcStore.getEventFoundationSnapshot();
+      assert.equal(pcSnap.oldestAvailableSeq, 1);
+      assert.equal(pcSnap.events.length, 510);
+
+      // Advance 'orch' to 510 while 'pet' stays at 2 -> events 1..2 pruned, 3..510 still pinned by 'pet'!
+      pcStore.ackConsumer('orch', 510, 0);
+      pcStore.ackConsumer('pet', 2, 0);
+      pcStore.setPaused(false); // seq 511 triggers prune of 1..2 only
+      pcSnap = pcStore.getEventFoundationSnapshot();
+      assert.equal(pcSnap.oldestAvailableSeq, 3);
+
+      // Lagging reader with sinceSeq=0 gets CURSOR_EXPIRED + current task-state snapshot (never historical events)
+      const expiredRes = pcStore.getEvents(0, 100);
+      assert.equal(expiredRes.resyncRequired, true);
+      assert.equal(expiredRes.reason, 'CURSOR_EXPIRED');
+      assert.equal(expiredRes.snapshot.snapshotSeq, 511);
+      assert.equal(Array.isArray(expiredRes.snapshot.tasks), true);
+      assert.equal(expiredRes.events, undefined);
+
+      // Resync validation: reject forward jump / stale / rewind; accept valid snapshotSeq
+      assert.throws(() => pcStore.resyncConsumer('pet', 999), /INVALID_RESYNC_SEQ/);
+      assert.throws(() => pcStore.resyncConsumer('pet', 1), /INVALID_RESYNC_SEQ/);
+      const resyncOk = pcStore.resyncConsumer('pet', expiredRes.snapshot.snapshotSeq);
+      assert.equal(resyncOk.consumer.lastAckedSeq, 511);
+      assert.throws(() => pcStore.resyncConsumer('pet', 100), /RESYNC_REWIND_FORBIDDEN/);
+
+      // Corrupt consumers.json fails closed on startup
+      const badConsDir = path.join(baseTmp, 'ef3-bad-cons');
+      createStore(badConsDir);
+      fs.writeFileSync(path.join(badConsDir, 'consumers.json'), '{bad json');
+      assert.throws(() => createStore(badConsDir));
+
+      results['EF-3'] = 'PASS (independent consumers, Pet 403 isolation, contiguous ACK, CURSOR_EXPIRED + snapshot resync, consumer-aware pruning, Owner-only ack-failure, restart/corrupt fail-closed)';
+    }
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+
+  assert.equal(await isPortOpen(5761), false);
+  console.log(JSON.stringify({ ok: true, results }, null, 2));
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});
