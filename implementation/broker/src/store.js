@@ -16,6 +16,7 @@ const STATES = Object.freeze({
 
 const TERMINAL_STATES = new Set([STATES.COMPLETED, STATES.CANCELLED, STATES.FAILED]);
 const ATTENTION_ROLES = new Set(['opening', 'related', 'resolution', 'none']);
+const RESERVED_PULL_CONSUMER_IDS = new Set(['pet', 'orch', 'owner']);
 const SUBSCRIPTION_STATES = Object.freeze({
   ACTIVE: 'ACTIVE',
   OFFLINE: 'OFFLINE',
@@ -1438,6 +1439,9 @@ function createStore(stateDir, options = {}) {
     }
     const consumerId = typeof input.consumerId === 'string' ? input.consumerId.trim() : '';
     validateConsumerId(consumerId);
+    if (RESERVED_PULL_CONSUMER_IDS.has(consumerId.toLowerCase())) {
+      throw new StoreError(400, 'RESERVED_CONSUMER_ID');
+    }
 
     if (subscriptionsState.unpinTransactions.some((tx) => tx && tx.consumerId === consumerId)) {
       throw new StoreError(409, 'UNPIN_RECOVERY_IN_PROGRESS');

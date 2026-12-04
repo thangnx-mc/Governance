@@ -2985,6 +2985,82 @@ async function run() {
 
       results['EF-4.3.3'] = 'PASS (64:ff9b::/96 & 2001:20::/28 conservative blocks locked, 2001:30::/28 DETs allowed)';
     }
+
+    // EF-4.4.1: Reserved Pull Consumer ID Isolation
+    {
+      const d441 = path.join(baseTmp, 'ef441');
+      const wTok = `tok_w441_${crypto.randomBytes(6).toString('hex')}`;
+      const oTok = `tok_o441_${crypto.randomBytes(6).toString('hex')}`;
+      const pTok = `tok_p441_${crypto.randomBytes(6).toString('hex')}`;
+      const oAuth = { authorization: `Bearer ${oTok}` };
+      const pAuth = { authorization: `Bearer ${pTok}` };
+      const wAuth = { authorization: `Bearer ${wTok}` };
+      const s441Secret = `whsec_${crypto.randomBytes(24).toString('base64')}`;
+
+      const b441 = await startBroker({ port: 5761, stateDir: d441, token: wTok, ownerToken: oTok, petToken: pTok });
+      try {
+        // Register & advance Pull Consumers (pet, orch, owner)
+        b441.store.registerConsumer('pet', 0);
+        b441.store.registerConsumer('orch', 0);
+        b441.store.registerConsumer('owner', 0);
+        b441.store.setPaused(true); // seq 1
+        assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', pAuth, { ackSeq: 1 })).statusCode, 200);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/orch/ack', wAuth, { ackSeq: 1 })).statusCode, 200);
+        assert.equal((await httpReq(5761, 'POST', '/consumers/owner/ack', oAuth, { ackSeq: 1 })).statusCode, 200);
+
+        const consBefore = fs.readFileSync(path.join(d441, 'consumers.json'), 'utf8');
+        const subsExistBefore = fs.existsSync(path.join(d441, 'subscriptions.json'));
+
+        // Negative cases: reserved pull consumer IDs rejected before any persistence mutation
+        for (const reservedId of ['pet', 'orch', 'owner', 'PET']) {
+          const rej = await httpReq(5761, 'POST', '/subscriptions', oAuth, {
+            consumerId: reservedId,
+            callbackUrl: 'https://example.com/reserved',
+            secret: s441Secret,
+          });
+          assert.equal(rej.statusCode, 400, `Expected 400 for reserved consumerId ${reservedId}`);
+          assert.equal(rej.json.error, 'RESERVED_CONSUMER_ID');
+          assert.equal(b441.store.listSubscriptions().length, 0);
+          assert.equal(fs.existsSync(path.join(d441, 'subscriptions.json')), subsExistBefore);
+          assert.equal(fs.readFileSync(path.join(d441, 'consumers.json'), 'utf8'), consBefore);
+          assert.equal(b441.store.getConsumers().pet.entitled, true);
+          assert.equal(b441.store.getConsumers().pet.lastAckedSeq, 1);
+          assert.equal(b441.store.getConsumers().orch.entitled, true);
+          assert.equal(b441.store.getConsumers().orch.lastAckedSeq, 1);
+          assert.equal(b441.store.getConsumers().owner.entitled, true);
+          assert.equal(b441.store.getConsumers().owner.lastAckedSeq, 1);
+        }
+
+        // Positive cases: non-reserved consumerId registers, transitions, and unpins without affecting pet/orch/owner
+        const okReg = await httpReq(5761, 'POST', '/subscriptions', oAuth, {
+          consumerId: 'chatgpt-441',
+          callbackUrl: 'https://example.com/ok441',
+          secret: s441Secret,
+        });
+        assert.equal(okReg.statusCode, 201);
+        const subId = okReg.json.subscription.subscriptionId;
+
+        await httpReq(5761, 'POST', `/subscriptions/${subId}/transition`, oAuth, { targetState: 'EXPIRATION_PENDING', reason: 'test_441' });
+        const unpinRes = await httpReq(5761, 'POST', `/subscriptions/${subId}/unpin`, oAuth, { reason: 'done_441' });
+        assert.equal(unpinRes.statusCode, 200);
+        assert.equal(unpinRes.json.ok, true);
+
+        // Pull consumers remain entitled and unaffected; ACK continues working
+        b441.store.setPaused(false);
+        const nextSeq = b441.store.getEventFoundationSnapshot().lastCommittedSeq;
+        for (let s = 2; s <= nextSeq; s++) {
+          assert.equal((await httpReq(5761, 'POST', '/consumers/pet/ack', pAuth, { ackSeq: s })).statusCode, 200);
+        }
+        assert.equal(b441.store.getConsumers().pet.entitled, true);
+        assert.equal(b441.store.getConsumers().pet.lastAckedSeq, nextSeq);
+        assert.equal(b441.store.getConsumers().orch.entitled, true);
+        assert.equal(b441.store.getConsumers().owner.entitled, true);
+      } finally {
+        await b441.close();
+      }
+
+      results['EF-4.4.1'] = 'PASS (pet/orch/owner rejected 400 RESERVED_CONSUMER_ID without mutation; valid sub & pull consumers unaffected)';
+    }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }
