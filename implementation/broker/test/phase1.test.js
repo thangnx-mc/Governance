@@ -1483,6 +1483,171 @@ async function run() {
         await broker.close();
       }
     }
+
+    // EF-4.1: Subscription lifecycle, immutable sub-<regSeq>-<16hex>, W1 retention watermark, secret redaction, recovery guard
+    {
+      const ef41Dir = path.join(baseTmp, 'ef41-subs');
+      const workerToken = crypto.randomBytes(32).toString('hex');
+      const ownerToken = crypto.randomBytes(32).toString('hex');
+      const petToken = crypto.randomBytes(32).toString('hex');
+      const ownerAuth = { authorization: `Bearer ${ownerToken}` };
+      const workerAuth = { authorization: `Bearer ${workerToken}` };
+      const petAuth = { authorization: `Bearer ${petToken}` };
+      const subSecret1 = `whsec_${crypto.randomBytes(24).toString('base64url')}`;
+      const subSecret2 = `whsec_${crypto.randomBytes(24).toString('base64url')}`;
+
+      const broker = await startBroker({ port: 5761, stateDir: ef41Dir, token: workerToken, ownerToken, petToken });
+      try {
+        // Role authorization: Worker & Pet rejected with 403 on all subscription routes
+        assert.equal((await httpReq(5761, 'GET', '/subscriptions', workerAuth)).statusCode, 403);
+        assert.equal((await httpReq(5761, 'GET', '/subscriptions', petAuth)).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/subscriptions', workerAuth, { consumerId: 'chatgpt-1', callbackUrl: 'https://example.com/cb', secret: subSecret1 })).statusCode, 403);
+        assert.equal((await httpReq(5761, 'POST', '/subscriptions', petAuth, { consumerId: 'chatgpt-1', callbackUrl: 'https://example.com/cb', secret: subSecret1 })).statusCode, 403);
+
+        // Input validation: http:// rejected, bad secret rejected
+        assert.equal((await httpReq(5761, 'POST', '/subscriptions', ownerAuth, { consumerId: 'chatgpt-1', callbackUrl: 'http://example.com/cb', secret: subSecret1 })).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', '/subscriptions', ownerAuth, { consumerId: 'chatgpt-1', callbackUrl: 'https://example.com/cb', secret: 'not-whsec' })).statusCode, 400);
+
+        // Concurrent registrations: distinct consumers get monotonic regSeq 1 & 2; duplicate same-consumer rejected (409)
+        const [regA, regB, regDup] = await Promise.all([
+          httpReq(5761, 'POST', '/subscriptions', ownerAuth, { consumerId: 'chatgpt-1', callbackUrl: 'https://example.com/cb1', secret: subSecret1 }),
+          httpReq(5761, 'POST', '/subscriptions', ownerAuth, { consumerId: 'chatgpt-2', callbackUrl: 'https://example.com/cb2', secret: subSecret2 }),
+          httpReq(5761, 'POST', '/subscriptions', ownerAuth, { consumerId: 'chatgpt-1', callbackUrl: 'https://example.com/cb1b', secret: subSecret1 }),
+        ]);
+        assert.equal(regA.statusCode, 201);
+        assert.equal(regB.statusCode, 201);
+        assert.equal(regDup.statusCode, 409);
+
+        const sub1 = regA.json.subscription;
+        const sub2 = regB.json.subscription;
+        assert.match(sub1.subscriptionId, /^sub-1-[0-9a-f]{16}$/);
+        assert.match(sub2.subscriptionId, /^sub-2-[0-9a-f]{16}$/);
+        assert.notEqual(sub1.subscriptionId, sub2.subscriptionId);
+        assert.equal(sub1.state, 'ACTIVE');
+        assert.equal(sub1.entitled, true);
+        assert.equal(sub1.secret, undefined);
+        assert.equal(sub1.hasSecret, true);
+
+        // List & Get redact secrets
+        const listRes = await httpReq(5761, 'GET', '/subscriptions', ownerAuth);
+        assert.equal(listRes.statusCode, 200);
+        assert.equal(listRes.json.subscriptions.length, 2);
+        for (const s of listRes.json.subscriptions) assert.equal(s.secret, undefined);
+        const getRes = await httpReq(5761, 'GET', `/subscriptions/${sub1.subscriptionId}`, ownerAuth);
+        assert.equal(getRes.statusCode, 200);
+        assert.equal(getRes.json.subscription.secret, undefined);
+
+        // Lifecycle transitions: ACTIVE -> OFFLINE -> ACTIVE -> EXPIRATION_PENDING; invalid transitions -> 409
+        assert.equal((await httpReq(5761, 'POST', `/subscriptions/${sub1.subscriptionId}/transition`, workerAuth, { targetState: 'OFFLINE' })).statusCode, 403);
+        const toOff = await httpReq(5761, 'POST', `/subscriptions/${sub1.subscriptionId}/transition`, ownerAuth, { targetState: 'OFFLINE', reason: 'net_err' });
+        assert.equal(toOff.statusCode, 200);
+        assert.equal(toOff.json.subscription.state, 'OFFLINE');
+        assert.equal(toOff.json.subscription.entitled, true);
+
+        const toAct = await httpReq(5761, 'POST', `/subscriptions/${sub1.subscriptionId}/transition`, ownerAuth, { targetState: 'ACTIVE', reason: 'recovered' });
+        assert.equal(toAct.statusCode, 200);
+        assert.equal(toAct.json.subscription.state, 'ACTIVE');
+
+        const toExpPend = await httpReq(5761, 'POST', `/subscriptions/${sub1.subscriptionId}/transition`, ownerAuth, { targetState: 'EXPIRATION_PENDING', reason: 'http_410' });
+        assert.equal(toExpPend.statusCode, 200);
+        assert.equal(toExpPend.json.subscription.state, 'EXPIRATION_PENDING');
+        assert.equal(toExpPend.json.subscription.entitled, true);
+
+        // EXPIRATION_PENDING cannot transition without EF-4.2 unpin workflow -> 409
+        assert.equal((await httpReq(5761, 'POST', `/subscriptions/${sub1.subscriptionId}/transition`, ownerAuth, { targetState: 'EXPIRED' })).statusCode, 409);
+        assert.equal((await httpReq(5761, 'POST', `/subscriptions/${sub1.subscriptionId}/transition`, ownerAuth, { targetState: 'ACTIVE' })).statusCode, 409);
+
+        // W1 combined watermark & HTTP 2xx separation from consumer ACK and Owner Attention
+        await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: true }); // seq 1
+        const tRes = await httpReq(5761, 'POST', '/tasks', ownerAuth, { idempotencyKey: 'ef41-w1', summary: 'w1' }); // seq 2 (opens OwnerAttention)
+        await httpReq(5761, 'POST', '/pause', ownerAuth, { paused: false }); // seq 3
+
+        // Register Pet at baseline 0 and advance Pet to 2; sub2 is at 0 -> minWatermark = 0
+        await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 1 });
+        await httpReq(5761, 'POST', '/consumers/pet/ack', petAuth, { ackSeq: 2, expectedPrevSeq: 1 });
+        assert.equal(broker.store.getMinEntitledWatermark(), 0);
+
+        // Record HTTP 2xx delivery acceptance on sub2 up to seq 3:
+        // Must advance ONLY sub2.lastDeliveredSeq (3), NEVER Pet's lastAckedSeq (still 2) or OwnerAttention (still unresolved)!
+        broker.store.recordSubscriptionDelivery(sub2.subscriptionId, 1);
+        broker.store.recordSubscriptionDelivery(sub2.subscriptionId, 2);
+        broker.store.recordSubscriptionDelivery(sub2.subscriptionId, 3);
+        assert.equal(broker.store.getConsumers().pet.lastAckedSeq, 2);
+        assert.equal(broker.store.getSubscription(sub2.subscriptionId).lastDeliveredSeq, 3);
+        assert.equal(broker.store.getEventFoundationSnapshot().ownerAttention[0].resolvedAt, null);
+        // Now sub1 (EXPIRATION_PENDING at 0) still pins at 0!
+        assert.equal(broker.store.getMinEntitledWatermark(), 0);
+
+        // Zero secret leakage in tasks.json or broker.log
+        const tasksText = fs.readFileSync(path.join(ef41Dir, 'tasks.json'), 'utf8');
+        const logText = fs.readFileSync(path.join(ef41Dir, 'logs', 'broker.log'), 'utf8');
+        assert.equal(tasksText.includes(subSecret1), false);
+        assert.equal(logText.includes(subSecret1), false);
+        assert.equal(tasksText.includes(subSecret2), false);
+        assert.equal(logText.includes(subSecret2), false);
+      } finally {
+        await broker.close();
+      }
+
+      // .subscriptions.*.tmp cleanup on restart + registration guard (409 UNPIN_RECOVERY_IN_PROGRESS)
+      fs.writeFileSync(path.join(ef41Dir, '.subscriptions.9999.abcd1234.tmp'), '{}');
+      const subFile = JSON.parse(fs.readFileSync(path.join(ef41Dir, 'subscriptions.json'), 'utf8'));
+      subFile.unpinTransactions.push({ transactionId: 'utx-1111222233334444', consumerId: 'chatgpt-3', subscriptionId: 'sub-99-0000000000000000', txState: 'TOMBSTONE_COMMITTED' });
+      fs.writeFileSync(path.join(ef41Dir, 'subscriptions.json'), JSON.stringify(subFile, null, 2));
+
+      const bRec = await startBroker({ port: 5761, stateDir: ef41Dir, token: workerToken, ownerToken, petToken });
+      try {
+        assert.deepEqual(fs.readdirSync(ef41Dir).filter((f) => f.endsWith('.tmp')), []);
+        const blockedReg = await httpReq(5761, 'POST', '/subscriptions', ownerAuth, {
+          consumerId: 'chatgpt-3',
+          callbackUrl: 'https://example.com/cb3',
+          secret: subSecret1,
+        });
+        assert.equal(blockedReg.statusCode, 409);
+        assert.match(blockedReg.json.error, /UNPIN_RECOVERY_IN_PROGRESS/);
+      } finally {
+        await bRec.close();
+      }
+
+      // W1 watermark excludes INACTIVE & EXPIRED subscriptions, and fails closed on corrupt/orphan subscriptions.json
+      const w1Dir = path.join(baseTmp, 'ef41-w1-excl');
+      const w1Store = createStore(w1Dir);
+      const sActive = w1Store.registerSubscription({ consumerId: 'c-act', callbackUrl: 'https://example.com/a', secret: subSecret1 });
+      w1Store.setPaused(true); // seq 1
+      w1Store.recordSubscriptionDelivery(sActive.subscriptionId, 1);
+      // Manually inject an EXPIRED subscription at lastDeliveredSeq=0 -> must NOT pin watermark below 1!
+      const rawSub = JSON.parse(fs.readFileSync(path.join(w1Dir, 'subscriptions.json'), 'utf8'));
+      rawSub.lastSubscriptionSeq += 1;
+      const expId = `sub-${rawSub.lastSubscriptionSeq}-aaaaaaaaaaaaaaaa`;
+      rawSub.subscriptions[expId] = {
+        subscriptionId: expId,
+        regSeq: rawSub.lastSubscriptionSeq,
+        consumerId: 'c-exp',
+        callbackUrl: 'https://example.com/e',
+        secret: subSecret2,
+        state: 'EXPIRED',
+        entitled: false,
+        baselineSeq: 0,
+        lastDeliveredSeq: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(path.join(w1Dir, 'subscriptions.json'), JSON.stringify(rawSub, null, 2));
+      const w1Reload = createStore(w1Dir);
+      assert.equal(w1Reload.getMinEntitledWatermark(), 1);
+
+      // Corrupt subscriptions.json fails closed
+      fs.writeFileSync(path.join(w1Dir, 'subscriptions.json'), '{bad json');
+      assert.throws(() => createStore(w1Dir));
+
+      // Missing subscriptions.json while .subscriptions.*.tmp exists fails closed
+      const orphanSubDir = path.join(baseTmp, 'ef41-orphan-sub');
+      createStore(orphanSubDir);
+      fs.writeFileSync(path.join(orphanSubDir, '.subscriptions.1234.abcd1234.tmp'), '{}');
+      assert.throws(() => createStore(orphanSubDir), /Missing authoritative subscriptions\.json/);
+
+      results['EF-4.1'] = 'PASS (subscriptions.json v1, immutable sub-<regSeq>-<16hex>, lifecycle transitions, W1 watermark, secret redaction, 409 UNPIN_RECOVERY_IN_PROGRESS, fail-closed recovery)';
+    }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
   }

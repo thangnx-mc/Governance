@@ -16,6 +16,14 @@ const STATES = Object.freeze({
 
 const TERMINAL_STATES = new Set([STATES.COMPLETED, STATES.CANCELLED, STATES.FAILED]);
 const ATTENTION_ROLES = new Set(['opening', 'related', 'resolution', 'none']);
+const SUBSCRIPTION_STATES = Object.freeze({
+  ACTIVE: 'ACTIVE',
+  OFFLINE: 'OFFLINE',
+  EXPIRATION_PENDING: 'EXPIRATION_PENDING',
+  INACTIVE: 'INACTIVE',
+  EXPIRED: 'EXPIRED',
+});
+const ENTITLED_STATES = new Set([SUBSCRIPTION_STATES.ACTIVE, SUBSCRIPTION_STATES.OFFLINE, SUBSCRIPTION_STATES.EXPIRATION_PENDING]);
 
 const ENVELOPE_SCHEMA_VERSION = 2;
 const EVENT_SCHEMA_VERSION = 1;
@@ -154,6 +162,13 @@ function createStore(stateDir, options = {}) {
   let events = [];
   let ownerAttention = [];
   let consumers = {};
+  let subscriptionsState = {
+    schemaVersion: 1,
+    lastSubscriptionSeq: 0,
+    subscriptions: {},
+    tombstones: [],
+    unpinTransactions: [],
+  };
   let lastIssuedSnapshotSeq = null;
   let droppedLogCount = 0;
 
@@ -200,7 +215,7 @@ function createStore(stateDir, options = {}) {
     };
   }
 
-  function computeEventFoundationBytes(envelope, nextConsumers = consumers) {
+  function computeEventFoundationBytes(envelope, nextConsumers = consumers, nextSubs = subscriptionsState) {
     const fullBytes = Buffer.byteLength(JSON.stringify(envelope, null, 2) + '\n', 'utf8');
     const overheadEnvelope = { ...envelope, events: [], ownerAttention: [] };
     const overheadBytes = Buffer.byteLength(JSON.stringify(overheadEnvelope, null, 2) + '\n', 'utf8');
@@ -208,8 +223,38 @@ function createStore(stateDir, options = {}) {
     const consumersBytes = fs.existsSync(consumersPath)
       ? fs.statSync(consumersPath).size
       : (Object.keys(nextConsumers).length > 0 ? Buffer.byteLength(JSON.stringify(nextConsumers, null, 2) + '\n', 'utf8') : 0);
-    const subscriptionsBytes = fs.existsSync(subscriptionsPath) ? fs.statSync(subscriptionsPath).size : 0;
+    const subscriptionsBytes = fs.existsSync(subscriptionsPath)
+      ? fs.statSync(subscriptionsPath).size
+      : (Object.keys(nextSubs.subscriptions).length > 0 || nextSubs.tombstones.length > 0 || nextSubs.unpinTransactions.length > 0
+        ? Buffer.byteLength(JSON.stringify(nextSubs, null, 2) + '\n', 'utf8')
+        : 0);
     return eventAndAttentionBytes + consumersBytes + subscriptionsBytes;
+  }
+
+  function persistSubscriptions(nextSubState) {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const payload = JSON.stringify(nextSubState, null, 2) + '\n';
+    const temporaryFileBytes = Buffer.byteLength(payload, 'utf8');
+    const envelope = buildEnvelope(currentSnapshot());
+    const fullTasksBytes = Buffer.byteLength(JSON.stringify(envelope, null, 2) + '\n', 'utf8');
+    const overheadBytes = Buffer.byteLength(JSON.stringify({ ...envelope, events: [], ownerAttention: [] }, null, 2) + '\n', 'utf8');
+    const consumersBytes = fs.existsSync(consumersPath) ? fs.statSync(consumersPath).size : 0;
+    if ((fullTasksBytes - overheadBytes) + consumersBytes + temporaryFileBytes > MAX_EVENT_FOUNDATION_BYTES) {
+      throw new StoreError(429, 'Event Foundation quota exceeded (512 KB).');
+    }
+    if (dirSizeBytes(stateDir) + temporaryFileBytes > MAX_STATE_BYTES) {
+      throw new StoreError(429, 'State directory quota exceeded (1 MB) during atomic persistence peak.');
+    }
+    const tmp = path.join(stateDir, `.subscriptions.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(tmp, payload, 'utf8');
+      if (persistHook) persistHook({ subscriptionsPath, tmp, payload });
+      fs.renameSync(tmp, subscriptionsPath);
+    } finally {
+      if (fs.existsSync(tmp)) {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    }
   }
 
   function persistConsumers(nextConsumers) {
@@ -269,12 +314,19 @@ function createStore(stateDir, options = {}) {
     return attentionList.some((a) => a.attentionId === evt.attentionRel.attentionId && a.resolvedAt === null);
   }
 
-  function getMinEntitledAckedSeq(consumerMap = consumers) {
+  function getMinEntitledWatermark(consumerMap = consumers, subMap = subscriptionsState.subscriptions) {
     let minSeq = null;
     for (const c of Object.values(consumerMap)) {
-      if (c && c.entitled === true && (c.state === 'ACTIVE' || c.state === 'OFFLINE' || c.state === 'EXPIRATION_PENDING')) {
+      if (c && c.entitled === true && ENTITLED_STATES.has(c.state)) {
         if (minSeq === null || c.lastAckedSeq < minSeq) {
           minSeq = c.lastAckedSeq;
+        }
+      }
+    }
+    for (const s of Object.values(subMap)) {
+      if (s && s.entitled === true && ENTITLED_STATES.has(s.state)) {
+        if (minSeq === null || s.lastDeliveredSeq < minSeq) {
+          minSeq = s.lastDeliveredSeq;
         }
       }
     }
@@ -286,7 +338,7 @@ function createStore(stateDir, options = {}) {
     let nextAttention = [...state.ownerAttention];
     let nextOldest = state.oldestAvailableSeq;
     const cutoff = now - RETENTION_MS;
-    const minEntitled = getMinEntitledAckedSeq();
+    const minEntitled = getMinEntitledWatermark();
 
     while (nextEvents.length > 0) {
       const head = nextEvents[0];
@@ -436,12 +488,55 @@ function createStore(stateDir, options = {}) {
     if (!fs.existsSync(stateDir)) return [];
     const removed = [];
     for (const entry of fs.readdirSync(stateDir, { withFileTypes: true })) {
-      if (entry.isFile() && /^\.(tasks|consumers)\.\d+\.[0-9a-f]+\.tmp$/i.test(entry.name)) {
+      if (entry.isFile() && /^\.(tasks|consumers|subscriptions)\.\d+\.[0-9a-f]+\.tmp$/i.test(entry.name)) {
         fs.unlinkSync(path.join(stateDir, entry.name));
         removed.push(entry.name);
       }
     }
     return removed;
+  }
+
+  function loadSubscriptions(hasOrphanSubTmps) {
+    if (!fs.existsSync(subscriptionsPath)) {
+      if (hasOrphanSubTmps) {
+        throw new Error('Missing authoritative subscriptions.json while .subscriptions.*.tmp exists; failing closed.');
+      }
+      subscriptionsState = {
+        schemaVersion: 1,
+        lastSubscriptionSeq: 0,
+        subscriptions: {},
+        tombstones: [],
+        unpinTransactions: [],
+      };
+      return;
+    }
+    const raw = JSON.parse(fs.readFileSync(subscriptionsPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.schemaVersion !== 1) {
+      throw new Error('Corrupt subscriptions.json: invalid schemaVersion.');
+    }
+    if (!Number.isInteger(raw.lastSubscriptionSeq) || raw.lastSubscriptionSeq < 0) {
+      throw new Error('Corrupt subscriptions.json: invalid lastSubscriptionSeq.');
+    }
+    if (!raw.subscriptions || typeof raw.subscriptions !== 'object' || Array.isArray(raw.subscriptions)) {
+      throw new Error('Corrupt subscriptions.json: subscriptions must be an object.');
+    }
+    if (!Array.isArray(raw.tombstones) || !Array.isArray(raw.unpinTransactions)) {
+      throw new Error('Corrupt subscriptions.json: tombstones and unpinTransactions must be arrays.');
+    }
+    for (const [id, sub] of Object.entries(raw.subscriptions)) {
+      if (
+        !sub || typeof sub !== 'object' ||
+        sub.subscriptionId !== id ||
+        !/^sub-\d+-[0-9a-f]{16}$/.test(id) ||
+        typeof sub.consumerId !== 'string' || !sub.consumerId ||
+        !Object.hasOwn(SUBSCRIPTION_STATES, sub.state) ||
+        !Number.isInteger(sub.lastDeliveredSeq) || sub.lastDeliveredSeq < 0 ||
+        typeof sub.entitled !== 'boolean'
+      ) {
+        throw new Error(`Corrupt subscriptions.json record for ${id}.`);
+      }
+    }
+    subscriptionsState = raw;
   }
 
   function loadConsumers() {
@@ -464,9 +559,10 @@ function createStore(stateDir, options = {}) {
   function loadAndRecover() {
     const hasTasksFile = fs.existsSync(tasksPath);
     const hasTaskTmps = fs.existsSync(stateDir) && fs.readdirSync(stateDir).some((n) => /^\.tasks\.\d+\.[0-9a-f]+\.tmp$/i.test(n));
+    const hasSubTmps = fs.existsSync(stateDir) && fs.readdirSync(stateDir).some((n) => /^\.subscriptions\.\d+\.[0-9a-f]+\.tmp$/i.test(n));
 
     if (!hasTasksFile) {
-      if (hasTaskTmps || fs.existsSync(consumersPath) || fs.existsSync(subscriptionsPath)) {
+      if (hasTaskTmps || hasSubTmps || fs.existsSync(consumersPath) || fs.existsSync(subscriptionsPath)) {
         throw new Error('Missing authoritative tasks.json while state artifacts exist; failing closed.');
       }
       persist({ paused: false, lastCommittedSeq: 0, oldestAvailableSeq: 1, tasks: [], events: [], ownerAttention: [] });
@@ -574,6 +670,7 @@ function createStore(stateDir, options = {}) {
       ownerAttention = state.ownerAttention;
     }
     loadConsumers();
+    loadSubscriptions(hasSubTmps);
   }
 
   function expireStaleLeases(now = Date.now()) {
@@ -1218,10 +1315,182 @@ function createStore(stateDir, options = {}) {
     return { duplicate: false, task: candidateTask, audit };
   }
 
+  function redactSubscription(sub) {
+    const { secret, ...safe } = sub;
+    return { ...safe, hasSecret: Boolean(secret) };
+  }
+
+  function registerSubscription(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new StoreError(400, 'Invalid subscription payload.');
+    }
+    const consumerId = typeof input.consumerId === 'string' ? input.consumerId.trim() : '';
+    validateConsumerId(consumerId);
+
+    if (subscriptionsState.unpinTransactions.some((tx) => tx && tx.consumerId === consumerId)) {
+      throw new StoreError(409, 'UNPIN_RECOVERY_IN_PROGRESS');
+    }
+    for (const existing of Object.values(subscriptionsState.subscriptions)) {
+      if (existing.consumerId === consumerId && ENTITLED_STATES.has(existing.state)) {
+        throw new StoreError(409, `ACTIVE_SUBSCRIPTION_EXISTS (existing=${existing.subscriptionId})`);
+      }
+    }
+
+    if (typeof input.callbackUrl !== 'string' || !input.callbackUrl.trim()) {
+      throw new StoreError(400, 'callbackUrl is required.');
+    }
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(input.callbackUrl.trim());
+    } catch {
+      throw new StoreError(400, 'Invalid callbackUrl.');
+    }
+    const allowLocalTest = options.allowLoopbackMockCallbacksForTest === true &&
+      parsedUrl.protocol === 'http:' &&
+      (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
+    if (parsedUrl.protocol !== 'https:' && !allowLocalTest) {
+      throw new StoreError(400, 'callbackUrl must use https://.');
+    }
+
+    const secret = typeof input.secret === 'string' ? input.secret.trim() : '';
+    if (!/^whsec_[A-Za-z0-9+/=_-]{16,128}$/.test(secret)) {
+      throw new StoreError(400, 'secret must be a valid whsec_ signing secret.');
+    }
+
+    const regSeq = subscriptionsState.lastSubscriptionSeq + 1;
+    let subscriptionId;
+    const usedIds = new Set([
+      ...Object.keys(subscriptionsState.subscriptions),
+      ...subscriptionsState.tombstones.map((t) => t.subscriptionId),
+      ...subscriptionsState.unpinTransactions.map((t) => t.subscriptionId),
+    ]);
+    do {
+      subscriptionId = `sub-${regSeq}-${crypto.randomBytes(8).toString('hex')}`;
+    } while (usedIds.has(subscriptionId));
+
+    const nowIso = new Date().toISOString();
+    const sub = {
+      subscriptionId,
+      regSeq,
+      consumerId,
+      callbackUrl: parsedUrl.toString(),
+      secret,
+      state: SUBSCRIPTION_STATES.ACTIVE,
+      entitled: true,
+      baselineSeq: lastCommittedSeq,
+      lastDeliveredSeq: lastCommittedSeq,
+      offlineSince: null,
+      expirationPendingAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const nextSubState = {
+      ...subscriptionsState,
+      lastSubscriptionSeq: regSeq,
+      subscriptions: {
+        ...subscriptionsState.subscriptions,
+        [subscriptionId]: sub,
+      },
+    };
+    persistSubscriptions(nextSubState);
+    subscriptionsState = nextSubState;
+    writeLog('subscription_registered', `subscriptionId=${subscriptionId} consumerId=${consumerId} baseline=${lastCommittedSeq}`);
+    return redactSubscription(sub);
+  }
+
+  function listSubscriptions() {
+    return Object.values(subscriptionsState.subscriptions).map(redactSubscription);
+  }
+
+  function getSubscription(subscriptionId) {
+    if (typeof subscriptionId !== 'string' || !/^sub-\d+-[0-9a-f]{16}$/.test(subscriptionId)) {
+      throw new StoreError(404, 'Subscription not found.');
+    }
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    if (!sub) throw new StoreError(404, 'Subscription not found.');
+    return redactSubscription(sub);
+  }
+
+  function transitionSubscription(subscriptionId, targetState, reason = '') {
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    if (!sub) throw new StoreError(404, 'Subscription not found.');
+    if (!Object.hasOwn(SUBSCRIPTION_STATES, targetState)) {
+      throw new StoreError(400, 'Invalid targetState.');
+    }
+    if (sub.state === targetState) return redactSubscription(sub);
+
+    const allowed = (
+      (sub.state === SUBSCRIPTION_STATES.ACTIVE && targetState === SUBSCRIPTION_STATES.OFFLINE) ||
+      (sub.state === SUBSCRIPTION_STATES.OFFLINE && targetState === SUBSCRIPTION_STATES.ACTIVE) ||
+      ((sub.state === SUBSCRIPTION_STATES.ACTIVE || sub.state === SUBSCRIPTION_STATES.OFFLINE) && targetState === SUBSCRIPTION_STATES.EXPIRATION_PENDING)
+    );
+    if (!allowed) {
+      throw new StoreError(409, `INVALID_SUBSCRIPTION_TRANSITION (${sub.state} -> ${targetState}).`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated = {
+      ...sub,
+      state: targetState,
+      entitled: ENTITLED_STATES.has(targetState),
+      offlineSince: targetState === SUBSCRIPTION_STATES.OFFLINE ? (sub.offlineSince || nowIso) : (targetState === SUBSCRIPTION_STATES.ACTIVE ? null : sub.offlineSince),
+      expirationPendingAt: targetState === SUBSCRIPTION_STATES.EXPIRATION_PENDING ? (sub.expirationPendingAt || nowIso) : sub.expirationPendingAt,
+      updatedAt: nowIso,
+    };
+    const nextSubState = {
+      ...subscriptionsState,
+      subscriptions: {
+        ...subscriptionsState.subscriptions,
+        [subscriptionId]: updated,
+      },
+    };
+    persistSubscriptions(nextSubState);
+    subscriptionsState = nextSubState;
+    writeLog('subscription_transition', `subscriptionId=${subscriptionId} from=${sub.state} to=${targetState}${reason ? ` reason=${String(reason).slice(0, 64)}` : ''}`);
+    return redactSubscription(updated);
+  }
+
+  function recordSubscriptionDelivery(subscriptionId, seq) {
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    if (!sub) throw new StoreError(404, 'Subscription not found.');
+    if (sub.state !== SUBSCRIPTION_STATES.ACTIVE && sub.state !== SUBSCRIPTION_STATES.OFFLINE) {
+      throw new StoreError(409, `Cannot record delivery in state ${sub.state}.`);
+    }
+    if (!Number.isInteger(seq) || seq < 0) {
+      throw new StoreError(400, 'seq must be a non-negative integer.');
+    }
+    if (seq <= sub.lastDeliveredSeq) {
+      return { duplicate: true, subscription: redactSubscription(sub) };
+    }
+    if (seq > lastCommittedSeq || seq !== sub.lastDeliveredSeq + 1) {
+      throw new StoreError(409, 'DELIVERY_SEQUENCE_GAP');
+    }
+    const nowIso = new Date().toISOString();
+    const updated = {
+      ...sub,
+      state: SUBSCRIPTION_STATES.ACTIVE,
+      offlineSince: null,
+      lastDeliveredSeq: seq,
+      updatedAt: nowIso,
+    };
+    const nextSubState = {
+      ...subscriptionsState,
+      subscriptions: {
+        ...subscriptionsState.subscriptions,
+        [subscriptionId]: updated,
+      },
+    };
+    persistSubscriptions(nextSubState);
+    subscriptionsState = nextSubState;
+    return { duplicate: false, subscription: redactSubscription(updated) };
+  }
+
   loadAndRecover();
 
   return {
     STATES,
+    SUBSCRIPTION_STATES,
     MAX_TASKS,
     MAX_TASK_BYTES,
     MAX_EVENT_PAYLOAD_BYTES,
@@ -1248,6 +1517,12 @@ function createStore(stateDir, options = {}) {
     resyncConsumer,
     getConsumers: () => ({ ...consumers }),
     ackFailure,
+    registerSubscription,
+    listSubscriptions,
+    getSubscription,
+    transitionSubscription,
+    recordSubscriptionDelivery,
+    getMinEntitledWatermark,
     writeLog,
     getStateBytes: () => dirSizeBytes(stateDir),
     getDroppedLogCount: () => droppedLogCount,

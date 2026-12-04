@@ -176,6 +176,19 @@ function startBroker(options = {}) {
         return;
       }
 
+      if (req.method === 'GET' && p === '/subscriptions') {
+        requireRoles('owner');
+        sendJson(res, 200, { subscriptions: store.listSubscriptions() });
+        return;
+      }
+
+      if (req.method === 'GET' && /^\/subscriptions\/[^/]+$/.test(p)) {
+        requireRoles('owner');
+        const subId = decodePathParam(p.slice('/subscriptions/'.length));
+        sendJson(res, 200, { subscription: store.getSubscription(subId) });
+        return;
+      }
+
       if (req.method === 'GET' && /^\/tasks\/[^/]+$/.test(p)) {
         requireRoles('owner', 'worker', 'pet');
         const id = decodePathParam(p.slice('/tasks/'.length));
@@ -189,6 +202,22 @@ function startBroker(options = {}) {
         requireRoles('owner');
         const task = store.createTask(body);
         sendJson(res, 201, { task });
+        return;
+      }
+
+      if (req.method === 'POST' && p === '/subscriptions') {
+        requireRoles('owner');
+        const subscription = store.registerSubscription(body);
+        sendJson(res, 201, { subscription });
+        return;
+      }
+
+      const sm = /^\/subscriptions\/([^/]+)\/transition$/.exec(p);
+      if (req.method === 'POST' && sm) {
+        requireRoles('owner');
+        const subId = decodePathParam(sm[1]);
+        const subscription = store.transitionSubscription(subId, body.targetState, body.reason);
+        sendJson(res, 200, { subscription });
         return;
       }
 
