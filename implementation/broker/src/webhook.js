@@ -10,11 +10,20 @@ const OFFLINE_EXPIRATION_MS = 72 * 60 * 60 * 1000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
 const DEFAULT_BASE_BACKOFF_MS = 1000;
 const DEFAULT_MAX_BACKOFF_MS = 60000;
+const DEFAULT_OFFLINE_PROBE_INTERVAL_MS = 60000;
 
 function ipv4ToInt(ip) {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+  if (typeof ip !== 'string') return null;
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const p of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    acc = (acc * 256) + n;
+  }
+  return acc >>> 0;
 }
 
 function inCidr4(ipInt, baseStr, maskBits) {
@@ -24,77 +33,180 @@ function inCidr4(ipInt, baseStr, maskBits) {
   return (ipInt & mask) === (base & mask);
 }
 
+function parseIpv6ToBigInt(rawIp) {
+  if (typeof rawIp !== 'string') return null;
+  const ip = rawIp.trim();
+  // Fail closed on zone IDs or empty/invalid strings
+  if (!ip || ip.includes('%') || !net.isIPv6(ip)) return null;
+
+  const doubleColonParts = ip.split('::');
+  if (doubleColonParts.length > 2) return null;
+
+  function parseGroups(part) {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = ipv4ToInt(tok);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(tok)) return null;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  }
+
+  let groups;
+  if (doubleColonParts.length === 2) {
+    const left = parseGroups(doubleColonParts[0]);
+    const right = parseGroups(doubleColonParts[1]);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array(missing).fill(0), ...right];
+  } else {
+    groups = parseGroups(ip);
+    if (!groups || groups.length !== 8) return null;
+  }
+
+  let val = 0n;
+  for (const g of groups) {
+    val = (val << 16n) | BigInt(g);
+  }
+  return val;
+}
+
+function inCidr6(ip128, baseStr, prefixLen) {
+  const base = parseIpv6ToBigInt(baseStr);
+  if (ip128 === null || base === null) return false;
+  const shift = BigInt(128 - prefixLen);
+  return (ip128 >> shift) === (base >> shift);
+}
+
+function isProhibitedIpv4Int(n) {
+  if (n === null) return true;
+  return (
+    inCidr4(n, '0.0.0.0', 8) ||
+    inCidr4(n, '10.0.0.0', 8) ||
+    inCidr4(n, '100.64.0.0', 10) ||
+    inCidr4(n, '127.0.0.0', 8) ||
+    inCidr4(n, '169.254.0.0', 16) ||
+    inCidr4(n, '172.16.0.0', 12) ||
+    inCidr4(n, '192.0.0.0', 24) ||
+    inCidr4(n, '192.0.2.0', 24) ||
+    inCidr4(n, '192.168.0.0', 16) ||
+    inCidr4(n, '198.18.0.0', 15) ||
+    inCidr4(n, '198.51.100.0', 24) ||
+    inCidr4(n, '203.0.113.0', 24) ||
+    inCidr4(n, '224.0.0.0', 4) ||
+    inCidr4(n, '240.0.0.0', 4)
+  );
+}
+
 function normalizeIp(ip) {
   if (typeof ip !== 'string') return '';
   const trimmed = ip.trim();
-  const zoneIdx = trimmed.indexOf('%');
-  const noZone = zoneIdx >= 0 ? trimmed.slice(0, zoneIdx) : trimmed;
-  if (noZone.toLowerCase().startsWith('::ffff:')) {
-    const v4 = noZone.slice(7);
-    if (net.isIPv4(v4)) return v4;
+  if (net.isIPv4(trimmed)) return trimmed;
+  const v6 = parseIpv6ToBigInt(trimmed);
+  if (v6 === null) return '';
+  // Canonicalize ::ffff:0:0/96 to dotted IPv4 when comparing pinned socket IP
+  if ((v6 >> 32n) === 0xffffn) {
+    const low = Number(v6 & 0xffffffffn);
+    return `${(low >>> 24) & 255}.${(low >>> 16) & 255}.${(low >>> 8) & 255}.${low & 255}`;
   }
-  return noZone;
+  return trimmed.toLowerCase();
 }
 
 function isLoopbackIp(ip) {
-  const norm = normalizeIp(ip);
-  if (net.isIPv4(norm)) {
-    return inCidr4(ipv4ToInt(norm), '127.0.0.0', 8);
+  if (typeof ip !== 'string') return false;
+  const trimmed = ip.trim();
+  if (net.isIPv4(trimmed)) {
+    return inCidr4(ipv4ToInt(trimmed), '127.0.0.0', 8);
   }
-  if (net.isIPv6(norm)) {
-    return norm === '::1' || norm === '0:0:0:0:0:0:0:1';
+  const v6 = parseIpv6ToBigInt(trimmed);
+  if (v6 === null) return false;
+  if (v6 === 1n) return true; // ::1/128
+  if ((v6 >> 32n) === 0xffffn) {
+    return inCidr4(Number(v6 & 0xffffffffn), '127.0.0.0', 8);
   }
   return false;
 }
 
 function isProhibitedIp(ip) {
-  const norm = normalizeIp(ip);
-  const kind = net.isIP(norm);
-  if (kind === 4) {
-    const n = ipv4ToInt(norm);
-    return (
-      inCidr4(n, '0.0.0.0', 8) ||
-      inCidr4(n, '10.0.0.0', 8) ||
-      inCidr4(n, '100.64.0.0', 10) ||
-      inCidr4(n, '127.0.0.0', 8) ||
-      inCidr4(n, '169.254.0.0', 16) ||
-      inCidr4(n, '172.16.0.0', 12) ||
-      inCidr4(n, '192.0.0.0', 24) ||
-      inCidr4(n, '192.0.2.0', 24) ||
-      inCidr4(n, '192.168.0.0', 16) ||
-      inCidr4(n, '198.18.0.0', 15) ||
-      inCidr4(n, '198.51.100.0', 24) ||
-      inCidr4(n, '203.0.113.0', 24) ||
-      inCidr4(n, '224.0.0.0', 4) ||
-      inCidr4(n, '240.0.0.0', 4)
-    );
+  if (typeof ip !== 'string') return true;
+  const trimmed = ip.trim();
+  if (net.isIPv4(trimmed)) {
+    return isProhibitedIpv4Int(ipv4ToInt(trimmed));
   }
-  if (kind === 6) {
-    const lower = norm.toLowerCase();
-    if (lower === '::' || lower === '::1' || lower === '0:0:0:0:0:0:0:0' || lower === '0:0:0:0:0:0:0:1') {
-      return true;
-    }
-    if (lower.startsWith('fe80:') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
-      return true; // fe80::/10 link-local
-    }
-    if (lower.startsWith('fc') || lower.startsWith('fd')) {
-      return true; // fc00::/7 ULA
-    }
-    if (lower.startsWith('ff')) {
-      return true; // ff00::/8 multicast
-    }
-    if (lower.startsWith('100::') || lower.startsWith('2001:db8:')) {
-      return true;
-    }
-    return false;
+  const v6 = parseIpv6ToBigInt(trimmed);
+  if (v6 === null) return true; // Fail closed on malformed/ambiguous/zoned IPv6
+
+  // Unspecified (::/128), loopback (::1/128), deprecated IPv4-compatible (::/96)
+  if (inCidr6(v6, '::', 96)) return true;
+  // IPv4-mapped (::ffff:0:0/96) -> validate embedded IPv4
+  if (inCidr6(v6, '::ffff:0:0', 96)) {
+    return isProhibitedIpv4Int(Number(v6 & 0xffffffffn));
   }
-  return true; // Fail closed on unrecognized IP
+  // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48)
+  if (inCidr6(v6, '64:ff9b::', 96) || inCidr6(v6, '64:ff9b:1::', 48)) return true;
+  // Discard-only (100::/64)
+  if (inCidr6(v6, '100::', 64)) return true;
+  // Teredo (2001::/32), Benchmarking (2001:2::/48), ORCHID (2001:10::/28, 2001:20::/28), Documentation (2001:db8::/32)
+  if (
+    inCidr6(v6, '2001::', 32) ||
+    inCidr6(v6, '2001:2::', 48) ||
+    inCidr6(v6, '2001:10::', 28) ||
+    inCidr6(v6, '2001:20::', 28) ||
+    inCidr6(v6, '2001:db8::', 32)
+  ) {
+    return true;
+  }
+  // 6to4 (2002::/16)
+  if (inCidr6(v6, '2002::', 16)) return true;
+  // ULA (fc00::/7), Link-local (fe80::/10), Site-local deprecated (fec0::/10), Multicast (ff00::/8)
+  if (
+    inCidr6(v6, 'fc00::', 7) ||
+    inCidr6(v6, 'fe80::', 10) ||
+    inCidr6(v6, 'fec0::', 10) ||
+    inCidr6(v6, 'ff00::', 8)
+  ) {
+    return true;
+  }
+  // Fail closed for any address outside IANA Global Unicast (2000::/3)
+  if (!inCidr6(v6, '2000::', 3)) return true;
+  return false;
 }
 
 function isAllowedDestinationIp(ip, allowLoopbackMockCallbacksForTest) {
-  if (!ip || net.isIP(normalizeIp(ip)) === 0) return false;
-  if (allowLoopbackMockCallbacksForTest && isLoopbackIp(ip)) return true;
-  return !isProhibitedIp(ip);
+  if (typeof ip !== 'string') return false;
+  const trimmed = ip.trim();
+  if (trimmed.includes('%') || net.isIP(trimmed) === 0) return false;
+  if (allowLoopbackMockCallbacksForTest && isLoopbackIp(trimmed)) return true;
+  return !isProhibitedIp(trimmed);
+}
+
+function parseRetryAfterMs(headerVal, nowMs, maxBackoffMs) {
+  if (headerVal === undefined || headerVal === null) return null;
+  const raw = Array.isArray(headerVal) ? headerVal[0] : String(headerVal);
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (!Number.isFinite(secs) || secs < 0) return null;
+    return Math.min(Math.round(secs * 1000), maxBackoffMs);
+  }
+  if (/^-/.test(trimmed) || !/[a-zA-Z]/.test(trimmed)) return null;
+
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return null;
+  const delta = Math.max(0, parsedMs - nowMs);
+  return Math.min(delta, maxBackoffMs);
 }
 
 function signWebhookPayload(secret, webhookId, timestampSec, bodyString) {
@@ -118,13 +230,15 @@ function createWebhookDispatcher(store, options = {}) {
   const maxBackoffMs = Number.isInteger(options.maxBackoffMs) && options.maxBackoffMs >= 0
     ? options.maxBackoffMs
     : DEFAULT_MAX_BACKOFF_MS;
+  const offlineProbeIntervalMs = Number.isInteger(options.offlineProbeIntervalMs) && options.offlineProbeIntervalMs >= 0
+    ? options.offlineProbeIntervalMs
+    : DEFAULT_OFFLINE_PROBE_INTERVAL_MS;
   const dnsLookup = typeof options.dnsLookup === 'function'
     ? options.dnsLookup
     : (hostname, opts) => dns.promises.lookup(hostname, opts);
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
   const customHttpRequest = typeof options.httpRequestFn === 'function' ? options.httpRequestFn : null;
 
-  const retryState = new Map(); // subscriptionId -> { seq, attempts, nextAttemptAt }
   let timer = null;
 
   async function resolvePinnedAddress(parsedUrl) {
@@ -143,7 +257,8 @@ function createWebhookDispatcher(store, options = {}) {
       if (!isAllowedDestinationIp(hostname, isMockLoopbackHost)) {
         throw new Error(`SSRF_BLOCKED: prohibited destination IP ${hostname}`);
       }
-      return { ip: normalizeIp(hostname), family: net.isIP(normalizeIp(hostname)) };
+      const norm = normalizeIp(hostname);
+      return { ip: norm, family: net.isIP(norm), rawIp: hostname };
     }
 
     let records;
@@ -162,7 +277,7 @@ function createWebhookDispatcher(store, options = {}) {
     }
     const chosen = records[0];
     const norm = normalizeIp(chosen.address);
-    return { ip: norm, family: net.isIP(norm) || chosen.family || 4 };
+    return { ip: norm, family: net.isIP(norm) || chosen.family || 4, rawIp: chosen.address };
   }
 
   async function postEvent(sub, evt) {
@@ -193,9 +308,6 @@ function createWebhookDispatcher(store, options = {}) {
       const done = (err, result) => {
         if (settled) return;
         settled = true;
-        rejectOrResolve(err, result);
-      };
-      const rejectOrResolve = (err, result) => {
         if (err) reject(err);
         else resolve(result);
       };
@@ -208,7 +320,7 @@ function createWebhookDispatcher(store, options = {}) {
         method: 'POST',
         headers,
         agent: false,
-        lookup: (_host, _opts, cb) => cb(null, pinned.ip, pinned.family),
+        lookup: (_host, _opts, cb) => cb(null, pinned.rawIp, pinned.family),
       };
 
       const req = requestFn(reqOpts, (res) => {
@@ -244,7 +356,13 @@ function createWebhookDispatcher(store, options = {}) {
           done(err);
           return;
         }
-        if (normalizeIp(remote) !== pinned.ip) {
+        const normRemote = normalizeIp(remote);
+        const remoteV6 = parseIpv6ToBigInt(remote);
+        const pinnedV6 = parseIpv6ToBigInt(pinned.rawIp);
+        const sameIp = (remoteV6 !== null && pinnedV6 !== null)
+          ? remoteV6 === pinnedV6
+          : normRemote === pinned.ip;
+        if (!sameIp) {
           const err = Object.assign(
             new Error(`SSRF_BLOCKED: connected IP ${remote} does not match pinned IP ${pinned.ip}`),
             { ssrfBlocked: true }
@@ -270,43 +388,73 @@ function createWebhookDispatcher(store, options = {}) {
   }
 
   function computeBackoffMs(attempt, retryAfterHeader) {
-    if (retryAfterHeader !== undefined) {
-      const secs = Number(retryAfterHeader);
-      if (Number.isFinite(secs) && secs >= 0) {
-        return Math.min(secs * 1000, maxBackoffMs);
-      }
+    const nowMs = nowFn();
+    const parsedRetryAfter = parseRetryAfterMs(retryAfterHeader, nowMs, maxBackoffMs);
+    if (parsedRetryAfter !== null) {
+      return parsedRetryAfter;
     }
     if (baseBackoffMs === 0) return 0;
     return Math.min(baseBackoffMs * Math.pow(2, attempt - 1), maxBackoffMs);
   }
 
   function handleRetryableFailure(sub, seq, reason, retryAfterHeader) {
-    const prev = retryState.get(sub.subscriptionId);
-    const attempts = prev && prev.seq === seq ? prev.attempts + 1 : 1;
-    if (attempts >= maxRetries) {
-      retryState.delete(sub.subscriptionId);
-      if (sub.state === store.SUBSCRIPTION_STATES.ACTIVE) {
-        store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.OFFLINE, reason);
-      }
-      store.writeLog('webhook_offline', `subscriptionId=${sub.subscriptionId} seq=${seq} attempts=${attempts} reason=${reason}`);
-      return { outcome: 'OFFLINE', attempts };
+    const nowMs = nowFn();
+    const prevAttempts = Number.isInteger(sub.retryCount) ? sub.retryCount : 0;
+    const attempts = prevAttempts + 1;
+
+    if (sub.state === store.SUBSCRIPTION_STATES.OFFLINE || attempts >= maxRetries) {
+      const retryAfterMs = parseRetryAfterMs(retryAfterHeader, nowMs, maxBackoffMs) || 0;
+      const probeDelayMs = Math.max(offlineProbeIntervalMs, retryAfterMs);
+      const nextAttemptAt = new Date(nowMs + probeDelayMs).toISOString();
+      store.recordSubscriptionDeliveryFailure(sub.subscriptionId, {
+        targetState: store.SUBSCRIPTION_STATES.OFFLINE,
+        retryCount: maxRetries,
+        nextAttemptAt,
+        deliveryHalted: false,
+        deliveryHaltedReason: null,
+      });
+      store.writeLog('webhook_offline', `subscriptionId=${sub.subscriptionId} seq=${seq} attempts=${Math.min(attempts, maxRetries)} probeDelayMs=${probeDelayMs} reason=${reason}`);
+      return { outcome: 'OFFLINE', attempts: Math.min(attempts, maxRetries), nextAttemptAt };
     }
+
     const delayMs = computeBackoffMs(attempts, retryAfterHeader);
-    retryState.set(sub.subscriptionId, { seq, attempts, nextAttemptAt: nowFn() + delayMs });
+    const nextAttemptAt = new Date(nowMs + delayMs).toISOString();
+    store.recordSubscriptionDeliveryFailure(sub.subscriptionId, {
+      targetState: store.SUBSCRIPTION_STATES.ACTIVE,
+      retryCount: attempts,
+      nextAttemptAt,
+      deliveryHalted: false,
+      deliveryHaltedReason: null,
+    });
     store.writeLog('webhook_retry_scheduled', `subscriptionId=${sub.subscriptionId} seq=${seq} attempt=${attempts} delayMs=${delayMs} reason=${reason}`);
-    return { outcome: 'RETRY_SCHEDULED', attempts, delayMs };
+    return { outcome: 'RETRY_SCHEDULED', attempts, delayMs, nextAttemptAt };
+  }
+
+  function haltDeliveryOffline(sub, seq, reason, logType) {
+    store.recordSubscriptionDeliveryFailure(sub.subscriptionId, {
+      targetState: store.SUBSCRIPTION_STATES.OFFLINE,
+      retryCount: Number.isInteger(sub.retryCount) ? sub.retryCount : 0,
+      nextAttemptAt: null,
+      deliveryHalted: true,
+      deliveryHaltedReason: reason,
+    });
+    store.writeLog(logType, `subscriptionId=${sub.subscriptionId} seq=${seq} reason=${reason}`);
   }
 
   async function dispatchSubscription(sub) {
     if (!sub || (sub.state !== store.SUBSCRIPTION_STATES.ACTIVE && sub.state !== store.SUBSCRIPTION_STATES.OFFLINE)) {
       return { outcome: 'SKIPPED' };
     }
+    const nowMs = nowFn();
     if (sub.state === store.SUBSCRIPTION_STATES.OFFLINE && sub.offlineSince) {
-      if (nowFn() - Date.parse(sub.offlineSince) >= OFFLINE_EXPIRATION_MS) {
-        retryState.delete(sub.subscriptionId);
+      if (nowMs - Date.parse(sub.offlineSince) >= OFFLINE_EXPIRATION_MS) {
         store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.EXPIRATION_PENDING, 'offline_72h_expired');
         return { outcome: 'EXPIRATION_PENDING' };
       }
+    }
+
+    if (sub.state === store.SUBSCRIPTION_STATES.OFFLINE && sub.deliveryHalted === true) {
+      return { outcome: 'HALTED_OFFLINE', reason: sub.deliveryHaltedReason || 'halted' };
     }
 
     const nextSeq = sub.lastDeliveredSeq + 1;
@@ -315,9 +463,11 @@ function createWebhookDispatcher(store, options = {}) {
       return { outcome: 'IDLE' };
     }
 
-    const pendingRetry = retryState.get(sub.subscriptionId);
-    if (pendingRetry && pendingRetry.seq === nextSeq && nowFn() < pendingRetry.nextAttemptAt) {
-      return { outcome: 'BACKOFF_WAIT' };
+    if (sub.nextAttemptAt) {
+      const nextMs = Date.parse(sub.nextAttemptAt);
+      if (Number.isFinite(nextMs) && nowMs < nextMs) {
+        return { outcome: sub.state === store.SUBSCRIPTION_STATES.OFFLINE ? 'OFFLINE_PROBE_WAIT' : 'BACKOFF_WAIT' };
+      }
     }
 
     const evt = store.getEventBySeq(nextSeq);
@@ -328,40 +478,26 @@ function createWebhookDispatcher(store, options = {}) {
     try {
       const { statusCode, headers } = await postEvent(sub, evt);
       if (statusCode >= 200 && statusCode < 300) {
-        retryState.delete(sub.subscriptionId);
         store.recordSubscriptionDelivery(sub.subscriptionId, evt.seq);
         return { outcome: 'DELIVERED', seq: evt.seq, statusCode };
       }
       if (statusCode === 410) {
-        retryState.delete(sub.subscriptionId);
         store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.EXPIRATION_PENDING, 'http_410');
         return { outcome: 'EXPIRATION_PENDING', seq: evt.seq, statusCode };
       }
       if (statusCode === 413) {
-        retryState.delete(sub.subscriptionId);
-        if (sub.state === store.SUBSCRIPTION_STATES.ACTIVE) {
-          store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.OFFLINE, 'http_413_payload_too_large');
-        }
-        store.writeLog('webhook_413_halted', `subscriptionId=${sub.subscriptionId} seq=${evt.seq}`);
+        haltDeliveryOffline(sub, evt.seq, 'http_413_payload_too_large', 'webhook_413_halted');
         return { outcome: 'OFFLINE_413', seq: evt.seq, statusCode };
       }
       if (statusCode === 429 || statusCode >= 500) {
         return handleRetryableFailure(sub, evt.seq, `http_${statusCode}`, headers['retry-after']);
       }
-      // Permanent 4xx (400, 401, 403, 404, etc.): explicit fail-closed policy (halt retries, transition to OFFLINE, preserve pin)
-      retryState.delete(sub.subscriptionId);
-      if (sub.state === store.SUBSCRIPTION_STATES.ACTIVE) {
-        store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.OFFLINE, `http_${statusCode}_permanent_4xx`);
-      }
-      store.writeLog('webhook_failed_closed', `subscriptionId=${sub.subscriptionId} seq=${evt.seq} status=${statusCode}`);
+      // Permanent 4xx (400, 401, 403, 404, etc.): explicit fail-closed halt until Owner recovery
+      haltDeliveryOffline(sub, evt.seq, `http_${statusCode}_permanent_4xx`, 'webhook_failed_closed');
       return { outcome: 'FAILED_CLOSED_4XX', seq: evt.seq, statusCode };
     } catch (err) {
       if (err && (err.ssrfBlocked || String(err.message || '').startsWith('SSRF_BLOCKED'))) {
-        retryState.delete(sub.subscriptionId);
-        if (sub.state === store.SUBSCRIPTION_STATES.ACTIVE) {
-          store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.OFFLINE, 'ssrf_or_redirect_blocked');
-        }
-        store.writeLog('webhook_ssrf_blocked', `subscriptionId=${sub.subscriptionId} seq=${evt.seq}`);
+        haltDeliveryOffline(sub, evt.seq, 'ssrf_or_redirect_blocked', 'webhook_ssrf_blocked');
         return { outcome: 'SSRF_BLOCKED', seq: evt.seq };
       }
       const reason = err && err.isTimeout ? 'timeout' : 'network_error';
@@ -396,8 +532,11 @@ function createWebhookDispatcher(store, options = {}) {
   return {
     MAX_RETRIES,
     OFFLINE_EXPIRATION_MS,
+    DEFAULT_OFFLINE_PROBE_INTERVAL_MS,
+    parseIpv6ToBigInt,
     isProhibitedIp,
     isAllowedDestinationIp,
+    parseRetryAfterMs,
     signWebhookPayload,
     resolvePinnedAddress,
     dispatchSubscription,
@@ -410,8 +549,11 @@ function createWebhookDispatcher(store, options = {}) {
 module.exports = {
   MAX_RETRIES,
   OFFLINE_EXPIRATION_MS,
+  DEFAULT_OFFLINE_PROBE_INTERVAL_MS,
+  parseIpv6ToBigInt,
   isProhibitedIp,
   isAllowedDestinationIp,
+  parseRetryAfterMs,
   signWebhookPayload,
   createWebhookDispatcher,
 };

@@ -551,6 +551,10 @@ function createStore(stateDir, options = {}) {
         !Number.isInteger(sub.lastDeliveredSeq) || sub.lastDeliveredSeq < sub.baselineSeq || sub.lastDeliveredSeq > lastCommittedSeq ||
         typeof sub.entitled !== 'boolean' ||
         sub.entitled !== ENTITLED_STATES.has(sub.state) ||
+        (sub.retryCount !== undefined && (!Number.isInteger(sub.retryCount) || sub.retryCount < 0)) ||
+        (sub.nextAttemptAt !== undefined && sub.nextAttemptAt !== null && typeof sub.nextAttemptAt !== 'string') ||
+        (sub.deliveryHalted !== undefined && typeof sub.deliveryHalted !== 'boolean') ||
+        (sub.deliveryHaltedReason !== undefined && sub.deliveryHaltedReason !== null && typeof sub.deliveryHaltedReason !== 'string') ||
         (sub.unpinTxId !== undefined && (typeof sub.unpinTxId !== 'string' || !/^utx-[0-9a-f]{16}$/.test(sub.unpinTxId) || sub.entitled !== false || (sub.state !== SUBSCRIPTION_STATES.EXPIRED && sub.state !== SUBSCRIPTION_STATES.INACTIVE)))
       ) {
         throw new Error(`Corrupt subscriptions.json record for ${id}.`);
@@ -1489,6 +1493,10 @@ function createStore(stateDir, options = {}) {
       lastDeliveredSeq: lastCommittedSeq,
       offlineSince: null,
       expirationPendingAt: null,
+      retryCount: 0,
+      nextAttemptAt: null,
+      deliveryHalted: false,
+      deliveryHaltedReason: null,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -1551,6 +1559,9 @@ function createStore(stateDir, options = {}) {
       entitled: ENTITLED_STATES.has(targetState),
       offlineSince: targetState === SUBSCRIPTION_STATES.OFFLINE ? (sub.offlineSince || nowIso) : (targetState === SUBSCRIPTION_STATES.ACTIVE ? null : sub.offlineSince),
       expirationPendingAt: targetState === SUBSCRIPTION_STATES.EXPIRATION_PENDING ? (sub.expirationPendingAt || nowIso) : sub.expirationPendingAt,
+      ...(targetState === SUBSCRIPTION_STATES.ACTIVE
+        ? { retryCount: 0, nextAttemptAt: null, deliveryHalted: false, deliveryHaltedReason: null }
+        : {}),
       updatedAt: nowIso,
     };
     const nextSubState = {
@@ -1614,6 +1625,10 @@ function createStore(stateDir, options = {}) {
       ...sub,
       state: SUBSCRIPTION_STATES.ACTIVE,
       offlineSince: null,
+      retryCount: 0,
+      nextAttemptAt: null,
+      deliveryHalted: false,
+      deliveryHaltedReason: null,
       lastDeliveredSeq: seq,
       updatedAt: nowIso,
     };
@@ -1627,6 +1642,45 @@ function createStore(stateDir, options = {}) {
     persistSubscriptions(nextSubState);
     subscriptionsState = nextSubState;
     return { duplicate: false, subscription: redactSubscription(updated) };
+  }
+
+  function recordSubscriptionDeliveryFailure(subscriptionId, patch = {}) {
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    if (!sub) throw new StoreError(404, 'Subscription not found.');
+    if (
+      subscriptionsState.tombstones.some((t) => t.subscriptionId === subscriptionId) ||
+      sub.state === SUBSCRIPTION_STATES.EXPIRED ||
+      sub.state === SUBSCRIPTION_STATES.INACTIVE ||
+      sub.state === SUBSCRIPTION_STATES.EXPIRATION_PENDING
+    ) {
+      return redactSubscription(sub);
+    }
+    const nowIso = new Date().toISOString();
+    const nextState = patch.targetState || sub.state;
+    if (nextState !== SUBSCRIPTION_STATES.ACTIVE && nextState !== SUBSCRIPTION_STATES.OFFLINE) {
+      throw new StoreError(400, 'Invalid failure targetState.');
+    }
+    const updated = {
+      ...sub,
+      state: nextState,
+      entitled: ENTITLED_STATES.has(nextState),
+      offlineSince: nextState === SUBSCRIPTION_STATES.OFFLINE ? (sub.offlineSince || nowIso) : sub.offlineSince,
+      retryCount: Number.isInteger(patch.retryCount) && patch.retryCount >= 0 ? patch.retryCount : (sub.retryCount || 0),
+      nextAttemptAt: patch.nextAttemptAt !== undefined ? patch.nextAttemptAt : (sub.nextAttemptAt ?? null),
+      deliveryHalted: patch.deliveryHalted !== undefined ? Boolean(patch.deliveryHalted) : Boolean(sub.deliveryHalted),
+      deliveryHaltedReason: patch.deliveryHaltedReason !== undefined ? patch.deliveryHaltedReason : (sub.deliveryHaltedReason ?? null),
+      updatedAt: nowIso,
+    };
+    const nextSubState = {
+      ...subscriptionsState,
+      subscriptions: {
+        ...subscriptionsState.subscriptions,
+        [subscriptionId]: updated,
+      },
+    };
+    persistSubscriptions(nextSubState);
+    subscriptionsState = nextSubState;
+    return redactSubscription(updated);
   }
 
   function generateUniqueTxId() {
@@ -2031,6 +2085,7 @@ function createStore(stateDir, options = {}) {
     getSubscription,
     transitionSubscription,
     recordSubscriptionDelivery,
+    recordSubscriptionDeliveryFailure,
     unpinSubscription,
     getEventBySeq,
     getDeliverableSubscriptions,

@@ -10,7 +10,7 @@ const path = require('node:path');
 const { startBroker } = require('../src/broker');
 const { createStore, validateEvent } = require('../src/store');
 const { TOOLS } = require('../src/broker-mcp');
-const { createWebhookDispatcher, signWebhookPayload, isProhibitedIp } = require('../src/webhook');
+const { createWebhookDispatcher, signWebhookPayload, isProhibitedIp, parseRetryAfterMs } = require('../src/webhook');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -2572,8 +2572,9 @@ async function run() {
           assert.equal(attempts503.length, 8);
           assert.ok(attempts503.every((r) => r.headers['webhook-id'] === attempts503[0].headers['webhook-id']));
 
-          // Recovery when mock returns 200 again -> delivers seq 4 and transitions OFFLINE -> ACTIVE
+          // Recovery when mock returns 200 again after offline probe interval -> delivers seq 4 and transitions OFFLINE -> ACTIVE
           mode = '200';
+          nowMs += 60 * 1000;
           const recOut = await b43.dispatcher.dispatchOnce();
           assert.equal(recOut[sub.subscriptionId].outcome, 'DELIVERED');
           assert.equal(recOut[sub.subscriptionId].seq, 4);
@@ -2730,6 +2731,174 @@ async function run() {
       }
 
       results['EF-4.3'] = 'PASS (local mock 1-evt/POST, HMAC-SHA256, W1 isolation, 5xx/429/413/4xx/410/timeout/72h, SSRF/redirect/socket-IP check, restart recovery)';
+    }
+
+    // EF-4.3.1: Webhook Retry State & SSRF IPv6 Hardening
+    {
+      const EventEmitter = require('node:events');
+      const s431Secret = `whsec_${crypto.randomBytes(24).toString('base64')}`;
+
+      // 1. Comprehensive IPv6 SSRF positive & negative tests
+      const prohibitedV6 = [
+        '::',
+        '::1',
+        '::93.184.216.34',         // IPv4-compatible deprecated (::/96)
+        '::ffff:127.0.0.1',        // IPv4-mapped loopback
+        '::ffff:169.254.169.254',  // IPv4-mapped metadata
+        '::ffff:10.0.0.1',         // IPv4-mapped RFC1918
+        '64:ff9b::10.0.0.1',       // NAT64 well-known
+        '64:ff9b:1::1',            // NAT64 local-use
+        '100::1',                  // Discard-only
+        '2001::1',                 // Teredo
+        '2001:2::1',               // Benchmarking
+        '2001:10::1',              // ORCHID deprecated
+        '2001:20::1',              // ORCHIDv2
+        '2001:db8::1',             // Documentation
+        '2002:7f00:0001::1',       // 6to4
+        'fc00::1',                 // ULA
+        'fd12:3456:789a::1',       // ULA
+        'fe80::1',                 // Link-local
+        'fe80::1%eth0',            // Zone ID (fail closed)
+        'fec0::1',                 // Deprecated site-local
+        'ff02::1',                 // Multicast
+        '4000::1',                 // Non-global unicast
+        'not-an-ip',               // Malformed
+      ];
+      for (const bad of prohibitedV6) {
+        assert.equal(isProhibitedIp(bad), true, `Expected IPv6 ${bad} to be prohibited`);
+      }
+      assert.equal(isProhibitedIp('2606:4700:4700::1111'), false, 'Public IPv6 global unicast must be allowed');
+      assert.equal(isProhibitedIp('::ffff:93.184.216.34'), false, 'IPv4-mapped public IPv4 must be allowed');
+
+      // 2. Retry-After parsing: delta-seconds, HTTP-date, invalid, past, zero, excessively large clamping
+      const baseNow = Date.UTC(2026, 0, 1, 0, 0, 0);
+      assert.equal(parseRetryAfterMs('0', baseNow, 60000), 0);
+      assert.equal(parseRetryAfterMs('15', baseNow, 60000), 15000);
+      assert.equal(parseRetryAfterMs('999999', baseNow, 60000), 60000);
+      assert.equal(parseRetryAfterMs(new Date(baseNow + 25000).toUTCString(), baseNow, 60000), 25000);
+      assert.equal(parseRetryAfterMs(new Date(baseNow - 10000).toUTCString(), baseNow, 60000), 0);
+      assert.equal(parseRetryAfterMs(new Date(baseNow + 3600000).toUTCString(), baseNow, 60000), 60000);
+      assert.equal(parseRetryAfterMs('invalid-date', baseNow, 60000), null);
+      assert.equal(parseRetryAfterMs('-5', baseNow, 60000), null);
+      assert.equal(parseRetryAfterMs('', baseNow, 60000), null);
+
+      // 3. OFFLINE rapid-tick suppression, 413/4xx persistent halt, and restart persistence of retryCount
+      let postCount = 0;
+      let mockStatus = 503;
+      const srv = http.createServer((_req, res) => {
+        postCount++;
+        res.writeHead(mockStatus);
+        res.end('resp');
+      });
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      const mockUrl = `http://127.0.0.1:${srv.address().port}/hook`;
+      try {
+        const d431 = path.join(baseTmp, 'ef431');
+        let nowMs = Date.UTC(2026, 5, 1, 12, 0, 0);
+        const st1 = createStore(d431, { allowLoopbackMockCallbacksForTest: true });
+        const subRetry = st1.registerSubscription({ consumerId: 'c-retry', callbackUrl: mockUrl, secret: s431Secret });
+        const sub413 = st1.registerSubscription({ consumerId: 'c-413', callbackUrl: mockUrl, secret: s431Secret });
+        const sub403 = st1.registerSubscription({ consumerId: 'c-403', callbackUrl: mockUrl, secret: s431Secret });
+        st1.setPaused(true); // seq 1
+
+        const disp1 = createWebhookDispatcher(st1, {
+          allowLoopbackMockCallbacksForTest: true,
+          baseBackoffMs: 0,
+          maxBackoffMs: 0,
+          offlineProbeIntervalMs: 60000,
+          nowFn: () => nowMs,
+        });
+
+        // Perform 5 retries on subRetry, then simulate restart -> retryCount=5 must persist!
+        for (let i = 0; i < 5; i++) {
+          const r = await disp1.dispatchSubscription(st1.getDeliverableSubscriptions().find((s) => s.subscriptionId === subRetry.subscriptionId));
+          assert.equal(r.outcome, 'RETRY_SCHEDULED');
+          assert.equal(r.attempts, i + 1);
+        }
+        assert.equal(st1.getSubscription(subRetry.subscriptionId).retryCount, 5);
+
+        // Restart store & dispatcher -> 3 more failures reach MAX_RETRIES=8 and transition to OFFLINE!
+        const st2 = createStore(d431, { allowLoopbackMockCallbacksForTest: true });
+        const disp2 = createWebhookDispatcher(st2, {
+          allowLoopbackMockCallbacksForTest: true,
+          baseBackoffMs: 0,
+          maxBackoffMs: 0,
+          offlineProbeIntervalMs: 60000,
+          nowFn: () => nowMs,
+        });
+        assert.equal(st2.getSubscription(subRetry.subscriptionId).retryCount, 5, 'retryCount must persist across restart');
+        for (let i = 0; i < 2; i++) {
+          const r = await disp2.dispatchSubscription(st2.getDeliverableSubscriptions().find((s) => s.subscriptionId === subRetry.subscriptionId));
+          assert.equal(r.outcome, 'RETRY_SCHEDULED');
+        }
+        const r8 = await disp2.dispatchSubscription(st2.getDeliverableSubscriptions().find((s) => s.subscriptionId === subRetry.subscriptionId));
+        assert.equal(r8.outcome, 'OFFLINE');
+        assert.equal(st2.getSubscription(subRetry.subscriptionId).state, 'OFFLINE');
+
+        // Repeated ticks before offlineProbeIntervalMs must NOT fire POSTs!
+        const postsBeforeWait = postCount;
+        for (let t = 0; t < 5; t++) {
+          nowMs += 5000; // total +25s < 60s
+          const waitOut = await disp2.dispatchSubscription(st2.getDeliverableSubscriptions().find((s) => s.subscriptionId === subRetry.subscriptionId));
+          assert.equal(waitOut.outcome, 'OFFLINE_PROBE_WAIT');
+        }
+        assert.equal(postCount, postsBeforeWait, 'OFFLINE must not trigger rapid repeated POSTs');
+
+        // 413 and 403 halt permanently across ticks AND across restart until Owner recovers
+        mockStatus = 413;
+        assert.equal((await disp2.dispatchSubscription(st2.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub413.subscriptionId))).outcome, 'OFFLINE_413');
+        mockStatus = 403;
+        assert.equal((await disp2.dispatchSubscription(st2.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub403.subscriptionId))).outcome, 'FAILED_CLOSED_4XX');
+
+        const postsAtHalt = postCount;
+        nowMs += 120000; // even after probe interval, halted subscriptions stay halted!
+        assert.equal((await disp2.dispatchSubscription(st2.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub413.subscriptionId))).outcome, 'HALTED_OFFLINE');
+        assert.equal((await disp2.dispatchSubscription(st2.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub403.subscriptionId))).outcome, 'HALTED_OFFLINE');
+        assert.equal(postCount, postsAtHalt);
+
+        // Restart -> still HALTED_OFFLINE
+        const st3 = createStore(d431, { allowLoopbackMockCallbacksForTest: true });
+        const disp3 = createWebhookDispatcher(st3, { allowLoopbackMockCallbacksForTest: true, offlineProbeIntervalMs: 60000, nowFn: () => nowMs });
+        assert.equal((await disp3.dispatchSubscription(st3.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub413.subscriptionId))).outcome, 'HALTED_OFFLINE');
+        assert.equal(postCount, postsAtHalt);
+
+        // Explicit Owner recovery (OFFLINE -> ACTIVE) + 200 resumes delivery cleanly
+        mockStatus = 200;
+        st3.transitionSubscription(sub413.subscriptionId, 'ACTIVE', 'owner_fixed_payload');
+        const rec413 = await disp3.dispatchSubscription(st3.getDeliverableSubscriptions().find((s) => s.subscriptionId === sub413.subscriptionId));
+        assert.equal(rec413.outcome, 'DELIVERED');
+        assert.equal(st3.getSubscription(sub413.subscriptionId).lastDeliveredSeq, 1);
+
+        // Actual IPv6 connected socket mismatch blocks before sending request bytes
+        const subV6 = st3.registerSubscription({ consumerId: 'c-v6', callbackUrl: 'https://v6.example.test/hook', secret: s431Secret });
+        st3.setPaused(false); // seq 2
+        let v6BodySent = false;
+        const dispV6 = createWebhookDispatcher(st3, {
+          allowLoopbackMockCallbacksForTest: false,
+          dnsLookup: async () => [{ address: '2606:4700:4700::1111', family: 6 }],
+          httpRequestFn: () => {
+            const req = new EventEmitter();
+            req.setTimeout = () => {};
+            req.end = () => { v6BodySent = true; };
+            req.destroy = (e) => req.emit('error', e);
+            process.nextTick(() => {
+              const sock = new EventEmitter();
+              sock.connecting = false;
+              sock.remoteAddress = 'fe80::1'; // link-local connected IP mismatch!
+              sock.destroy = (e) => req.emit('error', e);
+              req.emit('socket', sock);
+            });
+            return req;
+          },
+        });
+        const v6Out = await dispV6.dispatchSubscription(st3.getDeliverableSubscriptions().find((s) => s.subscriptionId === subV6.subscriptionId));
+        assert.equal(v6Out.outcome, 'SSRF_BLOCKED');
+        assert.equal(v6BodySent, false);
+      } finally {
+        await new Promise((r) => srv.close(() => r()));
+      }
+
+      results['EF-4.3.1'] = 'PASS (persisted retry/OFFLINE probe state, 413/4xx halt across restart, IPv6 CIDR/transition SSRF, Retry-After delta/HTTP-date/clamp)';
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
