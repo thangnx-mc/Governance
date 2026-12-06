@@ -1,10 +1,10 @@
 # TASK-EF-5.0.1 — MCP Events Integration Contract & Pre-Implementation Review
 
-- **Version:** `1.9` (Subscription Fixture Schema Correction per `TASK-EF-5.0.2.2.2`)
+- **Version:** `2.0` (Full Fixture Schema Conformance & Quota Recalculation per `TASK-EF-5.0.2.2.3`)
 - **Date:** `2026-12-06`
 - **Repository:** `thangnx-mc/Governance`
 - **Branch:** `main`
-- **Baseline Report Commit:** `8a7ee0ba277118afec31662b5fe160d74e2680af` (`v1.8`)
+- **Baseline Report Commit:** `9f705c99bc225670e39156ca824320acae5a3b7c` (`v1.9`)
 - **Baseline Implementation Commit:** `e5a4a7d` (`implementation/broker/`)
 - **Mode:** Documentation-Only Contract Correction (no source, tests, or configuration modified)
 
@@ -24,14 +24,15 @@
 | `1.7` | `2026-12-06` | `TASK-EF-5.0.2.2` | **Evidence Reconciliation & Linearization:** Documented `store.js:1634-1635` (`recordSubscriptionDelivery` resetting `deliveryHalted`) alongside `store.js:2049-2054` & `webhook.js:459-461`; defined **pre-send async DNS linearization** at `requestFn()` + 8 controllable race test cases; added dispatcher shutdown contract & 4 extra lock cases (13 total); reconciled exact `store.js` quota formulas + all 8 `[MEASURED]` fixtures + illustrative example (explicitly non-worst-case); reconciled all 11 unpin + 8 verification (labeled proposed `EF-5.1`, not yet implemented) + 13 system crash cases; kept `DEC-07`–`DEC-09` OPEN; added `AC-01`–`AC-16` evidence matrix. |
 | `1.8` | `2026-12-06` | `TASK-EF-5.0.2.2.1` | **Quota Evidence Reproducibility:** Replaced `v1.7` summary-only measurements in Section 9.2–9.3 with complete `e5a4a7d`-verified JSON fixtures for all 8 objects (`maxEvt`, `att`, `cons`, `sub`, `tomb`, `utx`, `maxTask`, `logLine`), reproducible `node` measurement command, explicit `JSON.stringify(v, null, 2) + '\n'` / UTF-8 / record-vs-file serialization rules, exact Section 9.3 wrapper + nested-indentation arithmetic (`487,406 B` vs `447,158 B` = `40,248 B` overhead, removing `~200 B` approximation), and explicit `[MEASURED]` / `[CALCULATED]` / `[ILLUSTRATIVE/ASSUMED]` / `[NOT VERIFIED]` classifications. |
 | `1.9` | `2026-12-06` | `TASK-EF-5.0.2.2.2` | **Subscription Fixture Schema Correction:** Corrected `sub.secret` in Section 9.2 to deterministic test value `whsec_test_0102030405060708090a0b0c0d0e0f10` matching `store.js:1472` (`/^whsec_[A-Za-z0-9+/=_-]{16,128}$/`); re-ran Section 9.2 script on Node.js `v24.16.0` and updated dependent values: `sub` (`558 B`), `subsBytes` (`10,079 B`), `rawSum` (`447,228 B`), `totalEF` (`487,476 B`, `36,812 B` headroom), and `wrapperAndIndentDelta` (`487,476 - 447,228 = 40,248 B`). |
+| `2.0` | `2026-12-06` | `TASK-EF-5.0.2.2.3` | **Full Fixture Schema Conformance & Quota Recalculation:** Audited all 8 fixtures against `store.js` (`e5a4a7d`); corrected `tomb.finalState` / `utx.finalState` (`EXPIRED_UNPINNED` -> `EXPIRED`), `tomb.transactionId` / `utx.transactionId` (`unpin-1-010203040506` -> `utx-0102030405060708`), and `logLine` (`subscriptionId=...`, `txId=utx-...`, `finalState=EXPIRED` per `store.js:1918`); added criterion-level source conformance table distinguishing source-enforced constraints, source-generated invariants, and report-level assumptions; recalculated `tomb` (`245 B`), `utx` (`366 B`), `subsBytes` (`9,980 B`), `rawSum` (`447,129 B`), `totalEF` (`487,377 B`, `36,911 B` headroom), and `wrapperAndIndentDelta` (`40,248 B`); separated measured fixture/aggregate sizes from actual max capacity and `[NOT VERIFIED]` worst-case capacity. |
 
 ---
 
 ## 2. Scope and Authorization
 
-- **Authorized:** Read-only inspection of `implementation/broker/`, specs, and reports; updating `reports/agentloop/TASK-EF-5.0.1.md` to `v1.9`.
+- **Authorized:** Read-only inspection of `implementation/broker/`, specs, and reports; updating `reports/agentloop/TASK-EF-5.0.1.md` to `v2.0`.
 - **Prohibited:** Modifying source, tests, configurations, dependencies, MCP/network/tunnel/callback settings; resolving `DEC-07`–`DEC-09`; implementing `EF-5.1`.
-- **Approval Boundary:** Completion of `TASK-EF-5.0.2.2.2` does **not** authorize `EF-5.1` or imply Owner acceptance.
+- **Approval Boundary:** Completion of `TASK-EF-5.0.2.2.3` does **not** authorize `EF-5.1` or imply Owner acceptance.
 
 ---
 
@@ -151,8 +152,8 @@
 | `att` | `ownerAttention` entry (`store.js:406-420`) | Individual JSON record | **`359 B`** | `[MEASURED]` |
 | `cons` | `consumers[consumerId]` entry (`store.js:1263-1269`) | Individual JSON record | **`146 B`** | `[MEASURED]` |
 | `sub` | `subscriptions[subscriptionId]` entry (`store.js:1472, 1488-1506`, `secret` matches `/^whsec_[A-Za-z0-9+/=_-]{16,128}$/`, `e5a4a7d` schema) | Individual JSON record | **`558 B`** | `[MEASURED]` |
-| `tomb` | `tombstones[i]` entry (`store.js:1999-2007`) | Individual JSON record | **`254 B`** | `[MEASURED]` |
-| `utx` | `unpinTransactions[i]` entry (`store.js:2008-2019`) | Individual JSON record | **`375 B`** | `[MEASURED]` |
+| `tomb` | `tombstones[i]` entry (`store.js:567-580, 1999-2007`, `finalState` `'EXPIRED' \| 'INACTIVE'`, `transactionId` `/^utx-[0-9a-f]{16}$/`) | Individual JSON record | **`245 B`** | `[MEASURED]` |
+| `utx` | `unpinTransactions[i]` entry (`store.js:612-624, 2008-2019`, `finalState` `'EXPIRED' \| 'INACTIVE'`, `transactionId` `/^utx-[0-9a-f]{16}$/`) | Individual JSON record | **`366 B`** | `[MEASURED]` |
 | `maxTask` | `createTask` (`summary` `4096` chars `store.js:868`; compact `8,192 B === MAX_TASK_BYTES` `store.js:32`) | Individual JSON record | **`8,238 B`** (`8,192 B` compact) | `[MEASURED]` |
 | `logLine` | `writeLog('subscription_unpinned', ...)` (`store.js:176-205`) | Individual log line (`\n`-terminated) | **`130 B`** | `[MEASURED]` |
 
@@ -223,18 +224,18 @@ const tomb = {
   subscriptionId: "sub-1-0102030405060708",
   regSeq: 1,
   consumerId: "mcp-consumer-01",
-  transactionId: "unpin-1-010203040506",
-  finalState: "EXPIRED_UNPINNED",
+  transactionId: "utx-0102030405060708",
+  finalState: "EXPIRED",
   reason: "owner_unpinned",
   tombstonedAt: "2026-12-06T00:00:00.000Z"
 };
 const utx = {
-  transactionId: "unpin-1-010203040506",
+  transactionId: "utx-0102030405060708",
   subscriptionId: "sub-1-0102030405060708",
   consumerId: "mcp-consumer-01",
   attentionId: "att-1000-01020304",
   txState: "TOMBSTONE_COMMITTED",
-  finalState: "EXPIRED_UNPINNED",
+  finalState: "EXPIRED",
   reason: "owner_unpinned",
   actorId: "owner",
   createdAt: "2026-12-06T00:00:00.000Z",
@@ -253,7 +254,23 @@ const maxTask = {
   createdAt: "2026-12-06T00:00:00.000Z",
   updatedAt: "2026-12-06T00:00:00.000Z"
 };
-const logLine = "2026-12-06T00:00:00.000Z subscription_unpinned subId=sub-1-0102030405060708 txId=unpin-1-010203040506 finalState=EXPIRED_UNPINNED\n";
+const logLine = "2026-12-06T00:00:00.000Z subscription_unpinned subscriptionId=sub-1-0102030405060708 txId=utx-0102030405060708 finalState=EXPIRED\n";
+
+console.log("validations:", {
+  secretRegexValid: /^whsec_[A-Za-z0-9+/=_-]{16,128}$/.test(sub.secret),
+  consumerIdValid: /^[a-z0-9_-]{1,64}$/i.test(cons.consumerId),
+  callbackHttps: new URL(sub.callbackUrl).protocol === "https:",
+  subIdValid: /^sub-1-[0-9a-f]{16}$/.test(sub.subscriptionId),
+  tombTxIdValid: /^utx-[0-9a-f]{16}$/.test(tomb.transactionId),
+  tombFinalStateValid: tomb.finalState === "EXPIRED" || tomb.finalState === "INACTIVE",
+  utxTxIdMatchesTomb: utx.transactionId === tomb.transactionId,
+  utxFinalStateValid: utx.finalState === "EXPIRED" || utx.finalState === "INACTIVE",
+  utxTxStateValid: ["TOMBSTONE_COMMITTED", "ATTENTION_RESOLVED", "CONSUMERS_COMMITTED"].includes(utx.txState),
+  evtIdValid: new RegExp(`^evt-${maxEvt.seq}-[0-9a-f]{8}$`).test(maxEvt.eventId),
+  maxEvtPayloadCompactOk: Buffer.byteLength(JSON.stringify(maxEvt.payload), "utf8") <= 512,
+  maxTaskSummaryLenOk: maxTask.summary.length <= 4096,
+  maxTaskCompactOk: Buffer.byteLength(JSON.stringify(maxTask), "utf8") <= 8192
+});
 
 console.log({
   maxEvtPayloadCompact: Buffer.byteLength(JSON.stringify(maxEvt.payload), "utf8"),
@@ -275,7 +292,12 @@ const subsState = {
   schemaVersion: 1,
   lastSubscriptionSeq: 10,
   subscriptions: subsObj,
-  tombstones: Array.from({length:10}, (_,i) => ({ ...tomb, subscriptionId: `sub-${i+1}-0102030405060708`, regSeq: i+1 })),
+  tombstones: Array.from({length:10}, (_,i) => ({
+    ...tomb,
+    subscriptionId: `sub-${i+1}-0102030405060708`,
+    regSeq: i+1,
+    transactionId: `utx-010203040506070${i.toString(16)}`
+  })),
   unpinTransactions: [utx]
 };
 const subsBytes = b(subsState);
@@ -283,18 +305,35 @@ const rawSum = 450 * b(maxEvt) + 5 * b(att) + 3 * b(cons) + 10 * b(sub) + 10 * b
 console.log({ tasksDelta, consumersBytes, subsBytes, totalEF: tasksDelta + consumersBytes + subsBytes, rawSum, wrapperAndIndentDelta: (tasksDelta + consumersBytes + subsBytes) - rawSum });
 ```
 
+#### Criterion-Level Source Schema Conformance (`store.js` at `e5a4a7d`)
+
+| Fixture | Source Function & Lines | Validation Rule / Generated Invariant | Why Fixture Satisfies It & Classification | Remaining Limitation |
+| --- | --- | --- | --- | --- |
+| `maxEvt` | `validateEvent` (`store.js:60-122`), `appendEvent` (`store.js:391-458`), `persist` (`store.js:287-291`) | `schemaVersion===1`, `seq>=1`, `^evt-${seq}-[0-9a-f]{8}$`, valid ISO `timestamp`, `attentionRel` keys/role, `payload` plain object `<= 512 B`, `task` fields (`taskId`, `executionGen>=0`, `objectId===null`). | **Source-enforced + generated:** `evt-1000-01020304`, `payload` compact `512 B <= 512`, `attentionRel.role==='opening'`, `JSON.stringify(..., null, 2) + '\n'`. | `envFull` repeats `maxEvt` `450` times as a sizing fixture; in a real store each event has unique `seq`/`eventId` and matching `ownerAttention` entries. |
+| `att` | `validateAttentionConsistency` (`store.js:124-145`), `appendEvent` (`store.js:403-420`) | `openingEventId` & `openingSeq` must match opening event (`maxEvt`); `kind` `'task' \| 'event'`; `resolved*` fields `null` when open. | **Source-enforced + generated:** Matches `maxEvt` (`evt-1000-01020304`, `seq: 1000`), `kind: 'task'`, `att-1000-01020304` matches `store.js:404`. | Standalone `att` has `kind: 'task'`; `utx` in a real unpin references an `event`-kind `ownerAttention` record (`store.js:1970`). |
+| `cons` | `validateConsumerId` (`store.js:1249-1253`), `registerConsumer` (`store.js:1255-1275`), `loadConsumers` (`store.js:653-668`), `persistConsumers` (`store.js:261-263`) | `consumerId` `/^[a-z0-9_-]{1,64}$/i` (not reserved `'pet'\|'orch'\|'owner'`), `entitled` boolean, `lastAckedSeq >= 0` int, `rec.consumerId === key`. | **Source-enforced + generated:** `mcp-consumer-01` valid & non-reserved; `entitled: true`, `state: 'ACTIVE'`, `lastAckedSeq: 1000`. | `loadConsumers` does not enforce `state` enum or `updatedAt` format; those are **source-generated invariants**. |
+| `sub` | `registerSubscription` (`store.js:1436-1506`), `loadSubscriptions` (`store.js:542-563`), `persistSubscriptions` (`store.js:235-237`) | `^sub-(\d+)-[0-9a-f]{16}$`, `regSeq===1`, `https://` `callbackUrl`, `secret` `/^whsec_[A-Za-z0-9+/=_-]{16,128}$/`, `state` in `SUBSCRIPTION_STATES`, `entitled === ENTITLED_STATES.has(state)`, `0<=baselineSeq<=lastDeliveredSeq`. | **Source-enforced + generated:** `secretRegexValid: true`, `callbackHttps: true`, `subIdValid: true`, `entitled: true`, all 17 `e5a4a7d` fields present. | In `subsState` (Section 9.3), `sub-1..sub-10` are kept `ACTIVE` purely for aggregate byte sizing alongside `tombstones`/`unpinTransactions`. |
+| `tomb` | `loadSubscriptions` (`store.js:567-601`), `unpinSubscription` (`store.js:1975-2007`) | `^sub-(\d+)-[0-9a-f]{16}$`, `transactionId` `/^utx-[0-9a-f]{16}$/`, `finalState` `'EXPIRED' \| 'INACTIVE'`, non-empty `tombstonedAt`, no `secret` field. | **Source-enforced + generated:** `transactionId: "utx-0102030405060708"`, `finalState: "EXPIRED"`, no `secret` property. | `loadSubscriptions` requires any matching `sub` in `subscriptions` to have `state === tomb.finalState`, `entitled === false`, `unpinTxId === tomb.transactionId`; `subsState` is a synthetic sizing fixture. |
+| `utx` | `generateUniqueTxId` (`store.js:1690-1698`), `loadSubscriptions` (`store.js:612-649`), `unpinSubscription` (`store.js:2008-2019`) | `transactionId` `/^utx-[0-9a-f]{16}$/`, `txState` in `['TOMBSTONE_COMMITTED','ATTENTION_RESOLVED','CONSUMERS_COMMITTED']`, `finalState` `'EXPIRED' \| 'INACTIVE'`, no `secret` field. | **Source-enforced + generated:** Shares `utx-0102030405060708` & `EXPIRED` with `tomb`; `txState: 'TOMBSTONE_COMMITTED'`. | `loadSubscriptions` requires `utx` to correspond to an `EXPIRED`/`INACTIVE` `sub` + `tomb` and an `event`-kind `attentionId`; `subsState` models byte size only. |
+| `maxTask` | `createTask` (`store.js:850-885`), `STATES` (`store.js:6-15`), `persist` (`store.js:287-291`) | `summary` `<= 4096` chars (`store.js:868`), compact JSON `<= 8,192 B` (`MAX_TASK_BYTES` `store.js:32, 883`), `id` `tsk-<12 hex>`. | **Source-enforced + generated:** `summary` `4096` chars, compact JSON `8,192 B === 8,192 B`, `state: 'COMPLETED'`. | **Report-level assumption:** `resultSummary` (`3,815` chars) models a task reaching the exact `8,192 B` compact cap after completion; `loadState` (`store.js:480+`) does not re-check `MAX_TASK_BYTES` on load. |
+| `logLine` | `writeLog` (`store.js:176-205`), `driveUnpinTransaction` (`store.js:1918`) | `${ISO} ${event} ${detail}\n` plain UTF-8 append; `subscription_unpinned` detail format `subscriptionId=${tx.subscriptionId} txId=${tx.transactionId} finalState=${tx.finalState}`. | **Source-generated invariant:** Exact `store.js:1918` field keys (`subscriptionId=`, `txId=`, `finalState=`) and valid `utx-...` / `EXPIRED` values. | No log parser/validator exists in `store.js`; line length varies slightly if `finalState` is `INACTIVE` (`+1 B`) or `subscriptionId` `regSeq` has more digits. |
+
 ### 9.3 Boundedness & Illustrative Calculation
-- **Boundedness Gap (`[NOT VERIFIED]`):** `DEC-09` (`MAX_ACTIVE_SUBSCRIPTIONS`) is OPEN; `tombstones`, `unpinTransactions`, and `callbackUrl` length lack hard caps in `store.js`. Thus worst-case capacity is **`[NOT VERIFIED]`** as a closed mathematical bound; the implementation enforces a **logical byte quota (`512 KB` / `1 MB`, HTTP `429` fail-closed)**, not a hard collection-count ceiling. (For example, `500` copies of `maxEvt` at `970 B` each yields `tasksDelta = 529,604 B > 524,288 B` (`512 KB`), triggering `HTTP 429` before `MAX_EVENTS = 500` is reached.)
-- **Illustrative Scenario Counts (`[ILLUSTRATIVE/ASSUMED]` — not worst-case):** `450` `maxEvt`, `5` `att`, `3` `cons`, `10` `sub`, `10` `tomb`, `1` `utx` (serialized in `envFull`, `consumersObj`, and `subsState` above).
+- **Measurement Semantics (Strictly Separated):**
+  1. **Measured Fixture Sizes (`[MEASURED]`):** Individual standalone record byte sizes in Section 9.2 (`maxEvt: 970 B`, `att: 359 B`, `cons: 146 B`, `sub: 558 B`, `tomb: 245 B`, `utx: 366 B`, `maxTask: 8,238 B`, `logLine: 130 B`).
+  2. **Measured Scenario Aggregate (`[MEASURED]` / `[CALCULATED]`):** Total Event Foundation bytes for the **illustrative sizing fixture** (`450` `maxEvt`, `5` `att`, `3` `cons`, `10` `sub`, `10` `tomb`, `1` `utx` in `envFull`, `consumersObj`, and `subsState` — a synthetic sizing scenario, not a `loadSubscriptions()`-consistent unpin snapshot).
+  3. **Actual Maximum Storage Capacity:** Enforced by `store.js:235-310` at **`512 KB` (`524,288 B`)** Event Foundation quota and **`1 MB` (`1,048,576 B`)** total `stateDir` + `.tmp` peak quota (`HTTP 429` fail-closed). For example, `500` copies of `maxEvt` at `970 B` each yields `tasksDelta = 529,604 B > 524,288 B`, triggering `HTTP 429` before `MAX_EVENTS = 500` is reached.
+  4. **Worst-Case Capacity Guarantee (`[NOT VERIFIED]`):** `DEC-09` (`MAX_ACTIVE_SUBSCRIPTIONS`) is OPEN; `tombstones`, `unpinTransactions`, and `callbackUrl` length lack hard caps in `store.js`. Thus worst-case capacity remains **`[NOT VERIFIED]`**.
+- **Illustrative Scenario Counts (`[ILLUSTRATIVE/ASSUMED]` — not worst-case):** `450` `maxEvt`, `5` `att`, `3` `cons`, `10` `sub`, `10` `tomb`, `1` `utx`.
 - **Raw Standalone Record Sum (`[CALCULATED]` from `[MEASURED]` records):**
-  `(450 * 970) + (5 * 359) + (3 * 146) + (10 * 558) + (10 * 254) + (1 * 375) = 436,500 + 1,795 + 438 + 5,580 + 2,540 + 375 = 447,228 B`
+  `(450 * 970) + (5 * 359) + (3 * 146) + (10 * 558) + (10 * 245) + (1 * 366) = 436,500 + 1,795 + 438 + 5,580 + 2,450 + 366 = 447,129 B`
 - **Actual Persisted Event Foundation File Bytes (`computeEventFoundationBytes` `store.js:219-233`):**
   - `tasksDelta = b(envFull) - b(envBase)` = **`476,854 B`** `[MEASURED]`
   - `consumersBytes = b(consumersObj)` = **`543 B`** `[MEASURED]`
-  - `subsBytes = b(subsState)` = **`10,079 B`** `[MEASURED]`
-  - **Total Event Foundation Bytes:** `476,854 + 543 + 10,079 =` **`487,476 B`** `[CALCULATED]` (`< 524,288 B` = `512 KB`, leaving `36,812 B` headroom)
+  - `subsBytes = b(subsState)` = **`9,980 B`** `[MEASURED]`
+  - **Total Event Foundation Bytes:** `476,854 + 543 + 9,980 =` **`487,377 B`** `[CALCULATED]` (`< 524,288 B` = `512 KB`, leaving `36,911 B` headroom)
 - **Exact Wrapper, Indentation & Separator Overhead (`[CALCULATED]`):**
-  `487,476 - 447,228 =` **`40,248 B`** (driven primarily by `JSON.stringify(..., null, 2)` adding 2 spaces per nesting level to every line of nested objects, plus outer wrapper keys, array brackets, commas, and newlines).
+  `487,377 - 447,129 =` **`40,248 B`** (driven primarily by `JSON.stringify(..., null, 2)` adding 2 spaces per nesting level to every line of nested objects, plus outer wrapper keys, array brackets, commas, and newlines).
 
 ---
 
@@ -406,4 +445,4 @@ Under the **Architect-Led Execution & Independent Acceptance** directive (taking
 
 ## 17. Recommended Next Step (Explicitly Not Authorized)
 
-Submit `TASK-EF-5.0.1.md` (`v1.9`) for **ChatGPT Independent Review** and **Owner Decision** on `DEC-07`, `DEC-08`, and `DEC-09`. Do **not** begin `EF-5.1` implementation until explicit Owner authorization is granted.
+Submit `TASK-EF-5.0.1.md` (`v2.0`) for **ChatGPT Independent Review** and **Owner Decision** on `DEC-07`, `DEC-08`, and `DEC-09`. Do **not** begin `EF-5.1` implementation until explicit Owner authorization is granted.
