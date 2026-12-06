@@ -14,7 +14,7 @@
   - `reports/agentloop/evidence/TASK-EF-5.3.0/EVIDENCE_INDEX.md`
 - **Created:**
   - `reports/agentloop/TASK-EF-5.3.3.md`
-- **Unchanged:** All 7 preserved raw evidence artifacts, `evidence-manifest.json`, all source/test/config files, and the retained spike directory (`C:\Users\nguye\AppData\Local\Temp\Governance-Security-Spike-20261207-041332-15821b`, not accessed or modified).
+- **Unchanged:** All 7 preserved raw evidence artifacts (`[VERIFIED]` in Git), `evidence-manifest.json` (`[VERIFIED]` in Git), all source/test/config files (`[VERIFIED]` in Git), and the retained Windows spike directory (`C:\Users\nguye\AppData\Local\Temp\Governance-Security-Spike-20261207-041332-15821b`, `[REPORTED]` not accessed or modified).
 
 ---
 
@@ -41,5 +41,5 @@
 
 ## 4. Safety & Decision Confirmation
 
-- **Confirmation:** Zero tests were rerun, zero preserved scripts were executed, and the retained Windows spike directory was neither accessed nor modified during `TASK-EF-5.3.3`.
+- **Confirmation (`[REPORTED]`):** Zero tests were rerun, zero preserved scripts were executed, and the retained Windows spike directory was neither accessed nor modified during `TASK-EF-5.3.3` *(live Windows host state not independently inspected by Architect)*.
 - **Decision Boundary:** `NO-GO` for unattended Runner execution remains in force; `DEC-11`, Broker extensions, and Windows account/ACL changes remain unauthorized.

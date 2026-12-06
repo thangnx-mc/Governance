@@ -2,8 +2,8 @@
 
 - **Audit Date:** `2026-12-07`
 - **Baseline:** `59094871bad7e53f548fd772ed20155ca64fb867`
-- **Retained Source Directory (Unmodified):** `C:\Users\nguye\AppData\Local\Temp\Governance-Security-Spike-20261207-041332-15821b`
-- **No tests were rerun and no retained files were modified, moved, or deleted during `TASK-EF-5.3.1`.**
+- **Retained Source Directory (`[REPORTED]` Unmodified):** `C:\Users\nguye\AppData\Local\Temp\Governance-Security-Spike-20261207-041332-15821b`
+- **`[REPORTED]` Host Safety Assertion:** No tests were rerun and no retained files on the Windows host were modified, moved, or deleted during `TASK-EF-5.3.1` *(Agent-reported; live Windows spike directory was not independently inspected by Architect)*.
 
 ---
 
