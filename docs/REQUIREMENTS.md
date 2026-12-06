@@ -24,6 +24,7 @@
 | Capability | Status |
 | --- | --- |
 | Broker REST + Pull Consumers + Webhooks + `broker-mcp.js` (`EF-4`) | `[IMPLEMENTED]` |
+| Antigravity Desktop `stdio` MCP (`agentloop-readonly`) / `broker-mcp.js` integration | Generic `stdio` `[VERIFIED]`; `agentloop-readonly` `[TESTED / PASS]`; `broker-mcp.js` `[NOT VERIFIED]` |
 | Owner Console Read-Only Observability MVP + Cursor Recovery (`1.0` / `1.1`) | `[IMPLEMENTED]` |
 | Broker MCP Events (`EF-5.1`: `events/subscribe`, `events/unsubscribe`, `.broker.lock`) | `[PROPOSED]` (Pending `DEC-07`–`09` & Owner auth) |
 | Broker-to-Antigravity Desktop Push Task Submission | `[UNSUPPORTED]` (No official Desktop push API) |

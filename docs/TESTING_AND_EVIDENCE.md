@@ -11,8 +11,13 @@
 4. **Reproducible Quota & Schema Checks:** Deterministic `node -` scripts validating `store.js` schemas (`e5a4a7d`) and `createStore(tmpDir)` crash-boundary recovery (`TASK-EF-5.0.1.md` `v2.3`, `TASK-EF-5.0.3.md`).
 
 ## 2. Latest Verified Test Records (Baseline `f17653b8`)
-- `owner-console.test.js`: **`3/3 PASS`**, `exit 0` (`TASK-OWNER-CONSOLE-1.1.md`).
+- `owner-console.test.js`: **`3/3 PASS`**, `exit 0` (`TASK-OWNER-CONSOLE-1.1.md`); Architect review **`PASS`** for `OWNER-CONSOLE-1.0` and `OWNER-CONSOLE-1.1` (final Owner acceptance remains separate / `PENDING OWNER`).
 - `phase1.test.js`: **`28/28 PASS`**, `exit 0` (`TASK-OWNER-CONSOLE-1.1.md`).
+- **Antigravity Desktop MCP Audit (`ANTIGRAVITY-DESKTOP-LOCAL-INTEGRATION-AUDIT-01.md`):**
+  - Generic Antigravity Desktop `2.38.0` `stdio` MCP client support: **`SUPPORTED / VERIFIED`**.
+  - Antigravity + `agentloop-readonly` (`agentloop_status`): **`TESTED / PASS`**.
+  - Antigravity + `implementation/broker/src/broker-mcp.js`: **`NOT VERIFIED`** (not configured in `~/.gemini/config/mcp_config.json`; `broker_next_task` / `broker_task_state` not tested from Antigravity).
+  - Broker → Antigravity Desktop push (`Direction B`): **`UNSUPPORTED`**.
 
 ## 3. Evidence Traceability & Historical Report Retention
 - Every task produces an immutable report under `reports/agentloop/` recording exact commands, outputs, exit codes, and changed files.
