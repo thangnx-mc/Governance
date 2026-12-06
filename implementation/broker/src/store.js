@@ -18,6 +18,8 @@ const TERMINAL_STATES = new Set([STATES.COMPLETED, STATES.CANCELLED, STATES.FAIL
 const ATTENTION_ROLES = new Set(['opening', 'related', 'resolution', 'none']);
 const RESERVED_PULL_CONSUMER_IDS = new Set(['pet', 'orch', 'owner']);
 const SUBSCRIPTION_STATES = Object.freeze({
+  PENDING_VERIFICATION: 'PENDING_VERIFICATION',
+  VERIFICATION_FAILED: 'VERIFICATION_FAILED',
   ACTIVE: 'ACTIVE',
   OFFLINE: 'OFFLINE',
   EXPIRATION_PENDING: 'EXPIRATION_PENDING',
@@ -25,6 +27,12 @@ const SUBSCRIPTION_STATES = Object.freeze({
   EXPIRED: 'EXPIRED',
 });
 const ENTITLED_STATES = new Set([SUBSCRIPTION_STATES.ACTIVE, SUBSCRIPTION_STATES.OFFLINE, SUBSCRIPTION_STATES.EXPIRATION_PENDING]);
+const OCCUPIED_SLOT_STATES = new Set([
+  SUBSCRIPTION_STATES.ACTIVE,
+  SUBSCRIPTION_STATES.OFFLINE,
+  SUBSCRIPTION_STATES.EXPIRATION_PENDING,
+  SUBSCRIPTION_STATES.PENDING_VERIFICATION,
+]);
 
 const ENVELOPE_SCHEMA_VERSION = 2;
 const EVENT_SCHEMA_VERSION = 1;
@@ -38,11 +46,28 @@ const MAX_LOG_FILES = 2;
 const MAX_STATE_BYTES = 1024 * 1024;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const LEASE_MS = 120 * 1000;
+const MAX_ACTIVE_SUBSCRIPTIONS = 10;
+const MAX_TOMBSTONES = 50;
+const MAX_UNPIN_TRANSACTIONS = 10;
+const MAX_RAW_CALLBACK_URL_BYTES = 1024;
+const MAX_CALLBACK_URL_BYTES = 512;
+const MIN_SUBSCRIPTION_TTL_MS = 60 * 1000;
+const MAX_SUBSCRIPTION_TTL_MS = 72 * 60 * 60 * 1000;
+const DEFAULT_SUBSCRIPTION_TTL_MS = 60 * 60 * 1000;
+const DEFAULT_VERIFICATION_TIMEOUT_MS = 10 * 1000;
+
+function computeRefreshBeforeMs(ttlMs) {
+  return Math.min(300_000, Math.floor(ttlMs * 0.2));
+}
 
 class StoreError extends Error {
-  constructor(statusCode, message) {
+  constructor(statusCode, message, extra = {}) {
     super(message);
     this.statusCode = statusCode;
+    if (extra && typeof extra === 'object') {
+      if (extra.rpcCode !== undefined) this.rpcCode = extra.rpcCode;
+      if (extra.data !== undefined) this.data = extra.data;
+    }
   }
 }
 
@@ -152,6 +177,10 @@ function createStore(stateDir, options = {}) {
   const logPath = path.join(logsDir, 'broker.log');
   const maxLogBytes = Number.isInteger(options.maxLogBytes) ? options.maxLogBytes : MAX_LOG_BYTES;
   const leaseMs = Number.isInteger(options.leaseMs) ? options.leaseMs : LEASE_MS;
+  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+  const verificationTimeoutMs = Number.isInteger(options.verificationTimeoutMs) && options.verificationTimeoutMs > 0
+    ? options.verificationTimeoutMs
+    : DEFAULT_VERIFICATION_TIMEOUT_MS;
   const persistHook = typeof options.persistHook === 'function' ? options.persistHook : null;
 
   fs.mkdirSync(logsDir, { recursive: true });
@@ -325,7 +354,7 @@ function createStore(stateDir, options = {}) {
     });
   }
 
-  function getMinEntitledWatermark(consumerMap = consumers, subMap = subscriptionsState.subscriptions) {
+  function getMinEntitledWatermark(consumerMap = consumers, subMap = subscriptionsState.subscriptions, nowMs = nowFn()) {
     let minSeq = null;
     for (const c of Object.values(consumerMap)) {
       if (c && c.entitled === true && ENTITLED_STATES.has(c.state)) {
@@ -335,7 +364,14 @@ function createStore(stateDir, options = {}) {
       }
     }
     for (const s of Object.values(subMap)) {
-      if (s && s.entitled === true && ENTITLED_STATES.has(s.state)) {
+      const isEntitledPin = s && s.entitled === true && ENTITLED_STATES.has(s.state);
+      const isVerificationPin = Boolean(
+        s &&
+        s.state === SUBSCRIPTION_STATES.PENDING_VERIFICATION &&
+        typeof s.verificationDeadlineAt === 'string' &&
+        nowMs < Date.parse(s.verificationDeadlineAt)
+      );
+      if (isEntitledPin || isVerificationPin) {
         if (minSeq === null || s.lastDeliveredSeq < minSeq) {
           minSeq = s.lastDeliveredSeq;
         }
@@ -784,6 +820,51 @@ function createStore(stateDir, options = {}) {
       ownerAttention = state.ownerAttention;
     }
     recoverPendingUnpinTransactions();
+    sweepExpiredSubscriptions();
+  }
+
+  function sweepExpiredSubscriptions(nowMs = nowFn()) {
+    const nowIso = new Date(nowMs).toISOString();
+    let changed = false;
+    const nextSubs = { ...subscriptionsState.subscriptions };
+    for (const [id, sub] of Object.entries(nextSubs)) {
+      if (!sub) continue;
+      if (
+        sub.state === SUBSCRIPTION_STATES.PENDING_VERIFICATION &&
+        typeof sub.verificationDeadlineAt === 'string' &&
+        nowMs >= Date.parse(sub.verificationDeadlineAt)
+      ) {
+        const { verificationChallenge, ...rest } = sub;
+        nextSubs[id] = {
+          ...rest,
+          state: SUBSCRIPTION_STATES.VERIFICATION_FAILED,
+          entitled: false,
+          verificationFailedAt: nowIso,
+          verificationError: 'VERIFICATION_TIMEOUT',
+          updatedAt: nowIso,
+        };
+        changed = true;
+      } else if (
+        (sub.state === SUBSCRIPTION_STATES.ACTIVE || sub.state === SUBSCRIPTION_STATES.OFFLINE) &&
+        typeof sub.expiresAt === 'string' &&
+        nowMs >= Date.parse(sub.expiresAt)
+      ) {
+        nextSubs[id] = {
+          ...sub,
+          state: SUBSCRIPTION_STATES.EXPIRED,
+          entitled: false,
+          expiredAt: nowIso,
+          updatedAt: nowIso,
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      const nextSubState = { ...subscriptionsState, subscriptions: nextSubs };
+      persistSubscriptions(nextSubState);
+      subscriptionsState = nextSubState;
+    }
+    return changed;
   }
 
   function expireStaleLeases(now = Date.now()) {
@@ -1429,48 +1510,119 @@ function createStore(stateDir, options = {}) {
   }
 
   function redactSubscription(sub) {
-    const { secret, ...safe } = sub;
+    const { secret, verificationChallenge, ...safe } = sub;
     return { ...safe, hasSecret: Boolean(secret) };
   }
 
-  function registerSubscription(input) {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) {
-      throw new StoreError(400, 'Invalid subscription payload.');
+  function validateAndNormalizeCallbackUrl(rawInput) {
+    if (typeof rawInput !== 'string' || !rawInput.trim()) {
+      throw new StoreError(400, 'callbackUrl is required.', { rpcCode: -32602 });
     }
-    const consumerId = typeof input.consumerId === 'string' ? input.consumerId.trim() : '';
-    validateConsumerId(consumerId);
-    if (RESERVED_PULL_CONSUMER_IDS.has(consumerId.toLowerCase())) {
-      throw new StoreError(400, 'RESERVED_CONSUMER_ID');
-    }
-
-    if (subscriptionsState.unpinTransactions.some((tx) => tx && tx.consumerId === consumerId)) {
-      throw new StoreError(409, 'UNPIN_RECOVERY_IN_PROGRESS');
-    }
-    for (const existing of Object.values(subscriptionsState.subscriptions)) {
-      if (existing.consumerId === consumerId && ENTITLED_STATES.has(existing.state)) {
-        throw new StoreError(409, `ACTIVE_SUBSCRIPTION_EXISTS (existing=${existing.subscriptionId})`);
-      }
-    }
-
-    if (typeof input.callbackUrl !== 'string' || !input.callbackUrl.trim()) {
-      throw new StoreError(400, 'callbackUrl is required.');
+    const trimmed = rawInput.trim();
+    if (Buffer.byteLength(trimmed, 'utf8') > MAX_RAW_CALLBACK_URL_BYTES) {
+      throw new StoreError(400, `callbackUrl exceeds raw ${MAX_RAW_CALLBACK_URL_BYTES} UTF-8 byte limit.`, { rpcCode: -32602 });
     }
     let parsedUrl;
     try {
-      parsedUrl = new URL(input.callbackUrl.trim());
+      parsedUrl = new URL(trimmed);
     } catch {
-      throw new StoreError(400, 'Invalid callbackUrl.');
+      throw new StoreError(400, 'Invalid callbackUrl.', { rpcCode: -32602 });
     }
     const allowLocalTest = options.allowLoopbackMockCallbacksForTest === true &&
       parsedUrl.protocol === 'http:' &&
       (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
     if (parsedUrl.protocol !== 'https:' && !allowLocalTest) {
-      throw new StoreError(400, 'callbackUrl must use https://.');
+      throw new StoreError(400, 'callbackUrl must use https://.', { rpcCode: -32602 });
     }
+    const canonicalUrl = parsedUrl.toString();
+    if (Buffer.byteLength(canonicalUrl, 'utf8') > MAX_CALLBACK_URL_BYTES) {
+      throw new StoreError(400, `Canonical callbackUrl exceeds ${MAX_CALLBACK_URL_BYTES} UTF-8 byte limit.`, { rpcCode: -32602 });
+    }
+    return canonicalUrl;
+  }
+
+  function validateSubscriptionTtl(rawTtlMs) {
+    if (rawTtlMs === undefined) {
+      return DEFAULT_SUBSCRIPTION_TTL_MS;
+    }
+    if (!Number.isInteger(rawTtlMs) || rawTtlMs < MIN_SUBSCRIPTION_TTL_MS || rawTtlMs > MAX_SUBSCRIPTION_TTL_MS) {
+      throw new StoreError(
+        400,
+        `ttlMs must be an integer between ${MIN_SUBSCRIPTION_TTL_MS} and ${MAX_SUBSCRIPTION_TTL_MS}.`,
+        { rpcCode: -32602 }
+      );
+    }
+    return rawTtlMs;
+  }
+
+  function pruneVerificationFailedBounded(subsMap) {
+    const failed = Object.values(subsMap)
+      .filter((s) => s && s.state === SUBSCRIPTION_STATES.VERIFICATION_FAILED)
+      .sort((a, b) => (a.regSeq || 0) - (b.regSeq || 0));
+    if (failed.length < MAX_ACTIVE_SUBSCRIPTIONS) return subsMap;
+    const next = { ...subsMap };
+    const toRemove = failed.length - (MAX_ACTIVE_SUBSCRIPTIONS - 1);
+    for (let i = 0; i < toRemove; i++) {
+      delete next[failed[i].subscriptionId];
+    }
+    return next;
+  }
+
+  function registerSubscription(input, regOpts = {}) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new StoreError(400, 'Invalid subscription payload.', { rpcCode: -32602 });
+    }
+    const consumerId = typeof input.consumerId === 'string' ? input.consumerId.trim() : '';
+    validateConsumerId(consumerId);
+    if (RESERVED_PULL_CONSUMER_IDS.has(consumerId.toLowerCase())) {
+      throw new StoreError(400, 'RESERVED_CONSUMER_ID', { rpcCode: -32602 });
+    }
+
+    sweepExpiredSubscriptions();
+
+    if (subscriptionsState.unpinTransactions.some((tx) => tx && tx.consumerId === consumerId)) {
+      throw new StoreError(409, 'UNPIN_RECOVERY_IN_PROGRESS');
+    }
+    for (const existing of Object.values(subscriptionsState.subscriptions)) {
+      if (existing.consumerId === consumerId && OCCUPIED_SLOT_STATES.has(existing.state)) {
+        throw new StoreError(409, `ACTIVE_SUBSCRIPTION_EXISTS (existing=${existing.subscriptionId})`);
+      }
+    }
+
+    // Validate cursor BEFORE capacity / URL or creating any subscription (DEC-07)
+    let baselineSeq = lastCommittedSeq;
+    if (input.cursor !== undefined) {
+      if (!Number.isInteger(input.cursor) || input.cursor < 0 || input.cursor > lastCommittedSeq) {
+        throw new StoreError(400, 'INVALID_CURSOR', { rpcCode: -32602 });
+      }
+      if (input.cursor < oldestAvailableSeq - 1) {
+        throw new StoreError(409, 'CURSOR_EXPIRED', {
+          rpcCode: -32015,
+          data: {
+            reason: 'CURSOR_EXPIRED',
+            oldestAvailableSeq,
+            highWatermarkSeq: lastCommittedSeq,
+          },
+        });
+      }
+      baselineSeq = input.cursor;
+    }
+
+    const pendingVerification = regOpts.pendingVerification === true || input.pendingVerification === true;
+    const hasTtl = pendingVerification || input.ttlMs !== undefined;
+    const ttlMs = hasTtl ? validateSubscriptionTtl(input.ttlMs) : undefined;
+    const refreshBefore = hasTtl ? computeRefreshBeforeMs(ttlMs) : undefined;
+    const canonicalUrl = validateAndNormalizeCallbackUrl(input.callbackUrl);
 
     const secret = typeof input.secret === 'string' ? input.secret.trim() : '';
     if (!/^whsec_[A-Za-z0-9+/=_-]{16,128}$/.test(secret)) {
-      throw new StoreError(400, 'secret must be a valid whsec_ signing secret.');
+      throw new StoreError(400, 'secret must be a valid whsec_ signing secret.', { rpcCode: -32602 });
+    }
+
+    const occupiedCount = Object.values(subscriptionsState.subscriptions)
+      .filter((s) => s && OCCUPIED_SLOT_STATES.has(s.state)).length;
+    if (occupiedCount >= MAX_ACTIVE_SUBSCRIPTIONS) {
+      throw new StoreError(429, 'SUBSCRIPTION_CAPACITY_REACHED');
     }
 
     const regSeq = subscriptionsState.lastSubscriptionSeq + 1;
@@ -1484,17 +1636,27 @@ function createStore(stateDir, options = {}) {
       subscriptionId = `sub-${regSeq}-${crypto.randomBytes(8).toString('hex')}`;
     } while (usedIds.has(subscriptionId));
 
-    const nowIso = new Date().toISOString();
+    const nowMs = nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = hasTtl ? new Date(nowMs + ttlMs).toISOString() : null;
+    const initialState = pendingVerification ? SUBSCRIPTION_STATES.PENDING_VERIFICATION : SUBSCRIPTION_STATES.ACTIVE;
     const sub = {
       subscriptionId,
       regSeq,
       consumerId,
-      callbackUrl: parsedUrl.toString(),
+      callbackUrl: canonicalUrl,
       secret,
-      state: SUBSCRIPTION_STATES.ACTIVE,
-      entitled: true,
-      baselineSeq: lastCommittedSeq,
-      lastDeliveredSeq: lastCommittedSeq,
+      state: initialState,
+      entitled: ENTITLED_STATES.has(initialState),
+      baselineSeq,
+      lastDeliveredSeq: baselineSeq,
+      ...(hasTtl ? { ttlMs, refreshBefore, expiresAt } : {}),
+      ...(pendingVerification
+        ? {
+            verificationDeadlineAt: new Date(nowMs + verificationTimeoutMs).toISOString(),
+            verificationChallenge: crypto.randomBytes(24).toString('hex'),
+          }
+        : {}),
       offlineSince: null,
       expirationPendingAt: null,
       retryCount: 0,
@@ -1505,18 +1667,127 @@ function createStore(stateDir, options = {}) {
       updatedAt: nowIso,
     };
 
+    const boundedSubs = pruneVerificationFailedBounded(subscriptionsState.subscriptions);
     const nextSubState = {
       ...subscriptionsState,
       lastSubscriptionSeq: regSeq,
       subscriptions: {
-        ...subscriptionsState.subscriptions,
+        ...boundedSubs,
         [subscriptionId]: sub,
       },
     };
     persistSubscriptions(nextSubState);
     subscriptionsState = nextSubState;
-    writeLog('subscription_registered', `subscriptionId=${subscriptionId} consumerId=${consumerId} baseline=${lastCommittedSeq}`);
+    writeLog('subscription_registered', `subscriptionId=${subscriptionId} consumerId=${consumerId} baseline=${baselineSeq} state=${initialState}`);
     return redactSubscription(sub);
+  }
+
+  function subscribeMcpEvents(input) {
+    return registerSubscription(input, { pendingVerification: true });
+  }
+
+  function completeSubscriptionVerification(subscriptionId) {
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    if (!sub) throw new StoreError(404, 'Subscription not found.');
+    if (sub.state !== SUBSCRIPTION_STATES.PENDING_VERIFICATION) {
+      throw new StoreError(409, `INVALID_VERIFICATION_STATE (${sub.state})`);
+    }
+    const nowMs = nowFn();
+    const nowIso = new Date(nowMs).toISOString();
+    if (typeof sub.verificationDeadlineAt === 'string' && nowMs >= Date.parse(sub.verificationDeadlineAt)) {
+      return failSubscriptionVerification(subscriptionId, 'VERIFICATION_TIMEOUT');
+    }
+    const { verificationChallenge, ...rest } = sub;
+    const updated = {
+      ...rest,
+      state: SUBSCRIPTION_STATES.ACTIVE,
+      entitled: true,
+      verifiedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const nextSubState = {
+      ...subscriptionsState,
+      subscriptions: {
+        ...subscriptionsState.subscriptions,
+        [subscriptionId]: updated,
+      },
+    };
+    persistSubscriptions(nextSubState);
+    subscriptionsState = nextSubState;
+    writeLog('subscription_verified', `subscriptionId=${subscriptionId}`);
+    return redactSubscription(updated);
+  }
+
+  function failSubscriptionVerification(subscriptionId, reason = 'VERIFICATION_FAILED') {
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    if (!sub) throw new StoreError(404, 'Subscription not found.');
+    if (sub.state === SUBSCRIPTION_STATES.VERIFICATION_FAILED) {
+      return redactSubscription(sub);
+    }
+    if (sub.state !== SUBSCRIPTION_STATES.PENDING_VERIFICATION) {
+      throw new StoreError(409, `INVALID_VERIFICATION_STATE (${sub.state})`);
+    }
+    const nowIso = new Date(nowFn()).toISOString();
+    const { verificationChallenge, ...rest } = sub;
+    const updated = {
+      ...rest,
+      state: SUBSCRIPTION_STATES.VERIFICATION_FAILED,
+      entitled: false,
+      verificationFailedAt: nowIso,
+      verificationError: String(reason || 'VERIFICATION_FAILED').slice(0, 64),
+      updatedAt: nowIso,
+    };
+    const nextSubState = {
+      ...subscriptionsState,
+      subscriptions: {
+        ...subscriptionsState.subscriptions,
+        [subscriptionId]: updated,
+      },
+    };
+    persistSubscriptions(nextSubState);
+    subscriptionsState = nextSubState;
+    writeLog('subscription_verification_failed', `subscriptionId=${subscriptionId} reason=${updated.verificationError}`);
+    return redactSubscription(updated);
+  }
+
+  function unsubscribeMcpEvents(subscriptionId) {
+    if (typeof subscriptionId !== 'string' || !/^sub-\d+-[0-9a-f]{16}$/.test(subscriptionId)) {
+      throw new StoreError(404, 'Subscription not found.', { rpcCode: -32602 });
+    }
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    if (!sub) {
+      throw new StoreError(404, 'Subscription not found.');
+    }
+    if (
+      subscriptionsState.tombstones.some((t) => t.subscriptionId === subscriptionId) ||
+      sub.state === SUBSCRIPTION_STATES.EXPIRED ||
+      sub.state === SUBSCRIPTION_STATES.INACTIVE ||
+      sub.state === SUBSCRIPTION_STATES.VERIFICATION_FAILED
+    ) {
+      throw new StoreError(410, 'SUBSCRIPTION_TOMBSTONED');
+    }
+    if (sub.deliveryHalted === true && sub.deliveryHaltedReason === 'mcp_unsubscribed') {
+      return { ok: true, idempotent: true, subscription: redactSubscription(sub) };
+    }
+    const nowIso = new Date(nowFn()).toISOString();
+    const updated = {
+      ...sub,
+      deliveryHalted: true,
+      deliveryHaltedReason: 'mcp_unsubscribed',
+      unsubscribedAt: sub.unsubscribedAt || nowIso,
+      updatedAt: nowIso,
+    };
+    const nextSubState = {
+      ...subscriptionsState,
+      subscriptions: {
+        ...subscriptionsState.subscriptions,
+        [subscriptionId]: updated,
+      },
+    };
+    persistSubscriptions(nextSubState);
+    subscriptionsState = nextSubState;
+    writeLog('subscription_unsubscribed', `subscriptionId=${subscriptionId}`);
+    return { ok: true, idempotent: false, subscription: redactSubscription(updated) };
   }
 
   function listSubscriptions() {
@@ -1546,6 +1817,9 @@ function createStore(stateDir, options = {}) {
       throw new StoreError(400, 'Invalid targetState.');
     }
     if (sub.state === targetState) return redactSubscription(sub);
+    if (sub.deliveryHalted === true && sub.deliveryHaltedReason === 'mcp_unsubscribed' && reason === 'http_410') {
+      return redactSubscription(sub);
+    }
 
     const allowed = (
       (sub.state === SUBSCRIPTION_STATES.ACTIVE && targetState === SUBSCRIPTION_STATES.OFFLINE) ||
@@ -1625,17 +1899,22 @@ function createStore(stateDir, options = {}) {
       throw new StoreError(409, 'DELIVERY_SEQUENCE_GAP');
     }
     const nowIso = new Date().toISOString();
-    const updated = {
-      ...sub,
-      state: SUBSCRIPTION_STATES.ACTIVE,
-      offlineSince: null,
-      retryCount: 0,
-      nextAttemptAt: null,
-      deliveryHalted: false,
-      deliveryHaltedReason: null,
-      lastDeliveredSeq: seq,
-      updatedAt: nowIso,
-    };
+    const isHaltedUnsub = sub.deliveryHalted === true && sub.deliveryHaltedReason === 'mcp_unsubscribed';
+    const updated = isHaltedUnsub
+      ? {
+          ...sub,
+          lastDeliveredSeq: seq,
+          updatedAt: nowIso,
+        }
+      : {
+          ...sub,
+          state: SUBSCRIPTION_STATES.ACTIVE,
+          offlineSince: null,
+          retryCount: 0,
+          nextAttemptAt: null,
+          lastDeliveredSeq: seq,
+          updatedAt: nowIso,
+        };
     const nextSubState = {
       ...subscriptionsState,
       subscriptions: {
@@ -1655,7 +1934,9 @@ function createStore(stateDir, options = {}) {
       subscriptionsState.tombstones.some((t) => t.subscriptionId === subscriptionId) ||
       sub.state === SUBSCRIPTION_STATES.EXPIRED ||
       sub.state === SUBSCRIPTION_STATES.INACTIVE ||
-      sub.state === SUBSCRIPTION_STATES.EXPIRATION_PENDING
+      sub.state === SUBSCRIPTION_STATES.EXPIRATION_PENDING ||
+      sub.state === SUBSCRIPTION_STATES.VERIFICATION_FAILED ||
+      (sub.deliveryHalted === true && sub.deliveryHaltedReason === 'mcp_unsubscribed')
     ) {
       return redactSubscription(sub);
     }
@@ -1966,6 +2247,23 @@ function createStore(stateDir, options = {}) {
     if (subscriptionsState.unpinTransactions.some((t) => t.consumerId === sub.consumerId)) {
       throw new StoreError(409, 'UNPIN_RECOVERY_IN_PROGRESS');
     }
+    if (subscriptionsState.unpinTransactions.length >= MAX_UNPIN_TRANSACTIONS) {
+      throw new StoreError(429, 'UNPIN_TRANSACTION_CAPACITY_REACHED');
+    }
+
+    let baseSubscriptions = subscriptionsState.subscriptions;
+    let baseTombstones = subscriptionsState.tombstones;
+    if (baseTombstones.length >= MAX_TOMBSTONES) {
+      const pinnedSubIds = new Set(subscriptionsState.unpinTransactions.map((t) => t.subscriptionId));
+      const pruneIdx = baseTombstones.findIndex((t) => !pinnedSubIds.has(t.subscriptionId));
+      if (pruneIdx === -1) {
+        throw new StoreError(429, 'TOMBSTONE_CAPACITY_PINNED');
+      }
+      const prunedTomb = baseTombstones[pruneIdx];
+      baseTombstones = baseTombstones.filter((_, idx) => idx !== pruneIdx);
+      baseSubscriptions = { ...baseSubscriptions };
+      delete baseSubscriptions[prunedTomb.subscriptionId];
+    }
 
     const openAtt = ownerAttention.find((a) => a.kind === 'event' && a.objectId === subscriptionId && a.resolvedAt === null);
     if (!openAtt) {
@@ -2021,10 +2319,10 @@ function createStore(stateDir, options = {}) {
     const nextSubState = {
       ...subscriptionsState,
       subscriptions: {
-        ...subscriptionsState.subscriptions,
+        ...baseSubscriptions,
         [subscriptionId]: updatedSub,
       },
-      tombstones: [...subscriptionsState.tombstones, tombstone],
+      tombstones: [...baseTombstones, tombstone],
       unpinTransactions: [...subscriptionsState.unpinTransactions, tx],
     };
     persistSubscriptions(nextSubState);
@@ -2049,8 +2347,17 @@ function createStore(stateDir, options = {}) {
   function getDeliverableSubscriptions() {
     const activeTxSubIds = new Set(subscriptionsState.unpinTransactions.map((t) => t.subscriptionId));
     return Object.values(subscriptionsState.subscriptions)
-      .filter((s) => (s.state === SUBSCRIPTION_STATES.ACTIVE || s.state === SUBSCRIPTION_STATES.OFFLINE) && !activeTxSubIds.has(s.subscriptionId))
+      .filter((s) => (
+        (s.state === SUBSCRIPTION_STATES.ACTIVE || s.state === SUBSCRIPTION_STATES.OFFLINE) &&
+        !(s.deliveryHalted === true && s.deliveryHaltedReason === 'mcp_unsubscribed') &&
+        !activeTxSubIds.has(s.subscriptionId)
+      ))
       .map((s) => ({ ...s }));
+  }
+
+  function getAuthoritativeSubscription(subscriptionId) {
+    const sub = subscriptionsState.subscriptions[subscriptionId];
+    return sub ? { ...sub } : null;
   }
 
   loadAndRecover();
@@ -2066,6 +2373,15 @@ function createStore(stateDir, options = {}) {
     MAX_LOG_BYTES,
     MAX_LOG_FILES,
     MAX_STATE_BYTES,
+    MAX_ACTIVE_SUBSCRIPTIONS,
+    MAX_TOMBSTONES,
+    MAX_UNPIN_TRANSACTIONS,
+    MAX_RAW_CALLBACK_URL_BYTES,
+    MAX_CALLBACK_URL_BYTES,
+    MIN_SUBSCRIPTION_TTL_MS,
+    MAX_SUBSCRIPTION_TTL_MS,
+    DEFAULT_SUBSCRIPTION_TTL_MS,
+    computeRefreshBeforeMs,
     createTask,
     approveTask,
     abortTask,
@@ -2085,8 +2401,14 @@ function createStore(stateDir, options = {}) {
     getConsumers: () => ({ ...consumers }),
     ackFailure,
     registerSubscription,
+    subscribeMcpEvents,
+    completeSubscriptionVerification,
+    failSubscriptionVerification,
+    unsubscribeMcpEvents,
+    sweepExpiredSubscriptions,
     listSubscriptions,
     getSubscription,
+    getAuthoritativeSubscription,
     transitionSubscription,
     recordSubscriptionDelivery,
     recordSubscriptionDeliveryFailure,

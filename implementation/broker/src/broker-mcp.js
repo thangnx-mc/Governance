@@ -184,6 +184,39 @@ async function handleMessage(msg) {
       result = { tools: TOOLS };
     } else if (msg.method === 'tools/call') {
       result = await callTool(msg.params);
+    } else if (msg.method === 'events/subscribe') {
+      const res = await brokerRequest('POST', '/events/subscribe', msg.params || {});
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        const code = res.value?.rpcCode !== undefined ? res.value.rpcCode : (res.statusCode === 400 ? -32602 : -32603);
+        return notification ? null : {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code,
+            message: res.value?.error || `Broker error (${res.statusCode})`,
+            ...(res.value?.data !== undefined ? { data: res.value.data } : {}),
+          },
+        };
+      }
+      result = {
+        subscriptionId: res.value?.subscription?.subscriptionId,
+        subscription: res.value?.subscription,
+      };
+    } else if (msg.method === 'events/unsubscribe') {
+      const res = await brokerRequest('POST', '/events/unsubscribe', msg.params || {});
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        const code = res.value?.rpcCode !== undefined ? res.value.rpcCode : (res.statusCode === 400 ? -32602 : -32603);
+        return notification ? null : {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code,
+            message: res.value?.error || `Broker error (${res.statusCode})`,
+            ...(res.value?.data !== undefined ? { data: res.value.data } : {}),
+          },
+        };
+      }
+      result = {};
     } else {
       return notification ? null : { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found.' } };
     }

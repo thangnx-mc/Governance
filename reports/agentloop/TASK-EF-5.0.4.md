@@ -2,7 +2,7 @@
 
 - **Date:** `2026-12-07`
 - **Repository:** `thangnx-mc/Governance` (`branch: main`)
-- **Baseline Commit:** `c3e930f941f34e3f36e4a63273ac2a00f8b8ce01` (corrected at `166e80a97b294b3e928e72122a002d746abc0409` per `TASK-EF-5.0.5`, and at `71f29049afae9870fad74f9aed4602d35fb6b9c9` per `TASK-EF-5.0.6`)
+- **Baseline Commit:** `c3e930f941f34e3f36e4a63273ac2a00f8b8ce01` (corrected at `166e80a97b294b3e928e72122a002d746abc0409` / `71f29049afae9870fad74f9aed4602d35fb6b9c9` per `TASK-EF-5.0.5`, and at `00296c96c0c5db82ba9f42a68dc1b9b4420f0a29` per `TASK-EF-5.0.6`)
 - **Implementation Baseline:** `e5a4a7d` (`implementation/broker/src/store.js`)
 - **Profile:** `C — High-Risk / Security / Architecture` (Documentation & Design Analysis Only)
 - **Correction Note (`TASK-EF-5.0.5`):** Replaced the initial `TASK-EF-5.0.4` sizing script (which reused one `wcSub` template with conflicting `EXPIRATION_PENDING` + `unpinTxId`, overlapping IDs, and duplicate `consumerId`) with distinct lifecycle fixtures (`makeActiveSub`, `makeExpiredSub`, `makeTomb`, `makeUtx`), unique IDs/consumers, and full `createStore(tmpDir)` runtime load validation; added `PENDING_VERIFICATION` slot/entitlement rules, atomic `(sub, tombstone)` pruning rules, and raw (`1,024 B`) vs. canonical (`512 B`) UTF-8 `callbackUrl` limits.

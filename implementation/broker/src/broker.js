@@ -1,12 +1,71 @@
 // Loopback-only authenticated Phase 1 Broker HTTP server (127.0.0.1:5761).
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
 
 const { createStore, StoreError } = require('./store');
 const { createWebhookDispatcher } = require('./webhook');
 
 const MAX_BODY_BYTES = 64 * 1024;
+const LOCK_FILENAME = '.broker.lock';
+
+function releaseLockIfOwned(lockPath, ownerToken) {
+  try {
+    if (!fs.existsSync(lockPath)) return false;
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.ownerToken !== 'string' ||
+      !timingSafeEqual(parsed.ownerToken, ownerToken)
+    ) {
+      return false;
+    }
+    fs.unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acquireStateLock(stateDir, options = {}) {
+  fs.mkdirSync(stateDir, { recursive: true });
+  const lockPath = path.join(stateDir, LOCK_FILENAME);
+  const ownerToken = crypto.randomBytes(16).toString('hex');
+  let fd;
+  try {
+    fd = fs.openSync(lockPath, 'wx');
+  } catch {
+    throw new Error(`STATE_DIR_LOCKED: ${LOCK_FILENAME} already exists or cannot be acquired exclusively; failing closed.`);
+  }
+  try {
+    if (options.simulateCrashDuringLockWrite === true) {
+      fs.closeSync(fd);
+      fd = null;
+      throw new Error('SIMULATED_CRASH_DURING_LOCK_WRITE');
+    }
+    const meta = JSON.stringify({
+      lockVersion: 1,
+      pid: process.pid,
+      hostId: os.hostname(),
+      startedAt: new Date().toISOString(),
+      ownerToken,
+    }, null, 2) + '\n';
+    fs.writeFileSync(fd, meta, 'utf8');
+    fs.closeSync(fd);
+    fd = null;
+    return { lockPath, ownerToken };
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    releaseLockIfOwned(lockPath, ownerToken);
+    throw err;
+  }
+}
 
 const ROLE_TO_CONSUMER_ID = Object.freeze({
   pet: 'pet',
@@ -106,8 +165,16 @@ function startBroker(options = {}) {
     throw new Error('BROKER_PET_TOKEN must be distinct from BROKER_API_TOKEN and BROKER_OWNER_TOKEN.');
   }
 
-  const store = createStore(stateDir, options);
-  const dispatcher = createWebhookDispatcher(store, options);
+  const lock = acquireStateLock(stateDir, options);
+  let store;
+  let dispatcher;
+  try {
+    store = createStore(stateDir, options);
+    dispatcher = createWebhookDispatcher(store, options);
+  } catch (err) {
+    releaseLockIfOwned(lock.lockPath, lock.ownerToken);
+    throw err;
+  }
 
   function isAllowedHost(req) {
     const host = typeof req.headers?.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
@@ -214,6 +281,35 @@ function startBroker(options = {}) {
         return;
       }
 
+      if (req.method === 'POST' && p === '/events/subscribe') {
+        requireRoles('owner', 'worker');
+        const sub = store.subscribeMcpEvents(body);
+        if (options.verifyOnSubscribe === false) {
+          sendJson(res, 201, { subscription: sub });
+          return;
+        }
+        const verifyResult = await dispatcher.verifyCallbackSubscription(sub.subscriptionId);
+        if (!verifyResult.ok) {
+          const status = verifyResult.reason === 'VERIFICATION_SSRF_BLOCKED' ? 400 : 502;
+          sendJson(res, status, {
+            error: `CallbackEndpointError: ${verifyResult.reason}`,
+            rpcCode: -32015,
+            data: { reason: verifyResult.reason },
+            subscription: verifyResult.subscription,
+          });
+          return;
+        }
+        sendJson(res, 201, { subscription: verifyResult.subscription });
+        return;
+      }
+
+      if (req.method === 'POST' && p === '/events/unsubscribe') {
+        requireRoles('owner', 'worker');
+        store.unsubscribeMcpEvents(body.subscriptionId);
+        sendJson(res, 200, {});
+        return;
+      }
+
       const sm = /^\/subscriptions\/([^/]+)\/transition$/.exec(p);
       if (req.method === 'POST' && sm) {
         requireRoles('owner');
@@ -315,7 +411,11 @@ function startBroker(options = {}) {
       sendJson(res, 404, { error: 'Not found.' });
     } catch (err) {
       if (err instanceof StoreError) {
-        sendJson(res, err.statusCode, { error: err.message });
+        sendJson(res, err.statusCode, {
+          error: err.message,
+          ...(err.rpcCode !== undefined ? { rpcCode: err.rpcCode } : {}),
+          ...(err.data !== undefined ? { data: err.data } : {}),
+        });
         return;
       }
       sendJson(res, 500, { error: 'Internal error.' });
@@ -327,23 +427,36 @@ function startBroker(options = {}) {
   });
 
   return new Promise((resolve, reject) => {
-    server.once('error', reject);
+    server.once('error', (err) => {
+      releaseLockIfOwned(lock.lockPath, lock.ownerToken);
+      reject(err);
+    });
     server.listen(port, '127.0.0.1', () => {
-      store.writeLog('broker_started', `port=${port}`);
-      if (options.autoDispatchWebhooks === true) {
-        dispatcher.start(options.webhookPollIntervalMs || 250);
+      try {
+        store.writeLog('broker_started', `port=${port}`);
+        if (options.autoDispatchWebhooks === true) {
+          dispatcher.start(options.webhookPollIntervalMs || 250);
+        }
+        resolve({
+          port,
+          token,
+          store,
+          dispatcher,
+          lockPath: lock.lockPath,
+          ownerToken: lock.ownerToken,
+          close: async () => {
+            await dispatcher.stop();
+            await new Promise((resClose) => server.close(() => resClose()));
+            store.writeLog('broker_stopped');
+            releaseLockIfOwned(lock.lockPath, lock.ownerToken);
+          },
+        });
+      } catch (startErr) {
+        server.close(() => {
+          releaseLockIfOwned(lock.lockPath, lock.ownerToken);
+          reject(startErr);
+        });
       }
-      resolve({
-        port,
-        token,
-        store,
-        dispatcher,
-        close: () => new Promise((resClose) => {
-          dispatcher.stop();
-          store.writeLog('broker_stopped');
-          server.close(() => resClose());
-        }),
-      });
     });
   });
 }
@@ -362,4 +475,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { startBroker, MAX_BODY_BYTES };
+module.exports = { startBroker, MAX_BODY_BYTES, acquireStateLock, releaseLockIfOwned, LOCK_FILENAME };

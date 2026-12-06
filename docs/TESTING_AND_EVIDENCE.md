@@ -12,7 +12,8 @@
 
 ## 2. Latest Verified Test Records (Baseline `f17653b8`)
 - `owner-console.test.js`: **`3/3 PASS`**, `exit 0` (`TASK-OWNER-CONSOLE-1.1.md`); Architect review **`PASS`** for `OWNER-CONSOLE-1.0` and `OWNER-CONSOLE-1.1` (final Owner acceptance remains separate / `PENDING OWNER`).
-- `phase1.test.js`: **`28/28 PASS`**, `exit 0` (`TASK-OWNER-CONSOLE-1.1.md`).
+- `phase1.test.js`: **`28/28 PASS`**, `exit 0` (`TASK-EF-5.1.md`).
+- `ef51.test.js` (`Push-Location C:\PROJECT\Governance\implementation\broker; node --test test\ef51.test.js`): **`6/6 PASS`**, `exit 0` (`TASK-EF-5.1.md` covering `AC-01`–`AC-12` & `AC-14`: registration, verification, TTL, `-32015 CURSOR_EXPIRED`, `INV-U1`–`INV-U4` + 8 DNS race cases, `W1`–`W7` + `stop()`, all 13 `.broker.lock` cases, `DEC-09` bounds, and real `.broker.lock` quota peaks).
 - **Antigravity Desktop MCP Audit (`ANTIGRAVITY-DESKTOP-LOCAL-INTEGRATION-AUDIT-01.md`):**
   - Generic Antigravity Desktop `2.38.0` `stdio` MCP client support: **`SUPPORTED / VERIFIED`**.
   - Antigravity + `agentloop-readonly` (`agentloop_status`): **`TESTED / PASS`**.

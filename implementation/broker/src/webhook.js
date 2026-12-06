@@ -241,8 +241,23 @@ function createWebhookDispatcher(store, options = {}) {
     : (hostname, opts) => dns.promises.lookup(hostname, opts);
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
   const customHttpRequest = typeof options.httpRequestFn === 'function' ? options.httpRequestFn : null;
+  const shutdownDrainMs = Number.isInteger(options.shutdownDrainMs) && options.shutdownDrainMs >= 0
+    ? options.shutdownDrainMs
+    : 5000;
 
   let timer = null;
+  let cycleRunning = false;
+  let shuttingDown = false;
+  const inFlightSubIds = new Set();
+  const activeRequests = new Set();
+  const activePromises = new Set();
+
+  function trackActive(promise) {
+    activePromises.add(promise);
+    const cleanup = () => activePromises.delete(promise);
+    promise.then(cleanup, cleanup);
+    return promise;
+  }
 
   async function resolvePinnedAddress(parsedUrl) {
     const hostname = parsedUrl.hostname.replace(/^\[|\]$/g, '');
@@ -283,15 +298,11 @@ function createWebhookDispatcher(store, options = {}) {
     return { ip: norm, family: net.isIP(norm) || chosen.family || 4, rawIp: chosen.address };
   }
 
-  async function postEvent(sub, evt) {
-    const parsedUrl = new URL(sub.callbackUrl);
+  function sendPinnedRequest(sub, parsedUrl, pinned, webhookId, bodyString) {
     const hostname = parsedUrl.hostname.replace(/^\[|\]$/g, '');
     const isMockLoopbackHost = allowLoopbackMockCallbacksForTest &&
       (hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1');
 
-    const pinned = await resolvePinnedAddress(parsedUrl);
-    const bodyString = JSON.stringify(evt);
-    const webhookId = evt.eventId;
     const timestampSec = Math.floor(nowFn() / 1000).toString();
     const signature = signWebhookPayload(sub.secret, webhookId, timestampSec, bodyString);
 
@@ -308,9 +319,11 @@ function createWebhookDispatcher(store, options = {}) {
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      let reqRef = null;
       const done = (err, result) => {
         if (settled) return;
         settled = true;
+        if (reqRef) activeRequests.delete(reqRef);
         if (err) reject(err);
         else resolve(result);
       };
@@ -335,9 +348,12 @@ function createWebhookDispatcher(store, options = {}) {
             done(Object.assign(new Error(`SSRF_BLOCKED: redirect ${status} prohibited`), { ssrfBlocked: true }));
             return;
           }
-          done(null, { statusCode: status, headers: res.headers || {} });
+          const bodyText = Buffer.concat(chunks).toString('utf8');
+          done(null, { statusCode: status, headers: res.headers || {}, bodyText });
         });
       });
+      reqRef = req;
+      activeRequests.add(req);
 
       req.setTimeout(requestTimeoutMs, () => {
         req.destroy(Object.assign(new Error('WEBHOOK_TIMEOUT'), { isTimeout: true }));
@@ -388,6 +404,80 @@ function createWebhookDispatcher(store, options = {}) {
         }
       });
     });
+  }
+
+  async function postEvent(sub, evt) {
+    const parsedUrl = new URL(sub.callbackUrl);
+    const pinned = await resolvePinnedAddress(parsedUrl);
+    return sendPinnedRequest(sub, parsedUrl, pinned, evt.eventId, JSON.stringify(evt));
+  }
+
+  function constantTimeEqualUtf8(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const bufA = Buffer.from(a, 'utf8');
+    const bufB = Buffer.from(b, 'utf8');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  }
+
+  async function verifyCallbackSubscription(subscriptionId) {
+    const sub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subscriptionId) : null;
+    if (!sub || sub.state !== store.SUBSCRIPTION_STATES.PENDING_VERIFICATION) {
+      return { ok: false, reason: 'INVALID_VERIFICATION_STATE' };
+    }
+    const nowStart = nowFn();
+    if (typeof sub.verificationDeadlineAt === 'string' && nowStart >= Date.parse(sub.verificationDeadlineAt)) {
+      const failed = store.failSubscriptionVerification(subscriptionId, 'VERIFICATION_TIMEOUT');
+      return { ok: false, reason: 'VERIFICATION_TIMEOUT', subscription: failed };
+    }
+
+    try {
+      const parsedUrl = new URL(sub.callbackUrl);
+      const pinned = await resolvePinnedAddress(parsedUrl);
+      const latestSub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subscriptionId) : sub;
+      const nowPreSend = nowFn();
+      if (!latestSub || latestSub.state !== store.SUBSCRIPTION_STATES.PENDING_VERIFICATION) {
+        return { ok: false, reason: 'INVALID_VERIFICATION_STATE' };
+      }
+      if (typeof latestSub.verificationDeadlineAt === 'string' && nowPreSend >= Date.parse(latestSub.verificationDeadlineAt)) {
+        const failed = store.failSubscriptionVerification(subscriptionId, 'VERIFICATION_TIMEOUT');
+        return { ok: false, reason: 'VERIFICATION_TIMEOUT', subscription: failed };
+      }
+
+      const bodyString = JSON.stringify({ type: 'verification', challenge: latestSub.verificationChallenge });
+      const { statusCode, bodyText } = await sendPinnedRequest(
+        latestSub,
+        parsedUrl,
+        pinned,
+        `verify-${latestSub.subscriptionId}`,
+        bodyString
+      );
+      if (statusCode < 200 || statusCode >= 300) {
+        const failed = store.failSubscriptionVerification(subscriptionId, `VERIFICATION_HTTP_${statusCode}`);
+        return { ok: false, reason: `VERIFICATION_HTTP_${statusCode}`, subscription: failed };
+      }
+      let parsedBody = null;
+      try {
+        parsedBody = bodyText ? JSON.parse(bodyText) : null;
+      } catch {
+        parsedBody = null;
+      }
+      if (!parsedBody || !constantTimeEqualUtf8(parsedBody.challenge, latestSub.verificationChallenge)) {
+        const failed = store.failSubscriptionVerification(subscriptionId, 'CHALLENGE_MISMATCH');
+        return { ok: false, reason: 'CHALLENGE_MISMATCH', subscription: failed };
+      }
+      const verified = store.completeSubscriptionVerification(subscriptionId);
+      if (verified.state !== store.SUBSCRIPTION_STATES.ACTIVE) {
+        return { ok: false, reason: verified.verificationError || 'VERIFICATION_TIMEOUT', subscription: verified };
+      }
+      return { ok: true, subscription: verified };
+    } catch (err) {
+      const reason = err && err.isTimeout
+        ? 'VERIFICATION_TIMEOUT'
+        : (err && err.ssrfBlocked ? 'VERIFICATION_SSRF_BLOCKED' : 'VERIFICATION_NETWORK_ERROR');
+      const failed = store.failSubscriptionVerification(subscriptionId, reason);
+      return { ok: false, reason, subscription: failed };
+    }
   }
 
   function computeBackoffMs(attempt, retryAfterHeader) {
@@ -444,91 +534,193 @@ function createWebhookDispatcher(store, options = {}) {
     store.writeLog(logType, `subscriptionId=${sub.subscriptionId} seq=${seq} reason=${reason}`);
   }
 
-  async function dispatchSubscription(sub) {
-    if (!sub || (sub.state !== store.SUBSCRIPTION_STATES.ACTIVE && sub.state !== store.SUBSCRIPTION_STATES.OFFLINE)) {
+  async function dispatchSubscription(subOrId) {
+    if (shuttingDown) {
+      return { outcome: 'SHUTTING_DOWN' };
+    }
+    const subId = typeof subOrId === 'string' ? subOrId : subOrId?.subscriptionId;
+    if (!subId) {
       return { outcome: 'SKIPPED' };
     }
-    const nowMs = nowFn();
-    if (sub.state === store.SUBSCRIPTION_STATES.OFFLINE && sub.offlineSince) {
-      if (nowMs - Date.parse(sub.offlineSince) >= OFFLINE_EXPIRATION_MS) {
-        store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.EXPIRATION_PENDING, 'offline_72h_expired');
-        return { outcome: 'EXPIRATION_PENDING' };
-      }
+    if (inFlightSubIds.has(subId)) {
+      return { outcome: 'IN_FLIGHT' };
     }
+    inFlightSubIds.add(subId);
 
-    if (sub.state === store.SUBSCRIPTION_STATES.OFFLINE && sub.deliveryHalted === true) {
-      return { outcome: 'HALTED_OFFLINE', reason: sub.deliveryHaltedReason || 'halted' };
-    }
+    const run = (async () => {
+      try {
+        const sub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subId) : subOrId;
+        if (!sub || (sub.state !== store.SUBSCRIPTION_STATES.ACTIVE && sub.state !== store.SUBSCRIPTION_STATES.OFFLINE)) {
+          return { outcome: 'SKIPPED' };
+        }
+        const nowMs = nowFn();
+        if (typeof sub.expiresAt === 'string' && nowMs >= Date.parse(sub.expiresAt)) {
+          if (store.sweepExpiredSubscriptions) store.sweepExpiredSubscriptions(nowMs);
+          return { outcome: 'EXPIRED' };
+        }
+        if (sub.deliveryHalted === true) {
+          return {
+            outcome: sub.state === store.SUBSCRIPTION_STATES.OFFLINE ? 'HALTED_OFFLINE' : 'HALTED',
+            reason: sub.deliveryHaltedReason || 'halted',
+          };
+        }
+        if (sub.state === store.SUBSCRIPTION_STATES.OFFLINE && sub.offlineSince) {
+          if (nowMs - Date.parse(sub.offlineSince) >= OFFLINE_EXPIRATION_MS) {
+            store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.EXPIRATION_PENDING, 'offline_72h_expired');
+            return { outcome: 'EXPIRATION_PENDING' };
+          }
+        }
 
-    const nextSeq = sub.lastDeliveredSeq + 1;
-    const snap = store.getEventFoundationSnapshot();
-    if (nextSeq > snap.lastCommittedSeq) {
-      return { outcome: 'IDLE' };
-    }
+        const nextSeq = sub.lastDeliveredSeq + 1;
+        const snap = store.getEventFoundationSnapshot();
+        if (nextSeq > snap.lastCommittedSeq) {
+          return { outcome: 'IDLE' };
+        }
 
-    if (sub.nextAttemptAt) {
-      const nextMs = Date.parse(sub.nextAttemptAt);
-      if (Number.isFinite(nextMs) && nowMs < nextMs) {
-        return { outcome: sub.state === store.SUBSCRIPTION_STATES.OFFLINE ? 'OFFLINE_PROBE_WAIT' : 'BACKOFF_WAIT' };
-      }
-    }
+        if (sub.nextAttemptAt) {
+          const nextMs = Date.parse(sub.nextAttemptAt);
+          if (Number.isFinite(nextMs) && nowMs < nextMs) {
+            return { outcome: sub.state === store.SUBSCRIPTION_STATES.OFFLINE ? 'OFFLINE_PROBE_WAIT' : 'BACKOFF_WAIT' };
+          }
+        }
 
-    const evt = store.getEventBySeq(nextSeq);
-    if (!evt) {
-      throw new Error(`Missing event seq=${nextSeq} for subscription ${sub.subscriptionId}; failing closed.`);
-    }
+        const evt = store.getEventBySeq(nextSeq);
+        if (!evt) {
+          throw new Error(`Missing event seq=${nextSeq} for subscription ${sub.subscriptionId}; failing closed.`);
+        }
 
-    try {
-      const { statusCode, headers } = await postEvent(sub, evt);
-      if (statusCode >= 200 && statusCode < 300) {
-        store.recordSubscriptionDelivery(sub.subscriptionId, evt.seq);
-        return { outcome: 'DELIVERED', seq: evt.seq, statusCode };
+        const parsedUrl = new URL(sub.callbackUrl);
+        let pinned;
+        try {
+          pinned = await resolvePinnedAddress(parsedUrl);
+        } catch (dnsErr) {
+          const postDnsSub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subId) : sub;
+          if (postDnsSub && postDnsSub.deliveryHalted === true && postDnsSub.deliveryHaltedReason === 'mcp_unsubscribed') {
+            return { outcome: 'HALTED_BEFORE_SEND', reason: postDnsSub.deliveryHaltedReason };
+          }
+          haltDeliveryOffline(postDnsSub || sub, evt.seq, 'ssrf_or_redirect_blocked', 'webhook_ssrf_blocked');
+          return { outcome: 'SSRF_BLOCKED', seq: evt.seq };
+        }
+
+        // Step 4-6: Final synchronous authoritative-state check immediately after DNS resolution,
+        // with zero await/yield before synchronous requestFn() invocation.
+        const latestSub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subId) : sub;
+        if (
+          shuttingDown ||
+          !latestSub ||
+          latestSub.deliveryHalted === true ||
+          (latestSub.state !== store.SUBSCRIPTION_STATES.ACTIVE && latestSub.state !== store.SUBSCRIPTION_STATES.OFFLINE)
+        ) {
+          return { outcome: 'HALTED_BEFORE_SEND', reason: latestSub?.deliveryHaltedReason || (shuttingDown ? 'shutting_down' : 'halted') };
+        }
+
+        const reqPromise = sendPinnedRequest(latestSub, parsedUrl, pinned, evt.eventId, JSON.stringify(evt));
+        try {
+          const { statusCode, headers } = await reqPromise;
+          const postSub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subId) : latestSub;
+          const isMcpUnsub = Boolean(postSub && postSub.deliveryHalted === true && postSub.deliveryHaltedReason === 'mcp_unsubscribed');
+
+          if (statusCode >= 200 && statusCode < 300) {
+            store.recordSubscriptionDelivery(subId, evt.seq);
+            return { outcome: 'DELIVERED', seq: evt.seq, statusCode };
+          }
+          if (statusCode === 410) {
+            if (isMcpUnsub) {
+              return { outcome: 'HALTED_IN_FLIGHT_410', seq: evt.seq, statusCode };
+            }
+            store.transitionSubscription(subId, store.SUBSCRIPTION_STATES.EXPIRATION_PENDING, 'http_410');
+            return { outcome: 'EXPIRATION_PENDING', seq: evt.seq, statusCode };
+          }
+          if (isMcpUnsub) {
+            return { outcome: 'HALTED_IN_FLIGHT_ERROR', seq: evt.seq, statusCode };
+          }
+          if (statusCode === 413) {
+            haltDeliveryOffline(postSub || latestSub, evt.seq, 'http_413_payload_too_large', 'webhook_413_halted');
+            return { outcome: 'OFFLINE_413', seq: evt.seq, statusCode };
+          }
+          if (statusCode === 429 || statusCode >= 500) {
+            return handleRetryableFailure(postSub || latestSub, evt.seq, `http_${statusCode}`, headers['retry-after']);
+          }
+          haltDeliveryOffline(postSub || latestSub, evt.seq, `http_${statusCode}_permanent_4xx`, 'webhook_failed_closed');
+          return { outcome: 'FAILED_CLOSED_4XX', seq: evt.seq, statusCode };
+        } catch (err) {
+          const postSub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subId) : latestSub;
+          if (postSub && postSub.deliveryHalted === true && postSub.deliveryHaltedReason === 'mcp_unsubscribed') {
+            return { outcome: 'HALTED_IN_FLIGHT_ERROR', seq: evt.seq };
+          }
+          if (err && (err.ssrfBlocked || String(err.message || '').startsWith('SSRF_BLOCKED'))) {
+            haltDeliveryOffline(postSub || latestSub, evt.seq, 'ssrf_or_redirect_blocked', 'webhook_ssrf_blocked');
+            return { outcome: 'SSRF_BLOCKED', seq: evt.seq };
+          }
+          const reason = err && err.isTimeout ? 'timeout' : 'network_error';
+          return handleRetryableFailure(postSub || latestSub, evt.seq, reason);
+        }
+      } finally {
+        inFlightSubIds.delete(subId);
       }
-      if (statusCode === 410) {
-        store.transitionSubscription(sub.subscriptionId, store.SUBSCRIPTION_STATES.EXPIRATION_PENDING, 'http_410');
-        return { outcome: 'EXPIRATION_PENDING', seq: evt.seq, statusCode };
-      }
-      if (statusCode === 413) {
-        haltDeliveryOffline(sub, evt.seq, 'http_413_payload_too_large', 'webhook_413_halted');
-        return { outcome: 'OFFLINE_413', seq: evt.seq, statusCode };
-      }
-      if (statusCode === 429 || statusCode >= 500) {
-        return handleRetryableFailure(sub, evt.seq, `http_${statusCode}`, headers['retry-after']);
-      }
-      // Permanent 4xx (400, 401, 403, 404, etc.): explicit fail-closed halt until Owner recovery
-      haltDeliveryOffline(sub, evt.seq, `http_${statusCode}_permanent_4xx`, 'webhook_failed_closed');
-      return { outcome: 'FAILED_CLOSED_4XX', seq: evt.seq, statusCode };
-    } catch (err) {
-      if (err && (err.ssrfBlocked || String(err.message || '').startsWith('SSRF_BLOCKED'))) {
-        haltDeliveryOffline(sub, evt.seq, 'ssrf_or_redirect_blocked', 'webhook_ssrf_blocked');
-        return { outcome: 'SSRF_BLOCKED', seq: evt.seq };
-      }
-      const reason = err && err.isTimeout ? 'timeout' : 'network_error';
-      return handleRetryableFailure(sub, evt.seq, reason);
-    }
+    })();
+
+    return trackActive(run);
   }
 
   async function dispatchOnce() {
-    const results = {};
-    const subs = store.getDeliverableSubscriptions ? store.getDeliverableSubscriptions() : [];
-    for (const sub of subs) {
-      results[sub.subscriptionId] = await dispatchSubscription(sub);
+    if (shuttingDown) {
+      return { skipped: true, reason: 'SHUTTING_DOWN' };
     }
-    return results;
+    if (cycleRunning) {
+      return { skipped: true, reason: 'CYCLE_IN_PROGRESS' };
+    }
+    cycleRunning = true;
+    const run = (async () => {
+      try {
+        const results = {};
+        const subs = store.getDeliverableSubscriptions ? store.getDeliverableSubscriptions() : [];
+        for (const sub of subs) {
+          if (shuttingDown) break;
+          results[sub.subscriptionId] = await dispatchSubscription(sub);
+        }
+        return results;
+      } finally {
+        cycleRunning = false;
+      }
+    })();
+    return trackActive(run);
   }
 
   function start(intervalMs = 500) {
-    if (timer) return;
+    if (timer || shuttingDown) return;
     timer = setInterval(() => {
       dispatchOnce().catch(() => {});
     }, intervalMs);
     if (typeof timer.unref === 'function') timer.unref();
   }
 
-  function stop() {
+  async function stop() {
+    shuttingDown = true;
     if (timer) {
       clearInterval(timer);
       timer = null;
+    }
+    if (activePromises.size > 0) {
+      let drainTimer = null;
+      await Promise.race([
+        Promise.allSettled([...activePromises]),
+        new Promise((resolve) => {
+          drainTimer = setTimeout(resolve, shutdownDrainMs);
+          if (typeof drainTimer.unref === 'function') drainTimer.unref();
+        }),
+      ]);
+      if (drainTimer) clearTimeout(drainTimer);
+    }
+    if (activeRequests.size > 0) {
+      for (const req of [...activeRequests]) {
+        try {
+          req.destroy(new Error('BROKER_SHUTDOWN'));
+        } catch {}
+      }
+    }
+    if (activePromises.size > 0) {
+      await Promise.allSettled([...activePromises]);
     }
   }
 
@@ -542,6 +734,7 @@ function createWebhookDispatcher(store, options = {}) {
     parseRetryAfterMs,
     signWebhookPayload,
     resolvePinnedAddress,
+    verifyCallbackSubscription,
     dispatchSubscription,
     dispatchOnce,
     start,

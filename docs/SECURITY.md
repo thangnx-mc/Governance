@@ -18,6 +18,6 @@
 
 ## 4. Known Security Limitations (`[VERIFIED]` / `[NOT VERIFIED]`)
 - **No Owner Console Session/Token Auth (`[VERIFIED]`):** Any local process on the same machine reaching `127.0.0.1:5762` without an `Origin` header can read `/api/*` (`TASK-OWNER-CONSOLE-REVIEW-1.0.md` Sec. 9). Required before adding any mutating Owner actions.
-- **No Multi-Process `stateDir` Lock (`[VERIFIED]` at `e5a4a7d`):** `broker.js:109, 331` acquires no exclusivity lock; `.broker.lock` is `[PROPOSED EF-5.1]`.
-- **No `fsync` Power-Loss Durability (`[VERIFIED]` at `e5a4a7d`):** `fs.renameSync` provides process-crash atomicity only.
-- **Unpatched `EF-5.0` Delivery/Unsubscribe Defects (`[VERIFIED]` at `e5a4a7d`):** `store.js:1634-1635, 2049-2054` and `webhook.js:459-461, 511-526` remain unpatched pending `EF-5.1` authorization.
+- **Multi-Process `stateDir` Lock (`.broker.lock`) `[IMPLEMENTED]`:** `broker.js` acquires `.broker.lock` via `fs.openSync(..., 'wx')` before loading state or binding HTTP, writes `{ lockVersion, pid, hostId, startedAt, ownerToken }`, fails closed on existing/malformed/stale locks, and verifies `ownerToken` in constant time before unlinking on cleanup/shutdown (`TASK-EF-5.1.md`).
+- **Pre-Send DNS Linearization & `INV-U1`–`INV-U4` `[IMPLEMENTED]`:** `webhook.js` performs a synchronous authoritative-state check immediately after `resolvePinnedAddress()` with zero `await`/yield before `requestFn()`, and `store.js` / `webhook.js` preserve `mcp_unsubscribed` halts across in-flight `2xx`/`410`/error completions.
+- **No `fsync` Power-Loss Durability (`[VERIFIED]`):** `fs.renameSync` provides process-crash atomicity only.
