@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Governance Owner Console</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <div class="brand">
+        <div class="brand-title">Governance</div>
+        <div class="brand-sub">Owner Console MVP · Read-Only</div>
+      </div>
+      <nav class="nav">
+        <button class="nav-btn active" data-view="dashboard" type="button">Dashboard</button>
+        <button class="nav-btn" data-view="connections" type="button">Connections</button>
+        <button class="nav-btn" data-view="tasks" type="button">Task Monitor</button>
+        <button class="nav-btn" data-view="events" type="button">Event Timeline</button>
+        <button class="nav-btn" data-view="diagnostics" type="button">Diagnostics</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div>Local-First · <code>127.0.0.1</code></div>
+        <div>Broker-Central Boundary</div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="view-title">Dashboard</h1>
+          <span id="broker-target" class="mono muted">http://127.0.0.1:5761</span>
+        </div>
+        <div class="topbar-right">
+          <span id="last-poll" class="mono muted">Not yet polled</span>
+          <button id="refresh-btn" class="btn" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <div id="global-banner" class="banner hidden" role="status"></div>
+
+      <main class="content">
+        <section id="view-dashboard" class="view active"></section>
+        <section id="view-connections" class="view"></section>
+        <section id="view-tasks" class="view"></section>
+        <section id="view-events" class="view"></section>
+        <section id="view-diagnostics" class="view"></section>
+      </main>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
