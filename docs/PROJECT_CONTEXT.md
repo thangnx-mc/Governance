@@ -17,6 +17,6 @@ Governance is a local-first personal orchestration and observability platform co
 - **Explicit Non-Goals:** Cloud-hosted relays (e.g., Google Remote Control), direct Extension-to-Antigravity control, direct Owner Console-to-AgentLoop/Antigravity control bypassing Broker, and unverified external platform assumptions (`EXT-01`–`EXT-04`).
 
 ## 4. Major Workstreams
-1. **Broker Core & Event Foundation (`EF-1`–`EF-4` `[IMPLEMENTED]`, `EF-5.1` `[PROPOSED]`):** Task lifecycle, quotas, unpin recovery, and future MCP Events (`events/subscribe`, `events/unsubscribe`, `.broker.lock`, `W1`–`W7`).
+1. **Broker Core & Event Foundation (`EF-1`–`EF-4` `[IMPLEMENTED]`, `EF-5.1` / `EF-5.1.1` `[IMPLEMENTED]`):** Task lifecycle, quotas, unpin recovery, and local MCP Events (`events/subscribe`, `events/unsubscribe`, `.broker.lock`, `W1`–`W7`, bounded `dispatcher.stop()`, `DEC-07`–`DEC-09`); Architect review **`PASS`**, Owner acceptance **`PENDING OWNER`** (`EXT-01`–`EXT-04` remain **`[NOT VERIFIED]`**).
 2. **Owner Console (`OWNER-CONSOLE-1.0` / `1.1` `[IMPLEMENTED]`):** Local-first read-only observability UI/BFF; future mutating Owner actions `[PROPOSED]`.
 3. **Agent Execution Integration (`[PROPOSED]` / `[UNKNOWN]`):** Evaluating Antigravity Desktop pull-only (`broker-mcp.js`) vs. an Owner-approved headless runner, given Test B = `UNSUPPORTED`.
