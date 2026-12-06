@@ -1,5 +1,7 @@
 # Development Workflow
 
+*(Operational task-definition, profile selection, baseline freeze, and execution standards are governed by [GOVERNANCE_STANDARDS.md](GOVERNANCE_STANDARDS.md).)*
+
 ## 1. Task Lifecycle
 1. **Authorization:** Owner approves task scope and Execution Contract.
 2. **Baseline Freeze:** Capture exact Git commit SHA, canonical doc paths/hashes, and approved exceptions before execution.

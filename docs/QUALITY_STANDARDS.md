@@ -1,5 +1,7 @@
 # Quality Standards
 
+*(Task profiles `A`/`B`/`C`, evidence classification, risk-based regression selection, and independent acceptance procedures are governed by [GOVERNANCE_STANDARDS.md](GOVERNANCE_STANDARDS.md).)*
+
 ## 1. Independent Acceptance Outcomes
 ChatGPT Architect independently evaluates completed work and assigns one of three outcomes:
 - **`PASS`:** All acceptance criteria are satisfied with reproducible source, diff, test, and runtime evidence.
