@@ -1,0 +1,22 @@
+# Project Context
+
+**Status Legend:** `[IMPLEMENTED]` = verified in repository code; `[APPROVED]` = Owner-approved architecture/direction; `[PROPOSED]` = designed/pending authorization; `[UNKNOWN]` / `[NOT VERIFIED]` = unverified.
+
+## 1. Purpose and Objectives
+Governance is a local-first personal orchestration and observability platform connecting AI interfaces (ChatGPT Web + Browser Extension), a local central **Governance Broker**, local coding-agent execution environments (**Antigravity Desktop** / **AgentLoop**), and an independent **Owner Console** under strict human-in-the-loop governance.
+
+## 2. Current Project Status (Baseline `f17653b8`)
+- **Governance Broker (`implementation/broker/`, baseline `e5a4a7d`) `[IMPLEMENTED]`:** Local-only Node.js (`127.0.0.1:5761`) task state machine, Event Foundation (`v2` envelope, `512 KB` / `1 MB` quotas), Pull Consumer cursors, Webhook delivery with SSRF/HMAC protections, and 11-case unpin crash recovery (`28/28` `phase1.test.js` pass).
+- **Broker MCP Server (`implementation/broker/src/broker-mcp.js`) `[IMPLEMENTED]`:** Zero-dependency `stdio` JSON-RPC 2.0 MCP server exposing `broker_task_state`, `broker_next_task`, `broker_heartbeat`, `broker_report_result`, `broker_cancel_ack`, and `broker_cancel_confirm`.
+- **EF-5.0 MCP Events Integration Contract (`reports/agentloop/TASK-EF-5.0.1.md` `v2.3`, `TASK-EF-5.0.3.md`) `[PROPOSED]`:** Pre-implementation contract and exit review completed; `EF-5.1` code implementation is **`PENDING OWNER`** (`DEC-07`–`DEC-09` open).
+- **Antigravity Desktop Local Integration Audit (`reports/agentloop/ANTIGRAVITY-DESKTOP-LOCAL-INTEGRATION-AUDIT-01.md`) `[VERIFIED]`:** Antigravity Desktop `2.38.0` supports Direction A (`stdio` MCP client), whereas Direction B (external Broker-to-Desktop push task submission) is **`UNSUPPORTED`**.
+- **Owner Console (`implementation/owner-console/`, `f17653b8`) `[IMPLEMENTED]`:** Functional read-only local observability MVP (`127.0.0.1:5762`) with Dashboard, Connections, Task Monitor, Event Timeline (including `CURSOR_EXPIRED` recovery in `TASK-OWNER-CONSOLE-1.1`), and safe read-only Diagnostics (`3/3` `owner-console.test.js` pass; pending independent Architect review of `1.0`/`1.1`).
+
+## 3. Scope and Non-Goals
+- **In Scope:** Local-first orchestration via Broker, auditable task/event/attention persistence, read-only Owner observability, and explicit Owner approval gates before state-mutating or external integrations.
+- **Explicit Non-Goals:** Cloud-hosted relays (e.g., Google Remote Control), direct Extension-to-Antigravity control, direct Owner Console-to-AgentLoop/Antigravity control bypassing Broker, and unverified external platform assumptions (`EXT-01`–`EXT-04`).
+
+## 4. Major Workstreams
+1. **Broker Core & Event Foundation (`EF-1`–`EF-4` `[IMPLEMENTED]`, `EF-5.1` `[PROPOSED]`):** Task lifecycle, quotas, unpin recovery, and future MCP Events (`events/subscribe`, `events/unsubscribe`, `.broker.lock`, `W1`–`W7`).
+2. **Owner Console (`OWNER-CONSOLE-1.0` / `1.1` `[IMPLEMENTED]`):** Local-first read-only observability UI/BFF; future mutating Owner actions `[PROPOSED]`.
+3. **Agent Execution Integration (`[PROPOSED]` / `[UNKNOWN]`):** Evaluating Antigravity Desktop pull-only (`broker-mcp.js`) vs. an Owner-approved headless runner, given Test B = `UNSUPPORTED`.

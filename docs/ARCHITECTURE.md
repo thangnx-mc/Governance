@@ -1,0 +1,43 @@
+# Architecture
+
+## 1. Component Topology
+
+```text
+ChatGPT Web
+   │
+   ▼
+Browser Extension (browser-side bridge only; NOT a direct Antigravity controller)
+   │  (HTTP loopback / authorized channel)
+   ▼
+Governance Broker (127.0.0.1:5761)  ◄── Local Central Orchestration Boundary
+   ├──► Owner Console BFF & UI (127.0.0.1:5762) [IMPLEMENTED, Read-Only]
+   │       (server-side GET without Origin header; holds BROKER_OWNER_TOKEN)
+   ├──► Webhook Dispatcher (outbound HTTPS + HMAC-SHA256 + SSRF pinning) [IMPLEMENTED]
+   ├──► Broker MCP Server (broker-mcp.js, stdio JSON-RPC 2.0) [IMPLEMENTED]
+   │       ▲
+   │       │ Direction A (stdio MCP client) [VERIFIED on Antigravity Desktop 2.38.0]
+   └──X── Antigravity Desktop App (Direction B push = UNSUPPORTED)
+```
+
+## 2. Component Responsibilities
+- **ChatGPT Web `[EXTERNAL]`:** User-facing conversational surface.
+- **Browser Extension `[APPROVED BOUNDARY]`:** Bridges ChatGPT Web and Governance Broker; **must not** directly control Antigravity Desktop or bypass Broker.
+- **Governance Broker (`implementation/broker/src/`) `[IMPLEMENTED]`:** Central local orchestration, task/event/attention persistence (`store.js`), RBAC HTTP API (`broker.js`), webhook delivery (`webhook.js`), and `stdio` MCP adapter (`broker-mcp.js`).
+- **Owner Console (`implementation/owner-console/src/`) `[IMPLEMENTED]`:** Local-first read-only observability UI + BFF (`127.0.0.1:5762`) querying Broker via `broker-client.js` (no `Origin` header, because Broker rejects any request carrying an `Origin` header with `403`).
+- **Antigravity Desktop (`Antigravity.exe` `2.38.0`) `[VERIFIED]`:** Coding-agent execution environment. Acts as an MCP `stdio` client (Direction A), **not** an externally push-controllable daemon (Direction B).
+- **AgentLoop Daemon `[EXTERNAL / NOT INTEGRATED WITH BROKER]`:** Local daemon observed via `agentloop-readonly` MCP, but Broker has no `GET /agentloop/health` endpoint (`UNKNOWN` in Owner Console).
+
+## 3. Data Flows & Trust Boundaries
+1. **Console ↔ Broker:** Read-only `GET` over `127.0.0.1` (`Host: 127.0.0.1:5761`, `Authorization: Bearer <ownerToken>`, **no `Origin` header**). Browser JS never sees `BROKER_OWNER_TOKEN`.
+2. **Antigravity Desktop ↔ Broker (Direction A):** Local `stdio` child process (`broker-mcp.js`) polling `broker_next_task` / calling `broker_task_state` (requires explicit Owner authorization before adding to `~/.gemini/config/mcp_config.json`).
+3. **Broker → External Callbacks:** Outbound HTTPS with DNS-pinned socket validation and HMAC-SHA256 (`whsec_*`).
+
+## 4. Supported vs. Unsupported Integration Directions
+
+| Direction | Classification | Evidence |
+| --- | --- | --- |
+| Owner Console BFF → Broker REST (`GET`) | **Supported & Implemented** | `owner-console.test.js` (`3/3 PASS`) |
+| Antigravity Desktop → Local `stdio` MCP (`Direction A`) | **Officially Supported & Verified** | `ANTIGRAVITY-DESKTOP-LOCAL-INTEGRATION-AUDIT-01.md` (`agentloop_status` PASS) |
+| Governance Broker → Antigravity Desktop Push (`Direction B`) | **Unsupported** | No public local Desktop API; internal `50829`–`51010` ports & `ConversationService` are not external APIs |
+| Google Remote Control (`agy remote-control`) | **Cloud-Mediated (Rejected for Local-First)** | Relies on Google cloud relay infrastructure |
+| Console → AgentLoop / Antigravity Direct | **Prohibited** | Violates Broker-central architecture |
