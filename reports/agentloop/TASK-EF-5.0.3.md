@@ -107,13 +107,18 @@
   - Production workload sizing is **`NOT MODELED`**.
 - **What Remains `NOT VERIFIED`:**
   - **Worst-case capacity:** **`NOT VERIFIED`** — `DEC-09` is open, and `tombstones`, `unpinTransactions`, and `callbackUrl` length lack hard bounds in `store.js`.
-  - **Reproducible 500-Event Illustrative Calculation (`[CALCULATED]` / `[MEASURED]` via Node.js `v24.16.0`, not a live runtime execution):**
+  - **Reproducible 500-Event Illustrative Calculation (`[CALCULATED]` / `[MEASURED]` via Node.js `v24.16.0` executed from repository root `thangnx-mc/Governance`, not a production workload or full-suite test):**
+    - **Validation layers distinguished:** (1) **Direct `validateEvent()` loop** on all `500` constructed events; (2) **Actual Broker `validateAttentionConsistency()`** (`store.js:726`) exercised via `createStore(tmpDir)` (`loadAndRecover()` `store.js:670-734`) against `tasks.json` in an isolated temporary directory (cleaned up in `finally`), which also verifies contiguous `seq 1..500` (`store.js:716, 721`) and computes `storeEventFoundationBytes = 517,786 B`; (3) **Manual byte arithmetic** adding `consumersBytes (543 B) + subsBytes (10,430 B) = 10,973 B` from `TASK-EF-5.0.1.md` `v2.3` Section 9.2.
     - **Fixture generation rule (`seq` `1..500`):** `schemaVersion: 1`, `seq`, `eventId: "evt-${seq}-01020304"`, `eventKind: "task"`, `eventType: "task.created"`, `taskId: "tsk-010203040506"`, `executionGen: 0`, `objectId: null`, `timestamp: "2026-12-06T00:00:00.000Z"`, `attentionRel: { role: "none", attentionId: null }`, `correlationId: "req-010203040506"`, `severity: "action_required"`, `requiresOwnerAction: false`, `payload: { msg: "x".repeat(502) }` (`512 B` compact UTF-8 JSON `=== MAX_EVENT_PAYLOAD_BYTES`).
     - **Envelope structure:** `envBase = { schemaVersion: 2, paused: false, lastCommittedSeq: 500, oldestAvailableSeq: 1, tasks: [], events: [], ownerAttention: [] }` (`153 B`); `env500 = { ...envBase, events: events500 }` (`517,939 B`).
-    - **Measured & calculated outputs:** `validatedCount: 500` (`validateEvent()` passed all 500), `attentionConsistentWithEmpty: true` (`ownerAttention: []`), `standaloneSeq1Bytes: 947 B`, `standaloneSeq500Bytes: 951 B`, `rawSum500: 475,284 B`, `tasksDelta500: 517,786 B` (`42,502 B` wrapper + nested-indentation overhead), `headroomRemaining: 6,502 B` below `524,288 B`; adding Section 9.2 `consumersBytes (543 B) + subsBytes (10,430 B) = 10,973 B` yields `combinedWithSubsEF = 528,759 B > 524,288 B` (`+4,471 B` over `512 KB`, triggering `HTTP 429` before `MAX_EVENTS = 500`).
+    - **Observed execution command (from repo root via PowerShell `@' ... '@ | node -` or POSIX `node - <<'EOF' ... EOF`) & output (`Node.js v24.16.0`):** `directValidateEventCount: 500`, `createStoreLoaded: true`, `storeLastCommittedSeq: 500`, `storeOldestAvailableSeq: 1`, `storeEventFoundationBytes: 517786`, `payloadCompactBytes: 512`, `standaloneSeq1Bytes: 947`, `standaloneSeq500Bytes: 951`, `rawSum500: 475284`, `envBaseBytes: 153`, `env500Bytes: 517939`, `tasksDelta500: 517786`, `wrapperAndIndent500: 42502`, `headroomRemaining: 6502`, `consumersPlusSubsBytes: 10973`, `combinedWithSubsEF: 528759`, `exceeds512KB: true`, `exceeds512KBBy: 4471`.
 
 ```js
-const { validateEvent } = require("./Governance/implementation/broker/src/store.js");
+// Working directory: repository root (thangnx-mc/Governance)
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createStore, validateEvent } = require("./implementation/broker/src/store.js");
 const b = (v) => Buffer.byteLength(JSON.stringify(v, null, 2) + "\n", "utf8");
 
 const makeMaxNonAttEvt = (seq) => ({
@@ -136,14 +141,6 @@ const makeMaxNonAttEvt = (seq) => ({
 const events500 = Array.from({ length: 500 }, (_, i) => makeMaxNonAttEvt(i + 1));
 for (const e of events500) validateEvent(e);
 
-const ownerAttention = [];
-const attentionConsistentWithEmpty =
-  ownerAttention.length === 0 &&
-  events500.every((e) => e.attentionRel.role === "none" && e.attentionRel.attentionId === null);
-if (!attentionConsistentWithEmpty) {
-  throw new Error("Attention consistency check failed.");
-}
-
 const envBase = {
   schemaVersion: 2,
   paused: false,
@@ -151,9 +148,19 @@ const envBase = {
   oldestAvailableSeq: 1,
   tasks: [],
   events: [],
-  ownerAttention
+  ownerAttention: []
 };
 const env500 = { ...envBase, events: events500 };
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "broker-500evt-"));
+let storeSnap;
+try {
+  fs.writeFileSync(path.join(tmpDir, "tasks.json"), JSON.stringify(env500, null, 2) + "\n", "utf8");
+  const store = createStore(tmpDir);
+  storeSnap = store.getEventFoundationSnapshot();
+} finally {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
 
 const standaloneSeq1Bytes = b(events500[0]);
 const standaloneSeq500Bytes = b(events500[499]);
@@ -169,8 +176,11 @@ const subsBytes = 10430;
 const combinedWithSubsEF = tasksDelta500 + consumersBytes + subsBytes;
 
 console.log({
-  validatedCount: events500.length,
-  attentionConsistentWithEmpty,
+  directValidateEventCount: events500.length,
+  createStoreLoaded: Boolean(storeSnap),
+  storeLastCommittedSeq: storeSnap.lastCommittedSeq,
+  storeOldestAvailableSeq: storeSnap.oldestAvailableSeq,
+  storeEventFoundationBytes: storeSnap.eventFoundationBytes,
   payloadCompactBytes: Buffer.byteLength(JSON.stringify(events500[0].payload), "utf8"),
   standaloneSeq1Bytes,
   standaloneSeq500Bytes,
