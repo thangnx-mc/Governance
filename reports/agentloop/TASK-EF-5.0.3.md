@@ -106,7 +106,86 @@
   - Synthetic crash-boundary sizing scenario: **`479,387 B`** pre-recovery Event Foundation (`468,414 + 543 + 10,430`, `40,284 B` wrapper/indentation overhead) and **`479,772 B`** post-recovery (`(469,278 - 156) + 637 + 10,013`, with `130 B` `logs/broker.log` excluded from `eventFoundationBytes`).
   - Production workload sizing is **`NOT MODELED`**.
 - **What Remains `NOT VERIFIED`:**
-  - **Worst-case capacity:** **`NOT VERIFIED`** — `DEC-09` is open, and `tombstones`, `unpinTransactions`, and `callbackUrl` length lack hard bounds in `store.js`. As an **illustrative calculation** (`[CALCULATED]` on Node.js `v24.16.0` using `validateEvent()` at `e5a4a7d`, not a live runtime execution): `500` schema-valid non-attention events (`attentionRel: { role: "none", attentionId: null }`, `requiresOwnerAction: false`, `seq: 1..500`, `512 B` compact `payload`) have a standalone sum of `475,284 B` (`seq=500` standalone `951 B`) and serialize inside `tasks.json` (`env500: 517,939 B` minus `envBase: 153 B`) to **`tasksDelta = 517,786 B`** (`42,502 B` wrapper + nested-indentation overhead), leaving only **`6,502 B`** below `524,288 B` (`512 KB`) for all `ownerAttention`, `consumers.json`, and `subscriptions.json` combined (so pairing those `500` events with `consumersBytes (543 B) + subsBytes (10,430 B) = 10,973 B` from Section 9.2 yields `528,759 B > 524,288 B`, triggering `HTTP 429` before `MAX_EVENTS = 500` when active/tombstoned subscriptions exist).
+  - **Worst-case capacity:** **`NOT VERIFIED`** — `DEC-09` is open, and `tombstones`, `unpinTransactions`, and `callbackUrl` length lack hard bounds in `store.js`.
+  - **Reproducible 500-Event Illustrative Calculation (`[CALCULATED]` / `[MEASURED]` via Node.js `v24.16.0`, not a live runtime execution):**
+    - **Fixture generation rule (`seq` `1..500`):** `schemaVersion: 1`, `seq`, `eventId: "evt-${seq}-01020304"`, `eventKind: "task"`, `eventType: "task.created"`, `taskId: "tsk-010203040506"`, `executionGen: 0`, `objectId: null`, `timestamp: "2026-12-06T00:00:00.000Z"`, `attentionRel: { role: "none", attentionId: null }`, `correlationId: "req-010203040506"`, `severity: "action_required"`, `requiresOwnerAction: false`, `payload: { msg: "x".repeat(502) }` (`512 B` compact UTF-8 JSON `=== MAX_EVENT_PAYLOAD_BYTES`).
+    - **Envelope structure:** `envBase = { schemaVersion: 2, paused: false, lastCommittedSeq: 500, oldestAvailableSeq: 1, tasks: [], events: [], ownerAttention: [] }` (`153 B`); `env500 = { ...envBase, events: events500 }` (`517,939 B`).
+    - **Measured & calculated outputs:** `validatedCount: 500` (`validateEvent()` passed all 500), `attentionConsistentWithEmpty: true` (`ownerAttention: []`), `standaloneSeq1Bytes: 947 B`, `standaloneSeq500Bytes: 951 B`, `rawSum500: 475,284 B`, `tasksDelta500: 517,786 B` (`42,502 B` wrapper + nested-indentation overhead), `headroomRemaining: 6,502 B` below `524,288 B`; adding Section 9.2 `consumersBytes (543 B) + subsBytes (10,430 B) = 10,973 B` yields `combinedWithSubsEF = 528,759 B > 524,288 B` (`+4,471 B` over `512 KB`, triggering `HTTP 429` before `MAX_EVENTS = 500`).
+
+```js
+const { validateEvent } = require("./Governance/implementation/broker/src/store.js");
+const b = (v) => Buffer.byteLength(JSON.stringify(v, null, 2) + "\n", "utf8");
+
+const makeMaxNonAttEvt = (seq) => ({
+  schemaVersion: 1,
+  seq,
+  eventId: `evt-${seq}-01020304`,
+  eventKind: "task",
+  eventType: "task.created",
+  taskId: "tsk-010203040506",
+  executionGen: 0,
+  objectId: null,
+  timestamp: "2026-12-06T00:00:00.000Z",
+  attentionRel: { role: "none", attentionId: null },
+  correlationId: "req-010203040506",
+  severity: "action_required",
+  requiresOwnerAction: false,
+  payload: { msg: "x".repeat(502) }
+});
+
+const events500 = Array.from({ length: 500 }, (_, i) => makeMaxNonAttEvt(i + 1));
+for (const e of events500) validateEvent(e);
+
+const ownerAttention = [];
+const attentionConsistentWithEmpty =
+  ownerAttention.length === 0 &&
+  events500.every((e) => e.attentionRel.role === "none" && e.attentionRel.attentionId === null);
+if (!attentionConsistentWithEmpty) {
+  throw new Error("Attention consistency check failed.");
+}
+
+const envBase = {
+  schemaVersion: 2,
+  paused: false,
+  lastCommittedSeq: 500,
+  oldestAvailableSeq: 1,
+  tasks: [],
+  events: [],
+  ownerAttention
+};
+const env500 = { ...envBase, events: events500 };
+
+const standaloneSeq1Bytes = b(events500[0]);
+const standaloneSeq500Bytes = b(events500[499]);
+const rawSum500 = events500.reduce((acc, e) => acc + b(e), 0);
+const envBaseBytes = b(envBase);
+const env500Bytes = b(env500);
+const tasksDelta500 = env500Bytes - envBaseBytes;
+const wrapperAndIndent500 = tasksDelta500 - rawSum500;
+const headroomRemaining = 524288 - tasksDelta500;
+
+const consumersBytes = 543;
+const subsBytes = 10430;
+const combinedWithSubsEF = tasksDelta500 + consumersBytes + subsBytes;
+
+console.log({
+  validatedCount: events500.length,
+  attentionConsistentWithEmpty,
+  payloadCompactBytes: Buffer.byteLength(JSON.stringify(events500[0].payload), "utf8"),
+  standaloneSeq1Bytes,
+  standaloneSeq500Bytes,
+  rawSum500,
+  envBaseBytes,
+  env500Bytes,
+  tasksDelta500,
+  wrapperAndIndent500,
+  headroomRemaining,
+  consumersPlusSubsBytes: consumersBytes + subsBytes,
+  combinedWithSubsEF,
+  exceeds512KB: combinedWithSubsEF > 524288,
+  exceeds512KBBy: combinedWithSubsEF - 524288
+});
+```
   - **Physical disk-occupancy ceiling:** Logical `stat.size` does not bound OS filesystem cluster slack or metadata.
   - **Power-loss durability:** `fs.renameSync` + `.tmp` cleanup provides **process-crash atomicity only**; directory/file `fsync` is not implemented.
 
@@ -126,13 +205,13 @@
 ## 7. EF-5.1 Entry Gates
 
 ### Mandatory Pre-EF-5.1 Gates
-1. **Owner Decisions Recorded:** `DEC-07`, `DEC-08`, and `DEC-09` explicitly decided (or explicitly deferred with Owner-accepted risk).
-2. **Contract Consistency Approved:** Independent Architect review sign-off on `TASK-EF-5.0.1.md` (`v2.3`).
-3. **Boundedness Policy Defined:** Hard cap (`DEC-09`) and `callbackUrl` / tombstone bounds specified before coding quota changes.
-4. **Security & Verification Contract Locked:** `whsec_` regex, SSRF DNS-pinning + Step 4 post-DNS sync check, and `timingSafeEqual` challenge flow confirmed in spec.
-5. **Crash Recovery & Idempotency Scope Confirmed:** `.broker.lock` fail-closed policy, `INV-U1`–`INV-U4`, and `W1`–`W7` + `dispatcher.stop()` drain approved.
-6. **Regression & Test Matrix Ready:** Existing `EF-4` suite (`28/28`) + 8 linearization cases + 13 lock cases + 8 verification cases defined as `EF-5.1` exit tests.
-7. **Scope & Rollback Boundary:** Explicit Owner authorization for `EF-5.1` code changes only; no live external deployment/tunnel changes without separate authorization.
+1. **Owner Decisions Recorded (`PENDING OWNER`):** `DEC-07`, `DEC-08`, and `DEC-09` explicitly decided (or explicitly deferred with Owner-accepted risk).
+2. **Contract Consistency Approved (`SATISFIED` for `TASK-EF-5.0.1.md` `v2.3`):** ChatGPT Web independently reviewed and accepted the `TASK-EF-5.0.1.md` `v2.3` correction review (`7ef110c9`). *(Note: satisfaction of this contract-review gate does **not** constitute overall `EF-5.0` phase acceptance or Owner authorization of `EF-5.1`, both of which remain `PENDING OWNER`.)*
+3. **Boundedness Policy Defined (`PENDING OWNER` via `DEC-09`):** Hard cap (`DEC-09`) and `callbackUrl` / tombstone bounds specified before coding quota changes.
+4. **Security & Verification Contract Locked (`SATISFIED` in spec, implementation pending `EF-5.1`):** `whsec_` regex, SSRF DNS-pinning + Step 4 post-DNS sync check, and `timingSafeEqual` challenge flow confirmed in `TASK-EF-5.0.1.md` `v2.3`.
+5. **Crash Recovery & Idempotency Scope Confirmed (`SATISFIED` in spec, implementation pending `EF-5.1`):** `.broker.lock` fail-closed policy, `INV-U1`–`INV-U4`, and `W1`–`W7` + `dispatcher.stop()` drain specified in `TASK-EF-5.0.1.md` `v2.3`.
+6. **Regression & Test Matrix Ready (`SATISFIED` in spec, execution pending `EF-5.1`):** Existing `EF-4` suite (`28/28`) + 8 linearization cases + 13 lock cases + 8 verification cases defined as `EF-5.1` exit tests.
+7. **Scope & Rollback Boundary (`PENDING OWNER` — `Authorize EF-5.1: PENDING OWNER`):** Explicit Owner authorization for `EF-5.1` code changes only; no live external deployment/tunnel changes without separate authorization.
 
 ### Safely Deferrable Items (With Explicit Owner Acknowledgment)
 - **Live `EXT-01`–`EXT-04` integration testing:** May be deferred to a dedicated `EF-5.2` live-integration phase while `EF-5.1` implements and verifies all local Broker/MCP contracts with deterministic mocks.
