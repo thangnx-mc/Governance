@@ -18,7 +18,7 @@
   - Antigravity + `agentloop-readonly` (`agentloop_status`): **`TESTED / PASS`**.
   - Antigravity + `implementation/broker/src/broker-mcp.js`: **`NOT VERIFIED`** (not configured in `~/.gemini/config/mcp_config.json`; `broker_next_task` / `broker_task_state` not tested from Antigravity).
   - Broker → Antigravity Desktop push (`Direction B`): **`UNSUPPORTED`**.
-- **Required `EF-5.1` Test Obligations (`TASK-EF-5.0.4.md`):** Before `EF-5.1` completion, automated tests must verify `DEC-07` expired-cursor fail-closed JSON-RPC errors, `DEC-08` `ttlMs` (`60,000 ms`–`259,200,000 ms`) clamping/rejection and `refreshBefore` expiry, `DEC-09` hard-cap overflow (`429`), tombstone/unpin-tx pruning + `loadSubscriptions()` integrity, and `512 B` `callbackUrl` UTF-8 boundary rejection (`400`).
+- **Required `EF-5.1` Test Obligations (`TASK-EF-5.0.4.md`, `TASK-EF-5.0.5.md`):** Before `EF-5.1` completion, automated tests must verify `DEC-07` expired-cursor fail-closed JSON-RPC errors, `DEC-08` `ttlMs` (`60,000 ms`–`259,200,000 ms`) clamping/rejection and `refreshBefore` expiry, `DEC-09` hard-cap overflow (`429`), `PENDING_VERIFICATION` slot/expiry cleanup, atomic `(sub, tombstone)` pruning + active-tx protection + `loadSubscriptions()` integrity, and `1,024 B` raw / `512 B` canonical UTF-8 `callbackUrl` rejection (`400`).
 
 ## 3. Evidence Traceability & Historical Report Retention
 - Every task produces an immutable report under `reports/agentloop/` recording exact commands, outputs, exit codes, and changed files.
