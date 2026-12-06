@@ -1,10 +1,10 @@
 # TASK-EF-5.0.1 — MCP Events Integration Contract & Pre-Implementation Review
 
-- **Version:** `1.8` (Quota Evidence Reproducibility per `TASK-EF-5.0.2.2.1`)
+- **Version:** `1.9` (Subscription Fixture Schema Correction per `TASK-EF-5.0.2.2.2`)
 - **Date:** `2026-12-06`
 - **Repository:** `thangnx-mc/Governance`
 - **Branch:** `main`
-- **Baseline Report Commit:** `0551430cd4e51908875c6ef5566492c71c0dacd6` (`v1.7`)
+- **Baseline Report Commit:** `8a7ee0ba277118afec31662b5fe160d74e2680af` (`v1.8`)
 - **Baseline Implementation Commit:** `e5a4a7d` (`implementation/broker/`)
 - **Mode:** Documentation-Only Contract Correction (no source, tests, or configuration modified)
 
@@ -23,14 +23,15 @@
 | `1.6` | `2026-12-06` | `TASK-EF-5.0.2.1` | Contract corrections A–G: `deliveryHalted` vs `ACTIVE`, `W1`–`W7` + 11 race cases, `.broker.lock` + 9 cases, quota accounting, crash matrices, `AC-01`–`AC-15`. |
 | `1.7` | `2026-12-06` | `TASK-EF-5.0.2.2` | **Evidence Reconciliation & Linearization:** Documented `store.js:1634-1635` (`recordSubscriptionDelivery` resetting `deliveryHalted`) alongside `store.js:2049-2054` & `webhook.js:459-461`; defined **pre-send async DNS linearization** at `requestFn()` + 8 controllable race test cases; added dispatcher shutdown contract & 4 extra lock cases (13 total); reconciled exact `store.js` quota formulas + all 8 `[MEASURED]` fixtures + illustrative example (explicitly non-worst-case); reconciled all 11 unpin + 8 verification (labeled proposed `EF-5.1`, not yet implemented) + 13 system crash cases; kept `DEC-07`–`DEC-09` OPEN; added `AC-01`–`AC-16` evidence matrix. |
 | `1.8` | `2026-12-06` | `TASK-EF-5.0.2.2.1` | **Quota Evidence Reproducibility:** Replaced `v1.7` summary-only measurements in Section 9.2–9.3 with complete `e5a4a7d`-verified JSON fixtures for all 8 objects (`maxEvt`, `att`, `cons`, `sub`, `tomb`, `utx`, `maxTask`, `logLine`), reproducible `node` measurement command, explicit `JSON.stringify(v, null, 2) + '\n'` / UTF-8 / record-vs-file serialization rules, exact Section 9.3 wrapper + nested-indentation arithmetic (`487,406 B` vs `447,158 B` = `40,248 B` overhead, removing `~200 B` approximation), and explicit `[MEASURED]` / `[CALCULATED]` / `[ILLUSTRATIVE/ASSUMED]` / `[NOT VERIFIED]` classifications. |
+| `1.9` | `2026-12-06` | `TASK-EF-5.0.2.2.2` | **Subscription Fixture Schema Correction:** Corrected `sub.secret` in Section 9.2 to deterministic test value `whsec_test_0102030405060708090a0b0c0d0e0f10` matching `store.js:1472` (`/^whsec_[A-Za-z0-9+/=_-]{16,128}$/`); re-ran Section 9.2 script on Node.js `v24.16.0` and updated dependent values: `sub` (`558 B`), `subsBytes` (`10,079 B`), `rawSum` (`447,228 B`), `totalEF` (`487,476 B`, `36,812 B` headroom), and `wrapperAndIndentDelta` (`487,476 - 447,228 = 40,248 B`). |
 
 ---
 
 ## 2. Scope and Authorization
 
-- **Authorized:** Read-only inspection of `implementation/broker/`, specs, and reports; updating `reports/agentloop/TASK-EF-5.0.1.md` to `v1.8`.
+- **Authorized:** Read-only inspection of `implementation/broker/`, specs, and reports; updating `reports/agentloop/TASK-EF-5.0.1.md` to `v1.9`.
 - **Prohibited:** Modifying source, tests, configurations, dependencies, MCP/network/tunnel/callback settings; resolving `DEC-07`–`DEC-09`; implementing `EF-5.1`.
-- **Approval Boundary:** Completion of `TASK-EF-5.0.2.2.1` does **not** authorize `EF-5.1` or imply Owner acceptance.
+- **Approval Boundary:** Completion of `TASK-EF-5.0.2.2.2` does **not** authorize `EF-5.1` or imply Owner acceptance.
 
 ---
 
@@ -149,7 +150,7 @@
 | `maxEvt` | `appendEvent` (`payload` compact `512 B === MAX_EVENT_PAYLOAD_BYTES` `store.js:33`) | Individual JSON record | **`970 B`** | `[MEASURED]` |
 | `att` | `ownerAttention` entry (`store.js:406-420`) | Individual JSON record | **`359 B`** | `[MEASURED]` |
 | `cons` | `consumers[consumerId]` entry (`store.js:1263-1269`) | Individual JSON record | **`146 B`** | `[MEASURED]` |
-| `sub` | `subscriptions[subscriptionId]` entry (`store.js:1488-1506`, `e5a4a7d` schema) | Individual JSON record | **`551 B`** | `[MEASURED]` |
+| `sub` | `subscriptions[subscriptionId]` entry (`store.js:1472, 1488-1506`, `secret` matches `/^whsec_[A-Za-z0-9+/=_-]{16,128}$/`, `e5a4a7d` schema) | Individual JSON record | **`558 B`** | `[MEASURED]` |
 | `tomb` | `tombstones[i]` entry (`store.js:1999-2007`) | Individual JSON record | **`254 B`** | `[MEASURED]` |
 | `utx` | `unpinTransactions[i]` entry (`store.js:2008-2019`) | Individual JSON record | **`375 B`** | `[MEASURED]` |
 | `maxTask` | `createTask` (`summary` `4096` chars `store.js:868`; compact `8,192 B === MAX_TASK_BYTES` `store.js:32`) | Individual JSON record | **`8,238 B`** (`8,192 B` compact) | `[MEASURED]` |
@@ -204,7 +205,7 @@ const sub = {
   regSeq: 1,
   consumerId: "mcp-consumer-01",
   callbackUrl: "https://example.invalid/mcp-events/callback",
-  secret: "sec-0102030405060708090a0b0c0d0e0f10",
+  secret: "whsec_test_0102030405060708090a0b0c0d0e0f10",
   state: "ACTIVE",
   entitled: true,
   baselineSeq: 1000,
@@ -286,14 +287,14 @@ console.log({ tasksDelta, consumersBytes, subsBytes, totalEF: tasksDelta + consu
 - **Boundedness Gap (`[NOT VERIFIED]`):** `DEC-09` (`MAX_ACTIVE_SUBSCRIPTIONS`) is OPEN; `tombstones`, `unpinTransactions`, and `callbackUrl` length lack hard caps in `store.js`. Thus worst-case capacity is **`[NOT VERIFIED]`** as a closed mathematical bound; the implementation enforces a **logical byte quota (`512 KB` / `1 MB`, HTTP `429` fail-closed)**, not a hard collection-count ceiling. (For example, `500` copies of `maxEvt` at `970 B` each yields `tasksDelta = 529,604 B > 524,288 B` (`512 KB`), triggering `HTTP 429` before `MAX_EVENTS = 500` is reached.)
 - **Illustrative Scenario Counts (`[ILLUSTRATIVE/ASSUMED]` — not worst-case):** `450` `maxEvt`, `5` `att`, `3` `cons`, `10` `sub`, `10` `tomb`, `1` `utx` (serialized in `envFull`, `consumersObj`, and `subsState` above).
 - **Raw Standalone Record Sum (`[CALCULATED]` from `[MEASURED]` records):**
-  `(450 * 970) + (5 * 359) + (3 * 146) + (10 * 551) + (10 * 254) + (1 * 375) = 436,500 + 1,795 + 438 + 5,510 + 2,540 + 375 = 447,158 B`
+  `(450 * 970) + (5 * 359) + (3 * 146) + (10 * 558) + (10 * 254) + (1 * 375) = 436,500 + 1,795 + 438 + 5,580 + 2,540 + 375 = 447,228 B`
 - **Actual Persisted Event Foundation File Bytes (`computeEventFoundationBytes` `store.js:219-233`):**
   - `tasksDelta = b(envFull) - b(envBase)` = **`476,854 B`** `[MEASURED]`
   - `consumersBytes = b(consumersObj)` = **`543 B`** `[MEASURED]`
-  - `subsBytes = b(subsState)` = **`10,009 B`** `[MEASURED]`
-  - **Total Event Foundation Bytes:** `476,854 + 543 + 10,009 =` **`487,406 B`** `[CALCULATED]` (`< 524,288 B` = `512 KB`, leaving `36,882 B` headroom)
+  - `subsBytes = b(subsState)` = **`10,079 B`** `[MEASURED]`
+  - **Total Event Foundation Bytes:** `476,854 + 543 + 10,079 =` **`487,476 B`** `[CALCULATED]` (`< 524,288 B` = `512 KB`, leaving `36,812 B` headroom)
 - **Exact Wrapper, Indentation & Separator Overhead (`[CALCULATED]`):**
-  `487,406 - 447,158 =` **`40,248 B`** (driven primarily by `JSON.stringify(..., null, 2)` adding 2 spaces per nesting level to every line of nested objects, plus outer wrapper keys, array brackets, commas, and newlines).
+  `487,476 - 447,228 =` **`40,248 B`** (driven primarily by `JSON.stringify(..., null, 2)` adding 2 spaces per nesting level to every line of nested objects, plus outer wrapper keys, array brackets, commas, and newlines).
 
 ---
 
@@ -405,4 +406,4 @@ Under the **Architect-Led Execution & Independent Acceptance** directive (taking
 
 ## 17. Recommended Next Step (Explicitly Not Authorized)
 
-Submit `TASK-EF-5.0.1.md` (`v1.8`) for **ChatGPT Independent Review** and **Owner Decision** on `DEC-07`, `DEC-08`, and `DEC-09`. Do **not** begin `EF-5.1` implementation until explicit Owner authorization is granted.
+Submit `TASK-EF-5.0.1.md` (`v1.9`) for **ChatGPT Independent Review** and **Owner Decision** on `DEC-07`, `DEC-08`, and `DEC-09`. Do **not** begin `EF-5.1` implementation until explicit Owner authorization is granted.
