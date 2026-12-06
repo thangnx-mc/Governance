@@ -17,16 +17,22 @@ Governance Broker (127.0.0.1:5761)  ◄── Local Central Orchestration Bounda
    │       ▲
    │       │ Antigravity + broker-mcp.js integration: [NOT VERIFIED]
    │       │ (Generic stdio MCP client VERIFIED via agentloop-readonly; mcp_config.json unmodified)
-   └──X── Antigravity Desktop App (Direction B push = UNSUPPORTED)
+   ├──► Local Agent Runner (agy CLI supervisor) [PROPOSED / NOT IMPLEMENTED]
+   │       └──► Antigravity CLI (agy -p) [VERIFIED 1.5.25; Runner integration NOT IMPLEMENTED]
+   └──X── Antigravity Desktop App (Direction B push = UNSUPPORTED; interactive surface preserved)
 ```
 
 ## 2. Component Responsibilities
+*(See [ROADMAP.md](ROADMAP.md) for phased delivery `P0`–`P5`.)*
+- **Owner `[AUTHORITY]`:** Defines strategic objectives, architecture direction, and execution scopes/policies; retains authority over strategic changes, permission expansion, and final product acceptance without needing to approve every ordinary task.
+- **ChatGPT — Architect / Independent Reviewer `[ROLE]`:** Defines architecture and Execution Contracts, sets acceptance criteria before execution, independently reviews code/diffs/tests/evidence (`PASS` / `FAIL` / `INSUFFICIENT EVIDENCE`), and progresses to the next task within an already authorized scope after a successful review.
 - **ChatGPT Web `[EXTERNAL]`:** User-facing conversational surface.
-- **Browser Extension `[APPROVED BOUNDARY]`:** Bridges ChatGPT Web and Governance Broker; **must not** directly control Antigravity Desktop or bypass Broker.
-- **Governance Broker (`implementation/broker/src/`) `[IMPLEMENTED]`:** Central local orchestration, task/event/attention persistence (`store.js`), `.broker.lock` state-directory exclusivity (`broker.js`), RBAC HTTP API (`broker.js`), webhook delivery (`webhook.js`, `W1`–`W7`, DNS linearization, bounded `stop()`), and `stdio` MCP adapter (`broker-mcp.js`, including `events/subscribe` & `events/unsubscribe`). (`EF-5.1` / `EF-5.1.1` Architect review **`PASS`**; Owner acceptance **`PENDING OWNER`**; `EXT-01`–`EXT-04` **`NOT VERIFIED`**.)
-- **Owner Console (`implementation/owner-console/src/`) `[IMPLEMENTED]`:** Local-first read-only observability UI + BFF (`127.0.0.1:5762`) querying Broker via `broker-client.js` (no `Origin` header, because Broker rejects any request carrying an `Origin` header with `403`).
-- **Antigravity Desktop (`Antigravity.exe` `2.38.0`) `[VERIFIED SURFACE]`:** Coding-agent execution environment. Generic `stdio` MCP client support is `SUPPORTED / VERIFIED` (`agentloop-readonly`: `TESTED / PASS`), whereas `broker-mcp.js` integration is `NOT VERIFIED` (`~/.gemini/config/mcp_config.json` unmodified) and Direction B push is `UNSUPPORTED`.
-- **AgentLoop Daemon `[EXTERNAL / NOT INTEGRATED WITH BROKER]`:** Local daemon observed via `agentloop-readonly` MCP, but Broker has no `GET /agentloop/health` endpoint (`UNKNOWN` in Owner Console).
+- **Browser Extension `[APPROVED BOUNDARY]`:** Bridges ChatGPT Web and Governance Broker (`EXT-01`–`EXT-04` `[NOT VERIFIED]`); **must not** directly control Antigravity Desktop or bypass Broker.
+- **Governance Broker (`implementation/broker/src/`) `[IMPLEMENTED]`:** Central local orchestration authority (task queue, authorization, lifecycle, `120s` leases, `executionGen`, Event Foundation, `.broker.lock`, RBAC HTTP API, webhook delivery, and `stdio` MCP adapter). (`EF-5.1` / `EF-5.1.1` Architect review **`PASS`**; Owner acceptance **`PENDING OWNER`**; `EXT-01`–`EXT-04` **`NOT VERIFIED`**.)
+- **Local Agent Runner `[PROPOSED / NOT IMPLEMENTED]`:** Future execution manager for Antigravity CLI (`agy -p`); will supervise process lifecycle, timeout, heartbeat, cancellation, recovery, and telemetry without granting itself or the Agent additional authorization. (`TASK-EF-5.3.0` closed as verification spike only; unattended Runner remains **`NOT APPROVED`**.)
+- **Antigravity Agent (Desktop `2.38.0` `[VERIFIED SURFACE]` / CLI `1.5.25` `[VERIFIED BINARY]`):** Primary local execution engine retaining strong file/terminal/coding/testing capabilities within Owner-authorized scope; cannot self-approve, redefine acceptance criteria, or expand authorization. Desktop remains available for interactive work; `broker-mcp.js` integration is `NOT VERIFIED` (`~/.gemini/config/mcp_config.json` unmodified) and Direction B push is `UNSUPPORTED`.
+- **Owner Console (`implementation/owner-console/src/`) `[IMPLEMENTED]`:** Official local-first observability and future operational control UI + BFF (`127.0.0.1:5762`) querying Broker via `broker-client.js` (no `Origin` header). Architect review **`PASS`** for `1.0`/`1.1`; Owner acceptance **`PENDING OWNER`**.
+- **AgentLoop Daemon `[EXTERNAL / NOT INTEGRATED WITH BROKER]`:** Local daemon observed via `agentloop-readonly` MCP (`TESTED / PASS`), but Broker has no `GET /agentloop/health` endpoint (`UNKNOWN` in Owner Console).
 
 ## 3. Data Flows & Trust Boundaries
 1. **Console ↔ Broker:** Read-only `GET` over `127.0.0.1` (`Host: 127.0.0.1:5761`, `Authorization: Bearer <ownerToken>`, **no `Origin` header**). Browser JS never sees `BROKER_OWNER_TOKEN`.
