@@ -1,10 +1,10 @@
 # TASK-EF-5.0.1 — MCP Events Integration Contract & Pre-Implementation Review
 
-- **Version:** `2.2` (Recovery Boundary Evidence & Report Consistency per `TASK-EF-5.0.2.2.5`)
+- **Version:** `2.3` (Final Evidence Matrix & Quota Measurement Semantics Correction per `TASK-EF-5.0.2.2.6`)
 - **Date:** `2026-12-06`
 - **Repository:** `thangnx-mc/Governance`
 - **Branch:** `main`
-- **Baseline Report Commit:** `69c4f3475c8aa128549ea66cb86f9958ea9edd47` (`v2.1`)
+- **Baseline Report Commit:** `fc6b45ab5a8434c6dae3b6b5e1f1c90e65d81056` (`v2.2`)
 - **Baseline Implementation Commit:** `e5a4a7d` (`implementation/broker/`)
 - **Mode:** Documentation-Only Contract Correction (no source, tests, or configuration modified)
 
@@ -27,14 +27,15 @@
 | `2.0` | `2026-12-06` | `TASK-EF-5.0.2.2.3` | **Full Fixture Schema Conformance & Quota Recalculation:** Audited all 8 fixtures against `store.js` (`e5a4a7d`); corrected `tomb.finalState` / `utx.finalState` (`EXPIRED_UNPINNED` -> `EXPIRED`), `tomb.transactionId` / `utx.transactionId` (`unpin-1-010203040506` -> `utx-0102030405060708`), and `logLine` (`subscriptionId=...`, `txId=utx-...`, `finalState=EXPIRED` per `store.js:1918`); added criterion-level source conformance table distinguishing source-enforced constraints, source-generated invariants, and report-level assumptions; recalculated `tomb` (`245 B`), `utx` (`366 B`), `subsBytes` (`9,980 B`), `rawSum` (`447,129 B`), `totalEF` (`487,377 B`, `36,911 B` headroom), and `wrapperAndIndentDelta` (`40,248 B`); separated measured fixture/aggregate sizes from actual max capacity and `[NOT VERIFIED]` worst-case capacity. |
 | `2.1` | `2026-12-06` | `TASK-EF-5.0.2.2.4` | **Subscription Aggregate Cross-Record Consistency:** Corrected Section 9.2–9.3 `subsState`, `envLoadable`, `tomb`, `utx`, and `logLine` (`utx-0102030405060700`) so all subscriptions, tombstones, unpin transactions, events, and `ownerAttention` records satisfy `loadSubscriptions()` (`store.js:542-649`) and `validateAttentionConsistency()` (`store.js:124-145`); executed actual `createStore(tmpDir)` loader/recovery against the isolated fixture directory on Node.js `v24.16.0` (exit `0`); added cross-record consistency table; recalculated `tasksDelta` (`468,414 B`), `subsBytes` (`10,430 B`), `rawSum` (`439,103 B`), `totalEF` (`479,387 B`, `44,901 B` headroom), and `wrapperAndIndentDelta` (`40,284 B`); explicitly separated synthetic sizing-scenario assumptions from actual runtime snapshots and `[NOT VERIFIED]` worst-case capacity. |
 | `2.2` | `2026-12-06` | `TASK-EF-5.0.2.2.5` | **Recovery Boundary Evidence & Report Consistency:** Removed remaining stale `envFull`/`ACTIVE`-subscription/old-ID text in Section 9.2 conformance table (`maxEvt`, `sub`, `tomb`, `utx` rows); documented exact `TOMBSTONE_COMMITTED` crash-boundary pre-recovery state, `driveUnpinTransaction()` (`store.js:1811-1926`) recovery behavior, and `[MEASURED]` post-recovery state (`unpinTransactionsCount: 0`, `lastCommittedSeq: 1001`, `eventsCount: 451`, `eventFoundationBytes: 479,772 B`, `logBytes: 130 B`) via isolated `createStore(tmpDir)` execution; preserved verified pre-recovery aggregate arithmetic (`479,387 B`) while separating crash-boundary, pre-recovery, post-recovery, production-snapshot, and `[NOT VERIFIED]` worst-case capacity claims. |
+| `2.3` | `2026-12-06` | `TASK-EF-5.0.2.2.6` | **Final Evidence Matrix & Quota Measurement Semantics Correction:** Clarified Section 9.2 fixture taxonomy (8 base standalone fixture types + `subUnpinned` subscription-state variant at `599 B`); documented post-recovery `computeEventFoundationBytes()` (`store.js:219-233`) arithmetic `(469,278 - 156) + 637 + 10,013 = 479,772 B` (excluding `156 B` envelope-only overhead and keeping `130 B` `logs/broker.log` separate); updated Section 15 intro note (distinguishing unexecuted full test suite from executed isolated `createStore(tmpDir)` smoke/recovery verification), `AC-12`, and `AC-16` (`v1.0`–`v2.3` history). |
 
 ---
 
 ## 2. Scope and Authorization
 
-- **Authorized:** Read-only inspection of `implementation/broker/`, specs, and reports; updating `reports/agentloop/TASK-EF-5.0.1.md` to `v2.2`.
+- **Authorized:** Read-only inspection of `implementation/broker/`, specs, and reports; updating `reports/agentloop/TASK-EF-5.0.1.md` to `v2.3`.
 - **Prohibited:** Modifying source, tests, configurations, dependencies, MCP/network/tunnel/callback settings; resolving `DEC-07`–`DEC-09`; implementing `EF-5.1`.
-- **Approval Boundary:** Completion of `TASK-EF-5.0.2.2.5` does **not** authorize `EF-5.1` or imply Owner acceptance.
+- **Approval Boundary:** Completion of `TASK-EF-5.0.2.2.6` does **not** authorize `EF-5.1` or imply Owner acceptance.
 
 ---
 
@@ -142,22 +143,23 @@
 - **JSON Serialization (`store.js:237, 263, 291`):** Persisted state files (`tasks.json`, `consumers.json`, `subscriptions.json`) serialize with Node.js `JSON.stringify(value, null, 2) + '\n'` (2-space indentation per nesting level, LF line endings, single trailing `\n`) encoded as `utf8` (`Buffer.byteLength(..., 'utf8')`).
 - **Log Serialization (`store.js:176-205`):** `logs/broker.log` appends plain UTF-8 lines `${new Date().toISOString()} ${event}${detail ? ` ${detail}` : ''}\n` (no JSON pretty-printing).
 - **Record vs. File Semantics:**
-  - The 8 measurements below are **individual standalone records** serialized with `JSON.stringify(record, null, 2) + '\n'` (for the 7 JSON objects) or raw UTF-8 line with trailing `\n` (for `logLine`), **not** complete persisted state files.
+  - The measurements below cover **8 base standalone fixture types** (`maxEvt`, `att`, `cons`, `sub`, `tomb`, `utx`, `maxTask`, `logLine`), plus **`subUnpinned`** (`599 B`) as an **additional subscription-state variant** (`EXPIRED`, `entitled: false`, `unpinTxId`) used by the `subsState` aggregate sizing scenario. Each is serialized individually with `JSON.stringify(record, null, 2) + '\n'` (JSON records) or raw UTF-8 line with trailing `\n` (`logLine`), **not** as a complete persisted state file.
   - Because `JSON.stringify(..., null, 2)` adds 2 extra spaces per nesting level to every line of nested records inside `tasks.json` (`events: [...]`, `ownerAttention: [...]`), `consumers.json` (`{ [id]: cons }`), and `subscriptions.json` (`{ schemaVersion, lastSubscriptionSeq, subscriptions: { [id]: sub }, tombstones: [...], unpinTransactions: [...] }`), full-file bytes exceed the raw sum of standalone record sizes (quantified in Section 9.3).
-  - All 8 fixtures use **only** fields verified in `implementation/broker/src/store.js` at baseline `e5a4a7d` (`appendEvent` `lines 406-448`, `createTask` `lines 868-885`, `registerConsumer` `lines 1263-1269`, `registerSubscription` `lines 1488-1506`, `unpinSubscription` `lines 1999-2019`, `writeLog` `lines 176-205`).
+  - All 8 base fixtures and the `subUnpinned` variant use **only** fields verified in `implementation/broker/src/store.js` at baseline `e5a4a7d` (`appendEvent` `lines 406-448`, `createTask` `lines 868-885`, `registerConsumer` `lines 1263-1269`, `registerSubscription` `lines 1488-1506`, `unpinSubscription` `lines 1992-2019`, `writeLog` `lines 176-205`).
 
 #### Measured Standalone Record Sizes (`[MEASURED]` on Node.js `v24.16.0`)
 
 | Key | `store.js` Schema / Constraint | Scope | Measured Bytes | Evidence Tag |
 | --- | --- | --- | --- | --- |
-| `maxEvt` | `appendEvent` (`payload` compact `512 B === MAX_EVENT_PAYLOAD_BYTES` `store.js:33`) | Individual JSON record | **`970 B`** | `[MEASURED]` |
-| `att` | `ownerAttention` entry (`store.js:406-420`) | Individual JSON record | **`359 B`** | `[MEASURED]` |
-| `cons` | `consumers[consumerId]` entry (`store.js:1263-1269`) | Individual JSON record | **`146 B`** | `[MEASURED]` |
-| `sub` | `subscriptions[subscriptionId]` entry (`store.js:1472, 1488-1506`, `secret` matches `/^whsec_[A-Za-z0-9+/=_-]{16,128}$/`, `e5a4a7d` schema) | Individual JSON record | **`558 B`** | `[MEASURED]` |
-| `tomb` | `tombstones[i]` entry (`store.js:567-580, 1999-2007`, `finalState` `'EXPIRED' \| 'INACTIVE'`, `transactionId` `/^utx-[0-9a-f]{16}$/`) | Individual JSON record | **`245 B`** | `[MEASURED]` |
-| `utx` | `unpinTransactions[i]` entry (`store.js:612-624, 2008-2019`, `finalState` `'EXPIRED' \| 'INACTIVE'`, `transactionId` `/^utx-[0-9a-f]{16}$/`) | Individual JSON record | **`366 B`** | `[MEASURED]` |
-| `maxTask` | `createTask` (`summary` `4096` chars `store.js:868`; compact `8,192 B === MAX_TASK_BYTES` `store.js:32`) | Individual JSON record | **`8,238 B`** (`8,192 B` compact) | `[MEASURED]` |
-| `logLine` | `writeLog('subscription_unpinned', ...)` (`store.js:176-205`) | Individual log line (`\n`-terminated) | **`130 B`** | `[MEASURED]` |
+| `maxEvt` | `appendEvent` (`payload` compact `512 B === MAX_EVENT_PAYLOAD_BYTES` `store.js:33`) | Base fixture (JSON record) | **`970 B`** | `[MEASURED]` |
+| `att` | `ownerAttention` entry (`store.js:406-420`) | Base fixture (JSON record) | **`359 B`** | `[MEASURED]` |
+| `cons` | `consumers[consumerId]` entry (`store.js:1263-1269`) | Base fixture (JSON record) | **`146 B`** | `[MEASURED]` |
+| `sub` | `subscriptions[subscriptionId]` entry (`store.js:1472, 1488-1506`, `ACTIVE`, `secret` matches `/^whsec_[A-Za-z0-9+/=_-]{16,128}$/`, `e5a4a7d` schema) | Base fixture (JSON record) | **`558 B`** | `[MEASURED]` |
+| `subUnpinned` | `subscriptions[subscriptionId]` variant (`store.js:1992-1998`, `EXPIRED`, `entitled: false`, `unpinTxId`) | Subscription-state variant (for `subsState`) | **`599 B`** | `[MEASURED]` |
+| `tomb` | `tombstones[i]` entry (`store.js:567-580, 1999-2007`, `finalState` `'EXPIRED' \| 'INACTIVE'`, `transactionId` `/^utx-[0-9a-f]{16}$/`) | Base fixture (JSON record) | **`245 B`** | `[MEASURED]` |
+| `utx` | `unpinTransactions[i]` entry (`store.js:612-624, 2008-2019`, `finalState` `'EXPIRED' \| 'INACTIVE'`, `transactionId` `/^utx-[0-9a-f]{16}$/`) | Base fixture (JSON record) | **`366 B`** | `[MEASURED]` |
+| `maxTask` | `createTask` (`summary` `4096` chars `store.js:868`; compact `8,192 B === MAX_TASK_BYTES` `store.js:32`) | Base fixture (JSON record) | **`8,238 B`** (`8,192 B` compact) | `[MEASURED]` |
+| `logLine` | `writeLog('subscription_unpinned', ...)` (`store.js:176-205, 1918`) | Base fixture (`\n`-terminated log line) | **`130 B`** | `[MEASURED]` |
 
 #### Complete JSON Fixtures & Reproducible Command
 
@@ -382,7 +384,9 @@ try {
 3. **Post-Recovery State (`[MEASURED]` after `createStore(tmpDir)`):**
    - `subscriptionsCount: 10`, `tombstonesCount: 10`, `unpinTransactionsCount: 0`; `sub-1` remains `EXPIRED` / `entitled: false` / `unpinTxId: "utx-0102030405060700"`.
    - `lastCommittedSeq: 1001`, `eventsCount: 451`; `att-1000` resolved (`resolvedAt !== null`, `resolutionTxId: "utx-0102030405060700"`); `consumers["mcp-consumer-01"]` updated (`lastUnpinTxId: "utx-0102030405060700"`, `entitled: false`, `subscriptionId: "sub-1-0102030405060708"`).
-   - Post-recovery file sizes differ from pre-recovery sizes: `tasks.json` = **`469,278 B`** (`+708 B`), `consumers.json` = **`637 B`** (`+94 B`), `subscriptions.json` = **`10,013 B`** (`-417 B`), `logs/broker.log` = **`130 B`**, `eventFoundationBytes` = **`479,772 B`** (`+385 B` net vs. pre-recovery `479,387 B`).
+   - Post-recovery file sizes differ from pre-recovery sizes: `tasks.json` = **`469,278 B`** (`+708 B`), `consumers.json` = **`637 B`** (`+94 B`), `subscriptions.json` = **`10,013 B`** (`-417 B`), `logs/broker.log` = **`130 B`** (reported separately; **not** included in `eventFoundationBytes`).
+   - Post-recovery `computeEventFoundationBytes()` (`store.js:219-233`) equals `eventAndAttentionBytes + consumersBytes + subscriptionsBytes`, where `eventAndAttentionBytes` subtracts the **`156 B`** empty-envelope overhead (`{ schemaVersion: 2, paused: false, lastCommittedSeq: 1001, oldestAvailableSeq: 551, tasks: [], events: [], ownerAttention: [] }`) from `tasks.json`:
+     `(469,278 - 156) + 637 + 10,013 = 469,122 + 637 + 10,013 =` **`479,772 B`** `[MEASURED]`/`[CALCULATED]` (`+385 B` net vs. pre-recovery `479,387 B`).
 
 | Cross-Record Invariant | Source Lines | Fixture Evidence |
 | --- | --- | --- |
@@ -409,7 +413,7 @@ try {
 - **Measurement Semantics (Strictly Separated):**
   1. **Individual Fixture Measurements (`[MEASURED]`):** Standalone record sizes in Section 9.2 (`maxEvt: 970 B`, `att: 359 B`, `cons: 146 B`, `sub: 558 B`, `subUnpinned: 599 B`, `tomb: 245 B`, `utx: 366 B`, `maxTask: 8,238 B`, `logLine: 130 B`).
   2. **Source-Valid Crash-Boundary Fixture & Pre-Recovery Serialized Bytes (`[MEASURED]` / `[CALCULATED]`):** `envLoadable`, `consumersObj`, and `subsState` represent a valid `TOMBSTONE_COMMITTED` crash boundary totaling **`479,387 B`** Event Foundation bytes pre-recovery (`468,414 + 543 + 10,430`).
-  3. **Post-Recovery Persisted Bytes (`[MEASURED]`):** After `createStore(tmpDir)` completes `driveUnpinTransaction()`, `eventFoundationBytes` becomes **`479,772 B`** (`tasks.json: 469,278 B`, `consumers.json: 637 B`, `subscriptions.json: 10,013 B`, `logs/broker.log: 130 B`). Pre-recovery aggregate bytes (`479,387 B`) are **not** post-recovery bytes.
+  3. **Post-Recovery Persisted Bytes (`[MEASURED]` / `[CALCULATED]`):** After `createStore(tmpDir)` completes `driveUnpinTransaction()`, `computeEventFoundationBytes()` (`store.js:219-233`) returns **`479,772 B`**: `(469,278 - 156) + 637 + 10,013 = 479,772 B` (excluding `156 B` envelope-only overhead from `tasks.json`; `logs/broker.log` at `130 B` is excluded from `eventFoundationBytes` and counted only toward `dirSizeBytes(stateDir)` for the `1 MB` cap). Pre-recovery aggregate bytes (`479,387 B`) are **not** post-recovery bytes.
   4. **Production Runtime Snapshot (Not Modeled):** Even though `envLoadable`, `consumersObj`, and `subsState` pass `createStore(tmpDir)` startup validation and recovery, the aggregate remains a **synthetic sizing model** (repeated `512 B` event payloads, `tasks: []`, uniform `lastAckedSeq: 1000`, all `10` subscriptions `EXPIRED`), not a complete production workload.
   5. **Actual Runtime Quota Enforcement & Worst-Case Capacity Guarantee (`[NOT VERIFIED]`):** `store.js:235-310` enforces **`512 KB` (`524,288 B`)** Event Foundation quota and **`1 MB` (`1,048,576 B`)** `stateDir` + `.tmp` peak quota (`HTTP 429` fail-closed). However, because `DEC-09` (`MAX_ACTIVE_SUBSCRIPTIONS`) is OPEN and `tombstones`, `unpinTransactions`, and `callbackUrl` length lack hard caps, worst-case capacity remains **`[NOT VERIFIED]`**.
 - **Pre-Recovery Illustrative Scenario Counts (`[ILLUSTRATIVE/ASSUMED]` — not worst-case):** `450` events (`445` ordinary + `5` opening), `5` `ownerAttention`, `3` `cons`, `10` `subUnpinned`, `10` `tomb`, `1` `utx`.
@@ -500,7 +504,7 @@ Under the **Architect-Led Execution & Independent Acceptance** directive (taking
 
 ## 15. `AC-01` through `AC-16` Evidence Matrix
 
-*(Documentation-only task: runtime tests were not executed; `PASS` entries cite source/git/measurement evidence.)*
+*(Scope note: **Full runtime test suite** was `NOT EXECUTED` as part of this documentation-only task. **Isolated `createStore(tmpDir)` runtime smoke/recovery verification** was `EXECUTED` on Node.js `v24.16.0` against baseline `store.js` (`e5a4a7d`), with measured pre-recovery and post-recovery evidence documented in Section 9.2; remaining `PASS` entries cite verified source, git, and measurement evidence.)*
 
 | AC | Requirement | Evidence | Result |
 | --- | --- | --- | --- |
@@ -515,11 +519,11 @@ Under the **Architect-Led Execution & Independent Acceptance** directive (taking
 | `AC-09` | State lock | Section 8 (startup order, failure cleanup, shutdown order, fail-closed stale lock + PID reuse). | `PASS` |
 | `AC-10` | Lock test matrix | Section 8 (original 9 + 4 new cases = 13 cases). | `PASS` |
 | `AC-11` | Quota formulas | Section 9.1 (`store.js:219-310` exact formulas & `.tmp` peak vs `512 KB`/`1 MB`). | `PASS` |
-| `AC-12` | Quota evidence | Section 9.2 (all 8 fixtures `[MEASURED]` via `node -e` `JSON.stringify` + `store.js:31-38`). | `PASS` |
+| `AC-12` | Quota evidence | Section 9.2 (all 8 base standalone fixtures + `subUnpinned` subscription-state variant `[MEASURED]` via stdin `node` script + `store.js:31-38, 219-233`). | `PASS` |
 | `AC-13` | Boundedness | Section 9.3 (`DEC-09` open, unbounded collections `[NOT VERIFIED]`, example labeled illustrative). | `PASS` |
 | `AC-14` | Unpin recovery | Section 10 (all 11 `TASK-08.22` cases + 4-point check preserved). | `PASS` |
 | `AC-15` | Verification/system recovery | Sections 11 & 12 (8 verification cases `[PROPOSED EF-5.1]` + 13 system crash cases). | `PASS` |
-| `AC-16` | Governance & consistency | Sections 1, 13, 14 (`DEC-07`–`09` open, `v1.0`–`v1.7` history accurate, zero contradictions). | `PASS` |
+| `AC-16` | Governance & consistency | Sections 1, 9, 13, 14, 15, 16, 17 (`DEC-07`–`09` open, `v1.0`–`v2.3` revision history accurate, zero contradictions). | `PASS` |
 
 ---
 
@@ -533,4 +537,4 @@ Under the **Architect-Led Execution & Independent Acceptance** directive (taking
 
 ## 17. Recommended Next Step (Explicitly Not Authorized)
 
-Submit `TASK-EF-5.0.1.md` (`v2.2`) for **ChatGPT Independent Review** and **Owner Decision** on `DEC-07`, `DEC-08`, and `DEC-09`. Do **not** begin `EF-5.1` implementation until explicit Owner authorization is granted.
+Submit `TASK-EF-5.0.1.md` (`v2.3`) for **ChatGPT Independent Review** and **Owner Decision** on `DEC-07`, `DEC-08`, and `DEC-09`. Do **not** begin `EF-5.1` implementation until explicit Owner authorization is granted.
