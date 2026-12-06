@@ -1,195 +1,157 @@
 # TASK-EF-5.0.1 — MCP Events Integration Contract Gap Analysis
 
-- **Version:** `1.1` (Revised per `TASK-EF-5.0.1.1`)
+- **Version:** `1.2` (Finalized per `TASK-EF-5.0.1.2`)
 - **Date:** `2026-12-06`
-- **Baseline Commit:** `e5a4a7d` (`main`)
-- **Mode:** Documentation-Only Technical Contract & Gap Analysis (no source, config, tests, or runtime state modified)
-- **Verdict:** `READY WITH CONDITIONS` (for Owner review/approval; **EF-5.1 is NOT authorized for implementation until Section 11 decisions and workspace eligibility are confirmed**)
+- **Baseline Commit:** `a5d3ca2` (`main`)
+- **Mode:** Documentation-Only Contract Finalization (no source, config, tests, or runtime state modified)
+- **Verdict:** `READY WITH CONDITIONS` (Contract finalized for Owner review; **EF-5.1 is NOT authorized for implementation until Section 11 Owner approvals and workspace eligibility are confirmed**)
 
 ## Revision History
 
-| Version | Date | Task | Corrected Sections & Summary |
+| Version | Date | Task | Summary of Changes |
 | --- | --- | --- | --- |
 | `1.0` | `2026-12-05` | `TASK-EF-5.0.1` | Initial MCP Events integration contract gap analysis. |
-| `1.1` | `2026-12-06` | `TASK-EF-5.0.1.1` | Corrected **Subscription Identity & Deterministic Refresh** (`mcpSubscriptionId` vs immutable Broker `sub-<regSeq>-<16hex>`); documented **Callback Verification Challenge** (`{ type: "verification", challenge }` + constant-time compare + activation gate); corrected **`events/unsubscribe`** idempotent contract preserving Owner Attention & `/unpin`; replaced invalid `lastDeliveredSeq` skip proposal with **`lastScannedSeq` + `pendingDeliverySeq`** preserving W1; clarified **MCP `cursor`/`nextCursor` vs replay vs `seq`**; updated **authoritative OpenAI references** (`2026-12-06`). |
+| `1.1` | `2026-12-06` | `TASK-EF-5.0.1.1` | Added deterministic external identity mapping, callback verification challenge, `events/unsubscribe`, and `cursor` analysis. |
+| `1.2` | `2026-12-06` | `TASK-EF-5.0.1.2` | **Removed `lastScannedSeq` pruning proposal** and deferred filtered subscriptions to preserve W1 `lastDeliveredSeq` strictly; finalized `ttlMs`, `refreshBefore` (server-issued response field), `truncated`, and `-32015 CallbackEndpointError` challenge contract; separated explicit `events/unsubscribe` from `72h`/`OFFLINE` expiration; added explicit canonical-tuple collision detection for `mcpsub-<16hex>`; confirmed all 11 Broker invariants remain untouched. |
 
 ---
 
 ## 1. Corrected Executive Summary
 
-This revised contract defines the exact requirements for integrating Broker's Event Foundation (`e5a4a7d`: `store.js`, `webhook.js`, `broker.js`, `broker-mcp.js`) with **OpenAI MCP Events** (`2026-07-28`) and **Secure MCP Tunnel**.
+This finalized contract defines the integration boundary between the Broker Event Foundation (`implementation/broker/` at `e5a4a7d`) and **OpenAI MCP Events (`2026-07-28`) + Secure MCP Tunnel**, without weakening any approved Broker governance or retention invariant.
 
-Independent review of Revision `1.0` identified three critical contract corrections now resolved in Revision `1.1`:
-1. **Deterministic MCP Identity vs Immutable Broker Incarnations:** OpenAI expects `events/subscribe` to be idempotent and return a **deterministic** subscription ID derived from `(principal, callbackUrl, eventName, canonicalArguments)`. Broker's random `sub-<regSeq>-<16hex>` cannot directly serve as that deterministic ID across unpin/re-subscribe cycles; therefore, the contract introduces a deterministic `mcpSubscriptionId` mapped cleanly to Broker's immutable `sub-<regSeq>-<16hex>`.
-2. **Callback Verification Challenge Gate:** Before sending application events to `callbackUrl`, Broker/Adapter must execute OpenAI's signed single-use `{ type: "verification", challenge }` POST handshake, verify the echoed `challenge` in constant time, and gate activation on verification success.
-3. **Preserving W1 `lastDeliveredSeq` Under Event Filtering:** Filtered-out events must **never** advance `lastDeliveredSeq` without an HTTP `2xx` response. Instead, a separate `lastScannedSeq` + `pendingDeliverySeq` design advances scan position past non-matching events while keeping W1 `lastDeliveredSeq` strictly an HTTP `2xx` transport watermark.
-
-**Readiness Statement:** `EF-5.1` is **not** ready for immediate implementation until the Owner (a) verifies ChatGPT workspace eligibility for Work-chat MCP Events and Secure MCP Tunnel, and (b) approves the contract decisions in Section 11.
+Key architectural decisions in Revision `1.2`:
+1. **Strict W1 Preservation (Unfiltered Initial Contract):** `lastDeliveredSeq` advances **only** on valid HTTP `2xx` delivery. Filtered subscriptions (`lastScannedSeq` pruning) are **explicitly deferred** so no scan cursor can advance the effective retention watermark beyond `lastDeliveredSeq`. `EF-5.1`–`EF-5.2` will use an **unfiltered subscription** delivering every emitted Broker event sequentially (`seq = lastDeliveredSeq + 1`).
+2. **Dual-Key Subscription Identity:** Deterministic external `mcpSubscriptionId` (computed from `(principal, canonicalUrl, eventName, canonicalArgs)` with explicit full-tuple collision verification) is mapped to Broker's immutable internal `sub-<regSeq>-<16hex>` incarnation ID.
+3. **Authoritative Callback Verification (`-32015`):** `events/subscribe` gates activation (`PENDING_VERIFICATION -> ACTIVE`) on a signed `{ type: "verification", challenge }` POST, constant-time `timingSafeEqual` echo verification, and SSRF socket-IP validation, returning JSON-RPC `-32015` (`CallbackEndpointError`) on failure.
+4. **Separated Unsubscribe vs Expiration:** Explicit `events/unsubscribe` halts outbound delivery immediately (`deliveryHalted = true`, `deliveryHaltedReason = 'mcp_unsubscribed'`) and returns `{}` idempotently—never misclassified as a `72h` delivery failure/`OFFLINE`, never resolving `ownerAttention`, and never bypassing Owner-authorized `/unpin`.
 
 ---
 
-## 2. Authoritative OpenAI Documentation & Inspected Files (Accessed `2026-12-06`)
+## 2. Authoritative Sources (Accessed `2026-12-06`)
 
-### Authoritative External References
-| Source | URL / Reference | Access Date | Documented Behavior Supporting Claims |
+| Source Title | URL | Access Date | Supported Claims & Normative vs Recommendation |
 | --- | --- | --- | --- |
-| OpenAI Help Center — *Connectors in ChatGPT* | `https://help.openai.com/en/articles/11487775-connectors-in-chatgpt` | `2026-12-06` | Custom MCP connectors / Developer Mode on Business, Enterprise, and Edu workspaces over HTTPS/SSE/Streamable HTTP or Secure MCP Tunnel. |
-| OpenAI Developer Docs — *MCP Events (Apps SDK / Plugins)* | `https://developers.openai.com` (MCP Events / Plugins guide; exact subpage path not surfaced by search redirect) | `2026-12-06` | MCP `2026-07-28` (`capabilities: { events: {} }`); `events/list` (`cursor`/`nextCursor`); idempotent `events/subscribe` with deterministic subscription ID (`principal`, `callbackUrl`, `name`, canonical `arguments`), `refreshBefore`, `whsec_` secret; signed `{ type: "verification", challenge }` POST + constant-time echo check; `events/unsubscribe` (`name`, `arguments`, `delivery` -> `{}`); webhook-only delivery (`<= 256 KiB`, 1 event/POST, Standard Webhooks HMAC-SHA256 + `X-MCP-Subscription-Id`). |
-| OpenAI `tunnel-client` Repository & Docs | `https://github.com/openai/tunnel-client` (`docs/end-user-guide.md`, `docs/architecture.md`) | `2026-12-06` | Outbound-only HTTPS `443` `tunnel-client` polling `/v1/mcp/{tunnel_id}`; `CONTROL_PLANE_API_KEY` (Tunnels Read + Use) vs `OPENAI_ADMIN_KEY` (Tunnels Read + Manage); private testing only (not public plugin directory). |
-| Model Context Protocol Specification | `https://modelcontextprotocol.io` | `2026-12-06` | Streamable HTTP client-dictated turns; servers cannot initiate unsolicited client turns without an active client subscription. |
+| **OpenAI Help Center — Connectors in ChatGPT** | `https://help.openai.com/en/articles/11487775-connectors-in-chatgpt` | `2026-12-06` | **Normative/Product:** Custom MCP connectors & Developer Mode available on ChatGPT Business, Enterprise, and Edu workspaces over HTTPS/SSE/Streamable HTTP or Secure MCP Tunnel. |
+| **OpenAI Developer Docs — MCP Events (`2026-07-28`)** | `https://developers.openai.com` *(Search grounding surfaced the MCP Events / Plugins docs under `developers.openai.com`; exact subpage slug not directly resolvable without browser fetch)* | `2026-12-06` | **Normative:** MCP `2026-07-28`, `capabilities: { events: {} }`, `events/list`, `events/subscribe` (`ttlMs`, `refreshBefore`, `truncated`, optional `cursor`, `whsec_`), deterministic ID, `-32015 CallbackEndpointError` (`challenge_failed`, `timeout`, `bad_status`), `{ type: "verification", challenge }`, `events/unsubscribe` -> `{}`, `X-MCP-Subscription-Id`, Standard Webhooks HMAC-SHA256, `<= 256 KiB`, 1 event/POST. |
+| **OpenAI `tunnel-client` Repository (`openai/tunnel-client`)** | `https://github.com/openai/tunnel-client` (`docs/end-user-guide.md`, `docs/architecture.md`) | `2026-12-06` | **Normative/Architecture:** Outbound-only HTTPS `443` `tunnel-client` polling `/v1/mcp/{tunnel_id}`; `CONTROL_PLANE_API_KEY` (Tunnels Read + Use) vs `OPENAI_ADMIN_KEY` (Tunnels Read + Manage); private/workspace use only (not public plugin directory). |
+| **Model Context Protocol Specification — Pagination & Streamable HTTP** | `https://modelcontextprotocol.io/specification` | `2026-12-06` | **Normative:** Streamable HTTP (`POST /mcp`), client-dictated turns (no unsolicited server-initiated client turns), opaque `cursor`/`nextCursor` list pagination. |
 
-### Inspected Local Files (Read-Only, `e5a4a7d`)
-- `implementation/broker/src/broker.js` (`startBroker`, loopback `127.0.0.1:5761`, RBAC, `/subscriptions*`, `autoDispatchWebhooks`).
-- `implementation/broker/src/store.js` (`registerSubscription`, `RESERVED_PULL_CONSUMER_IDS`, `recordSubscriptionDelivery`, `transitionSubscription`, `unpinSubscription`, `getMinEntitledWatermark`).
-- `implementation/broker/src/webhook.js` (`createWebhookDispatcher`, `signWebhookPayload`, `postEvent`, `dispatchSubscription`, IPv4/IPv6 SSRF guard).
-- `implementation/broker/src/broker-mcp.js` (`PROTOCOL_VERSION = '2025-06-18'`, 6 fixed stdio tools).
+*Limitation:* Account-specific ChatGPT workspace eligibility, billing treatment of Work-chat turns, and exact subpage anchor slugs on `developers.openai.com` remain `[UNRESOLVED]` until verified in the Owner's workspace.
 
 ---
 
-## 3. Subscription Identity and Refresh Contract
+## 3. Section A — Preserve W1 Retention Invariant (Filtered Subscriptions Deferred)
 
-### Reconciling OpenAI Deterministic IDs with Broker Immutable Incarnations
-- **`[FACT]` OpenAI Requirement (`developers.openai.com`):** `events/subscribe` must be idempotent and derive a **deterministic** subscription ID from `(authenticatedPrincipal, callbackUrl, eventName, canonicalJson(arguments))`, returning `{ subscriptionId, refreshBefore }`. Every subsequent webhook POST must carry that ID in `X-MCP-Subscription-Id`.
-- **`[FACT]` Broker Invariant (`store.js`, `TASK-08.22.md` v2.0):** Broker's internal `subscriptionId` (`sub-<regSeq>-<16hex>`) is monotonic + random and **must never be reused** across unpinning/tombstoning.
-- **Concrete Reconciliation Proposal:**
-  1. **Two-Key Binding in `subscriptions.json`:**
-     - `subscriptionId` (`sub-<regSeq>-<16hex>`): Immutable internal Broker incarnation key (used in `tombstones`, `unpinTransactions`, `ownerAttention.objectId`, and `subscription.*` events).
-     - `mcpSubscriptionId` (`mcpsub-<16hex>`): Deterministic external MCP Events ID computed by the adapter/store as `SHA-256(principal + '\0' + callbackUrl + '\0' + eventName + '\0' + canonicalJson(arguments)).slice(0, 16)`. Returned to ChatGPT in `events/subscribe` and sent in `X-MCP-Subscription-Id` by `webhook.js`.
-  2. **Idempotent `events/subscribe` & `refreshBefore` Renewal Lifecycle:**
-     - **Active match (`mcpSubscriptionId` matches an `ACTIVE` / `OFFLINE` / `PENDING_VERIFICATION` Broker record):** Call `refreshSubscription(subId, { refreshBefore, secret })` **in place** on the existing `sub-<regSeq>-<16hex>` (without creating a duplicate record or `409 ACTIVE_SUBSCRIPTION_EXISTS`), returning the **same** `mcpSubscriptionId` and updated `refreshBefore`.
-     - **Unpin in progress (`unpinTransactions` active for that `consumerId`):** Fail closed with `409 UNPIN_RECOVERY_IN_PROGRESS`.
-     - **Prior incarnation tombstoned (`EXPIRED`/`INACTIVE`), fresh `events/subscribe` arrives:** Create a **new** internal `sub-<newRegSeq>-<16hex>` bound to the deterministic `mcpSubscriptionId`, leaving the prior incarnation's tombstone untouched. (Only one non-tombstoned incarnation per `mcpSubscriptionId` may exist at any time.)
+- **Immutable W1 Contract:** `lastDeliveredSeq` (`subscriptions.json`) advances **only** after a valid HTTP `2xx` response for `seq = lastDeliveredSeq + 1`. It is a transport retention watermark only—never application ACK, never Owner Attention resolution, and never permission to skip undelivered events.
+- **Rejection of `lastScannedSeq` Pruning:** Revision `1.1`'s `lastScannedSeq` proposal is **removed**. `getMinEntitledWatermark()` (`store.js:327-344`) continues to use `s.lastDeliveredSeq` exclusively for all `ENTITLED_STATES` (`ACTIVE`, `OFFLINE`, `EXPIRATION_PENDING`).
+- **Why Filtered Subscriptions Are Deferred:** Under strict W1, if a subscription skips non-matching events without HTTP `2xx`, either `lastDeliveredSeq` lags behind (pinning `tasks.json` until `512 KB`/`429` quota exhaustion) or advancing a scan watermark past undelivered events violates W1. Therefore, **filtered subscriptions are explicitly deferred** to a future specification task.
+- **Safe Initial Contract (`EF-5.1`–`EF-5.2`):** Register an **unfiltered subscription** (delivering every committed Broker event sequentially from `baselineSeq + 1`). Because Broker events have `<= 512 B` payloads and `MAX_EVENTS = 500` / `512 KB` sub-cap, every event fits well under OpenAI's `256 KiB` webhook limit. High-frequency noise (e.g., excessive `/pause` toggles) can be minimized operationally or addressed in a future task with a separate filtered stream.
 
 ---
 
-## 4. Callback Verification Sequence
+## 4. Section B — Refresh, Renewal & `events/subscribe` Contract
 
-Per OpenAI MCP Events (`developers.openai.com`), the server **must** verify `callbackUrl` before activating event delivery:
-
-```mermaid
-sequenceDiagram
-    participant C as ChatGPT (events/subscribe)
-    participant A as HTTP MCP Adapter (127.0.0.1)
-    participant B as Broker (store.js + webhook.js)
-    participant CB as OpenAI callbackUrl (HTTPS 443)
-
-    C->>A: events/subscribe (name, arguments, delivery{url, secret})
-    A->>B: Create/Refresh sub (state=PENDING_VERIFICATION, not delivering)
-    A->>B: Trigger callback verification
-    B->>CB: POST callbackUrl (webhook-id, webhook-timestamp, webhook-signature, X-MCP-Subscription-Id)<br/>{"type":"verification","challenge":"<random>"}
-    CB-->>B: 2xx {"challenge":"<random>"}
-    B->>B: crypto.timingSafeEqual(echoed, expected)
-    alt Verification Succeeds
-        B->>B: Activate sub (state=ACTIVE, verifiedAt=now, cache bounded TTL)
-        B-->>A: Active (mcpSubscriptionId, refreshBefore)
-        A-->>C: 200 {subscriptionId: mcpSubscriptionId, refreshBefore}
-    else Verification Fails (mismatch / non-2xx / timeout / SSRF)
-        B->>B: Do NOT activate delivery (reject / fail closed)
-        A-->>C: JSON-RPC Error (callback verification failed)
-    end
-```
-
-- **Challenge Rules (`[FACT]`):** Single-use cryptographically random `challenge`; signed with Standard Webhooks HMAC-SHA256 using the subscription's `whsec_` secret (stored exclusively in `subscriptions.json`); includes `X-MCP-Subscription-Id`; constant-time comparison (`crypto.timingSafeEqual`); bounded verification cache so `refreshBefore` renewals do not trigger redundant challenges unless `callbackUrl` or `secret` changes.
-- **Activation Gate:** Delivery loop (`getDeliverableSubscriptions()`) must **exclude** `PENDING_VERIFICATION` subscriptions until verification succeeds.
+- **Request (`events/subscribe`):** Client supplies `name`, `arguments`, `delivery: { mode: "webhook", url, secret }` (`whsec_...`), optional `ttlMs` (desired lifetime in ms, or `null`), and optional replay `cursor`.
+- **Response:** Server returns `{ subscriptionId, refreshBefore, truncated }` (`refreshBefore` is an **authoritative server-computed ISO-8601 timestamp or `null`**, **not** a client renewal input; `truncated` is a boolean indicating whether requested replay history was outside retention).
+- **Renewal & Secret Rotation:**
+  - When ChatGPT re-issues `events/subscribe` before `refreshBefore` with the same `(principal, canonicalUrl, name, canonicalArgs)`:
+    - If an active (`ACTIVE` / `OFFLINE` / `PENDING_VERIFICATION`) incarnation exists: update `refreshBefore` (computed from `ttlMs` bounded by Broker policy) **in place** on the existing `sub-<regSeq>-<16hex>` via `refreshSubscription()`.
+    - **Secret Rotation Overlap:** If `delivery.secret` (`whsec_...`) changes on refresh, store `previousSecret` alongside `secret` for a bounded overlap window (or complete callback verification with the new secret before replacing `secret`) so in-flight retries do not fail HMAC verification during rotation.
+  - **Expired / Tombstoned / Unpin Recovery Behavior:**
+    - If `unpinTransactions` is active for that `consumerId`: fail closed with `409 UNPIN_RECOVERY_IN_PROGRESS`.
+    - If the prior `sub-<regSeq>-<16hex>` was tombstoned (`EXPIRED`/`INACTIVE`) or explicitly unsubscribed and later unpinned: create a **brand-new** internal incarnation `sub-<newRegSeq>-<16hex>` (never reusing the tombstoned ID) bound to the deterministic `mcpSubscriptionId`.
+- **Replay & `truncated`:** If `params.cursor` is omitted or equals current `lastDeliveredSeq`, start/continue cleanly (`truncated: false`). If `params.cursor` is `< oldestAvailableSeq - 1` (outside retained `tasks.json` window), `[UNRESOLVED]` whether OpenAI expects `truncated: true` from `baselineSeq = lastCommittedSeq` or an error; **fail-closed recommendation:** set `baselineSeq = lastCommittedSeq` and return `truncated: true` so ChatGPT reconciles state via read-only tools without assuming skipped events were delivered.
 
 ---
 
-## 5. Unsubscribe Lifecycle Contract
+## 5. Section C — Callback Verification Contract
 
-- **`[FACT]` OpenAI `events/unsubscribe` Contract (`developers.openai.com`):** Client sends `events/unsubscribe` with `{ name, arguments, delivery: { mode: "webhook", url } }`. Server must stop sending events for that subscription, deactivate the webhook configuration **idempotently**, and return `{}`.
-- **Proposed Mapping Preserving Broker Governance:**
-  1. Look up the active subscription matching `(principal, name, canonicalArguments, delivery.url)` (or its `mcpSubscriptionId`).
-  2. If already unsubscribed/tombstoned or not found: return `{}` idempotently without error.
-  3. If active (`ACTIVE`, `OFFLINE`, or `PENDING_VERIFICATION`):
-     - **Immediately halt outbound webhook delivery** (`deliveryHalted = true`, `deliveryHaltedReason = 'mcp_unsubscribed'`) and return `{}` to ChatGPT.
-     - **Do NOT silently resolve `ownerAttention` and do NOT bypass Owner `/unpin`:** Transition `sub` to `EXPIRATION_PENDING` (emitting `subscription.expiration_pending` / `ownerAttention`), or keep `deliveryHalted = true` until Owner calls `POST /subscriptions/:id/unpin` to finalize the tombstone (`utx-<16hex>`).
-     - **Result:** ChatGPT stops receiving events immediately and gets `{}` idempotently; Broker stops outbound POSTs immediately; Owner Attention and Owner-authorized unpinning remain 100% intact.
+- **Request:** Before activating delivery, Broker sends `HTTP POST` to `callbackUrl` with:
+  - Headers: `webhook-id` (unique per challenge), `webhook-timestamp` (Unix seconds), `webhook-signature` (`v1,<base64_hmac_sha256>` using the subscription's `whsec_` secret), and `X-MCP-Subscription-Id` (`mcpSubscriptionId`).
+  - Body: `{"type": "verification", "challenge": "<single-use-random-csprng-token>"}`.
+- **Expected Response & Verification:** HTTP `2xx` JSON `{"challenge": "<same-token>"}`, verified in constant time via `crypto.timingSafeEqual`.
+- **Failure Handling:** On timeout, non-`2xx`, SSRF/redirect block, or challenge mismatch, **do not activate delivery** (`PENDING_VERIFICATION` must never enter `getDeliverableSubscriptions()` or pin `tasks.json`), and return JSON-RPC **`-32015` (`CallbackEndpointError`)** with `data: { reason: "challenge_failed" | "timeout" | "bad_status" }`.
+- **SSRF & Secret Storage:** `webhook.js` validates HTTPS, pins DNS, checks actual `socket.remoteAddress` on `'connect'` before sending challenge bytes, and stores `whsec_` exclusively in `subscriptions.json`. Verification success may be cached for a bounded TTL so `refreshBefore` renewals without URL/secret changes do not re-challenge unnecessarily.
 
 ---
 
-## 6. Filtered-Event Cursor & W1 Retention Design
+## 6. Section D — Event Payload & Cursor Semantics
 
-- **Invariant Preserved:** `lastDeliveredSeq` **must only** advance on a valid HTTP `2xx` response. It remains strictly a transport retention watermark, never application ACK and never Owner Attention resolution.
-- **Separate Scan-Cursor Design (`[PROPOSAL]`):**
-  Add two persisted integer/nullable fields per subscription in `subscriptions.json`:
-  - `lastScannedSeq`: integer (`baselineSeq <= lastScannedSeq <= lastCommittedSeq`), initialized to `baselineSeq`.
-  - `pendingDeliverySeq`: integer or `null` (lowest `seq > lastDeliveredSeq` that matched `eventFilter` and has not yet received HTTP `2xx`).
-- **Execution Rules:**
-  1. **Scanning:** When `pendingDeliverySeq === null` and `lastScannedSeq < lastCommittedSeq`, inspect `seq = lastScannedSeq + 1`:
-     - If `seq` **does not match** `eventFilter`: persist `lastScannedSeq = seq` (do **not** send a webhook and do **not** touch `lastDeliveredSeq`).
-     - If `seq` **matches** `eventFilter`: persist `pendingDeliverySeq = seq`, `lastScannedSeq = seq`, and dispatch `seq`.
-  2. **Delivery (`2xx`):** Atomically persist `lastDeliveredSeq = pendingDeliverySeq`, `pendingDeliverySeq = null` (never skipping any matching event).
-  3. **Combined Retention Watermark (`getMinEntitledWatermark()`):**
-     - For a pull consumer: `c.lastAckedSeq`.
-     - For an entitled push subscription: if `s.pendingDeliverySeq !== null`, pin at `s.pendingDeliverySeq - 1`; otherwise pin at `s.lastScannedSeq ?? s.lastDeliveredSeq`.
-     - **Why this is safe:** Non-matching events `<= lastScannedSeq` are proven unneeded for that subscription and can be pruned once all other entitled participants have passed them, while any matching undelivered event (`pendingDeliverySeq`) remains pinned until HTTP `2xx`!
-  4. **Crash Recovery & Fail-Closed Validation:** `loadSubscriptions()` validates `baselineSeq <= lastDeliveredSeq <= lastScannedSeq <= lastCommittedSeq` and, when `pendingDeliverySeq !== null`, `lastDeliveredSeq < pendingDeliverySeq <= lastScannedSeq`. Any gap or corruption fails closed on startup. On restart, dispatch resumes from `pendingDeliverySeq` (if non-null) or scans from `lastScannedSeq + 1`. Multiple subscriptions maintain completely independent `lastDeliveredSeq`, `lastScannedSeq`, and `pendingDeliverySeq` values.
+- **MCP Event Payload:** `{ eventId, name, timestamp, data, cursor }` (exact field types: `eventId: string`, `name: string`, `timestamp: ISO-8601 string`, `data: object`, `cursor: string`; exact outer wrapper envelope `[UNRESOLVED]` against live `2026-07-28` schema—adapter must verify against live Work-chat test in `EF-5.3`).
+- **Five Distinct Cursors (Never Interchangeable):**
+  1. `events/list` `cursor` / `nextCursor`: Opaque pagination token for static event catalog (`modelcontextprotocol.io`).
+  2. Event delivery `cursor`: Monotonic stream position string (`String(evt.seq)`).
+  3. `events/subscribe` replay `cursor`: Optional client resume position.
+  4. Broker `seq`: Authoritative monotonic integer (`>= 1`) in `tasks.json`.
+  5. Broker W1 `lastDeliveredSeq`: Highest contiguous `seq` confirmed by HTTP `2xx` in `subscriptions.json`.
+- **Replay Rules:**
+  - Cursor in retained range (`>= oldestAvailableSeq - 1`): deliver from `seq + 1` sequentially.
+  - Cursor older than retained range (`< oldestAvailableSeq - 1`): return `truncated: true` (or fail closed if strict replay requested).
+  - Cursor ahead of `lastCommittedSeq`: fail closed (`INVALID_CURSOR`)—never fabricate future sequences.
+  - Pending retry or restart: resume from `lastDeliveredSeq + 1` with identical `webhook-id = evt.eventId` (at-least-once).
 
 ---
 
-## 7. MCP Cursor & Replay Semantics
+## 7. Section E — Separate Explicit Unsubscribe from Expiration
 
-| Concept | Owner | Format / Semantics | Relationship to Broker `seq` |
+| Lifecycle Event | Broker State / Marker | Outbound Delivery | `ownerAttention` & `/unpin` |
 | --- | --- | --- | --- |
-| **`events/list` `cursor` / `nextCursor`** | MCP Adapter | Opaque pagination token for static event catalog (`events/list`). | **Unrelated** to Broker event `seq`. |
-| **Delivered Event `cursor`** | MCP Adapter | Optional stream position token (`String(evt.seq)`) in transformed event payload (`[UNRESOLVED]` exact field name in `2026-07-28` webhook body). | Derived from `evt.seq`; monotonic per stream. |
-| **`events/subscribe` Replay `cursor`** | ChatGPT Client | Optional resume cursor passed in `events/subscribe`. | Must map strictly to `seq`; if `< oldestAvailableSeq - 1`, fail closed (cursor expired) rather than skipping events. |
-| **Broker `seq` & W1 `lastDeliveredSeq`** | Broker `store.js` | Authoritative monotonic integer (`>= 1`) & `2xx` transport watermark. | Authoritative source of truth. |
+| **1. Explicit `events/unsubscribe`** | Set `deliveryHalted = true`, `deliveryHaltedReason = 'mcp_unsubscribed'`, `unsubscribedAt = nowIso` (kept separate from `OFFLINE` `72h` timer!) | **Immediately halted**; returns `{}` idempotently | **Unchanged**—never resolves `ownerAttention` and never bypasses Owner `/unpin` |
+| **2. Delivery failure (`429`/`5xx`/timeout)** | `OFFLINE` (`offlineSince` set, `72h` timer active) | Bounded probes (`offlineProbeIntervalMs`) | Transitions to `EXPIRATION_PENDING` after `72h` |
+| **3. TTL (`refreshBefore`) expiration** | `deliveryHalted = true`, `deliveryHaltedReason = 'ttl_expired'` (or `EXPIRATION_PENDING`) | **Halted** | Owner `/unpin` required to tombstone |
+| **4. Owner-authorized `/unpin`** | `POST /subscriptions/:id/unpin` -> `EXPIRED`/`INACTIVE` + tombstone (`utx-<16hex>`) | Permanently stopped | Resolves `tx.attentionId` atomically via Commit 2 |
+| **5. Active `unpinTransactions` recovery** | `TOMBSTONE_COMMITTED` -> `ATTENTION_RESOLVED` -> `CONSUMERS_COMMITTED` | Halted; pruning halted | `409 UNPIN_RECOVERY_IN_PROGRESS` blocks re-sub for same `consumerId` |
+
+Re-subscription after unsubscribe + Owner `/unpin` creates a brand-new `sub-<newRegSeq>-<16hex>` without reusing the tombstoned ID.
 
 ---
 
-## 8. Updated End-to-End Sequence Diagram
+## 8. Section F — Subscription Identity & Collision Safety
 
-```mermaid
-sequenceDiagram
-    participant CW as ChatGPT Web (Work Chat)
-    participant OAI as OpenAI Tunnel + Callback Host
-    participant TUN as tunnel-client (Outbound 443)
-    participant MCP as HTTP MCP 2026-07-28 Adapter (127.0.0.1)
-    participant BRK as Broker (store.js + webhook.js)
-
-    CW->>OAI: User: "Watch Broker Owner Attention"
-    OAI->>TUN: Forward events/subscribe (name, args, delivery{url, whsec_})
-    TUN->>MCP: Proxy to 127.0.0.1 Adapter
-    MCP->>MCP: Derive deterministic mcpSubscriptionId
-    MCP->>BRK: Register/Refresh sub (PENDING_VERIFICATION)
-    BRK->>OAI: POST callbackUrl {"type":"verification","challenge":"..."} (HMAC + X-MCP-Subscription-Id)
-    OAI-->>BRK: 200 {"challenge":"..."} -> timingSafeEqual -> ACTIVE
-    MCP-->>CW: {subscriptionId: mcpSubscriptionId, refreshBefore}
-
-    Note over BRK: Event seq=N committed
-    BRK->>BRK: Filter check -> non-match advances lastScannedSeq; match sets pendingDeliverySeq=N
-    BRK->>OAI: Direct HTTPS 443 POST callbackUrl (HMAC + X-MCP-Subscription-Id)
-    OAI-->>BRK: 200 OK -> lastDeliveredSeq=N, pendingDeliverySeq=null
-    OAI->>CW: Resume subscribed Work chat turn
-```
+- **External `mcpSubscriptionId` (`mcpsub-<16hex>`):** Opaque digest of `(authenticatedPrincipal, canonicalCallbackUrl, eventName, canonicalJson(arguments))`.
+  - **Principal Isolation:** Authenticated caller principal is always part of the key; one principal can never refresh or collide with another principal's subscription.
+  - **URL & Argument Canonicalization:** Lowercase scheme/host, default ports stripped, sorted JSON keys (`canonicalJson(arguments)`).
+  - **Explicit Collision Detection:** A 16-hex truncated digest is **not** collision-proof. Broker/Adapter must persist the full `identityTuple` alongside `mcpSubscriptionId` and verify exact tuple equality on lookup—any digest match with a differing `identityTuple` **fails closed** (`409 SUBSCRIPTION_IDENTITY_COLLISION`).
+- **Internal `subscriptionId` (`sub-<regSeq>-<16hex>`):** Immutable per Broker incarnation, never reused after tombstoning.
 
 ---
 
-## 9. Updated Risks & Unresolved Questions
+## 9. Preserved Governance & Security Invariants
 
-1. **`[UNRESOLVED]`** Exact OpenAI `2026-07-28` webhook JSON body schema (e.g. `{ eventId, name, timestamp, data, cursor }` vs wrapper envelope) and exact `events/subscribe` error code for failed challenge verification.
-2. **`[UNRESOLVED]`** Owner's ChatGPT workspace eligibility for Business/Enterprise/Edu **Work-chat MCP Events (`2026-07-28`)** and **Secure MCP Tunnel**.
-3. **`[UNRESOLVED]`** Exact billing treatment of ChatGPT Web Work-chat MCP Events turns vs Platform API org usage (`CONTROL_PLANE_API_KEY` has no separate tunnel bandwidth fee documented, but org billing should be confirmed).
-4. **`[RISK]`** Unbounded `events/list` exposure could cause noisy Work-chat wakeups if high-frequency internal Broker events are not filtered out.
+This contract leaves all 11 existing Broker invariants completely unchanged:
+1. W1 `lastDeliveredSeq` (HTTP `2xx` only).
+2. Owner Attention pinning & atomic pruning.
+3. Owner-authorized `/unpin` (`EXPIRATION_PENDING -> EXPIRED/INACTIVE`).
+4. Immutable `sub-<regSeq>-<16hex>` incarnation IDs.
+5. 3-commit unpin journal (`utx-<16hex>`) & crash recovery.
+6. Reserved Pull consumer IDs (`pet`, `orch`, `owner` blocked in `registerSubscription`).
+7. Pet read-only permissions.
+8. Worker-to-`orch` role mapping (`ROLE_TO_CONSUMER_ID`).
+9. SSRF validation of actual connected `socket.remoteAddress`.
+10. Fail-closed startup on missing/corrupt authoritative state.
+11. Existing 6 stdio MCP tool names & schemas in `broker-mcp.js`.
 
 ---
 
-## 10. Revised `EF-5.1+` Implementation Breakdown
+## 10. Revised Implementation Breakdown (`EF-5.1`–`EF-5.3`)
 
-| Task | Scope | Dependencies | Affected Modules | Acceptance Criteria & Tests | Owner Gate |
+*Note: Transport connectivity (Secure MCP Tunnel), outbound event delivery (`webhook.js`), and ChatGPT Work-chat turn continuation (`events/subscribe`) are three separate capabilities; tunnel connectivity alone never implies unsolicited ChatGPT turn creation.*
+
+| Task | Scope | Dependencies | Modules | Tests & Acceptance | Owner Gate |
 | --- | --- | --- | --- | --- | --- |
-| **`EF-5.1`** | Broker contract updates: `mcpSubscriptionId`, `refreshBefore` (`refreshSubscription`), `PENDING_VERIFICATION` + challenge handshake (`{type:"verification",challenge}` + `timingSafeEqual`), `X-MCP-Subscription-Id`, `lastScannedSeq` + `pendingDeliverySeq` filter cursor, `events/unsubscribe` halt mapping, `BROKER_AUTO_DISPATCH_WEBHOOKS` opt-in | `EF-4.4.1` + **Gate 1** | `store.js`, `webhook.js`, `broker.js`, `phase1.test.js` | Mock tests for deterministic ID/refresh, challenge pass/fail, `lastScannedSeq` vs W1 `lastDeliveredSeq`, `X-MCP-Subscription-Id`, full P1/EF regression | **Gate 1 (Required before coding):** Owner confirms ChatGPT eligibility + approves Section 11 decisions |
-| **`EF-5.2`** | Standalone HTTP MCP `2026-07-28` Adapter (`events/list`, `events/subscribe`, `events/unsubscribe`, read-only Broker tools) | `EF-5.1` | New `src/mcp-http.js` + mock tests | Local mock MCP Events client E2E; `broker-mcp.js` (6 stdio tools) unchanged | **Gate 2:** Owner approves adapter auth & `events/list` catalog |
-| **`EF-5.3`** | Secure MCP Tunnel (`tunnel-client`) & controlled Work-chat E2E verification | `EF-5.2` + Owner Tunnel setup | Docs / runbook only | Real Work chat subscribes, verifies challenge, receives signed event, continues turn, unsubscribes/unpins cleanly | **Gate 3:** Owner provisions `tunnel_id` & `CONTROL_PLANE_API_KEY` |
+| **`EF-5.1`** | Broker contract extensions: `mcpSubscriptionId` + `identityTuple` collision check, `PENDING_VERIFICATION` + `-32015` challenge handshake, `refreshSubscription()`, `deliveryHaltedReason = 'mcp_unsubscribed'`, `X-MCP-Subscription-Id`, `BROKER_AUTO_DISPATCH_WEBHOOKS` opt-in (unfiltered stream) | `EF-4.4.1` + **Gate 1** | `store.js`, `webhook.js`, `broker.js`, `phase1.test.js` | Local mock tests only (challenge pass/fail/`-32015`, refresh, unsubscribe halt, collision fail-closed, full P1/EF regression) | **Gate 1:** Owner confirms workspace eligibility & Section 11 decisions |
+| **`EF-5.2`** | Standalone HTTP MCP `2026-07-28` Adapter (`events/list`, `events/subscribe`, `events/unsubscribe`, read-only tools); `broker-mcp.js` untouched | `EF-5.1` | New `src/mcp-http.js` + mock tests | Local mock MCP `2026-07-28` client E2E; `broker-mcp.js` 6 stdio tools unchanged | **Gate 2:** Owner approves adapter auth & `events/list` catalog |
+| **`EF-5.3`** | Secure MCP Tunnel (`tunnel-client`) & controlled ChatGPT Work-chat E2E | `EF-5.2` + Owner Tunnel | Runbook/docs only | Real Work chat subscribes, verifies challenge, receives signed event, continues turn, unsubscribes/unpins | **Gate 3:** Owner provisions `tunnel_id` & `CONTROL_PLANE_API_KEY` |
 
 ---
 
-## 11. Decisions Requiring Owner Approval (Gate for `EF-5.1`)
+## 11. Verdict & Decisions Requiring Owner Approval
 
-1. **Workspace Eligibility:** Confirm whether the target ChatGPT account has **Work-chat MCP Events (`2026-07-28`)** and **Secure MCP Tunnel** enabled (or select pull-only fallback Option B from `TASK-EF-5.0.md`).
-2. **Dual-Key Identity Mapping:** Approve storing deterministic `mcpSubscriptionId` (`mcpsub-<16hex>`) alongside immutable internal `sub-<regSeq>-<16hex>` and allowing in-place `refreshSubscription()` for `refreshBefore` renewals.
-3. **Callback Verification Activation Gate:** Approve `PENDING_VERIFICATION -> ACTIVE` gating so unverified subscriptions never enter the delivery loop or pin `tasks.json`.
-4. **Unsubscribe Governance:** Approve `events/unsubscribe` immediately halting outbound delivery (`deliveryHalted = true`, returning `{}` idempotently) while transitioning to `EXPIRATION_PENDING` so Owner Attention and `/unpin` remain mandatory.
-5. **Filtered-Event Scan Cursor:** Approve `lastScannedSeq` + `pendingDeliverySeq` (leaving W1 `lastDeliveredSeq` strictly HTTP-`2xx`-only) or defer filtered subscriptions to a later task.
-6. **Event Catalog Scope:** Approve exposing only `ownerAttention`-relevant and terminal task events in `events/list`.
+**Verdict:** `READY WITH CONDITIONS` — Contract is finalized for Owner review; **`EF-5.1` implementation is NOT authorized** until the Owner approves:
+1. **Workspace Eligibility:** Confirm ChatGPT Business/Enterprise/Edu **Developer Mode**, **Secure MCP Tunnel**, and **Work-chat MCP Events (`2026-07-28`)** availability (or select pull-only fallback).
+2. **Unfiltered Initial Stream:** Approve deferring filtered subscriptions (`EF-5.1` delivers all committed Broker events sequentially under strict W1).
+3. **Dual-Key Identity & Collision Guard:** Approve `mcpSubscriptionId` + full `identityTuple` collision check mapped to immutable `sub-<regSeq>-<16hex>`.
+4. **Callback Verification Gate:** Approve `PENDING_VERIFICATION -> ACTIVE` gating with `-32015 CallbackEndpointError` on failure.
+5. **Unsubscribe Semantics:** Approve `events/unsubscribe` setting `deliveryHalted = true` (`'mcp_unsubscribed'`) + `{}` idempotent response while requiring Owner `/unpin` to tombstone.
+6. **Authorize `EF-5.1`** explicitly as a separate task.
