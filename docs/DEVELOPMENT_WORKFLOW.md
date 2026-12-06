@@ -18,6 +18,7 @@
 - `docs/PROJECT_CONTEXT.md`
 - `docs/ARCHITECTURE.md`
 - `docs/GOVERNANCE_RULES.md`
+- `docs/GOVERNANCE_STANDARDS.md` *(operational authority for task profiles, Execution Contracts, baseline freeze, evidence, regression selection, and independent acceptance)*
 - `docs/QUALITY_STANDARDS.md`
 
 ### Update In Place When Applicable
