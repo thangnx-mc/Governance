@@ -17,8 +17,8 @@
 | `test-settings.json` | `<spikeDir>\ws3-config\test-settings.json` | Test Input Config | `30` | `709EE234B316AC475D57075C25A5552D8348BA52888130D94C4A415220A990D2` | Safe (`{"enableTerminalSandbox":true}`) |
 | `vs04-jobtest.ps1` | `<spikeDir>\vs04-jobtest.ps1` | Test Script | `5,585` | `F307AAB2E3AF8C665A6A83F71A7D4E5CBA9ACFB4E6529E4C7FCE9B842BDAC568` | Safe (P/Invoke script only) |
 | `vs04-jobtest2.ps1` | `<spikeDir>\vs04-jobtest2.ps1` | Test Script | `5,529` | `EC7B5A0E6595FF16EA76EA6E9D01449B4B2C051794824EC01B2020C5AAC80C14` | Safe (P/Invoke script only) |
-| `vs01-vs02-raw-output.json` | `<conversationDir>\tasks\task-2984.log` | Raw Output (`VS-01`, `VS-02`) | `1,744` | `E44E3FF1DE986E34CD9175E2D6D47BBDC9B3DC6AD0F0F3E867783BA6BF8B5461` | Safe (sanitized JSON output) |
-| `evidence-manifest.json` | Generated during `TASK-EF-5.3.1` | Checksum Manifest | `1,174` | See `git show` | Safe |
+| `vs01-vs02-raw-output.json` | `<conversationDir>\tasks\task-2984.log` | Raw Output (`VS-01`, `VS-02`) | `1,744` | `EECBDA7712B9826DB9DB65F61F99B7201FD9C41694D245993DD13A3876012C40` | Safe (sanitized JSON output; corrected from `E44E3FF1...` in `TASK-EF-5.3.2`) |
+| `evidence-manifest.json` | Generated during `TASK-EF-5.3.1` | Checksum Manifest | `1,174` | `0AA239A7286E0D9CD4B16E51203E98491DC9B489FF23DD15B74D5D5107F1F5F2` (UTF-8 BOM, CRLF) | Safe (hashes the 7 preserved artifacts above; excludes itself & `EVIDENCE_INDEX.md`) |
 
 **Missing Raw Output Files Explicitly Identified (`AC-08`):** No standalone stdout/stderr log files were written to `<spikeDir>` for `VS-03`, `VS-04`, or `VS-05`; their outputs exist only as recorded in `TASK-EF-5.3.0.md` and the session transcript.
 
@@ -32,9 +32,9 @@
 - `vs01b` (`--sandbox --mode auto`) hit `warning: --mode auto is not available for this account` and `run_command` exited `-1073741502` (`0xC0000142` DLL init failure), leaving `loopbackHitCount: 0`. This reflects `node.exe` failing to initialize under `--sandbox`, **not** verified AppContainer network isolation.
 
 ### `EA-02` — `VS-02` Permission Modes (`vs01-vs02-raw-output.json`)
-- `vs02a` (default `request-review`): `code: 3`, `finished_reason: "print_timeout"`, `DEADLINE_EXCEEDED` after `17,787 ms` (`15s` timeout).
-- `vs02b` (`--mode accept-edits`): `code: 0`, `response: "`legion15iah7\\nguye`\n"` (`whoami` executed without interactive confirmation).
-- Conclusion is limited to `agy.exe 1.5.25` on this account (`--mode auto` unavailable).
+- `vs02a` (`[VERIFIED]` timeout only): `code: 3`, `finished_reason: "print_timeout"`, `DEADLINE_EXCEEDED` after `17,787 ms` (`15s` timeout). The *cause* of the timeout (whether waiting for interactive approval vs. slow turn execution) is **`[NOT VERIFIED]`** from preserved artifacts.
+- `vs02b` (**Downgraded to `[NOT VERIFIED]` per `TASK-EF-5.3.2` `RC-02`**): `vs01-vs02-raw-output.json` records `code: 0` and `response: "`legion15iah7\\nguye`\n"`, **but** also records `permissionMode: "request-review"`, `toolsCalledCount: 0`, and omits the original CLI arguments. Therefore, `--mode accept-edits` auto-execution cannot be independently verified from preserved artifacts alone.
+- Scope remains limited to `agy.exe 1.5.25` on this account (`--mode auto` unavailable).
 
 ### `EA-03` — `VS-03` Configuration Isolation (`test-settings.json`)
 - `--gemini-dir` on `agy -p` failed with `exit 2` (`flags provided but not defined: -gemini-dir`).
