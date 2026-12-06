@@ -198,11 +198,27 @@
     const panel = el('div', { className: 'panel' }, [
       el('h2', { text: `Event Timeline (${(data.events || []).length} sanitized events)` }),
     ]);
-    if (!data.ok && data.error) {
+
+    if (data.cursorRecoveryState === 'RECOVERED' || data.recoveredFromCursorExpired) {
+      panel.appendChild(el('div', {
+        className: 'banner',
+        text: `Cursor expired; recovered event stream from sinceSeq=${data.recoveredSinceSeq} (oldestAvailableSeq=${data.oldestAvailableSeq}).`,
+      }));
+    } else if (data.resyncRequired || data.cursorRecoveryState === 'RECOVERY_FAILED') {
+      const cachedNote = data.events && data.events.length > 0 ? ' Showing cached events.' : '';
+      panel.appendChild(el('div', {
+        className: 'banner error',
+        text: `Cursor expired (${data.reason || 'CURSOR_EXPIRED'}): recovery failed (${data.error || 'unknown error'}).${cachedNote}`,
+      }));
+    } else if (!data.ok && data.error) {
       panel.appendChild(el('p', { className: 'mono', text: `Broker error: ${data.error}` }));
     }
+
     if (!data.events || data.events.length === 0) {
-      panel.appendChild(el('div', { className: 'empty-state', text: 'No events returned by Broker.' }));
+      const emptyMsg = (data.resyncRequired || data.cursorRecoveryState === 'RECOVERY_FAILED')
+        ? 'Event cursor expired and recovery failed; no cached events available.'
+        : 'No events returned by Broker.';
+      panel.appendChild(el('div', { className: 'empty-state', text: emptyMsg }));
       root.appendChild(panel);
       return;
     }
@@ -284,8 +300,15 @@
       if (activeView === 'dashboard') renderDashboard(await apiGet('/api/overview'));
       else if (activeView === 'connections') renderConnections(await apiGet('/api/connections'));
       else if (activeView === 'tasks') renderTasks(await apiGet('/api/tasks'));
-      else if (activeView === 'events') renderEvents(await apiGet('/api/events'));
-      else if (activeView === 'diagnostics') renderDiagnostics(latestDiagnostics);
+      else if (activeView === 'events') {
+        const evRoot = document.getElementById('view-events');
+        if (!evRoot.hasChildNodes()) {
+          evRoot.appendChild(el('div', { className: 'panel' }, [
+            el('div', { className: 'empty-state', text: 'Loading events (recovering expired cursor if needed)...' }),
+          ]));
+        }
+        renderEvents(await apiGet('/api/events'));
+      } else if (activeView === 'diagnostics') renderDiagnostics(latestDiagnostics);
     } catch (err) {
       setBanner(`Owner Console API error: ${err.message}`, true);
     }

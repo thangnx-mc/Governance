@@ -306,6 +306,18 @@ function createOwnerConsoleServer(options = {}) {
     };
   }
 
+  function normalizeEvents(rawEvents) {
+    const bySeq = new Map();
+    for (const raw of rawEvents) {
+      const s = sanitizeEvent(raw);
+      if (!s) continue;
+      const key = s.seq !== null ? s.seq : s.eventId;
+      if (!bySeq.has(key)) bySeq.set(key, s);
+    }
+    return Array.from(bySeq.values())
+      .sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0));
+  }
+
   async function fetchEvents(sinceSeq = 0, limit = 100) {
     const nowIso = new Date().toISOString();
     const evtRes = await client.getEvents(sinceSeq, limit);
@@ -315,21 +327,88 @@ function createOwnerConsoleServer(options = {}) {
       return {
         ok: false,
         checkedAt: nowIso,
+        resyncRequired: false,
+        recoveredFromCursorExpired: false,
+        cursorRecoveryState: 'ERROR',
         stale: computeStaleState(Date.now()),
         error: redactString(evtRes.error),
         events: tracker.lastCachedEvents || [],
       };
     }
 
+    if (evtRes.data && evtRes.data.resyncRequired === true) {
+      const oldest = evtRes.data.oldestAvailableSeq;
+      const reason = String(evtRes.data.reason || 'CURSOR_EXPIRED');
+      if (Number.isInteger(oldest) && oldest >= 1) {
+        const retrySinceSeq = Math.max(0, oldest - 1);
+        const retryRes = await client.getEvents(retrySinceSeq, limit);
+        if (retryRes.ok && retryRes.data && !retryRes.data.resyncRequired && Array.isArray(retryRes.data.events)) {
+          tracker.lastSuccessfulAt = nowIso;
+          const sanitized = normalizeEvents(retryRes.data.events);
+          tracker.lastCachedEvents = sanitized;
+          return {
+            ok: true,
+            checkedAt: nowIso,
+            resyncRequired: false,
+            recoveredFromCursorExpired: true,
+            recoveredSinceSeq: retrySinceSeq,
+            cursorRecoveryState: 'RECOVERED',
+            oldestAvailableSeq: retryRes.data.oldestAvailableSeq ?? oldest,
+            highWatermarkSeq: retryRes.data.highWatermarkSeq ?? null,
+            stale: { isStale: false, staleAgeMs: 0 },
+            error: null,
+            events: sanitized,
+          };
+        }
+        const failMsg = (retryRes && !retryRes.ok && retryRes.error)
+          ? redactString(retryRes.error)
+          : `${reason}: cursor recovery from sinceSeq=${retrySinceSeq} failed`;
+        tracker.lastErrorAt = nowIso;
+        tracker.lastError = failMsg;
+        return {
+          ok: false,
+          checkedAt: nowIso,
+          resyncRequired: true,
+          recoveredFromCursorExpired: false,
+          cursorRecoveryState: 'RECOVERY_FAILED',
+          reason,
+          oldestAvailableSeq: oldest,
+          highWatermarkSeq: evtRes.data.highWatermarkSeq ?? null,
+          stale: computeStaleState(Date.now()),
+          error: failMsg,
+          events: tracker.lastCachedEvents || [],
+        };
+      }
+
+      const invalidMsg = `${reason}: missing or invalid oldestAvailableSeq`;
+      tracker.lastErrorAt = nowIso;
+      tracker.lastError = invalidMsg;
+      return {
+        ok: false,
+        checkedAt: nowIso,
+        resyncRequired: true,
+        recoveredFromCursorExpired: false,
+        cursorRecoveryState: 'RECOVERY_FAILED',
+        reason,
+        oldestAvailableSeq: oldest ?? null,
+        highWatermarkSeq: evtRes.data.highWatermarkSeq ?? null,
+        stale: computeStaleState(Date.now()),
+        error: invalidMsg,
+        events: tracker.lastCachedEvents || [],
+      };
+    }
+
     tracker.lastSuccessfulAt = nowIso;
     const rawEvents = Array.isArray(evtRes.data.events) ? evtRes.data.events : [];
-    const sanitized = rawEvents.map(sanitizeEvent).filter(Boolean).reverse();
+    const sanitized = normalizeEvents(rawEvents);
     tracker.lastCachedEvents = sanitized;
 
     return {
       ok: true,
       checkedAt: nowIso,
-      resyncRequired: Boolean(evtRes.data.resyncRequired),
+      resyncRequired: false,
+      recoveredFromCursorExpired: false,
+      cursorRecoveryState: 'NONE',
       oldestAvailableSeq: evtRes.data.oldestAvailableSeq ?? null,
       highWatermarkSeq: evtRes.data.highWatermarkSeq ?? null,
       stale: { isStale: false, staleAgeMs: 0 },

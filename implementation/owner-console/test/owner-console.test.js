@@ -305,3 +305,135 @@ test('Owner Console handles unavailable Broker, stale data, auth error, and time
     await new Promise((r) => hangServer.close(r));
   }
 });
+
+test('Owner Console recovers from CURSOR_EXPIRED against real Broker and preserves cache on failed recovery', async () => {
+  // 1. Real Broker with pruned prefix (oldestAvailableSeq=51, lastCommittedSeq=53)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-cursor-real-'));
+  const brokerPort = await getFreePort();
+  const ownerToken = 'cursor-owner-token';
+  const workerToken = 'cursor-worker-token';
+  const prunedEvents = [51, 52, 53].map((seq) => ({
+    schemaVersion: 1,
+    seq,
+    eventId: `evt-${seq}-01020304`,
+    eventKind: 'non_task',
+    eventType: 'broker.resumed',
+    taskId: null,
+    executionGen: null,
+    objectId: 'broker',
+    timestamp: `2026-12-06T00:00:0${seq - 50}.000Z`,
+    attentionRel: { role: 'none', attentionId: null },
+    severity: 'info',
+    payload: { paused: false, seq },
+  }));
+  fs.writeFileSync(
+    path.join(tmpDir, 'tasks.json'),
+    JSON.stringify({
+      schemaVersion: 2,
+      paused: false,
+      lastCommittedSeq: 53,
+      oldestAvailableSeq: 51,
+      tasks: [],
+      events: prunedEvents,
+      ownerAttention: [],
+    }, null, 2) + '\n',
+    'utf8'
+  );
+
+  const broker = await startBroker({
+    port: brokerPort,
+    stateDir: tmpDir,
+    ownerToken,
+    token: workerToken,
+    autoDispatchWebhooks: false,
+  });
+  const consoleApp = createOwnerConsoleServer({
+    port: 0,
+    brokerPort,
+    ownerToken,
+  });
+  const consoleInfo = await consoleApp.start();
+  try {
+    const res = await httpRequest(consoleInfo.port, 'GET', '/api/events');
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.resyncRequired, false);
+    assert.equal(res.json.recoveredFromCursorExpired, true);
+    assert.equal(res.json.recoveredSinceSeq, 50);
+    assert.equal(res.json.cursorRecoveryState, 'RECOVERED');
+    assert.deepEqual(res.json.events.map((e) => e.seq), [53, 52, 51]);
+  } finally {
+    await consoleInfo.close();
+    await broker.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2. Failed recovery preserves previously cached events and reports CURSOR_EXPIRED explicitly
+  let mode = 'normal';
+  const requestedPaths = [];
+  const mockBroker = http.createServer((req, res) => {
+    requestedPaths.push(req.url);
+    res.setHeader('content-type', 'application/json');
+    if (mode === 'normal') {
+      res.end(JSON.stringify({
+        resyncRequired: false,
+        oldestAvailableSeq: 1,
+        highWatermarkSeq: 10,
+        events: [{
+          seq: 10,
+          eventId: 'evt-10-01020304',
+          eventKind: 'non_task',
+          eventType: 'broker.resumed',
+          timestamp: '2026-12-06T00:00:10.000Z',
+          payload: { ok: true },
+        }],
+      }));
+      return;
+    }
+    if (req.url.includes('sinceSeq=0')) {
+      res.end(JSON.stringify({
+        resyncRequired: true,
+        reason: 'CURSOR_EXPIRED',
+        oldestAvailableSeq: 42,
+        highWatermarkSeq: 45,
+      }));
+      return;
+    }
+    res.statusCode = 503;
+    res.end(JSON.stringify({ error: 'Broker temporarily unavailable during resync' }));
+  });
+  await new Promise((r) => mockBroker.listen(0, '127.0.0.1', r));
+  const mockPort = mockBroker.address().port;
+
+  const consoleFail = createOwnerConsoleServer({
+    port: 0,
+    brokerPort: mockPort,
+    ownerToken: 'mock-token',
+    staleThresholdMs: 0,
+  });
+  const failInfo = await consoleFail.start();
+  try {
+    const first = await httpRequest(failInfo.port, 'GET', '/api/events');
+    assert.equal(first.json.ok, true);
+    assert.equal(first.json.cursorRecoveryState, 'NONE');
+    assert.deepEqual(first.json.events.map((e) => e.seq), [10]);
+
+    mode = 'expire_and_fail_retry';
+    await new Promise((r) => setTimeout(r, 15));
+    const failed = await httpRequest(failInfo.port, 'GET', '/api/events');
+    assert.equal(failed.statusCode, 200);
+    assert.equal(failed.json.ok, false);
+    assert.equal(failed.json.resyncRequired, true);
+    assert.equal(failed.json.cursorRecoveryState, 'RECOVERY_FAILED');
+    assert.equal(failed.json.reason, 'CURSOR_EXPIRED');
+    assert.equal(failed.json.oldestAvailableSeq, 42);
+    assert.equal(failed.json.stale.isStale, true);
+    assert.match(failed.json.error, /503|unavailable/i);
+    assert.deepEqual(failed.json.events.map((e) => e.seq), [10]);
+    assert.ok(requestedPaths.some((p) => p.includes('sinceSeq=41')));
+  } finally {
+    await failInfo.close();
+    mockBroker.closeAllConnections();
+    await new Promise((r) => mockBroker.close(r));
+  }
+});
