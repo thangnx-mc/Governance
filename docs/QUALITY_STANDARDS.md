@@ -4,9 +4,9 @@
 
 ## 1. Independent Acceptance Outcomes
 ChatGPT Architect independently evaluates completed work and assigns one of three outcomes:
-- **`PASS`:** All acceptance criteria are satisfied with reproducible source, diff, test, and runtime evidence.
+- **`PASS`:** All applicable Acceptance Criteria are satisfied with sufficient, traceable evidence selected according to the task's assigned profile, risk, and frozen Execution Contract ([GOVERNANCE_STANDARDS.md](GOVERNANCE_STANDARDS.md) Sections 1, 4, 5). Evidence categories classified as `NOT APPLICABLE` for the task do not prevent `PASS`; missing required evidence must never be classified `NOT APPLICABLE`.
 - **`FAIL`:** One or more acceptance criteria, invariants, or security/scope boundaries are violated.
-- **`INSUFFICIENT EVIDENCE`:** Code or claims may be plausible, but required outputs, logs, diff checks, or runtime proofs were omitted or not reproducible.
+- **`INSUFFICIENT EVIDENCE`:** Code or claims may be plausible, but required proof for the task's profile, risk, and Execution Contract is missing, omitted, or cannot be independently reproduced.
 
 ## 2. Core Quality Criteria
 - **Scope Integrity:** Only authorized files modified (`git diff --name-only`); zero unrelated refactors; zero unauthorized dependency additions; `git diff --check` clean.
