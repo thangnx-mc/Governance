@@ -248,15 +248,36 @@ function createWebhookDispatcher(store, options = {}) {
   let timer = null;
   let cycleRunning = false;
   let shuttingDown = false;
+  let stopPromise = null;
   const inFlightSubIds = new Set();
   const activeRequests = new Set();
   const activePromises = new Set();
+  const pendingDnsRejectors = new Set();
 
   function trackActive(promise) {
     activePromises.add(promise);
     const cleanup = () => activePromises.delete(promise);
     promise.then(cleanup, cleanup);
     return promise;
+  }
+
+  async function resolvePinnedWithShutdown(parsedUrl) {
+    if (shuttingDown) {
+      throw Object.assign(new Error('BROKER_SHUTDOWN'), { isShutdown: true });
+    }
+    const dnsPromise = resolvePinnedAddress(parsedUrl);
+    // Prevent UnhandledPromiseRejection if DNS settles/rejects after shutdown aborts the race.
+    dnsPromise.catch(() => {});
+    let rejectOnShutdown;
+    const abortPromise = new Promise((_, reject) => {
+      rejectOnShutdown = reject;
+    });
+    pendingDnsRejectors.add(rejectOnShutdown);
+    try {
+      return await Promise.race([dnsPromise, abortPromise]);
+    } finally {
+      pendingDnsRejectors.delete(rejectOnShutdown);
+    }
   }
 
   async function resolvePinnedAddress(parsedUrl) {
@@ -433,9 +454,12 @@ function createWebhookDispatcher(store, options = {}) {
 
     try {
       const parsedUrl = new URL(sub.callbackUrl);
-      const pinned = await resolvePinnedAddress(parsedUrl);
+      const pinned = await resolvePinnedWithShutdown(parsedUrl);
       const latestSub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subscriptionId) : sub;
       const nowPreSend = nowFn();
+      if (shuttingDown) {
+        return { ok: false, reason: 'SHUTTING_DOWN' };
+      }
       if (!latestSub || latestSub.state !== store.SUBSCRIPTION_STATES.PENDING_VERIFICATION) {
         return { ok: false, reason: 'INVALID_VERIFICATION_STATE' };
       }
@@ -472,6 +496,9 @@ function createWebhookDispatcher(store, options = {}) {
       }
       return { ok: true, subscription: verified };
     } catch (err) {
+      if (shuttingDown || (err && err.isShutdown)) {
+        return { ok: false, reason: 'SHUTTING_DOWN' };
+      }
       const reason = err && err.isTimeout
         ? 'VERIFICATION_TIMEOUT'
         : (err && err.ssrfBlocked ? 'VERIFICATION_SSRF_BLOCKED' : 'VERIFICATION_NETWORK_ERROR');
@@ -592,8 +619,11 @@ function createWebhookDispatcher(store, options = {}) {
         const parsedUrl = new URL(sub.callbackUrl);
         let pinned;
         try {
-          pinned = await resolvePinnedAddress(parsedUrl);
+          pinned = await resolvePinnedWithShutdown(parsedUrl);
         } catch (dnsErr) {
+          if (shuttingDown || (dnsErr && dnsErr.isShutdown)) {
+            return { outcome: 'SHUTTING_DOWN' };
+          }
           const postDnsSub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subId) : sub;
           if (postDnsSub && postDnsSub.deliveryHalted === true && postDnsSub.deliveryHaltedReason === 'mcp_unsubscribed') {
             return { outcome: 'HALTED_BEFORE_SEND', reason: postDnsSub.deliveryHaltedReason };
@@ -644,6 +674,9 @@ function createWebhookDispatcher(store, options = {}) {
           haltDeliveryOffline(postSub || latestSub, evt.seq, `http_${statusCode}_permanent_4xx`, 'webhook_failed_closed');
           return { outcome: 'FAILED_CLOSED_4XX', seq: evt.seq, statusCode };
         } catch (err) {
+          if (shuttingDown || (err && err.isShutdown)) {
+            return { outcome: 'SHUTTING_DOWN' };
+          }
           const postSub = store.getAuthoritativeSubscription ? store.getAuthoritativeSubscription(subId) : latestSub;
           if (postSub && postSub.deliveryHalted === true && postSub.deliveryHaltedReason === 'mcp_unsubscribed') {
             return { outcome: 'HALTED_IN_FLIGHT_ERROR', seq: evt.seq };
@@ -695,33 +728,46 @@ function createWebhookDispatcher(store, options = {}) {
     if (typeof timer.unref === 'function') timer.unref();
   }
 
-  async function stop() {
+  function stop() {
+    if (stopPromise) return stopPromise;
     shuttingDown = true;
     if (timer) {
       clearInterval(timer);
       timer = null;
     }
-    if (activePromises.size > 0) {
-      let drainTimer = null;
-      await Promise.race([
-        Promise.allSettled([...activePromises]),
-        new Promise((resolve) => {
-          drainTimer = setTimeout(resolve, shutdownDrainMs);
-          if (typeof drainTimer.unref === 'function') drainTimer.unref();
-        }),
-      ]);
-      if (drainTimer) clearTimeout(drainTimer);
-    }
-    if (activeRequests.size > 0) {
-      for (const req of [...activeRequests]) {
-        try {
-          req.destroy(new Error('BROKER_SHUTDOWN'));
-        } catch {}
+    stopPromise = (async () => {
+      if (activePromises.size > 0) {
+        let drainTimer = null;
+        await Promise.race([
+          Promise.allSettled([...activePromises]),
+          new Promise((resolve) => {
+            drainTimer = setTimeout(resolve, shutdownDrainMs);
+            if (typeof drainTimer.unref === 'function') drainTimer.unref();
+          }),
+        ]);
+        if (drainTimer) clearTimeout(drainTimer);
       }
-    }
-    if (activePromises.size > 0) {
-      await Promise.allSettled([...activePromises]);
-    }
+      if (pendingDnsRejectors.size > 0) {
+        const shutdownErr = Object.assign(new Error('BROKER_SHUTDOWN'), { isShutdown: true });
+        for (const rej of [...pendingDnsRejectors]) {
+          try {
+            rej(shutdownErr);
+          } catch {}
+        }
+      }
+      if (activeRequests.size > 0) {
+        const shutdownErr = Object.assign(new Error('BROKER_SHUTDOWN'), { isShutdown: true });
+        for (const req of [...activeRequests]) {
+          try {
+            req.destroy(shutdownErr);
+          } catch {}
+        }
+      }
+      if (activePromises.size > 0) {
+        await Promise.allSettled([...activePromises]);
+      }
+    })();
+    return stopPromise;
   }
 
   return {

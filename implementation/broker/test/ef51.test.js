@@ -753,3 +753,138 @@ test('AC-10, AC-11 & AC-12: DEC-09 bounds, independent MAX_UNPIN_TRANSACTIONS=10
     fs.rmSync(dirPeak, { recursive: true, force: true });
   }
 });
+
+test('EF-5.1.1 AC-01..AC-03: bounded shutdown during pending DNS (resolve/reject after stop, idempotency, broker.close & lock release)', async () => {
+  // AC-01: Pending DNS shutdown -> bounded stop(), idempotent stop(), resolve DNS after stop -> no requestFn, no mutation
+  {
+    const dir = makeTmpDir('ef511-dns-res-');
+    try {
+      const dnsGate = createDeferred();
+      const mock = createMockHttpHarness();
+      const store = createStore(dir);
+      const sub = store.registerSubscription({ consumerId: 'dns-1', callbackUrl: 'https://example.com/cb', secret: VALID_SECRET });
+      store.createTask({ requestId: 'req-d1', idempotencyKey: 'idem-d1', summary: 's' });
+
+      const dispatcher = createWebhookDispatcher(store, {
+        dnsLookup: async () => {
+          await dnsGate.promise;
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        httpRequestFn: mock.httpRequestFn,
+        shutdownDrainMs: 50,
+      });
+
+      const dispatchP = dispatcher.dispatchSubscription(sub);
+      await new Promise((r) => setTimeout(r, 10));
+
+      const t0 = Date.now();
+      await Promise.all([dispatcher.stop(), dispatcher.stop()]); // idempotent stop()
+      const elapsedMs = Date.now() - t0;
+
+      assert.equal(elapsedMs < 500, true, `stop() took ${elapsedMs}ms (expected bounded near 50ms)`);
+      assert.equal((await dispatchP).outcome, 'SHUTTING_DOWN');
+      assert.equal(mock.calls.length, 0);
+
+      const snapBeforeLateDns = fs.readFileSync(path.join(dir, 'subscriptions.json'), 'utf8');
+      dnsGate.resolve();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(mock.calls.length, 0);
+      assert.equal(fs.readFileSync(path.join(dir, 'subscriptions.json'), 'utf8'), snapBeforeLateDns);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // AC-02: DNS rejection after shutdown -> no OFFLINE transition, no retryCount, no durable mutation
+  {
+    const dir = makeTmpDir('ef511-dns-rej-');
+    try {
+      const dnsGate = createDeferred();
+      const mock = createMockHttpHarness();
+      const store = createStore(dir);
+      const sub = store.registerSubscription({ consumerId: 'dns-2', callbackUrl: 'https://example.com/cb', secret: VALID_SECRET });
+      store.createTask({ requestId: 'req-d2', idempotencyKey: 'idem-d2', summary: 's' });
+
+      const dispatcher = createWebhookDispatcher(store, {
+        dnsLookup: async () => {
+          await dnsGate.promise;
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        httpRequestFn: mock.httpRequestFn,
+        shutdownDrainMs: 40,
+      });
+
+      const dispatchP = dispatcher.dispatchSubscription(sub);
+      await new Promise((r) => setTimeout(r, 10));
+      await dispatcher.stop();
+      assert.equal((await dispatchP).outcome, 'SHUTTING_DOWN');
+
+      const snapBeforeReject = fs.readFileSync(path.join(dir, 'subscriptions.json'), 'utf8');
+      dnsGate.reject(new Error('LATE_DNS_FAILURE'));
+      await new Promise((r) => setTimeout(r, 20));
+
+      const cur = store.getSubscription(sub.subscriptionId);
+      assert.equal(cur.state, 'ACTIVE');
+      assert.equal(cur.retryCount, 0);
+      assert.equal(cur.nextAttemptAt, null);
+      assert.equal(cur.deliveryHalted, false);
+      assert.equal(mock.calls.length, 0);
+      assert.equal(fs.readFileSync(path.join(dir, 'subscriptions.json'), 'utf8'), snapBeforeReject);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // AC-03: Broker close with pending DNS -> bounded close, .broker.lock released after settle, no post-shutdown persistence
+  {
+    const dir = makeTmpDir('ef511-broker-close-');
+    const dnsGate = createDeferred();
+    const mock = createMockHttpHarness();
+    let persistCallsAfterClose = 0;
+    let closed = false;
+    const broker = await startBroker({
+      port: await getFreePort(),
+      stateDir: dir,
+      token: 'w',
+      ownerToken: 'o',
+      dnsLookup: async () => {
+        await dnsGate.promise;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      httpRequestFn: mock.httpRequestFn,
+      shutdownDrainMs: 50,
+      persistHook: () => {
+        if (closed) persistCallsAfterClose += 1;
+      },
+    });
+    try {
+      const sub = broker.store.registerSubscription({ consumerId: 'dns-3', callbackUrl: 'https://example.com/cb', secret: VALID_SECRET });
+      broker.store.createTask({ requestId: 'req-d3', idempotencyKey: 'idem-d3', summary: 's' });
+
+      const dispatchP = broker.dispatcher.dispatchSubscription(sub);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(fs.existsSync(broker.lockPath), true);
+
+      const t0 = Date.now();
+      const closeP = broker.close();
+      // Lock must still exist before close() finishes draining
+      assert.equal(fs.existsSync(broker.lockPath), true);
+      await closeP;
+      closed = true;
+      const elapsedMs = Date.now() - t0;
+
+      assert.equal(elapsedMs < 500, true, `broker.close() took ${elapsedMs}ms`);
+      assert.equal(fs.existsSync(broker.lockPath), false);
+      assert.equal((await dispatchP).outcome, 'SHUTTING_DOWN');
+
+      const snapAfterClose = fs.readFileSync(path.join(dir, 'subscriptions.json'), 'utf8');
+      dnsGate.resolve();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(mock.calls.length, 0);
+      assert.equal(persistCallsAfterClose, 0);
+      assert.equal(fs.readFileSync(path.join(dir, 'subscriptions.json'), 'utf8'), snapAfterClose);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
