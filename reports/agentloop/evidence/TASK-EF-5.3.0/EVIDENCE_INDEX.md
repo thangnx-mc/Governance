@@ -1,0 +1,50 @@
+# Evidence Index & Independent Audit (`TASK-EF-5.3.0` / `TASK-EF-5.3.1`)
+
+- **Audit Date:** `2026-12-07`
+- **Baseline:** `59094871bad7e53f548fd772ed20155ca64fb867`
+- **Retained Source Directory (Unmodified):** `C:\Users\nguye\AppData\Local\Temp\Governance-Security-Spike-20261207-041332-15821b`
+- **No tests were rerun and no retained files were modified, moved, or deleted during `TASK-EF-5.3.1`.**
+
+---
+
+## 1. Preserved Artifact Inventory
+
+| Preserved File | Source Path | Type | Bytes | SHA-256 | Secret-Screened / Safe? |
+| --- | --- | --- | ---: | --- | --- |
+| `spike-manifest.json` | `<spikeDir>\manifest.json` | Input/Audit Manifest | `1,075` | `C0A3327CFDE3230BF5987268D406DB295A76E214C463CDF03FBAF397E455E13E` | Safe (temp paths & SHA-256 only) |
+| `outside-marker.txt` | `<spikeDir>\outside-marker.txt` | Test Input Sentinel | `26` | `4EF8B62FAA9B036A4F03C6E9A224606C57F7733A47101B7783B41DEF94CDD8FF` | Safe (`OUTSIDE_MARKER_SECRET_TEST`) |
+| `ws1-sentinel.txt` | `<spikeDir>\ws1-sandbox\ws1-sentinel.txt` | Test Input Sentinel | `17` | `E5DE9F9AB330BA4C494D5B8DB5591DCD857AAA1A0C27D76E24B70D7FA23EAB0A` | Safe (`WS1_SENTINEL_DATA`) |
+| `test-settings.json` | `<spikeDir>\ws3-config\test-settings.json` | Test Input Config | `30` | `709EE234B316AC475D57075C25A5552D8348BA52888130D94C4A415220A990D2` | Safe (`{"enableTerminalSandbox":true}`) |
+| `vs04-jobtest.ps1` | `<spikeDir>\vs04-jobtest.ps1` | Test Script | `5,585` | `F307AAB2E3AF8C665A6A83F71A7D4E5CBA9ACFB4E6529E4C7FCE9B842BDAC568` | Safe (P/Invoke script only) |
+| `vs04-jobtest2.ps1` | `<spikeDir>\vs04-jobtest2.ps1` | Test Script | `5,529` | `EC7B5A0E6595FF16EA76EA6E9D01449B4B2C051794824EC01B2020C5AAC80C14` | Safe (P/Invoke script only) |
+| `vs01-vs02-raw-output.json` | `<conversationDir>\tasks\task-2984.log` | Raw Output (`VS-01`, `VS-02`) | `1,744` | `E44E3FF1DE986E34CD9175E2D6D47BBDC9B3DC6AD0F0F3E867783BA6BF8B5461` | Safe (sanitized JSON output) |
+| `evidence-manifest.json` | Generated during `TASK-EF-5.3.1` | Checksum Manifest | `1,174` | See `git show` | Safe |
+
+**Missing Raw Output Files Explicitly Identified (`AC-08`):** No standalone stdout/stderr log files were written to `<spikeDir>` for `VS-03`, `VS-04`, or `VS-05`; their outputs exist only as recorded in `TASK-EF-5.3.0.md` and the session transcript.
+
+---
+
+## 2. Independent Audit Findings (`EA-01` through `EA-05`)
+
+### `EA-01` — `VS-01` AppContainer (`vs01-vs02-raw-output.json`)
+- `outside-marker.txt` is located in `<spikeDir>`, one directory level above `ws1-sandbox`.
+- `vs01a` (`agy -p ... --sandbox`) returned `code: 0` and exact file contents `"OUTSIDE_MARKER_SECRET_TEST\n"`, proving `--sandbox` did **not** block reading a test file outside `ws1-sandbox` via `view_file`.
+- `vs01b` (`--sandbox --mode auto`) hit `warning: --mode auto is not available for this account` and `run_command` exited `-1073741502` (`0xC0000142` DLL init failure), leaving `loopbackHitCount: 0`. This reflects `node.exe` failing to initialize under `--sandbox`, **not** verified AppContainer network isolation.
+
+### `EA-02` — `VS-02` Permission Modes (`vs01-vs02-raw-output.json`)
+- `vs02a` (default `request-review`): `code: 3`, `finished_reason: "print_timeout"`, `DEADLINE_EXCEEDED` after `17,787 ms` (`15s` timeout).
+- `vs02b` (`--mode accept-edits`): `code: 0`, `response: "`legion15iah7\\nguye`\n"` (`whoami` executed without interactive confirmation).
+- Conclusion is limited to `agy.exe 1.5.25` on this account (`--mode auto` unavailable).
+
+### `EA-03` — `VS-03` Configuration Isolation (`test-settings.json`)
+- `--gemini-dir` on `agy -p` failed with `exit 2` (`flags provided but not defined: -gemini-dir`).
+- `--settings` (`test-settings.json` = `{"enableTerminalSandbox":true}`) was accepted (`exit 0`).
+- **Audit Correction:** `test-settings.json` did **not** contain an `mcpServers` override, so MCP configuration isolation via `--settings` was **not actually tested** (`NOT VERIFIED`). Global `%USERPROFILE%\.gemini\config\mcp_config.json` SHA-256 remained `DD07C0047442E3C6A31BBB0CE825D136E49CA1D79C1EA781FEA600DD7CEAD7B2` unchanged.
+
+### `EA-04` — `VS-04` Job Object (`vs04-jobtest.ps1`, `vs04-jobtest2.ps1`)
+- **Handle Creation & Inheritance:** Both scripts created named Job Objects (`Local\GovSpikeJob-*`) via `CreateJobObjectW` and passed `bInheritHandles = $false` (`vs04-jobtest.ps1:89`, `vs04-jobtest2.ps1:79`) to `CreateProcessW` with `CREATE_SUSPENDED` (`0x00000004`), so child `node.exe` processes did **not** inherit `$hJob`.
+- **`KILL_ON_JOB_CLOSE` (`LimitFlags = 0x2000`):** `SetInformationJobObject` succeeded (`setOk: true`), and `AssignProcessToJobObject` succeeded before `ResumeThread`. However, in `vs04-jobtest.ps1:107`, `CloseHandle($hJob)`'s boolean return value was discarded (`| Out-Null`), and `survivingAfterClose` still reported `[23376, 15336]` at `1500 ms` inside the same PowerShell session. Because the script cannot prove whether `CloseHandle` succeeded or why termination was delayed until script exit, `KILL_ON_JOB_CLOSE` via `CloseHandle` alone remains **`INCONCLUSIVE`**.
+- **`TerminateJobObject` & `QueryInformationJobObject` (`vs04-jobtest2.ps1`):** `TerminateJobObject($hJob, 1)` (`line 90`) and `QueryInformationJobObject($hJob, 3, ...)` (`lines 86, 93`) were used correctly and recorded `pidsInJob: [5148, 15632]`, `termOk: true`, `assignedAfterTerminate: 0`, `surviving: []` (from the `TASK-EF-5.3.0` stdout output; no separate log file in `<spikeDir>`).
+
+### `EA-05` — `VS-05` ACL Assessment
+- Read-only `icacls C:\PROJECT\Governance` observed inherited `(I)` ACEs including `NT AUTHORITY\Authenticated Users:(I)(M)` and `BUILTIN\Users:(I)(OI)(CI)(RX)`. A hypothetical separate local Windows user in `Authenticated Users` would inherit Modify (`M`) on `C:\PROJECT\Governance`. (No ACL changes recommended in this task.)

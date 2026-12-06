@@ -4,6 +4,7 @@
 - **Repository:** `thangnx-mc/Governance` (`branch: main`)
 - **Baseline Commit:** `9c504a057c8857776a21bac13249947b14184bfd`
 - **Task Profile:** `Profile C — Security Verification` (**Verification Only; Does NOT authorize unattended Runner execution, DEC-11 approval, or OS/Broker/config changes**)
+- **Preserved Evidence & Audit Note (`TASK-EF-5.3.1`):** Raw artifacts and checksums are preserved at `reports/agentloop/evidence/TASK-EF-5.3.0/` (`EVIDENCE_INDEX.md`). Audit clarifications: (1) `VS-03` tested `--settings` acceptance with `{"enableTerminalSandbox":true}` only and did **not** test an `mcpServers` override inside `--settings` (MCP isolation via `--settings` remains `NOT VERIFIED`); (2) `vs04-jobtest.ps1:107` discarded `CloseHandle($hJob)`'s return value (`| Out-Null`), reinforcing that `KILL_ON_JOB_CLOSE` via `CloseHandle` alone remains `INCONCLUSIVE`.
 
 ---
 
