@@ -40,7 +40,7 @@ function httpReq(port, method, reqPath, headers = {}, bodyObj) {
       res.on('end', () => {
         let json = null;
         try { json = text ? JSON.parse(text) : null; } catch {}
-        resolve({ statusCode: res.statusCode, json, text });
+        resolve({ statusCode: res.statusCode, headers: res.headers, json, text });
       });
     });
     req.setTimeout(5000, () => req.destroy(new Error('HTTP timeout')));
@@ -3347,6 +3347,183 @@ async function run() {
       }
 
       results['P1-15'] = 'PASS (cancel-ack idempotent, single event, immutable cancelAckAt, stale gen/state rejected 409)';
+    }
+
+    // P1-16: P1-F03 (broker_cancel_confirm schema + POST /tasks/next) & P1-F04 (paused metadata)
+    {
+      const confirmTool = TOOLS.find((t) => t.name === 'broker_cancel_confirm');
+      assert.ok(confirmTool);
+      assert.equal(confirmTool.annotations.readOnlyHint, false);
+      assert.deepEqual(Object.keys(confirmTool.inputSchema.properties), ['taskId', 'executionGen']);
+      assert.deepEqual(confirmTool.inputSchema.required, ['taskId', 'executionGen']);
+      assert.equal(Object.hasOwn(confirmTool.inputSchema.properties, 'evidence'), false);
+
+      // Verify MCP wire requests for broker_next_task (POST /tasks/next) & broker_cancel_confirm (no evidence field)
+      const recordedReqs = [];
+      const spyServer = http.createServer((req, res) => {
+        let body = '';
+        req.setEncoding('utf8');
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+          recordedReqs.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : null });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ task: null, paused: false }));
+        });
+      });
+      await new Promise((resolve) => spyServer.listen(0, '127.0.0.1', resolve));
+      const spyPort = spyServer.address().port;
+      try {
+        const mcpSpy = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'broker-mcp.js')], {
+          env: { ...process.env, BROKER_PORT: String(spyPort), BROKER_API_TOKEN: 'tok-spy' },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        const spyLines = [];
+        mcpSpy.stdout.setEncoding('utf8');
+        let spyBuf = '';
+        mcpSpy.stdout.on('data', (chunk) => {
+          spyBuf += chunk;
+          let nl;
+          while ((nl = spyBuf.indexOf('\n')) !== -1) {
+            const line = spyBuf.slice(0, nl).trim();
+            spyBuf = spyBuf.slice(nl + 1);
+            if (line) spyLines.push(JSON.parse(line));
+          }
+        });
+        const spyRpc = async (id, method, params) => {
+          const before = spyLines.length;
+          mcpSpy.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+          for (let i = 0; i < 60; i++) {
+            if (spyLines.length > before) return spyLines[spyLines.length - 1];
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          throw new Error(`MCP spy timeout for ${method}`);
+        };
+        try {
+          await spyRpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'p116-spy', version: '1' } });
+          mcpSpy.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+          const nextRes = await spyRpc(2, 'tools/call', { name: 'broker_next_task', arguments: {} });
+          assert.equal(nextRes.result.isError, undefined);
+          assert.equal(nextRes.result.structuredContent.paused, false);
+
+          const ccRes = await spyRpc(3, 'tools/call', {
+            name: 'broker_cancel_confirm',
+            arguments: { taskId: 'tsk-spy', executionGen: 1 },
+          });
+          assert.equal(ccRes.result.isError, undefined);
+        } finally {
+          await new Promise((resolve) => { mcpSpy.once('exit', resolve); mcpSpy.stdin.end(); });
+        }
+        assert.equal(recordedReqs.length, 2);
+        assert.equal(recordedReqs[0].method, 'POST');
+        assert.equal(recordedReqs[0].url, '/tasks/next');
+        assert.equal(recordedReqs[1].method, 'POST');
+        assert.equal(recordedReqs[1].url, '/tasks/tsk-spy/cancel-confirm');
+        assert.deepEqual(recordedReqs[1].body, { executionGen: 1 });
+        assert.equal(Object.hasOwn(recordedReqs[1].body, 'evidence'), false);
+      } finally {
+        await new Promise((resolve) => spyServer.close(resolve));
+      }
+
+      // Real Broker tests: POST /tasks/next, deprecated GET /tasks/next, paused metadata, and cancel-confirm
+      const d16 = path.join(baseTmp, 'p116');
+      const wTok = `tok_w116_${crypto.randomBytes(6).toString('hex')}`;
+      const oTok = `tok_o116_${crypto.randomBytes(6).toString('hex')}`;
+      const pTok = `tok_p116_${crypto.randomBytes(6).toString('hex')}`;
+      const wAuth = { authorization: `Bearer ${wTok}` };
+      const oAuth = { authorization: `Bearer ${oTok}` };
+      const pAuth = { authorization: `Bearer ${pTok}` };
+
+      const b16 = await startBroker({ port: 5761, stateDir: d16, token: wTok, ownerToken: oTok, petToken: pTok });
+      try {
+        // Pet rejected 403 on both POST and GET /tasks/next
+        assert.equal((await httpReq(5761, 'POST', '/tasks/next', pAuth, {})).statusCode, 403);
+        assert.equal((await httpReq(5761, 'GET', '/tasks/next', pAuth)).statusCode, 403);
+
+        // Unpaused + empty queue (POST and GET)
+        const emptyPost = await httpReq(5761, 'POST', '/tasks/next', wAuth, {});
+        assert.equal(emptyPost.statusCode, 200);
+        assert.deepEqual(emptyPost.json, { task: null, paused: false });
+
+        const emptyGet = await httpReq(5761, 'GET', '/tasks/next', wAuth);
+        assert.equal(emptyGet.statusCode, 200);
+        assert.equal(emptyGet.headers.deprecation, 'true');
+        assert.deepEqual(emptyGet.json, { task: null, paused: false });
+
+        // Create & approve task 1 and task 2
+        const t1Id = (await httpReq(5761, 'POST', '/tasks', oAuth, { idempotencyKey: 'p116-1', summary: 'post next' })).json.task.id;
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/approve`, oAuth, {})).statusCode, 200);
+        const t2Id = (await httpReq(5761, 'POST', '/tasks', oAuth, { idempotencyKey: 'p116-2', summary: 'get next' })).json.task.id;
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t2Id}/approve`, oAuth, {})).statusCode, 200);
+
+        // Paused + queued tasks: neither POST nor GET claims a task; paused === true
+        assert.equal((await httpReq(5761, 'POST', '/pause', oAuth, { paused: true })).statusCode, 200);
+        const pausedPost = await httpReq(5761, 'POST', '/tasks/next', wAuth, {});
+        assert.equal(pausedPost.statusCode, 200);
+        assert.deepEqual(pausedPost.json, { task: null, paused: true });
+        const pausedGet = await httpReq(5761, 'GET', '/tasks/next', wAuth);
+        assert.equal(pausedGet.statusCode, 200);
+        assert.equal(pausedGet.headers.deprecation, 'true');
+        assert.deepEqual(pausedGet.json, { task: null, paused: true });
+        assert.equal((await httpReq(5761, 'GET', `/tasks/${t1Id}`, oAuth)).json.task.state, 'QUEUED');
+        assert.equal((await httpReq(5761, 'GET', `/tasks/${t1Id}`, oAuth)).json.task.executionGen, 0);
+
+        // Unpause -> POST /tasks/next claims t1 once (executionGen === 1, paused === false)
+        assert.equal((await httpReq(5761, 'POST', '/pause', oAuth, { paused: false })).statusCode, 200);
+        const claim1 = await httpReq(5761, 'POST', '/tasks/next', wAuth, {});
+        assert.equal(claim1.statusCode, 200);
+        assert.equal(claim1.json.paused, false);
+        assert.equal(claim1.json.task.id, t1Id);
+        assert.equal(claim1.json.task.state, 'RUNNING');
+        assert.equal(claim1.json.task.executionGen, 1);
+
+        // Legacy GET /tasks/next claims t2 once (executionGen === 1, paused === false) and cannot claim t1 again
+        const claim2 = await httpReq(5761, 'GET', '/tasks/next', wAuth);
+        assert.equal(claim2.statusCode, 200);
+        assert.equal(claim2.headers.deprecation, 'true');
+        assert.equal(claim2.json.paused, false);
+        assert.equal(claim2.json.task.id, t2Id);
+        assert.equal(claim2.json.task.state, 'RUNNING');
+        assert.equal(claim2.json.task.executionGen, 1);
+
+        // Subsequent claim sees empty unpaused queue (neither task claimed twice)
+        const afterAll = await httpReq(5761, 'POST', '/tasks/next', wAuth, {});
+        assert.deepEqual(afterAll.json, { task: null, paused: false });
+
+        // cancel-confirm without verifier still fails closed 409
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/cancel`, oAuth, {})).statusCode, 200);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/cancel-confirm`, wAuth, { executionGen: 1 })).statusCode, 409);
+      } finally {
+        await b16.close();
+      }
+
+      // Configured trusted verifier behavior remains unchanged when called without evidence
+      const d16v = path.join(baseTmp, 'p116v');
+      const b16v = await startBroker({
+        port: 5762,
+        stateDir: d16v,
+        token: wTok,
+        ownerToken: oTok,
+        terminationVerifier: async ({ taskId, executionGen, requestId }) => ({
+          verified: true,
+          active: false,
+          taskId,
+          executionGen,
+          requestId,
+        }),
+      });
+      try {
+        const tvId = (await httpReq(5762, 'POST', '/tasks', oAuth, { idempotencyKey: 'p116-v', requestId: 'req-p116v', summary: 'verifier check' })).json.task.id;
+        assert.equal((await httpReq(5762, 'POST', `/tasks/${tvId}/approve`, oAuth, {})).statusCode, 200);
+        assert.equal((await httpReq(5762, 'POST', '/tasks/next', wAuth, {})).json.task.executionGen, 1);
+        assert.equal((await httpReq(5762, 'POST', `/tasks/${tvId}/cancel`, oAuth, {})).statusCode, 200);
+        const confirmed = await httpReq(5762, 'POST', `/tasks/${tvId}/cancel-confirm`, wAuth, { executionGen: 1 });
+        assert.equal(confirmed.statusCode, 200);
+        assert.equal(confirmed.json.task.state, 'CANCELLED');
+      } finally {
+        await b16v.close();
+      }
+
+      results['P1-16'] = 'PASS (P1-F03 broker_cancel_confirm schema + POST /tasks/next + deprecated GET + P1-F04 paused metadata)';
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });

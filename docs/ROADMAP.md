@@ -34,7 +34,7 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
   - Review Broker core and lifecycle contracts (`store.js`, `broker.js`, `webhook.js`).
   - Resolve remaining Event Foundation verification/acceptance items (`EF-5.1` / `EF-5.1.1` Owner acceptance).
   - Review Owner Console `1.0` / `1.1` correctness, observability coverage, and Owner acceptance.
-  - Clarify worker failure reporting, timeout, cancellation, and recovery contracts (`GOV-P1-1.1` implemented `POST /tasks/:id/fail` + `broker_report_failure` and idempotent `ackCancel`, pending independent Architect review and Owner acceptance; `P1-F02` `terminationVerifier` remains open for `P4`).
+  - Clarify worker failure reporting, timeout, cancellation, and recovery contracts (`GOV-P1-1.1` implemented `POST /tasks/:id/fail` + `broker_report_failure` and idempotent `ackCancel`; `GOV-P1-1.3` implemented `POST /tasks/next` + `paused` metadata + `broker_cancel_confirm` schema alignment; pending independent Architect review and Owner acceptance; `P1-F02` `terminationVerifier` remains open for `P4`).
 - **Dependencies:** `P0` exit; explicit Owner acceptance tracking separate from Architect review.
 - **Deliverables:** Closed foundation acceptance records and frozen task-execution/failure/cancel contract specifications.
 - **Exit Criteria:** Foundation contracts frozen; Owner acceptance status explicitly recorded for `EF-5.1`/`5.1.1` and `Owner Console 1.0`/`1.1`.

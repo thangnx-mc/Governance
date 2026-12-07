@@ -17,7 +17,7 @@ const TOOLS = [
   },
   {
     name: 'broker_next_task',
-    description: 'Pull the next QUEUED approved task (transitions QUEUED -> RUNNING).',
+    description: 'Pull the next QUEUED approved task (transitions QUEUED -> RUNNING) via POST /tasks/next and return { task, paused }.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: false },
   },
@@ -83,26 +83,14 @@ const TOOLS = [
   },
   {
     name: 'broker_cancel_confirm',
-    description: 'Request Broker-owned independent termination verification to transition CANCELLING -> CANCELLED (fails closed when no verifier is configured).',
+    description: 'Request Broker-owned independent termination verification to transition CANCELLING -> CANCELLED. Broker invokes its own trusted internal terminationVerifier and fails closed when none is configured.',
     inputSchema: {
       type: 'object',
       properties: {
         taskId: { type: 'string' },
         executionGen: { type: 'integer', minimum: 1 },
-        evidence: {
-          type: 'object',
-          properties: {
-            verified: { type: 'boolean' },
-            source: { type: 'string' },
-            taskId: { type: 'string' },
-            executionGen: { type: 'integer', minimum: 1 },
-            requestId: { type: 'string' },
-          },
-          required: ['verified', 'source', 'taskId', 'executionGen'],
-          additionalProperties: false,
-        },
       },
-      required: ['taskId', 'executionGen', 'evidence'],
+      required: ['taskId', 'executionGen'],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false },
@@ -152,7 +140,7 @@ async function callTool(params) {
     const p = args.taskId ? `/tasks/${encodeURIComponent(args.taskId)}` : '/tasks';
     res = await brokerRequest('GET', p);
   } else if (name === 'broker_next_task') {
-    res = await brokerRequest('GET', '/tasks/next');
+    res = await brokerRequest('POST', '/tasks/next');
   } else if (name === 'broker_heartbeat') {
     res = await brokerRequest('POST', `/tasks/${encodeURIComponent(args.taskId)}/heartbeat`, {
       executionGen: args.executionGen,
@@ -176,7 +164,6 @@ async function callTool(params) {
   } else if (name === 'broker_cancel_confirm') {
     res = await brokerRequest('POST', `/tasks/${encodeURIComponent(args.taskId)}/cancel-confirm`, {
       executionGen: args.executionGen,
-      evidence: args.evidence,
     });
   } else {
     return errResult(`Unknown tool: ${name}`);

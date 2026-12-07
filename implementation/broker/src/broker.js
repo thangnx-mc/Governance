@@ -222,10 +222,17 @@ function startBroker(options = {}) {
         return;
       }
 
-      if (req.method === 'GET' && p === '/tasks/next') {
+      function handleClaimNextTask() {
         requireRoles('worker', 'owner');
         const task = store.pullNextTask();
-        sendJson(res, 200, { task });
+        const paused = Boolean(store.getState().paused);
+        sendJson(res, 200, { task, paused });
+      }
+
+      // Deprecated alias for state-mutating task claim; POST /tasks/next is canonical.
+      if (req.method === 'GET' && p === '/tasks/next') {
+        res.setHeader('Deprecation', 'true');
+        handleClaimNextTask();
         return;
       }
 
@@ -266,6 +273,11 @@ function startBroker(options = {}) {
       }
 
       const body = req.method === 'POST' ? await readBody(req) : {};
+
+      if (req.method === 'POST' && p === '/tasks/next') {
+        handleClaimNextTask();
+        return;
+      }
 
       if (req.method === 'POST' && p === '/tasks') {
         requireRoles('owner');
