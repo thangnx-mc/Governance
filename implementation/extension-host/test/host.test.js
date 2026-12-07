@@ -11,7 +11,9 @@ const { PassThrough } = require('node:stream');
 const { startBroker } = require('../../broker/src/broker');
 const {
   DEFAULT_MAX_INBOUND_BYTES,
+  CHROMIUM_MAX_OUTBOUND_BYTES,
   FramingError,
+  resolveMaxOutboundBytes,
   encodeMessage,
   createFrameDecoder,
 } = require('../src/framing');
@@ -347,6 +349,128 @@ describe('extension-host <-> isolated Broker integration', () => {
     stdin.write(encodeMessage({ id: 1, op: 'health' }));
     stdin.end();
     await runPromise;
+  });
+
+  test('AC-C1-01 & AC-C1-02 & AC-C1-03: enforces immutable 1 MB outbound ceiling across encodeMessage, runStdioHost, and env config', async () => {
+    assert.equal(CHROMIUM_MAX_OUTBOUND_BYTES, 1024 * 1024);
+    assert.equal(resolveMaxOutboundBytes(2 * 1024 * 1024), CHROMIUM_MAX_OUTBOUND_BYTES);
+    assert.equal(resolveMaxOutboundBytes(1024), 1024);
+
+    // 1. Within configured limit succeeds (both small custom limit and exact 1 MB ceiling)
+    const smallOk = encodeMessage({ ok: true }, 64);
+    assert.equal(smallOk.readUInt32LE(0) <= 64, true);
+
+    const overhead = Buffer.byteLength('{"pad":""}', 'utf8');
+    const exact1MbObj = { pad: 'a'.repeat(CHROMIUM_MAX_OUTBOUND_BYTES - overhead) };
+    const exactFrame = encodeMessage(exact1MbObj, 2 * 1024 * 1024);
+    assert.equal(exactFrame.readUInt32LE(0), CHROMIUM_MAX_OUTBOUND_BYTES);
+
+    // 2. Exceeding 1 MB fails even when caller supplies a larger limit (2 MB)
+    const over1MbObj = { pad: 'a'.repeat(CHROMIUM_MAX_OUTBOUND_BYTES - overhead + 1) };
+    assert.throws(
+      () => encodeMessage(over1MbObj, 2 * 1024 * 1024),
+      (err) => err instanceof FramingError && err.code === 'OUTBOUND_TOO_LARGE'
+    );
+
+    // 3. runStdioHost cannot emit an outbound frame exceeding 1 MB even if maxOutboundBytes > 1 MB
+    const mockSrv = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(over1MbObj));
+    });
+    await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+    const mockPort = mockSrv.address().port;
+    try {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const outChunks = [];
+      stdout.on('data', (c) => outChunks.push(c));
+
+      const runPromise = runStdioHost({
+        stdin,
+        stdout,
+        stderr,
+        port: mockPort,
+        maxOutboundBytes: 2 * 1024 * 1024,
+        maxResponseBytes: 2 * 1024 * 1024,
+        credentialProvider: createStaticTestCredentialProvider('tok_mock'),
+      });
+      stdin.write(encodeMessage({ id: 'over1mb', op: 'tasks.list' }));
+      stdin.end();
+      await runPromise;
+
+      const outBuf = Buffer.concat(outChunks);
+      const payloadLen = outBuf.readUInt32LE(0);
+      assert.equal(payloadLen <= CHROMIUM_MAX_OUTBOUND_BYTES, true);
+      const frames = readAllFramesFromBuffer(outBuf);
+      assert.equal(frames.length, 1);
+      assert.equal(frames[0].value.ok, false);
+      assert.equal(frames[0].value.id, 'over1mb');
+      assert.equal(frames[0].value.error.code, 'OUTBOUND_TOO_LARGE');
+    } finally {
+      await new Promise((resolve) => mockSrv.close(resolve));
+    }
+
+    // 4. Env config above 1 MB clamps cleanly and normal responses still succeed; env below 1 MB reduces limit
+    const childHigh = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'host.js')], {
+      env: {
+        ...process.env,
+        BROKER_PORT: String(port),
+        BROKER_PET_TOKEN: petToken,
+        GOVERNANCE_HOST_MAX_OUTBOUND_BYTES: String(2 * 1024 * 1024),
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const highOut = [];
+    childHigh.stdout.on('data', (c) => highOut.push(c));
+    childHigh.stdin.write(encodeMessage({ id: 'env-high', op: 'health' }));
+    childHigh.stdin.end();
+    assert.equal(await new Promise((resolve) => childHigh.once('exit', resolve)), 0);
+    const highFrames = readAllFramesFromBuffer(Buffer.concat(highOut));
+    assert.equal(highFrames[0].value.ok, true);
+
+    const childLow = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'host.js')], {
+      env: {
+        ...process.env,
+        BROKER_PORT: String(port),
+        BROKER_PET_TOKEN: petToken,
+        GOVERNANCE_HOST_MAX_OUTBOUND_BYTES: '150',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const lowOut = [];
+    childLow.stdout.on('data', (c) => lowOut.push(c));
+    childLow.stdin.write(encodeMessage({ id: 'env-low', op: 'events.list' }));
+    childLow.stdin.end();
+    assert.equal(await new Promise((resolve) => childLow.once('exit', resolve)), 0);
+    const lowFrames = readAllFramesFromBuffer(Buffer.concat(lowOut));
+    assert.equal(lowFrames.length, 1);
+    assert.equal(lowFrames[0].value.ok, false);
+    assert.equal(lowFrames[0].value.error.code, 'OUTBOUND_TOO_LARGE');
+  });
+
+  test('AC-C1-04: maps Broker HTTP 403 to FORBIDDEN without exposing credentials or false success', async () => {
+    const mock403Srv = http.createServer((req, res) => {
+      res.writeHead(403, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden for role; Bearer tok_secret_403_test' }));
+    });
+    await new Promise((resolve) => mock403Srv.listen(0, '127.0.0.1', resolve));
+    const mockPort = mock403Srv.address().port;
+    try {
+      const handler = createHostHandler({
+        port: mockPort,
+        credentialProvider: createStaticTestCredentialProvider('tok_mock_403'),
+      });
+      const res = await handler.handleMessage({ id: 'f403', op: 'health' });
+      assert.equal(res.ok, false);
+      assert.equal(res.data, undefined);
+      assert.equal(res.error.code, 'FORBIDDEN');
+      assert.equal(res.error.statusCode, 403);
+      assert.equal(res.error.message.includes('tok_secret_403_test'), false);
+      assert.equal(res.error.message.includes('[REDACTED]'), true);
+    } finally {
+      await new Promise((resolve) => mock403Srv.close(resolve));
+    }
   });
 });
 

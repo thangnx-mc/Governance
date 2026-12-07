@@ -4,6 +4,7 @@
 const {
   DEFAULT_MAX_INBOUND_BYTES,
   DEFAULT_MAX_OUTBOUND_BYTES,
+  resolveMaxOutboundBytes,
   encodeMessage,
   createFrameDecoder,
 } = require('./framing');
@@ -163,7 +164,7 @@ function runStdioHost(options = {}) {
   const stdout = options.stdout || process.stdout;
   const stderr = options.stderr || process.stderr;
   const maxInboundBytes = options.maxInboundBytes || DEFAULT_MAX_INBOUND_BYTES;
-  const maxOutboundBytes = options.maxOutboundBytes || DEFAULT_MAX_OUTBOUND_BYTES;
+  const maxOutboundBytes = resolveMaxOutboundBytes(options.maxOutboundBytes);
   const decoder = createFrameDecoder({ maxInboundBytes });
   const { handleMessage } = createHostHandler(options);
 
@@ -183,11 +184,16 @@ function runStdioHost(options = {}) {
       frame = encodeMessage(obj, maxOutboundBytes);
     } catch (err) {
       logErr(`Outbound framing error: ${err.message}`);
-      frame = encodeMessage({
-        id: obj && obj.id !== undefined ? obj.id : null,
-        ok: false,
-        error: { code: err.code || 'OUTBOUND_TOO_LARGE', message: redactText(err.message) },
-      }, maxOutboundBytes);
+      try {
+        frame = encodeMessage({
+          id: obj && obj.id !== undefined ? obj.id : null,
+          ok: false,
+          error: { code: err.code || 'OUTBOUND_TOO_LARGE', message: redactText(err.message) },
+        }, maxOutboundBytes);
+      } catch (fallbackErr) {
+        logErr(`Fallback error frame exceeds limit (${maxOutboundBytes} bytes): ${fallbackErr.message}`);
+        return;
+      }
     }
     try {
       stdout.write(frame);
@@ -243,10 +249,10 @@ function runStdioHost(options = {}) {
 
 if (require.main === module) {
   const maxIn = Number(process.env.GOVERNANCE_HOST_MAX_INBOUND_BYTES || DEFAULT_MAX_INBOUND_BYTES);
-  const maxOut = Number(process.env.GOVERNANCE_HOST_MAX_OUTBOUND_BYTES || DEFAULT_MAX_OUTBOUND_BYTES);
+  const rawMaxOut = Number(process.env.GOVERNANCE_HOST_MAX_OUTBOUND_BYTES);
   runStdioHost({
     maxInboundBytes: Number.isInteger(maxIn) && maxIn > 0 ? maxIn : DEFAULT_MAX_INBOUND_BYTES,
-    maxOutboundBytes: Number.isInteger(maxOut) && maxOut > 0 ? maxOut : DEFAULT_MAX_OUTBOUND_BYTES,
+    maxOutboundBytes: resolveMaxOutboundBytes(Number.isInteger(rawMaxOut) && rawMaxOut > 0 ? rawMaxOut : DEFAULT_MAX_OUTBOUND_BYTES),
   }).then(() => process.exit(0));
 }
 

@@ -24,7 +24,7 @@ Constrained local stdio bridge between a future Chromium Browser Extension (Goog
 ## 2. Native Messaging Framing Protocol
 
 - **Framing (`src/framing.js`):** 4-byte unsigned little-endian integer (`UInt32LE`) length prefix followed by exact UTF-8 JSON object bytes.
-- **Bounds:** Default `MAX_INBOUND_MESSAGE_BYTES = 65536` (`64 KB`, configurable via `GOVERNANCE_HOST_MAX_INBOUND_BYTES`, capped at Chromium's `1 MB` inbound limit) and `DEFAULT_MAX_OUTBOUND_BYTES = 1048576` (`1 MB`, configurable via `GOVERNANCE_HOST_MAX_OUTBOUND_BYTES`).
+- **Bounds:** Default `MAX_INBOUND_MESSAGE_BYTES = 65536` (`64 KB`, configurable via `GOVERNANCE_HOST_MAX_INBOUND_BYTES`, capped at Chromium's `1 MB` inbound limit) and `CHROMIUM_MAX_OUTBOUND_BYTES = 1048576` (`1 MB` serialized JSON payload excluding the 4-byte length prefix). `GOVERNANCE_HOST_MAX_OUTBOUND_BYTES` and `maxOutboundBytes` may reduce the outbound limit below `1 MB`, but are clamped at `1048576` bytes (`resolveMaxOutboundBytes`) and can never exceed the immutable `1 MB` Chromium protocol ceiling.
 - **Stream Discipline:** Only framed JSON responses are written to `stdout`. All diagnostics and error logs go strictly to `stderr` with token/secret redaction.
 
 ---

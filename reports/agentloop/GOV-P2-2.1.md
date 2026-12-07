@@ -15,7 +15,7 @@
 
 Implemented `implementation/extension-host/` as a zero-dependency Node.js (`v24.16.0`) Chromium Native Messaging Host bridging `Browser Extension -> Native Messaging Host (stdio) -> Governance Broker (127.0.0.1)`:
 
-- **Framing (`src/framing.js`):** 4-byte `UInt32LE` length prefix + UTF-8 JSON object framing (`DEFAULT_MAX_INBOUND_BYTES = 64 KB`, capped at Chromium's `1 MB` limit; `DEFAULT_MAX_OUTBOUND_BYTES = 1 MB`), safely rejecting zero-length, oversized, malformed JSON, non-object JSON, split-chunk, and incomplete EOF frames.
+- **Framing (`src/framing.js`):** 4-byte `UInt32LE` length prefix + UTF-8 JSON object framing (`DEFAULT_MAX_INBOUND_BYTES = 64 KB`, capped at Chromium's `1 MB` limit; immutable `CHROMIUM_MAX_OUTBOUND_BYTES = 1 MB` serialized JSON payload excluding the 4-byte prefix, enforced via `resolveMaxOutboundBytes` in `encodeMessage()`, `runStdioHost()`, and `GOVERNANCE_HOST_MAX_OUTBOUND_BYTES`), safely rejecting zero-length, oversized, malformed JSON, non-object JSON, split-chunk, and incomplete EOF frames.
 - **Credential Provider (`src/credential-provider.js`):** `createEnvCredentialProvider` (`BROKER_PET_TOKEN`) and `createStaticTestCredentialProvider` abstractions preparing for future Windows DPAPI (`CurrentUser`) + restrictive NTFS ACL storage without claiming production-grade storage security against same-user local processes.
 - **Loopback Broker Client (`src/broker-client.js`):** Enforces `127.0.0.1` loopback-only host, omits `Origin` headers (preserving `broker.js:197`), enforces `2500 ms` timeout and `512 KB` max response size, validates JSON object responses, maps `401`/`403`/`404`/timeout/`ECONNREFUSED`, and redacts sensitive patterns (`Bearer *`, `whsec_*`, `sk-*`).
 - **Allowlisted Host Core (`src/host.js`):** Exposes strictly 4 read-only `pet` operations verified in `broker.js:218-274`:
@@ -54,7 +54,7 @@ Implemented `implementation/extension-host/` as a zero-dependency Node.js (`v24.
 
 ### 4.1 Unit & Isolated Broker Integration Suite
 - **Command:** `Set-Location C:\PROJECT\Governance\implementation\extension-host; node --test test\host.test.js`
-- **Exit Code:** `0` (`9/9 PASS` across `4` suites, `576.476 ms`):
+- **Exit Code:** `0` (`11/11 PASS` across `4` suites, `509.8178 ms` after `GOV-P2-2.1-C1`):
   - `AC-02`: `UInt32LE` framing (single, split-chunk, multi-frame) (`6.2799 ms`)
   - `AC-03`: zero-length, oversized, malformed JSON, non-object JSON, oversized outbound (`0.9456 ms`)
   - `AC-08`: credential provider abstraction + sensitive string redaction (`2.2617 ms`)
@@ -63,7 +63,9 @@ Implemented `implementation/extension-host/` as a zero-dependency Node.js (`v24.
   - `AC-04 & AC-07 & AC-10`: real `spawn()` child process `stdout` frame-only discipline, `stderr` diagnostics, zero token leaks, `401` invalid token, `404` unknown task, `BROKER_UNAVAILABLE` (`139.7032 ms`)
   - `AC-10`: invalid Broker JSON (`INVALID_BROKER_RESPONSE`), oversized response (`RESPONSE_TOO_LARGE`), and timeout (`BROKER_TIMEOUT`) (`98.7333 ms`)
   - `AC-04`: `runStdioHost` broken pipe (`EPIPE`) resilience (`4.9343 ms`)
-  - `AC-09`: Chrome & Edge manifest JSON validity, placeholder IDs, shared launcher (`1.2554 ms`)
+  - `AC-09`: Chrome & Edge manifest JSON validity, placeholder IDs, shared launcher (`0.7919ms`)
+  - `AC-C1-01..03`: immutable `1 MB` outbound ceiling across `encodeMessage()`, `runStdioHost()`, and `GOVERNANCE_HOST_MAX_OUTBOUND_BYTES` (`162.9369ms`)
+  - `AC-C1-04`: isolated mock Broker HTTP `403` -> `FORBIDDEN` with credential redaction (`3.9298ms`)
 
 ### 4.2 Registry Non-Registration & Secret Scan
 - `Test-Path "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.governance.broker_bridge"` -> **`False`**

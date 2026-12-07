@@ -2,7 +2,8 @@
 
 const DEFAULT_MAX_INBOUND_BYTES = 64 * 1024;
 const CHROMIUM_MAX_INBOUND_BYTES = 1024 * 1024;
-const DEFAULT_MAX_OUTBOUND_BYTES = 1024 * 1024;
+const CHROMIUM_MAX_OUTBOUND_BYTES = 1024 * 1024;
+const DEFAULT_MAX_OUTBOUND_BYTES = CHROMIUM_MAX_OUTBOUND_BYTES;
 
 class FramingError extends Error {
   constructor(code, message) {
@@ -12,16 +13,24 @@ class FramingError extends Error {
   }
 }
 
+function resolveMaxOutboundBytes(rawLimit) {
+  if (Number.isInteger(rawLimit) && rawLimit > 0) {
+    return Math.min(rawLimit, CHROMIUM_MAX_OUTBOUND_BYTES);
+  }
+  return DEFAULT_MAX_OUTBOUND_BYTES;
+}
+
 function encodeMessage(value, maxBytes = DEFAULT_MAX_OUTBOUND_BYTES) {
+  const effectiveMaxBytes = resolveMaxOutboundBytes(maxBytes);
   const json = JSON.stringify(value);
   if (typeof json !== 'string') {
     throw new FramingError('INVALID_OUTBOUND_MESSAGE', 'Outbound message is not JSON-serializable.');
   }
   const payload = Buffer.from(json, 'utf8');
-  if (payload.length === 0 || payload.length > maxBytes) {
+  if (payload.length === 0 || payload.length > effectiveMaxBytes) {
     throw new FramingError(
       'OUTBOUND_TOO_LARGE',
-      `Outbound message size (${payload.length} bytes) exceeds limit (${maxBytes} bytes).`
+      `Outbound message size (${payload.length} bytes) exceeds limit (${effectiveMaxBytes} bytes).`
     );
   }
   const header = Buffer.allocUnsafe(4);
@@ -101,8 +110,10 @@ function createFrameDecoder(options = {}) {
 module.exports = {
   DEFAULT_MAX_INBOUND_BYTES,
   CHROMIUM_MAX_INBOUND_BYTES,
+  CHROMIUM_MAX_OUTBOUND_BYTES,
   DEFAULT_MAX_OUTBOUND_BYTES,
   FramingError,
+  resolveMaxOutboundBytes,
   encodeMessage,
   createFrameDecoder,
 };
