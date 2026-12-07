@@ -239,6 +239,95 @@ describe('AC-02 & AC-07: Native Messaging lifecycle, truthful UI state, and send
     await assert.rejects(() => slowCtrl.sendQuery('tasks.list'), (e) => e.code === 'REQUEST_TIMEOUT');
     slowCtrl.disconnect();
   });
+
+  test('C1-01: ignores unsolicited, late, and duplicate responses; rejects mismatched op; preserves error-without-op compatibility', async () => {
+    const port = createMockPort();
+    const ctrl = createBridgeController({
+      runtimeId: 'ext-id-1',
+      timeoutMs: 30,
+      connectNative: () => port,
+    });
+
+    // 1. Unsolicited health response cannot set Broker Health to HEALTHY
+    const pTasks = ctrl.sendQuery('tasks.list');
+    const tasksReqId = port.sentMessages[0].id;
+    port.onMessage.emit({ id: 'unsolicited-999', ok: true, op: 'health', data: { ok: true, paused: false, count: 5 } });
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.UNKNOWN);
+    assert.equal(ctrl.getStatus().taskCount, null);
+
+    // 4. Mismatched op on pending request cannot resolve it as tasks.list
+    port.onMessage.emit({ id: tasksReqId, ok: true, op: 'health', data: { ok: true, paused: false, count: 5 } });
+    await assert.rejects(() => pTasks, (e) => e.code === 'INVALID_RESPONSE');
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.UNKNOWN);
+
+    // 5. Concurrent pending requests resolve strictly by matching id and op
+    const pHealth = ctrl.sendQuery('health');
+    const pEvents = ctrl.sendQuery('events.list');
+    const healthId = port.sentMessages[1].id;
+    const eventsId = port.sentMessages[2].id;
+    port.onMessage.emit({ id: eventsId, ok: true, op: 'events.list', data: { events: [] } });
+    const evRes = await pEvents;
+    assert.equal(evRes.id, eventsId);
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.UNKNOWN);
+
+    port.onMessage.emit({ id: healthId, ok: true, op: 'health', data: { ok: true, paused: true, count: 3 } });
+    const hRes = await pHealth;
+    assert.equal(hRes.id, healthId);
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.HEALTHY);
+    assert.equal(ctrl.getStatus().brokerPaused, true);
+    assert.equal(ctrl.getStatus().taskCount, 3);
+
+    // 3. Duplicate response after completion cannot overwrite health state
+    port.onMessage.emit({ id: healthId, ok: true, op: 'health', data: { ok: false, paused: false, count: 99 } });
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.HEALTHY);
+    assert.equal(ctrl.getStatus().taskCount, 3);
+
+    // 2. Late response after timeout cannot change health state
+    const pTimedOut = ctrl.sendQuery('health');
+    const timedOutId = port.sentMessages[3].id;
+    await assert.rejects(() => pTimedOut, (e) => e.code === 'REQUEST_TIMEOUT');
+    port.onMessage.emit({ id: timedOutId, ok: true, op: 'health', data: { ok: false, paused: false, count: 77 } });
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.HEALTHY);
+    assert.equal(ctrl.getStatus().taskCount, 3);
+
+    // 6. Host validation-error response omitting `op` remains compatible when `id` matches
+    const pErrNoOp = ctrl.sendQuery('tasks.list');
+    const errNoOpId = port.sentMessages[4].id;
+    port.onMessage.emit({ id: errNoOpId, ok: false, error: { code: 'INVALID_JSON', message: 'Malformed JSON' } });
+    const errRes = await pErrNoOp;
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.error.code, 'INVALID_JSON');
+  });
+
+  test('C1-02: disconnect from HEALTHY, UNHEALTHY, and ERROR sets brokerHealth=UNKNOWN, clears metrics, and rejects pending', async () => {
+    for (const [label, healthPayload] of [
+      ['HEALTHY', { ok: true, op: 'health', data: { ok: true, paused: true, count: 4 } }],
+      ['UNHEALTHY', { ok: true, op: 'health', data: { ok: false, paused: false, count: 2 } }],
+      ['ERROR', { ok: false, op: 'health', error: { code: 'BROKER_UNAVAILABLE', message: 'down' } }],
+    ]) {
+      const port = createMockPort();
+      const ctrl = createBridgeController({
+        runtimeId: 'ext-id-1',
+        timeoutMs: 5000,
+        connectNative: () => port,
+      });
+      const pHealth = ctrl.sendQuery('health');
+      const hId = port.sentMessages[0].id;
+      port.onMessage.emit({ id: hId, ...healthPayload });
+      await pHealth;
+      assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES[label]);
+
+      const pPending = ctrl.sendQuery('tasks.list');
+      port.onDisconnect.emit(port);
+      await assert.rejects(() => pPending, (e) => e.code === 'HOST_DISCONNECTED');
+
+      const after = ctrl.getStatus();
+      assert.equal(after.hostConnection, CONNECTION_STATES.DISCONNECTED);
+      assert.equal(after.brokerHealth, BROKER_HEALTH_STATES.UNKNOWN);
+      assert.equal(after.brokerPaused, null);
+      assert.equal(after.taskCount, null);
+    }
+  });
 });
 
 describe('AC-06 & AC-08 & AC-10: Credential hygiene & safe DOM text rendering', () => {

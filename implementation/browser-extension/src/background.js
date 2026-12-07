@@ -59,9 +59,9 @@ export function createBridgeController(options = {}) {
     status = {
       ...status,
       hostConnection: runtimeErr ? CONNECTION_STATES.ERROR : CONNECTION_STATES.DISCONNECTED,
-      brokerHealth: status.brokerHealth === BROKER_HEALTH_STATES.HEALTHY
-        ? BROKER_HEALTH_STATES.UNKNOWN
-        : status.brokerHealth,
+      brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+      brokerPaused: null,
+      taskCount: null,
       lastError: runtimeErr ? redactSensitiveText(runtimeErr) : status.lastError,
       lastUpdatedAt: new Date().toISOString(),
     };
@@ -69,31 +69,37 @@ export function createBridgeController(options = {}) {
   }
 
   function handlePortMessage(rawMsg) {
-    let validated;
-    const reqId = rawMsg && typeof rawMsg === 'object' && (typeof rawMsg.id === 'string' || Number.isInteger(rawMsg.id))
+    const reqId = rawMsg && typeof rawMsg === 'object' && !Array.isArray(rawMsg)
+      && (typeof rawMsg.id === 'string' || Number.isInteger(rawMsg.id))
       ? rawMsg.id
       : null;
     const entry = reqId !== null ? pending.get(reqId) : null;
-
-    try {
-      validated = validateIncomingResponse(rawMsg, entry ? entry.op : null);
-    } catch (err) {
-      const cleanErr = redactSensitiveText(err.message || 'Malformed Native Messaging response.');
-      status = {
-        ...status,
-        brokerHealth: BROKER_HEALTH_STATES.ERROR,
-        lastError: cleanErr,
-        lastUpdatedAt: new Date().toISOString(),
-      };
-      if (entry) {
-        clearTimeout(entry.timer);
-        pending.delete(reqId);
-        entry.reject(err);
-      }
+    // Ignore unsolicited, duplicate, late, or uncorrelated responses without mutating state.
+    if (!entry) {
       return;
     }
 
-    if (validated.op === 'health' || (entry && entry.op === 'health')) {
+    let validated;
+    try {
+      validated = validateIncomingResponse(rawMsg, entry.op);
+    } catch (err) {
+      const cleanErr = redactSensitiveText(err.message || 'Malformed Native Messaging response.');
+      clearTimeout(entry.timer);
+      pending.delete(reqId);
+      status = {
+        ...status,
+        ...(entry.op === 'health' ? { brokerHealth: BROKER_HEALTH_STATES.ERROR } : {}),
+        lastError: cleanErr,
+        lastUpdatedAt: new Date().toISOString(),
+      };
+      entry.reject(err);
+      return;
+    }
+
+    clearTimeout(entry.timer);
+    pending.delete(reqId);
+
+    if (entry.op === 'health') {
       if (validated.ok && validated.data.ok === true) {
         status = {
           ...status,
@@ -131,11 +137,7 @@ export function createBridgeController(options = {}) {
       };
     }
 
-    if (entry) {
-      clearTimeout(entry.timer);
-      pending.delete(reqId);
-      entry.resolve(validated);
-    }
+    entry.resolve(validated);
   }
 
   function ensureConnected() {
@@ -225,6 +227,8 @@ export function createBridgeController(options = {}) {
       ...status,
       hostConnection: CONNECTION_STATES.DISCONNECTED,
       brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+      brokerPaused: null,
+      taskCount: null,
       lastUpdatedAt: new Date().toISOString(),
     };
   }

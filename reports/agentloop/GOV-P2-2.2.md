@@ -37,7 +37,7 @@
 | `implementation/browser-extension/src/popup.css` | Created | Minimal popup styling |
 | `implementation/browser-extension/src/popup.js` | Created | Safe `textContent`-only DOM rendering |
 | `implementation/browser-extension/README.md` | Created | Setup, testing, and Chrome/Edge unpacked loading instructions |
-| `implementation/browser-extension/test/extension.test.js` | Created | Automated MV3/protocol/lifecycle/XSS/hygiene tests (`8` tests) |
+| `implementation/browser-extension/test/extension.test.js` | Created | Automated MV3/protocol/lifecycle/XSS/hygiene tests (`10` tests after `GOV-P2-2.2-C1`) |
 | `reports/agentloop/GOV-P2-2.2.md` | Created | This implementation & evidence report |
 
 *(Zero files modified in `implementation/broker/`, `implementation/extension-host/`, Windows Registry, or browser profiles.)*
@@ -61,7 +61,7 @@
 
 ## 6. Security Controls & Limitations
 
-- **Truthful State Machine:** Host `CONNECTED` never implies Broker `HEALTHY`; `brokerHealth` transitions to `HEALTHY` only after a validated `ok: true, data: { ok: true, paused, count }` `health` response.
+- **Truthful State Machine:** Host `CONNECTED` never implies Broker `HEALTHY`; `brokerHealth` transitions to `HEALTHY` only after a correlated `health` response succeeds (`ok: true, data: { ok: true, paused, count }`), ignores unsolicited/duplicate/late/mismatched-`op` responses, and resets `brokerHealth = UNKNOWN`, `brokerPaused = null`, and `taskCount = null` unconditionally on Host disconnect (`GOV-P2-2.2-C1`).
 - **Credential Hygiene:** Zero tokens in Extension JS/HTML/storage; `redactSensitiveText()` strips `Bearer *`, `whsec_*`, `sk-*` before rendering errors.
 - **Safe Rendering:** `popup.js` uses `document.createElement` and `textContent` exclusively.
 - **Limitations (`[NOT VERIFIED]`):** Native Messaging `allowed_origins` is a browser-enforced origin authorization boundary (not an OS boundary); Extension IDs are not pinned yet; live Chrome/Edge-to-Host runtime integration is not verified in this task.
@@ -72,10 +72,10 @@
 
 1. **Extension Suite:**
    - **Command:** `Set-Location C:\PROJECT\Governance\implementation\browser-extension; node --test test\extension.test.js`
-   - **Exit Code:** `0` (`8/8 PASS` across `4` suites, `135.6484 ms`).
+   - **Exit Code:** `0` (`10/10 PASS` across `4` suites, `183.3978 ms` after `GOV-P2-2.2-C1`).
 2. **Native Messaging Host Regression Suite (`AC-11`):**
    - **Command:** `Set-Location C:\PROJECT\Governance\implementation\extension-host; node --test test\host.test.js`
-   - **Exit Code:** `0` (`11/11 PASS` across `4` suites, `480.0764 ms`).
+   - **Exit Code:** `0` (`11/11 PASS` across `4` suites, `516.0905 ms`).
 3. **Registry Non-Registration Check:**
    - `Test-Path "HKCU:\Software\Google\Chrome\NativeMessagingHosts\com.governance.broker_bridge"` -> `False`
    - `Test-Path "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge"` -> `False`
@@ -97,7 +97,7 @@
 | `AC-08` Safe Rendering | **`PASS`** | `[VERIFIED]` `<script>` / `<img>` payloads rendered as literal `textContent`. |
 | `AC-09` Cross-Browser Build | **`PASS`** | `[VERIFIED]` single shared MV3 codebase for Chrome & Edge; loading instructions in `README.md`. |
 | `AC-10` Scope Integrity | **`PASS`** | `[VERIFIED]` zero forbidden files/configs/Registry changed. |
-| `AC-11` Regression | **`PASS`** | `[VERIFIED]` `extension.test.js` `8/8 PASS`; `host.test.js` `11/11 PASS`. |
+| `AC-11` Regression | **`PASS`** | `[VERIFIED]` `extension.test.js` `10/10 PASS`; `host.test.js` `11/11 PASS`. |
 
 ---
 
