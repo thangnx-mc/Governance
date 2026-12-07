@@ -69,7 +69,7 @@ const TOOLS = [
   },
   {
     name: 'broker_cancel_ack',
-    description: 'Acknowledge cancellation after worker execution has ceased.',
+    description: 'Record worker cancellation acknowledgment for a CANCELLING task (does not independently verify OS process termination or transition to CANCELLED; terminal cancellation requires the trusted Broker termination verifier via broker_cancel_confirm).',
     inputSchema: {
       type: 'object',
       properties: {

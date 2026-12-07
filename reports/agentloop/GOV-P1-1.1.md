@@ -132,13 +132,14 @@ Verified prior to any edits (`git rev-parse HEAD`, `git rev-parse origin/main`, 
 | `AC-09` Regression | `PASS` | `phase1.test.js` `30/30 PASS`; `ef51.test.js` `7/7 PASS`. |
 | `AC-10` Audit Accuracy | `PASS` | `GOV-P1-1.0.md` cancellation semantics clarified without rewriting historical facts. |
 | `AC-11` Documentation Quality | `PASS` | `git diff --check` verified prior to commit. |
-| `AC-12` Git Handoff | `PENDING COMMIT` | Single consolidated commit + push to `origin/main` + `HEAD == origin/main` verified immediately after report creation. |
+| `AC-12` Git Handoff | `PASS` | Implementation commit `3fdfb409c0a3a04f4adde49215476fe5ebc0c78c` pushed to `origin/main`; `HEAD == origin/main` and clean working tree (Agent-reported evidence; not independently verified by Architect). |
 
 ---
 
 ## 11. Commit & Push Verification
 
-- Single consolidated commit on `main` and push verification (`HEAD == origin/main` and clean `git status`) are executed as the final handoff step for `AC-12` and reported in the task handoff summary.
+- **Implementation Commit:** `3fdfb409c0a3a04f4adde49215476fe5ebc0c78c` on `main` (`GOV-P1-1.1: implement worker failure reporting and idempotent cancel-ack`).
+- **Push & Tree Verification (Agent-reported evidence):** Pushed to `origin/main`; `git rev-parse HEAD` and `git rev-parse origin/main` both returned `3fdfb409c0a3a04f4adde49215476fe5ebc0c78c`, and `git status --short` returned a clean working tree. Local working-tree state is Agent-reported evidence and is not claimed as independently verified by the Architect.
 
 ---
 
