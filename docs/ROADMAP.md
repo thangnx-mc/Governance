@@ -14,7 +14,9 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ---
 
-## `P0` — Baseline & Governance Alignment (`[IN PROGRESS / CURRENT]`)
+## `P0` — Baseline & Governance Alignment (`[COMPLETE — Architect Review PASS; Owner Product Acceptance PENDING]`)
+
+- **Review Status:** `GOV-ROADMAP-1.0` received independent Architect review **`PASS`** (overall product Owner acceptance remains **`PENDING OWNER`**).
 
 - **Objectives:** Establish the Owner-approved near-unattended orchestration direction; align role boundaries (Owner, ChatGPT Architect/Reviewer, Antigravity Agent, Broker, Runner, Owner Console); enforce separation between execution completion (`COMPLETED`), independent review (`PASS`), and Owner acceptance; maintain one canonical roadmap.
 - **Main Workstreams:** Canonical documentation alignment (`ROADMAP.md`, `PROJECT_CONTEXT.md`, `ARCHITECTURE.md`) and baseline freeze discipline.
