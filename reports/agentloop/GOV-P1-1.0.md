@@ -124,7 +124,7 @@ The existing Broker core is **strong** on `executionGen` fencing, atomic persist
 | --- | --- | --- | --- | --- | --- |
 | **1 (Blocker)** | `GOV-P1-1.1` | `C` | Implement `executionGen`-fenced `POST /tasks/:id/fail` (`worker \| owner`) + `ackCancel` idempotency + tests | `GOV-P1-1.0` | **`P3` & `P4`** |
 | **2 (Blocker)** | `GOV-P1-1.2` | `C` | Define & implement Broker `terminationVerifier` interface for Runner Job Object cancellation (`cancel-confirm`) | `GOV-P1-1.0` | **`P4`** |
-| **3 (Cleanup)** | `GOV-P1-1.3` | `B` | Align `broker-mcp.js` `broker_cancel_confirm` schema/description and add `POST /tasks/next` idempotency/pause metadata | `GOV-P1-1.0` | Deferrable |
+| **3 (Cleanup)** | `GOV-P1-1.3` | `B` | Align `broker-mcp.js` `broker_cancel_confirm` schema/description, introduce `POST /tasks/next` as canonical HTTP method, and expose `paused` metadata (request-level claim deduplication not implemented) | `GOV-P1-1.0` | Deferrable |
 
 ---
 

@@ -65,6 +65,14 @@ Verified prior to editing (`git rev-parse HEAD`, `git rev-parse origin/main`, `g
   - **`GET /tasks/next`** is retained temporarily as a backward-compatible deprecated alias (`Deprecation: true` response header, same `worker | owner` RBAC and `{ task, paused }` payload).
   - **`broker_next_task`** calls `POST /tasks/next`.
 
+### 4.3 Task Claim Retry Semantics & Non-Idempotency (`POST /tasks/next`)
+
+- `POST /tasks/next` is a **state-mutating claim operation**, not a request-idempotent endpoint.
+- Repeating a `POST /tasks/next` request executes a new claim operation rather than an idempotent replay.
+- If a client sends `POST /tasks/next`, the Broker commits the claim (`QUEUED -> RUNNING`), and the HTTP response is lost before reaching the client, retrying the same `POST` request may claim another queued task.
+- The current implementation has **no** request ID, claim idempotency key, or response-replay cache for task claims.
+- The existing single-claim test (`P1-16`) proves that a task is not claimed twice after transitioning to `RUNNING`; it does **not** prove that retrying the same HTTP request returns the original claim response.
+
 ---
 
 ## 5. Backward-Compatibility Decision
@@ -121,5 +129,6 @@ Verified prior to editing (`git rev-parse HEAD`, `git rev-parse origin/main`, `g
 ## 9. Remaining Blockers & Limitations
 
 - **`P1-F02` (HIGH — Blocker for `P4`):** `options.terminationVerifier` remains `null` by default; `POST /tasks/:id/cancel-confirm` fails closed with `409` until `GOV-P1-1.2` / `P4` termination verification is designed and verified.
+- **Task Claim Retry Limitation (Future Runner Integration):** `POST /tasks/next` has no request-level idempotency key or response replay mechanism; lost claim responses followed by blind client retries can claim an additional queued task while the first claimed task remains `RUNNING` until lease expiry. Future Runner integration must account for this boundary.
 - **Unattended Runner & `DEC-11`:** Unattended Runner execution remains **NOT IMPLEMENTED and NOT AUTHORIZED**.
 - **Git Handoff:** Single consolidated commit on `main`, pushed to `origin/main` with `HEAD == origin/main` and clean working tree (Agent-reported evidence; independent Architect review remains separate).
