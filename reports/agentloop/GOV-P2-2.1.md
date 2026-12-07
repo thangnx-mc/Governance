@@ -43,7 +43,7 @@ Implemented `implementation/extension-host/` as a zero-dependency Node.js (`v24.
 | `implementation/extension-host/manifests/com.governance.broker_bridge.chrome.json` | Created | Unregistered Chrome Native Messaging manifest template |
 | `implementation/extension-host/manifests/com.governance.broker_bridge.edge.json` | Created | Unregistered Edge Native Messaging manifest template |
 | `implementation/extension-host/README.md` | Created | Architecture, protocol, manifests, test setup & `P2-2.2`/`2.3` prerequisites |
-| `implementation/extension-host/test/host.test.js` | Created | `node --test` unit & isolated Broker integration suite (`9` tests) |
+| `implementation/extension-host/test/host.test.js` | Created | `node --test` unit & isolated Broker integration suite (`11` tests after `GOV-P2-2.1-C1`) |
 | `reports/agentloop/GOV-P2-2.1.md` | Created | This implementation & evidence report |
 
 *(Zero Broker source, Owner Console source, Antigravity config, or Windows Registry files modified.)*
@@ -89,7 +89,7 @@ Implemented `implementation/extension-host/` as a zero-dependency Node.js (`v24.
 | `AC-08` Credential Provider | **`PASS`** | `credential-provider.js` + `host.test.js` (`2.2617 ms`). |
 | `AC-09` Cross-Browser Manifests | **`PASS`** | Chrome & Edge templates validated (`1.2554 ms`). |
 | `AC-10` Error Handling | **`PASS`** | `401`, `404`, `BROKER_UNAVAILABLE`, `BROKER_TIMEOUT`, `INVALID_BROKER_RESPONSE`, `RESPONSE_TOO_LARGE` tested. |
-| `AC-11` Automated Tests | **`PASS`** | `node --test test\host.test.js`: `9/9 PASS` (exit `0`). |
+| `AC-11` Automated Tests | **`PASS`** | `node --test test\host.test.js`: `11/11 PASS` (exit `0`). |
 | `AC-12` Security Boundary | **`PASS`** | Arbitrary URL, path, header, and command inputs rejected. |
 | `AC-13` No Machine Registration | **`PASS`** | Both Chrome & Edge `HKCU` `NativeMessagingHosts` keys verified `False`. |
 | `AC-14` Documentation | **`PASS`** | `implementation/extension-host/README.md` created. |
