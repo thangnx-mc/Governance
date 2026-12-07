@@ -1,0 +1,9 @@
+{
+  "name": "com.governance.broker_bridge",
+  "description": "TEMPLATE ONLY (UNREGISTERED): Governance Broker read-only Native Messaging Host for Google Chrome",
+  "path": "..\\bin\\governance-broker-host.cmd",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_PINNED_CHROME_EXTENSION_ID/"
+  ]
+}
