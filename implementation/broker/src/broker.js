@@ -358,7 +358,7 @@ function startBroker(options = {}) {
         return;
       }
 
-      const m = /^\/tasks\/([^/]+)\/(approve|abort|heartbeat|result|cancel|cancel-ack|cancel-confirm|ack-failure)$/.exec(p);
+      const m = /^\/tasks\/([^/]+)\/(approve|abort|heartbeat|result|fail|cancel|cancel-ack|cancel-confirm|ack-failure)$/.exec(p);
       if (req.method === 'POST' && m) {
         const id = decodePathParam(m[1]);
         const action = m[2];
@@ -375,6 +375,13 @@ function startBroker(options = {}) {
         } else if (action === 'result') {
           requireRoles('worker', 'owner');
           task = store.reportResult(id, body.executionGen, body.summary);
+        } else if (action === 'fail') {
+          requireRoles('worker', 'owner');
+          task = store.failTask(id, body.executionGen, body.reason, {
+            reportedBy: role,
+            errorCode: body.errorCode,
+            exitCode: body.exitCode,
+          });
         } else if (action === 'cancel') {
           requireRoles('owner');
           task = store.requestCancel(id);

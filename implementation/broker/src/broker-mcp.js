@@ -51,6 +51,23 @@ const TOOLS = [
     annotations: { readOnlyHint: false },
   },
   {
+    name: 'broker_report_failure',
+    description: 'Report an execution failure for a RUNNING task (transitions RUNNING -> FAILED; does not verify OS process termination).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string' },
+        executionGen: { type: 'integer', minimum: 1 },
+        reason: { type: 'string', minLength: 1, maxLength: 256 },
+        errorCode: { type: 'string', minLength: 1, maxLength: 64 },
+        exitCode: { type: 'integer' },
+      },
+      required: ['taskId', 'executionGen', 'reason'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+  },
+  {
     name: 'broker_cancel_ack',
     description: 'Acknowledge cancellation after worker execution has ceased.',
     inputSchema: {
@@ -144,6 +161,13 @@ async function callTool(params) {
     res = await brokerRequest('POST', `/tasks/${encodeURIComponent(args.taskId)}/result`, {
       executionGen: args.executionGen,
       summary: args.summary,
+    });
+  } else if (name === 'broker_report_failure') {
+    res = await brokerRequest('POST', `/tasks/${encodeURIComponent(args.taskId)}/fail`, {
+      executionGen: args.executionGen,
+      reason: args.reason,
+      ...(args.errorCode !== undefined ? { errorCode: args.errorCode } : {}),
+      ...(args.exitCode !== undefined ? { exitCode: args.exitCode } : {}),
     });
   } else if (name === 'broker_cancel_ack') {
     res = await brokerRequest('POST', `/tasks/${encodeURIComponent(args.taskId)}/cancel-ack`, {

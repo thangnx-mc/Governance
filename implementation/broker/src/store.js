@@ -51,6 +51,8 @@ const MAX_TOMBSTONES = 50;
 const MAX_UNPIN_TRANSACTIONS = 10;
 const MAX_RAW_CALLBACK_URL_BYTES = 1024;
 const MAX_CALLBACK_URL_BYTES = 512;
+const MAX_FAILURE_REASON_BYTES = 256;
+const MAX_FAILURE_ERROR_CODE_BYTES = 64;
 const MIN_SUBSCRIPTION_TTL_MS = 60 * 1000;
 const MAX_SUBSCRIPTION_TTL_MS = 72 * 60 * 60 * 1000;
 const DEFAULT_SUBSCRIPTION_TTL_MS = 60 * 60 * 1000;
@@ -1176,6 +1178,96 @@ function createStore(stateDir, options = {}) {
     return candidateTask;
   }
 
+  function failTask(id, executionGen, reason, options = {}) {
+    if (!Number.isInteger(executionGen) || executionGen < 1) {
+      throw new StoreError(400, 'executionGen must be a positive integer.');
+    }
+    if (typeof reason !== 'string' || !reason.trim()) {
+      throw new StoreError(400, 'reason must be a non-empty string.');
+    }
+    const trimmedReason = reason.trim();
+    if (Buffer.byteLength(trimmedReason, 'utf8') > MAX_FAILURE_REASON_BYTES) {
+      throw new StoreError(413, `Failure reason exceeds ${MAX_FAILURE_REASON_BYTES} byte limit.`);
+    }
+    const reportedBy = options && (options.reportedBy === 'worker' || options.reportedBy === 'owner')
+      ? options.reportedBy
+      : 'worker';
+    let errorCode;
+    if (options && options.errorCode !== undefined) {
+      if (typeof options.errorCode !== 'string' || !options.errorCode.trim()) {
+        throw new StoreError(400, 'errorCode must be a non-empty string when provided.');
+      }
+      errorCode = options.errorCode.trim();
+      if (Buffer.byteLength(errorCode, 'utf8') > MAX_FAILURE_ERROR_CODE_BYTES) {
+        throw new StoreError(413, `errorCode exceeds ${MAX_FAILURE_ERROR_CODE_BYTES} byte limit.`);
+      }
+      if (!/^[A-Za-z0-9_.:-]+$/.test(errorCode)) {
+        throw new StoreError(400, 'errorCode contains invalid characters.');
+      }
+    }
+    let exitCode;
+    if (options && options.exitCode !== undefined) {
+      if (!Number.isInteger(options.exitCode)) {
+        throw new StoreError(400, 'exitCode must be an integer when provided.');
+      }
+      exitCode = options.exitCode;
+    }
+
+    expireStaleLeases();
+    const task = findTask(id);
+    if (task.state !== STATES.RUNNING || task.executionGen !== executionGen) {
+      throw new StoreError(409, `Rejected failure report (state=${task.state}, expectedGen=${task.executionGen}).`);
+    }
+
+    const nowIso = new Date().toISOString();
+    const failureDetails = {
+      taskId: task.id,
+      executionGen,
+      reportedBy,
+      reportedAt: nowIso,
+      reason: trimmedReason,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      processTerminationVerified: false,
+    };
+    const candidateTask = {
+      ...task,
+      state: STATES.FAILED,
+      leaseExpiresAt: null,
+      failureDetails,
+      updatedAt: nowIso,
+    };
+    if (Buffer.byteLength(JSON.stringify(candidateTask), 'utf8') > MAX_TASK_BYTES) {
+      throw new StoreError(413, 'Task metadata exceeds 8 KB limit.');
+    }
+
+    const idx = tasks.indexOf(task);
+    let nextState = { ...currentSnapshot(), tasks: tasks.map((t, i) => (i === idx ? candidateTask : t)) };
+    ({ state: nextState } = resolveTaskAttentionInState(nextState, task.id, executionGen, nowIso, reportedBy, 'task_execution_failed'));
+    nextState = appendEvent(nextState, {
+      eventKind: 'task',
+      eventType: 'task.failed',
+      taskId: task.id,
+      executionGen,
+      timestamp: nowIso,
+      attentionAction: 'open',
+      stateAtEmit: STATES.FAILED,
+      severity: 'error',
+      requiresOwnerAction: true,
+      payload: {
+        state: STATES.FAILED,
+        previousState: STATES.RUNNING,
+        reportedBy,
+        reason: trimmedReason,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+      },
+    });
+    commitEnvelope(nextState);
+    writeLog('task_failed', `taskId=${candidateTask.id} gen=${candidateTask.executionGen} by=${reportedBy}`);
+    return candidateTask;
+  }
+
   function requestCancel(id) {
     expireStaleLeases();
     const task = findTask(id);
@@ -1214,6 +1306,9 @@ function createStore(stateDir, options = {}) {
     const task = findTask(id);
     if (task.state !== STATES.CANCELLING || task.executionGen !== executionGen) {
       throw new StoreError(409, `Cannot ack cancel (state=${task.state}, expectedGen=${task.executionGen}).`);
+    }
+    if (task.cancelAckAt !== null && task.cancelAckAt !== undefined) {
+      return task;
     }
     const nowIso = new Date().toISOString();
     const candidateTask = {
@@ -2378,6 +2473,8 @@ function createStore(stateDir, options = {}) {
     MAX_UNPIN_TRANSACTIONS,
     MAX_RAW_CALLBACK_URL_BYTES,
     MAX_CALLBACK_URL_BYTES,
+    MAX_FAILURE_REASON_BYTES,
+    MAX_FAILURE_ERROR_CODE_BYTES,
     MIN_SUBSCRIPTION_TTL_MS,
     MAX_SUBSCRIPTION_TTL_MS,
     DEFAULT_SUBSCRIPTION_TTL_MS,
@@ -2388,6 +2485,7 @@ function createStore(stateDir, options = {}) {
     pullNextTask,
     heartbeat,
     reportResult,
+    failTask,
     requestCancel,
     ackCancel,
     confirmCancel,

@@ -212,6 +212,7 @@ async function run() {
           'broker_next_task',
           'broker_heartbeat',
           'broker_report_result',
+          'broker_report_failure',
           'broker_cancel_ack',
           'broker_cancel_confirm',
         ]);
@@ -221,7 +222,7 @@ async function run() {
         assert.equal(stateCall.result.structuredContent.count, 0);
 
         await new Promise((resolve) => { mcp.once('exit', resolve); mcp.stdin.end(); });
-        results['P1-04'] = 'PASS (stdio initialize, 6 exact tools/list schemas, broker_task_state call)';
+        results['P1-04'] = 'PASS (stdio initialize, 7 exact tools/list schemas, broker_task_state call)';
       } finally {
         await broker.close();
       }
@@ -3060,6 +3061,292 @@ async function run() {
       }
 
       results['EF-4.4.1'] = 'PASS (pet/orch/owner rejected 400 RESERVED_CONSUMER_ID without mutation; valid sub & pull consumers unaffected)';
+    }
+
+    // P1-14: Worker Failure Reporting (POST /tasks/:id/fail) & broker_report_failure MCP
+    {
+      const d14 = path.join(baseTmp, 'p114');
+      const wTok = `tok_w114_${crypto.randomBytes(6).toString('hex')}`;
+      const oTok = `tok_o114_${crypto.randomBytes(6).toString('hex')}`;
+      const pTok = `tok_p114_${crypto.randomBytes(6).toString('hex')}`;
+      const wAuth = { authorization: `Bearer ${wTok}` };
+      const oAuth = { authorization: `Bearer ${oTok}` };
+      const pAuth = { authorization: `Bearer ${pTok}` };
+
+      let b14 = await startBroker({ port: 5761, stateDir: d14, token: wTok, ownerToken: oTok, petToken: pTok });
+      let failedTaskId;
+      let failedTaskGen;
+      try {
+        // 1. Unknown task -> 404
+        const unk = await httpReq(5761, 'POST', '/tasks/tsk-doesnotexist/fail', wAuth, {
+          executionGen: 1,
+          reason: 'missing task',
+        });
+        assert.equal(unk.statusCode, 404);
+
+        // Create task -> AWAITING_APPROVAL (non-RUNNING rejected 409)
+        const c1 = await httpReq(5761, 'POST', '/tasks', oAuth, { idempotencyKey: 'p114-1', summary: 'fail test 1' });
+        assert.equal(c1.statusCode, 201);
+        const t1Id = c1.json.task.id;
+        failedTaskId = t1Id;
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: 'too early' })).statusCode, 409);
+
+        // Approve -> QUEUED (non-RUNNING rejected 409)
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/approve`, oAuth, {})).statusCode, 200);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: 'still queued' })).statusCode, 409);
+
+        // Pull -> RUNNING (gen 1)
+        const pulled1 = await httpReq(5761, 'GET', '/tasks/next', wAuth);
+        assert.equal(pulled1.statusCode, 200);
+        assert.equal(pulled1.json.task.state, 'RUNNING');
+        assert.equal(pulled1.json.task.executionGen, 1);
+        failedTaskGen = pulled1.json.task.executionGen;
+
+        // 3. Pet cannot report failure -> 403
+        const petFail = await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, pAuth, { executionGen: 1, reason: 'pet blocked' });
+        assert.equal(petFail.statusCode, 403);
+
+        // 4. Wrong generation -> 409
+        const wrongGen = await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 99, reason: 'wrong gen' });
+        assert.equal(wrongGen.statusCode, 409);
+
+        // 6. Missing / invalid reason or generation -> 400
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 0, reason: 'bad gen' })).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: '1', reason: 'bad gen type' })).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: '' })).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: '   ' })).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1 })).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: 'bad code', errorCode: 'bad code with spaces' })).statusCode, 400);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: 'bad exit', exitCode: '3' })).statusCode, 400);
+
+        // 7. Excessive input -> 413
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: 'x'.repeat(257) })).statusCode, 413);
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: 'too long code', errorCode: 'E'.repeat(65) })).statusCode, 413);
+
+        // 1. Worker reports failure for active generation -> RUNNING -> FAILED
+        const wFail = await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, {
+          executionGen: 1,
+          reason: 'CLI exited with print timeout',
+          errorCode: 'PRINT_TIMEOUT',
+          exitCode: 3,
+        });
+        assert.equal(wFail.statusCode, 200);
+        assert.equal(wFail.json.task.state, 'FAILED');
+        assert.equal(wFail.json.task.executionGen, 1);
+        assert.equal(wFail.json.task.leaseExpiresAt, null);
+        assert.equal(wFail.json.task.failureDetails.reportedBy, 'worker');
+        assert.equal(wFail.json.task.failureDetails.reason, 'CLI exited with print timeout');
+        assert.equal(wFail.json.task.failureDetails.errorCode, 'PRINT_TIMEOUT');
+        assert.equal(wFail.json.task.failureDetails.exitCode, 3);
+        assert.equal(wFail.json.task.failureDetails.processTerminationVerified, false);
+
+        // Re-reporting on FAILED task -> 409; no automatic requeue
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t1Id}/fail`, wAuth, { executionGen: 1, reason: 'duplicate' })).statusCode, 409);
+        assert.equal((await httpReq(5761, 'GET', '/tasks/next', wAuth)).json.task, null);
+
+        // 9. Event & ownerAttention consistency
+        const snap1 = b14.store.getEventFoundationSnapshot();
+        const failEvts = snap1.events.filter((e) => e.taskId === t1Id && e.eventType === 'task.failed');
+        assert.equal(failEvts.length, 1);
+        assert.equal(failEvts[0].executionGen, 1);
+        assert.equal(failEvts[0].requiresOwnerAction, true);
+        assert.equal(failEvts[0].payload.reason, 'CLI exited with print timeout');
+        assert.equal(failEvts[0].payload.reportedBy, 'worker');
+        const openAtt = snap1.ownerAttention.filter((a) => a.taskId === t1Id && a.resolvedAt === null);
+        assert.equal(openAtt.length, 1);
+        assert.equal(openAtt[0].stateAtEmit, 'FAILED');
+
+        // 2. Owner can report failure for an active generation
+        const c2 = await httpReq(5761, 'POST', '/tasks', oAuth, { idempotencyKey: 'p114-2', summary: 'owner fail test' });
+        assert.equal(c2.statusCode, 201);
+        const t2Id = c2.json.task.id;
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t2Id}/approve`, oAuth, {})).statusCode, 200);
+        const pulled2 = await httpReq(5761, 'GET', '/tasks/next', wAuth);
+        assert.equal(pulled2.json.task.executionGen, 1);
+        const oFail = await httpReq(5761, 'POST', `/tasks/${t2Id}/fail`, oAuth, {
+          executionGen: 1,
+          reason: 'Owner reported execution failure',
+        });
+        assert.equal(oFail.statusCode, 200);
+        assert.equal(oFail.json.task.state, 'FAILED');
+        assert.equal(oFail.json.task.failureDetails.reportedBy, 'owner');
+
+        // 11. Stale execution cannot overwrite a later generation (use dedicated short-lease broker for deterministic expiry)
+        const d14gen = path.join(baseTmp, 'p114gen');
+        const b14gen = await startBroker({ port: 5762, stateDir: d14gen, token: wTok, ownerToken: oTok, leaseMs: 80 });
+        try {
+          const c3 = await httpReq(5762, 'POST', '/tasks', oAuth, { idempotencyKey: 'p114-3', summary: 'stale gen test' });
+          const t3Id = c3.json.task.id;
+          assert.equal((await httpReq(5762, 'POST', `/tasks/${t3Id}/approve`, oAuth, {})).statusCode, 200);
+          const pulled3a = await httpReq(5762, 'GET', '/tasks/next', wAuth);
+          assert.equal(pulled3a.json.task.executionGen, 1);
+          await new Promise((r) => setTimeout(r, 150));
+          assert.equal((await httpReq(5762, 'GET', `/tasks/${t3Id}`, oAuth)).json.task.state, 'INTERRUPTED');
+          assert.equal((await httpReq(5762, 'POST', `/tasks/${t3Id}/approve`, oAuth, {})).statusCode, 200);
+          const pulled3b = await httpReq(5762, 'GET', '/tasks/next', wAuth);
+          assert.equal(pulled3b.json.task.executionGen, 2);
+          // Stale gen 1 fail rejected 409; gen 2 remains RUNNING
+          const staleFail = await httpReq(5762, 'POST', `/tasks/${t3Id}/fail`, wAuth, { executionGen: 1, reason: 'stale worker' });
+          assert.equal(staleFail.statusCode, 409);
+          assert.equal((await httpReq(5762, 'GET', `/tasks/${t3Id}`, wAuth)).json.task.state, 'RUNNING');
+          assert.equal((await httpReq(5762, 'GET', `/tasks/${t3Id}`, wAuth)).json.task.executionGen, 2);
+        } finally {
+          await b14gen.close();
+        }
+
+        // 12. MCP broker_report_failure maps to POST /tasks/:id/fail and propagates errors
+        const c4 = await httpReq(5761, 'POST', '/tasks', oAuth, { idempotencyKey: 'p114-4', summary: 'mcp fail test' });
+        const t4Id = c4.json.task.id;
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${t4Id}/approve`, oAuth, {})).statusCode, 200);
+        const pulled4 = await httpReq(5761, 'GET', '/tasks/next', wAuth);
+        assert.equal(pulled4.json.task.executionGen, 1);
+
+        const mcp = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'broker-mcp.js')], {
+          env: { ...process.env, BROKER_PORT: '5761', BROKER_API_TOKEN: wTok },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        const mcpLines = [];
+        mcp.stdout.setEncoding('utf8');
+        let mcpBuf = '';
+        mcp.stdout.on('data', (chunk) => {
+          mcpBuf += chunk;
+          let nl;
+          while ((nl = mcpBuf.indexOf('\n')) !== -1) {
+            const line = mcpBuf.slice(0, nl).trim();
+            mcpBuf = mcpBuf.slice(nl + 1);
+            if (line) mcpLines.push(JSON.parse(line));
+          }
+        });
+        const mcpRpc = async (id, method, params) => {
+          const before = mcpLines.length;
+          mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+          for (let i = 0; i < 60; i++) {
+            if (mcpLines.length > before) return mcpLines[mcpLines.length - 1];
+            await new Promise((r) => setTimeout(r, 25));
+          }
+          throw new Error(`MCP timeout for ${method}`);
+        };
+        try {
+          await mcpRpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'p114', version: '1' } });
+          mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+          const staleMcp = await mcpRpc(2, 'tools/call', {
+            name: 'broker_report_failure',
+            arguments: { taskId: t4Id, executionGen: 99, reason: 'stale via mcp' },
+          });
+          assert.equal(staleMcp.result.isError, true);
+          const okMcp = await mcpRpc(3, 'tools/call', {
+            name: 'broker_report_failure',
+            arguments: { taskId: t4Id, executionGen: 1, reason: 'mcp failure report', errorCode: 'MCP_FAIL', exitCode: 1 },
+          });
+          assert.equal(okMcp.result.isError, undefined);
+          assert.equal(okMcp.result.structuredContent.task.state, 'FAILED');
+          assert.equal(okMcp.result.structuredContent.task.failureDetails.errorCode, 'MCP_FAIL');
+        } finally {
+          await new Promise((resolve) => { mcp.once('exit', resolve); mcp.stdin.end(); });
+        }
+      } finally {
+        await b14.close();
+      }
+
+      // 8 & 10. FAILED state & failureDetails persist after restart; Owner can ack-failure
+      b14 = await startBroker({ port: 5761, stateDir: d14, token: wTok, ownerToken: oTok, petToken: pTok });
+      try {
+        const afterRestart = await httpReq(5761, 'GET', `/tasks/${failedTaskId}`, oAuth);
+        assert.equal(afterRestart.statusCode, 200);
+        assert.equal(afterRestart.json.task.state, 'FAILED');
+        assert.equal(afterRestart.json.task.failureDetails.reason, 'CLI exited with print timeout');
+        assert.equal(afterRestart.json.task.failureDetails.processTerminationVerified, false);
+
+        const ackRes = await httpReq(5761, 'POST', `/tasks/${failedTaskId}/ack-failure`, oAuth, {
+          executionGen: failedTaskGen,
+          reason: 'owner reviewed worker failure',
+        });
+        assert.equal(ackRes.statusCode, 200);
+        assert.equal(ackRes.json.task.failureAudit.executionGen, failedTaskGen);
+        const snapAfterAck = b14.store.getEventFoundationSnapshot();
+        assert.equal(snapAfterAck.ownerAttention.filter((a) => a.taskId === failedTaskId && a.resolvedAt === null).length, 0);
+      } finally {
+        await b14.close();
+      }
+
+      results['P1-14'] = 'PASS (POST /tasks/:id/fail worker/owner auth, gen fencing, bounds, restart persistence, ack-failure, MCP parity)';
+    }
+
+    // P1-15: Idempotent Cancellation Acknowledgment (POST /tasks/:id/cancel-ack)
+    {
+      const d15 = path.join(baseTmp, 'p115');
+      const wTok = `tok_w115_${crypto.randomBytes(6).toString('hex')}`;
+      const oTok = `tok_o115_${crypto.randomBytes(6).toString('hex')}`;
+      const wAuth = { authorization: `Bearer ${wTok}` };
+      const oAuth = { authorization: `Bearer ${oTok}` };
+
+      const b15 = await startBroker({ port: 5761, stateDir: d15, token: wTok, ownerToken: oTok });
+      try {
+        const c = await httpReq(5761, 'POST', '/tasks', oAuth, { idempotencyKey: 'p115-1', summary: 'cancel ack idempotency' });
+        const tid = c.json.task.id;
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tid}/approve`, oAuth, {})).statusCode, 200);
+        // Wrong state (QUEUED) -> 409
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tid}/cancel-ack`, wAuth, { executionGen: 1 })).statusCode, 409);
+
+        const pulled = await httpReq(5761, 'GET', '/tasks/next', wAuth);
+        assert.equal(pulled.json.task.executionGen, 1);
+        // Wrong state (RUNNING) -> 409
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tid}/cancel-ack`, wAuth, { executionGen: 1 })).statusCode, 409);
+
+        // Request cancel -> CANCELLING
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tid}/cancel`, oAuth, {})).statusCode, 200);
+
+        // 5. Stale generation -> 409
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tid}/cancel-ack`, wAuth, { executionGen: 99 })).statusCode, 409);
+
+        // 1. First acknowledgment succeeds
+        const ack1 = await httpReq(5761, 'POST', `/tasks/${tid}/cancel-ack`, wAuth, { executionGen: 1 });
+        assert.equal(ack1.statusCode, 200);
+        assert.equal(ack1.json.task.state, 'CANCELLING');
+        assert.ok(ack1.json.task.cancelAckAt);
+        const firstAckAt = ack1.json.task.cancelAckAt;
+        const seqAfterFirst = b15.store.getEventFoundationSnapshot().lastCommittedSeq;
+
+        await new Promise((r) => setTimeout(r, 20));
+
+        // 2, 3, 4. Repeated acknowledgment is idempotent, appends no event, preserves original cancelAckAt
+        const ack2 = await httpReq(5761, 'POST', `/tasks/${tid}/cancel-ack`, wAuth, { executionGen: 1 });
+        assert.equal(ack2.statusCode, 200);
+        assert.equal(ack2.json.task.state, 'CANCELLING');
+        assert.equal(ack2.json.task.cancelAckAt, firstAckAt);
+        const snap2 = b15.store.getEventFoundationSnapshot();
+        assert.equal(snap2.lastCommittedSeq, seqAfterFirst);
+        assert.equal(snap2.events.filter((e) => e.taskId === tid && e.eventType === 'task.cancel_acked').length, 1);
+
+        // 7. Acknowledgment alone does not transition to CANCELLED; cancel-confirm without verifier still 409
+        assert.equal((await httpReq(5761, 'GET', `/tasks/${tid}`, wAuth)).json.task.state, 'CANCELLING');
+        assert.equal((await httpReq(5761, 'POST', `/tasks/${tid}/cancel-confirm`, wAuth, { executionGen: 1, evidence: { verified: true, source: 'fake', taskId: tid, executionGen: 1 } })).statusCode, 409);
+
+        // Older generation cannot affect a newer generation (short-lease broker for deterministic expiry)
+        const d15gen = path.join(baseTmp, 'p115gen');
+        const b15gen = await startBroker({ port: 5762, stateDir: d15gen, token: wTok, ownerToken: oTok, leaseMs: 80 });
+        try {
+          const c2 = await httpReq(5762, 'POST', '/tasks', oAuth, { idempotencyKey: 'p115-2', summary: 'cancel ack gen fencing' });
+          const tid2 = c2.json.task.id;
+          assert.equal((await httpReq(5762, 'POST', `/tasks/${tid2}/approve`, oAuth, {})).statusCode, 200);
+          assert.equal((await httpReq(5762, 'GET', '/tasks/next', wAuth)).json.task.executionGen, 1);
+          await new Promise((r) => setTimeout(r, 150));
+          assert.equal((await httpReq(5762, 'GET', `/tasks/${tid2}`, oAuth)).json.task.state, 'INTERRUPTED');
+          assert.equal((await httpReq(5762, 'POST', `/tasks/${tid2}/approve`, oAuth, {})).statusCode, 200);
+          const pulled2 = await httpReq(5762, 'GET', '/tasks/next', wAuth);
+          assert.equal(pulled2.json.task.executionGen, 2);
+          assert.equal(pulled2.json.task.cancelAckAt, null);
+          assert.equal((await httpReq(5762, 'POST', `/tasks/${tid2}/cancel`, oAuth, {})).statusCode, 200);
+          assert.equal((await httpReq(5762, 'POST', `/tasks/${tid2}/cancel-ack`, wAuth, { executionGen: 1 })).statusCode, 409);
+          assert.equal((await httpReq(5762, 'GET', `/tasks/${tid2}`, wAuth)).json.task.cancelAckAt, null);
+        } finally {
+          await b15gen.close();
+        }
+      } finally {
+        await b15.close();
+      }
+
+      results['P1-15'] = 'PASS (cancel-ack idempotent, single event, immutable cancelAckAt, stale gen/state rejected 409)';
     }
   } finally {
     fs.rmSync(baseTmp, { recursive: true, force: true });
