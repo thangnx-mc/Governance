@@ -1,0 +1,273 @@
+import { test, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  NATIVE_HOST_NAME,
+  ALLOWED_OPS,
+  CONNECTION_STATES,
+  BROKER_HEALTH_STATES,
+  MAX_OUTGOING_BYTES,
+  ProtocolValidationError,
+  validateOutgoingRequest,
+  validateIncomingResponse,
+} from '../src/protocol.js';
+import { createBridgeController } from '../src/background.js';
+import { renderStatus, renderTasks, renderEvents } from '../src/popup.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const EXT_ROOT = path.resolve(__dirname, '..');
+
+function createMockPort() {
+  const messageListeners = new Set();
+  const disconnectListeners = new Set();
+  const sentMessages = [];
+  let disconnected = false;
+
+  return {
+    sentMessages,
+    get isDisconnected() { return disconnected; },
+    postMessage(msg) {
+      if (disconnected) throw new Error('Attempting to use a disconnected port object');
+      sentMessages.push(msg);
+    },
+    disconnect() {
+      disconnected = true;
+    },
+    onMessage: {
+      addListener(fn) { messageListeners.add(fn); },
+      removeListener(fn) { messageListeners.delete(fn); },
+      emit(msg) { for (const fn of messageListeners) fn(msg); },
+    },
+    onDisconnect: {
+      addListener(fn) { disconnectListeners.add(fn); },
+      removeListener(fn) { disconnectListeners.delete(fn); },
+      emit(portObj) {
+        disconnected = true;
+        for (const fn of disconnectListeners) fn(portObj);
+      },
+    },
+  };
+}
+
+function createMockDocument() {
+  const elements = new Map();
+  const makeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      _text: '',
+      children: [],
+      listeners: {},
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v); },
+      get firstChild() { return this.children[0] || null; },
+      appendChild(child) { this.children.push(child); return child; },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+      },
+      addEventListener(evt, fn) { this.listeners[evt] = fn; },
+    };
+    return el;
+  };
+  for (const id of ['host-state', 'broker-state', 'paused-state', 'task-count', 'last-error', 'tasks-list', 'events-list']) {
+    elements.set(id, makeEl(id.endsWith('-list') ? 'ul' : 'span'));
+  }
+  return {
+    getElementById(id) { return elements.get(id) || null; },
+    createElement(tag) { return makeEl(tag); },
+  };
+}
+
+describe('AC-01 & AC-09: Manifest V3 validity & cross-browser shared source', () => {
+  test('manifest.json is valid MV3 with minimal nativeMessaging permission and strict CSP', () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.manifest_version, 3);
+    assert.deepEqual(manifest.permissions, ['nativeMessaging']);
+    assert.equal(manifest.host_permissions, undefined);
+    assert.equal(manifest.content_scripts, undefined);
+    assert.equal(manifest.background.service_worker, 'src/background.js');
+    assert.equal(manifest.background.type, 'module');
+    assert.equal(manifest.action.default_popup, 'src/popup.html');
+    assert.match(manifest.content_security_policy.extension_pages, /connect-src 'none'/);
+    assert.equal(manifest.key, undefined, 'Extension ID/key must not be fabricated');
+
+    for (const rel of ['src/background.js', 'src/protocol.js', 'src/popup.html', 'src/popup.js', 'src/popup.css']) {
+      assert.equal(fs.existsSync(path.join(EXT_ROOT, rel)), true, `Missing ${rel}`);
+    }
+  });
+});
+
+describe('AC-03 & AC-04 & AC-05: Protocol allowlist, request & response validation', () => {
+  test('AC-03: allows only the 4 read-only ops and rejects mutations and arbitrary fields', () => {
+    assert.deepEqual([...ALLOWED_OPS], ['health', 'tasks.list', 'tasks.get', 'events.list']);
+    assert.equal(validateOutgoingRequest({ id: 1, op: 'health' }).op, 'health');
+    assert.equal(validateOutgoingRequest({ id: 2, op: 'tasks.list' }).op, 'tasks.list');
+    assert.equal(validateOutgoingRequest({ id: 3, op: 'tasks.get', params: { taskId: 'tsk-1' } }).params.taskId, 'tsk-1');
+    assert.equal(validateOutgoingRequest({ id: 4, op: 'events.list', params: { sinceSeq: 0, limit: 25 } }).params.limit, 25);
+
+    for (const badOp of ['tasks.create', 'tasks.claim', 'tasks.approve', 'consumers.ack', 'consumers.resync', 'pause', 'unknown']) {
+      assert.throws(() => validateOutgoingRequest({ id: 1, op: badOp }), (e) => e instanceof ProtocolValidationError && e.code === 'UNKNOWN_OPERATION');
+    }
+    for (const badFieldMsg of [
+      { id: 1, op: 'health', url: 'http://127.0.0.1:5761/health' },
+      { id: 1, op: 'health', path: '/tasks' },
+      { id: 1, op: 'health', headers: { Authorization: 'Bearer x' } },
+      { id: 1, op: 'health', command: 'cmd.exe' },
+    ]) {
+      assert.throws(() => validateOutgoingRequest(badFieldMsg), (e) => e.code === 'FORBIDDEN_FIELD');
+    }
+  });
+
+  test('AC-04: rejects invalid taskIds, types, missing required fields, and oversized requests', () => {
+    for (const bad of [
+      null,
+      [],
+      { id: {}, op: 'health' },
+      { id: 'x'.repeat(65), op: 'health' },
+      { id: 1, op: 'health', params: { extra: true } },
+      { id: 1, op: 'tasks.get', params: {} },
+      { id: 1, op: 'tasks.get', params: { taskId: '../bad' } },
+      { id: 1, op: 'tasks.get', params: { taskId: 'tsk?x=1' } },
+      { id: 1, op: 'events.list', params: { sinceSeq: -1 } },
+      { id: 1, op: 'events.list', params: { limit: 501 } },
+      { id: 'x'.repeat(MAX_OUTGOING_BYTES), op: 'health' },
+    ]) {
+      assert.throws(() => validateOutgoingRequest(bad), (e) => e instanceof ProtocolValidationError);
+    }
+  });
+
+  test('AC-05: validates Host responses, rejects malformed/unexpected fields, and redacts error tokens', () => {
+    const okHealth = validateIncomingResponse({ id: '1', ok: true, op: 'health', data: { ok: true, paused: false, count: 0 } }, 'health');
+    assert.equal(okHealth.data.paused, false);
+
+    for (const badRes of [
+      null,
+      [],
+      { ok: 'yes' },
+      { ok: true, data: { ok: true, paused: false, count: 0 }, extraTopKey: 1 },
+      { ok: true, op: 'health', data: { ok: 'true', paused: false, count: 0 } },
+      { ok: true, op: 'tasks.list', data: { paused: false, count: 0, tasks: 'not-array' } },
+      { ok: false, data: { leak: 1 }, error: { code: 'ERR', message: 'x' } },
+      { ok: false, error: { code: '', message: 'x' } },
+    ]) {
+      assert.throws(() => validateIncomingResponse(badRes), (e) => e instanceof ProtocolValidationError);
+    }
+
+    const redactedErr = validateIncomingResponse({
+      id: '2',
+      ok: false,
+      op: 'health',
+      error: { code: 'UNAUTHORIZED', statusCode: 401, message: 'Bad Bearer tok_secret_leak_123' },
+    }, 'health');
+    assert.equal(redactedErr.error.message.includes('tok_secret_leak_123'), false);
+    assert.equal(redactedErr.error.message.includes('[REDACTED]'), true);
+  });
+});
+
+describe('AC-02 & AC-07: Native Messaging lifecycle, truthful UI state, and sender isolation', () => {
+  test('connects exclusively to com.governance.broker_bridge and separates Host transport from Broker health', async () => {
+    const seenHosts = [];
+    const mockPort = createMockPort();
+    const ctrl = createBridgeController({
+      runtimeId: 'ext-id-1',
+      timeoutMs: 100,
+      connectNative: (hostName) => {
+        seenHosts.push(hostName);
+        return mockPort;
+      },
+    });
+
+    assert.equal(ctrl.getStatus().hostConnection, CONNECTION_STATES.DISCONNECTED);
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.UNKNOWN);
+
+    // Start health query -> Host connects, but Broker health MUST remain UNKNOWN until response arrives
+    const healthPromise = ctrl.sendQuery('health');
+    assert.deepEqual(seenHosts, [NATIVE_HOST_NAME]);
+    assert.equal(ctrl.getStatus().hostConnection, CONNECTION_STATES.CONNECTED);
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.UNKNOWN);
+
+    const sentReq = mockPort.sentMessages[0];
+    mockPort.onMessage.emit({
+      id: sentReq.id,
+      ok: true,
+      op: 'health',
+      data: { ok: true, paused: false, count: 2 },
+    });
+    const res = await healthPromise;
+    assert.equal(res.ok, true);
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.HEALTHY);
+    assert.equal(ctrl.getStatus().taskCount, 2);
+
+    // Disconnect -> Host DISCONNECTED, Broker health UNKNOWN
+    mockPort.onDisconnect.emit(mockPort);
+    assert.equal(ctrl.getStatus().hostConnection, CONNECTION_STATES.DISCONNECTED);
+    assert.equal(ctrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.UNKNOWN);
+  });
+
+  test('handles connectNative failure, request timeout, and rejects webpage/tab senders', async () => {
+    const failCtrl = createBridgeController({
+      runtimeId: 'ext-id-1',
+      connectNative: () => { throw new Error('Specified native messaging host not found.'); },
+    });
+    const errRes = await failCtrl.handleRuntimeMessage(
+      { type: 'governance.query', op: 'health' },
+      { id: 'ext-id-1' }
+    );
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.error.code, 'HOST_UNAVAILABLE');
+    assert.equal(failCtrl.getStatus().hostConnection, CONNECTION_STATES.ERROR);
+    assert.equal(failCtrl.getStatus().brokerHealth, BROKER_HEALTH_STATES.UNKNOWN);
+
+    // Rejects tab/webpage sender
+    const tabRes = await failCtrl.handleRuntimeMessage(
+      { type: 'governance.query', op: 'health' },
+      { id: 'ext-id-1', tab: { id: 10 } }
+    );
+    assert.equal(tabRes.ok, false);
+    assert.equal(tabRes.error.code, 'UNAUTHORIZED_SENDER');
+
+    // Timeout
+    const slowPort = createMockPort();
+    const slowCtrl = createBridgeController({
+      runtimeId: 'ext-id-1',
+      timeoutMs: 30,
+      connectNative: () => slowPort,
+    });
+    await assert.rejects(() => slowCtrl.sendQuery('tasks.list'), (e) => e.code === 'REQUEST_TIMEOUT');
+    slowCtrl.disconnect();
+  });
+});
+
+describe('AC-06 & AC-08 & AC-10: Credential hygiene & safe DOM text rendering', () => {
+  test('AC-08: popup renders untrusted strings strictly via textContent (no HTML/script execution)', () => {
+    const doc = createMockDocument();
+    renderStatus(doc, {
+      hostConnection: 'CONNECTED',
+      brokerHealth: 'ERROR',
+      brokerPaused: false,
+      taskCount: 1,
+      lastError: 'Bearer tok_secret_ui_test <script>alert(1)</script>',
+    });
+    assert.equal(doc.getElementById('host-state').textContent, 'CONNECTED');
+    assert.equal(doc.getElementById('broker-state').textContent, 'ERROR');
+    assert.equal(doc.getElementById('last-error').textContent.includes('tok_secret_ui_test'), false);
+    assert.equal(doc.getElementById('last-error').textContent, '[REDACTED] <script>alert(1)</script>');
+
+    renderTasks(doc, [{ id: 'tsk-1', state: 'QUEUED', summary: '<img src=x onerror=alert(1)>' }]);
+    assert.equal(doc.getElementById('tasks-list').children[0].textContent, 'tsk-1 [QUEUED] — <img src=x onerror=alert(1)>');
+
+    renderEvents(doc, [{ seq: 5, eventType: 'task.created', taskId: 'tsk-1' }]);
+    assert.equal(doc.getElementById('events-list').children[0].textContent, '#5 task.created (tsk-1)');
+  });
+
+  test('AC-06: extension source contains no tokens, chrome.storage usage, innerHTML, or direct Broker HTTP calls', () => {
+    for (const rel of ['manifest.json', 'src/protocol.js', 'src/background.js', 'src/popup.js', 'src/popup.html']) {
+      const content = fs.readFileSync(path.join(EXT_ROOT, rel), 'utf8');
+      assert.equal(/chrome\.storage|localStorage|sessionStorage|innerHTML|insertAdjacentHTML|127\.0\.0\.1|fetch\(|XMLHttpRequest|WebSocket/.test(content), false, `Forbidden pattern found in ${rel}`);
+      assert.equal(/\btok_[owp]_|\bwhsec_[A-Za-z0-9]|\bsk-[A-Za-z0-9]/.test(content), false, `Hardcoded secret pattern found in ${rel}`);
+    }
+  });
+});
