@@ -21,11 +21,12 @@
 3. **Temporary `mcp_config.json` Modification:**
    - Added only `broker-mcp` (`command: C:\Program Files\nodejs\node.exe`, `args: ["C:\\PROJECT\\Governance\\implementation\\broker\\src\\broker-mcp.js"]`, `envKeys: ["BROKER_PORT", "BROKER_API_TOKEN"]`, `port: "55876"`), preserving `agentloop-readonly`.
    - `afterSha256`: `d9faa93acb2286ae78ec6626309084a3f8cc5f17b3173e6830fd0d42ca8fe4ae` (`586` bytes).
-4. **Owner Pause & Server Restart Notice:**
-   - Execution paused (`AC-04`) and asked Owner to perform one manual Refresh MCP Servers action.
-   - During the pause (`2026-12-07T11:07:03Z`), the Antigravity runtime reported a server restart (`All your background tasks have been stopped due to server restart`), which stopped `PID 12668`.
-   - After the restart, `C:\Users\nguye\.gemini\antigravity\mcp\broker-mcp\` appeared with all `7` discovered tool schemas. The Agent cleared the stale temp `.broker.lock` (`PID 12668`) in `gov-p2-1-2-QpH1OQ\broker-state` and restarted the isolated test Broker on `127.0.0.1:55876` (`PID 10148`), while still waiting for Owner confirmation.
-   - **Owner Confirmation Record (`[VERIFIED]` via Owner reply at `2026-12-07T18:09:25+07:00`):** Owner inspected `Antigravity Desktop -> Settings -> Plugins -> Installed -> MCP Servers` directly and confirmed `broker-mcp` appeared with green status and `7 tools enabled` (noting that the UI version has per-server Restart rather than Refresh MCP Servers, and Owner did not perform a manual restart).
+4. **Owner Pause & Runtime Restart Notice:**
+   - Execution paused (`AC-04`) and asked Owner to perform one manual Refresh MCP Servers action (Owner action authorization granted for that purpose).
+   - **Owner Action Status:** Owner did **not** perform `Refresh MCP Servers` (the installed UI version has per-server `Restart` rather than a `Refresh MCP Servers` button) and did **not** perform a manual `Restart` on the MCP server.
+   - **Runtime Restart Event (`2026-12-07T11:07:03Z`):** During the pause, the Antigravity runtime reported a server restart (`All your background tasks have been stopped due to server restart`), which stopped `PID 12668`. The Agent performed zero Desktop or Windows restarts.
+   - **Post-Restart Desktop Recognition:** After the runtime restart event, `C:\Users\nguye\.gemini\antigravity\mcp\broker-mcp\` appeared with all `7` discovered tool schemas. The Agent cleared the stale temp `.broker.lock` (`PID 12668`) in `gov-p2-1-2-QpH1OQ\broker-state` and restarted the isolated test Broker on `127.0.0.1:55876` (`PID 10148`), while still waiting for Owner confirmation.
+   - **Owner Confirmation Record (`[VERIFIED]` via Owner reply at `2026-12-07T18:09:25+07:00`):** Owner inspected `Antigravity Desktop -> Settings -> Plugins -> Installed -> MCP Servers` directly, confirmed `broker-mcp` appeared with green status and `7 tools enabled` without Owner performing Refresh or Restart, and authorized proceeding to Stage B.
 
 ---
 
@@ -103,7 +104,7 @@ All Stage B tool calls were executed **directly through Antigravity Desktop (`ca
 | `AC-02` Isolated Test Environment | **`PASS`** | `[VERIFIED]` `127.0.0.1:55876`, temp `gov-p2-1-2-QpH1OQ`, ephemeral credentials. |
 | `AC-03` Minimal Config Change | **`PASS`** | `[VERIFIED]` Added only `broker-mcp`; `agentloop-readonly` preserved. |
 | `AC-04` Owner Pause | **`PASS`** | `[VERIFIED]` Paused and waited for Owner confirmation before Stage B. |
-| `AC-05` Authorized Reload | **`PASS`** | `[VERIFIED]` / `[REPORTED]` Server reload occurred via Antigravity server restart during pause + Owner UI inspection (`7 tools enabled`); Agent performed zero Desktop/Windows restarts. |
+| `AC-05` Authorized Reload | **`NOT PERFORMED`** *(literal Owner action)* | `[VERIFIED]` Literal Owner `Refresh MCP Servers` / `Restart` action was **NOT PERFORMED** (UI lacked Refresh MCP Servers; Owner did not restart `broker-mcp`). Instead, an Antigravity runtime server restart event (`2026-12-07T11:07:03Z`) occurred during the pause, after which Desktop recognized `broker-mcp` and exposed all 7 tool schemas, enabling Stage B verification with zero Agent-initiated Desktop/Windows restarts. |
 | `AC-06` Desktop MCP Initialization | **`PASS`** | `[VERIFIED]` Desktop connected to `broker-mcp` and populated all 7 tool schemas in `\.gemini\antigravity\mcp\broker-mcp\`. |
 | `AC-07` Tool Discovery | **`PASS`** | `[VERIFIED]` All 7 expected tools discovered (`broker_task_state` + 6 mutating tools). |
 | `AC-08` Read-Only Invocation | **`PASS`** | `[VERIFIED]` `broker_task_state({})` -> `{"paused":false,"count":0,"tasks":[]}`; `tsk-nonexistent` -> `Task not found.`. |
