@@ -9,7 +9,7 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ## Current Baseline Snapshot
 
-- **Implemented & Verified Locally:** Governance Broker (`implementation/broker/`, historical `phase1.test.js` `28/28 PASS`), Broker MCP Server (`broker-mcp.js`), `EF-5.1` / `EF-5.1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), Owner Console `1.0` / `1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), generic Antigravity Desktop `stdio` MCP (`VERIFIED`), and Antigravity + `agentloop-readonly` (`TESTED / PASS`).
+- **Implemented & Verified Locally:** Governance Broker (`implementation/broker/`, `phase1.test.js` `31/31 PASS`, `ef51.test.js` `7/7 PASS`), Broker MCP Server (`broker-mcp.js`), `EF-5.1` / `EF-5.1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), Owner Console `1.0` / `1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), `GOV-P1-1.0`–`GOV-P1-1.3-C1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), generic Antigravity Desktop `stdio` MCP (`VERIFIED`), and Antigravity + `agentloop-readonly` (`TESTED / PASS`).
 - **Unverified / Unsupported / Not Implemented:** Antigravity + `broker-mcp.js` (`NOT VERIFIED`), Extension `EXT-01`–`EXT-04` (`NOT VERIFIED`), Broker-to-Desktop arbitrary push (`UNSUPPORTED`), Unattended Runner (`NOT IMPLEMENTED / NOT APPROVED`), and `TASK-EF-5.3.0` (`NO-GO` for unattended Runner remains in force; closed as verification spike only).
 
 ---
@@ -27,22 +27,24 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ---
 
-## `P1` — Foundation Closure
+## `P1` — Foundation Closure (`[COMPLETE — Architect Review PASS; Owner Acceptance Status Recorded]`)
+
+- **Review Status:** `GOV-P1-1.0`, `GOV-P1-1.1`, `GOV-P1-1.1-C1`, `GOV-P1-1.3`, and `GOV-P1-1.3-C1` received independent Architect review **`PASS`**. Underlying product Owner acceptance remains **`PENDING OWNER`** for `EF-5.1` / `EF-5.1.1`, `Owner Console 1.0` / `1.1`, and the `GOV-P1-1.1` / `GOV-P1-1.3` Broker contract updates.
 
 - **Objectives:** Close remaining Broker, Event Foundation, and Owner Console review/acceptance items and clarify task authorization, execution status, error, timeout, cancellation, and recovery contracts before automation.
 - **Main Workstreams:**
-  - Review Broker core and lifecycle contracts (`store.js`, `broker.js`, `webhook.js`).
-  - Resolve remaining Event Foundation verification/acceptance items (`EF-5.1` / `EF-5.1.1` Owner acceptance).
-  - Review Owner Console `1.0` / `1.1` correctness, observability coverage, and Owner acceptance.
-  - Clarify worker failure reporting, timeout, cancellation, and recovery contracts (`GOV-P1-1.1` implemented `POST /tasks/:id/fail` + `broker_report_failure` and idempotent `ackCancel`; `GOV-P1-1.3` implemented `POST /tasks/next` + `paused` metadata + `broker_cancel_confirm` schema alignment; pending independent Architect review and Owner acceptance; `P1-F02` `terminationVerifier` remains open for `P4`).
+  - Review Broker core and lifecycle contracts (`store.js`, `broker.js`, `webhook.js`) (`GOV-P1-1.0` Architect `PASS`).
+  - Resolve remaining Event Foundation verification/acceptance items (`EF-5.1` / `EF-5.1.1` Architect `PASS`; Owner acceptance explicitly recorded as `PENDING OWNER`).
+  - Review Owner Console `1.0` / `1.1` correctness, observability coverage, and Owner acceptance (Architect `PASS`; Owner acceptance explicitly recorded as `PENDING OWNER`).
+  - Clarify worker failure reporting, timeout, cancellation, and recovery contracts (`GOV-P1-1.1` + `GOV-P1-1.1-C1` implemented `POST /tasks/:id/fail`, `broker_report_failure`, and idempotent `ackCancel`; `GOV-P1-1.3` + `GOV-P1-1.3-C1` implemented `POST /tasks/next`, deprecated `GET /tasks/next`, `paused` metadata, `broker_cancel_confirm` alignment, and retry-semantics documentation — all Architect `PASS`, Owner acceptance `PENDING OWNER`; `P1-F02` `terminationVerifier` remains `OPEN` and deferred to `P4`, and `P1-F06` remains `OPEN / DEFERRED` to `P3`–`P4`).
 - **Dependencies:** `P0` exit; explicit Owner acceptance tracking separate from Architect review.
 - **Deliverables:** Closed foundation acceptance records and frozen task-execution/failure/cancel contract specifications.
-- **Exit Criteria:** Foundation contracts frozen; Owner acceptance status explicitly recorded for `EF-5.1`/`5.1.1` and `Owner Console 1.0`/`1.1`.
-- **Explicitly Deferred Capabilities:** Live Extension/Desktop integration (`P2`), Runner implementation (`P3`–`P4`), and unattended execution.
+- **Exit Criteria:** Foundation contracts frozen; Owner acceptance status explicitly recorded for `EF-5.1`/`5.1.1` and `Owner Console 1.0`/`1.1` (all `P1` exit criteria satisfied per `GOV-P1-1.4`).
+- **Explicitly Deferred Capabilities:** Live Extension/Desktop integration (`P2`), `P1-F02` trusted `terminationVerifier` (`P4`), `P1-F06` OS process supervision (`P3`–`P4`), Runner implementation (`P3`–`P4`), and unattended execution (`NOT AUTHORIZED`).
 
 ---
 
-## `P2` — Component Integration
+## `P2` — Component Integration (`[UNSTARTED — NOT AUTHORIZED]`)
 
 - **Objectives:** Verify real protocol communication across Extension ↔ Broker and Antigravity Desktop ↔ `broker-mcp.js` (starting with read-only Broker operations) while preserving Broker as the central orchestration boundary.
 - **Main Workstreams:**
@@ -56,7 +58,7 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ---
 
-## `P3` — Supervised Automation
+## `P3` — Supervised Automation (`[UNSTARTED — NOT AUTHORIZED]`)
 
 - **Objectives:** Integrate Broker task lifecycle with a supervised local Antigravity CLI Runner (`[PROPOSED]`), proving one complete end-to-end workflow (task pickup -> execution -> testing -> evidence -> ChatGPT independent review) before unattended rollout.
 - **Main Workstreams:**
@@ -70,7 +72,7 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ---
 
-## `P4` — Unattended Runner
+## `P4` — Unattended Runner (`[UNSTARTED — NOT AUTHORIZED]`)
 
 - **Objectives:** Harden the local Runner for reliable background operation within Owner-authorized scope without requiring Owner approval on every ordinary task.
 - **Main Workstreams:**
@@ -85,7 +87,7 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ---
 
-## `P5` — Near-Unattended Operation
+## `P5` — Near-Unattended Operation (`[UNSTARTED — NOT AUTHORIZED]`)
 
 - **Objectives:** Enable autonomous multi-task sequences within Owner-authorized scope (execution, testing, correction, evidence collection, and independent review cycles) with Owner Console as the central operational visibility surface.
 - **Main Workstreams:**
