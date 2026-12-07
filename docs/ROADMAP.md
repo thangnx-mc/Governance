@@ -9,7 +9,7 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ## Current Baseline Snapshot
 
-- **Implemented & Verified Locally:** Governance Broker (`implementation/broker/`, `phase1.test.js` `31/31 PASS`, `ef51.test.js` `7/7 PASS`), Broker MCP Server (`broker-mcp.js`), `EF-5.1` / `EF-5.1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), Owner Console `1.0` / `1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), `GOV-P1-1.0`–`GOV-P1-1.3-C1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), generic Antigravity Desktop `stdio` MCP (`VERIFIED`), and Antigravity + `agentloop-readonly` (`TESTED / PASS`).
+- **Implemented & Verified Locally:** Governance Broker (`implementation/broker/`, Agent-executed tests: `phase1.test.js` `31/31 PASS`, `ef51.test.js` `7/7 PASS`; Architect independently reviewed implementation, test changes, and available evidence), Broker MCP Server (`broker-mcp.js`), `EF-5.1` / `EF-5.1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), Owner Console `1.0` / `1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), `GOV-P1-1.0`–`GOV-P1-1.3-C1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), generic Antigravity Desktop `stdio` MCP (`VERIFIED`), and Antigravity + `agentloop-readonly` (`TESTED / PASS`).
 - **Unverified / Unsupported / Not Implemented:** Antigravity + `broker-mcp.js` (`NOT VERIFIED`), Extension `EXT-01`–`EXT-04` (`NOT VERIFIED`), Broker-to-Desktop arbitrary push (`UNSUPPORTED`), Unattended Runner (`NOT IMPLEMENTED / NOT APPROVED`), and `TASK-EF-5.3.0` (`NO-GO` for unattended Runner remains in force; closed as verification spike only).
 
 ---
@@ -36,9 +36,9 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
   - Review Broker core and lifecycle contracts (`store.js`, `broker.js`, `webhook.js`) (`GOV-P1-1.0` Architect `PASS`).
   - Resolve remaining Event Foundation verification/acceptance items (`EF-5.1` / `EF-5.1.1` Architect `PASS`; Owner acceptance explicitly recorded as `PENDING OWNER`).
   - Review Owner Console `1.0` / `1.1` correctness, observability coverage, and Owner acceptance (Architect `PASS`; Owner acceptance explicitly recorded as `PENDING OWNER`).
-  - Clarify worker failure reporting, timeout, cancellation, and recovery contracts (`GOV-P1-1.1` + `GOV-P1-1.1-C1` implemented `POST /tasks/:id/fail`, `broker_report_failure`, and idempotent `ackCancel`; `GOV-P1-1.3` + `GOV-P1-1.3-C1` implemented `POST /tasks/next`, deprecated `GET /tasks/next`, `paused` metadata, `broker_cancel_confirm` alignment, and retry-semantics documentation — all Architect `PASS`, Owner acceptance `PENDING OWNER`; `P1-F02` `terminationVerifier` remains `OPEN` and deferred to `P4`, and `P1-F06` remains `OPEN / DEFERRED` to `P3`–`P4`).
+  - Clarify worker failure reporting, timeout, cancellation, and recovery contracts (`GOV-P1-1.1` + `GOV-P1-1.1-C1` implemented `POST /tasks/:id/fail`, `broker_report_failure`, and idempotent `ackCancel`; `GOV-P1-1.3` + `GOV-P1-1.3-C1` implemented canonical `POST /tasks/next`, deprecated `GET /tasks/next` alias, `paused` metadata, `broker_cancel_confirm` alignment, and retry-semantics documentation — all Architect `PASS`, Owner acceptance `PENDING OWNER`; known residual limitation on `P1-F03`: request-level claim deduplication/replay is not implemented so lost-response retries may claim another queued task, requiring future Runner retry design; `P1-F02` `terminationVerifier` remains `OPEN` and deferred to `P4`, and `P1-F06` remains `OPEN / DEFERRED` to `P3`–`P4`).
 - **Dependencies:** `P0` exit; explicit Owner acceptance tracking separate from Architect review.
-- **Deliverables:** Closed foundation acceptance records and frozen task-execution/failure/cancel contract specifications.
+- **Deliverables:** Architect-reviewed (`PASS`) foundation contract specifications and explicitly recorded Owner acceptance status (`PENDING OWNER` where applicable).
 - **Exit Criteria:** Foundation contracts frozen; Owner acceptance status explicitly recorded for `EF-5.1`/`5.1.1` and `Owner Console 1.0`/`1.1` (all `P1` exit criteria satisfied per `GOV-P1-1.4`).
 - **Explicitly Deferred Capabilities:** Live Extension/Desktop integration (`P2`), `P1-F02` trusted `terminationVerifier` (`P4`), `P1-F06` OS process supervision (`P3`–`P4`), Runner implementation (`P3`–`P4`), and unattended execution (`NOT AUTHORIZED`).
 
@@ -63,7 +63,7 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 - **Objectives:** Integrate Broker task lifecycle with a supervised local Antigravity CLI Runner (`[PROPOSED]`), proving one complete end-to-end workflow (task pickup -> execution -> testing -> evidence -> ChatGPT independent review) before unattended rollout.
 - **Main Workstreams:**
   - Verify actual `agy` CLI execution permissions, settings behavior, and process supervision (without assuming Desktop Turbo behavior transfers identically to CLI or relying on `--sandbox`).
-  - Implement supervised Runner prototype connecting Broker REST (`GET /tasks/next`, `heartbeat`, `result`, `cancel-ack`) to `agy -p`.
+  - Implement supervised Runner prototype connecting Broker REST (`POST /tasks/next`, `heartbeat`, `result`, `fail`, `cancel-ack`) to `agy -p` (the deprecated `GET /tasks/next` alias is not preferred).
   - Exercise automated test execution, evidence collection, and independent Architect review on controlled tasks.
 - **Dependencies:** `P1` contracts, `P2` verified integration, and explicit Owner authorization for Runner implementation and CLI permission verification.
 - **Deliverables:** Verified CLI permission/supervision evidence, supervised Runner implementation, and end-to-end execution + Architect review trace.

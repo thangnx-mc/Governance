@@ -55,7 +55,7 @@ Verified prior to editing (`git rev-parse HEAD`, `git rev-parse origin/main`, `g
 | --- | --- | --- | --- |
 | `P1-F01` | `HIGH` | **`RESOLVED`** | Resolved by `GOV-P1-1.1` + `GOV-P1-1.1-C1` (`POST /tasks/:id/fail`, `broker_report_failure`; Architect `PASS`). |
 | `P1-F02` | `HIGH` | **`OPEN — HIGH`** | `options.terminationVerifier` remains `null` by default; termination verification deferred to **`P4`**. |
-| `P1-F03` | `MEDIUM` | **`RESOLVED`** | Resolved by `GOV-P1-1.3` + `GOV-P1-1.3-C1` (`broker_cancel_confirm` schema + canonical `POST /tasks/next`; Architect `PASS`). |
+| `P1-F03` | `MEDIUM` | **`RESOLVED`** *(residual limitation recorded)* | Resolved by `GOV-P1-1.3` + `GOV-P1-1.3-C1` (`broker_cancel_confirm` schema + canonical `POST /tasks/next`, deprecated `GET` alias; Architect `PASS`). **Residual limitation:** request-level claim deduplication/replay is not implemented; lost-response retries may claim another queued task (for future Runner retry design). |
 | `P1-F04` | `MEDIUM` | **`RESOLVED`** | Resolved by `GOV-P1-1.3` (`paused` boolean on `/tasks/next`; Architect `PASS`; `/runner/health` deferred to `P4`). |
 | `P1-F05` | `LOW` | **`RESOLVED`** | Resolved by `GOV-P1-1.1` (`ackCancel` made idempotent; Architect `PASS`). |
 | `P1-F06` | `INFO` | **`OPEN / DEFERRED`** | OS process termination and Runner supervision remain future work (**`P3`–`P4`**). |
@@ -66,7 +66,7 @@ Verified prior to editing (`git rev-parse HEAD`, `git rev-parse origin/main`, `g
 
 | Criterion | Status | Evidence |
 | --- | --- | --- |
-| 1. Foundation contracts frozen | **`SATISFIED`** | `GOV-P1-1.0`–`1.3-C1` complete with Architect `PASS`; `phase1.test.js` (`31/31 PASS`) and `ef51.test.js` (`7/7 PASS`) verified. |
+| 1. Foundation contracts frozen | **`SATISFIED`** | `GOV-P1-1.0`–`1.3-C1` complete with Architect `PASS`; Agent-executed `phase1.test.js` (`31/31 PASS`) and `ef51.test.js` (`7/7 PASS`) reported in `GOV-P1-1.1` / `GOV-P1-1.3` (Architect independently reviewed implementation, test changes, and available evidence without independently rerunning the tests). |
 | 2. Owner acceptance status explicitly recorded for `EF-5.1`/`5.1.1` and `Owner Console 1.0`/`1.1` | **`SATISFIED`** | Both explicitly recorded as Architect `PASS`, Owner acceptance **`PENDING OWNER`** in `docs/ROADMAP.md` and `docs/PROJECT_CONTEXT.md`. |
 | 3. Broker failure reporting and task-claim contracts reconciled | **`SATISFIED`** | `GOV-P1-1.1`/`1.1-C1` and `GOV-P1-1.3`/`1.3-C1` implemented, documented, and reconciled with Architect `PASS`. |
 | 4. Remaining high-risk items explicitly assigned to later phases | **`SATISFIED`** | `P1-F02` (`OPEN — HIGH`) explicitly assigned to `P4`; `P1-F06` (`OPEN / DEFERRED`) explicitly assigned to `P3`–`P4`. |
