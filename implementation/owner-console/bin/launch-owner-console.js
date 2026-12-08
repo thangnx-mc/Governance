@@ -1,17 +1,209 @@
 #!/usr/bin/env node
-// Owner Console Launcher (GOV-P2-3.0 C1 / GOV-P2-3.1-C1).
-// 1. Starts Owner Console BFF (src/server.js) with zero bootstrap secrets in CLI args or env.
-// 2. Retrieves single-use bootstrap code strictly over the CurrentUser-ACL Windows Named Pipe.
-// 3. Opens Microsoft Edge App Mode with a clean URL (zero query params or secrets).
-// 4. Displays the bootstrap code via a native Windows dialog (code passed over stdin, never CLI args).
+// Governance Transitional Windows Launcher (GOV-P2-3.4).
+// 1. Validates installation paths, app-manifest version, Node.js runtime, and Microsoft Edge Stable.
+// 2. Enforces cross-process single-instance coordination via .launcher.coord.lock & .launcher.lock.
+// 3. Reuses verified active Owner Console backend and focuses/restores existing Governance window.
+// 4. Starts Owner Console BFF (src/server.js) with windowsHide: true and zero secrets in CLI args/env.
+// 5. Reads single-use bootstrap code strictly over the CurrentUser-ACL Windows Named Pipe.
+// 6. Opens Microsoft Edge App Mode with clean URL (no address bar, no tabs, no URL secrets).
+// 7. Maintains explicit process ownership and never terminates Broker, pre-existing Edge, or unrelated Node.js.
 
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 
+const winInspect = require('../src/windows-inspect');
+const { redactString } = require('../src/sanitize');
+
 const DEFAULT_EDGE_EXE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
-const SERVER_PATH = path.resolve(__dirname, '..', 'src', 'server.js');
+const LAUNCHER_LOCK_FILE = '.launcher.lock';
+const LAUNCHER_COORD_LOCK_FILE = '.launcher.coord.lock';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeWinPath(p) {
+  return typeof p === 'string' ? path.resolve(p).toLowerCase() : '';
+}
+
+function getDefaultRuntimeDir() {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(localAppData, 'Governance', 'owner-console');
+}
+
+function getDefaultInstallRoot() {
+  return path.resolve(__dirname, '..', '..', '..');
+}
+
+function parseMajorVersion(verStr) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(verStr || '').trim());
+  return m ? Number(m[1]) : null;
+}
+
+function validateInstallation(options = {}) {
+  const installRoot = path.resolve(options.installRoot || getDefaultInstallRoot());
+  const manifestPath = path.resolve(
+    options.manifestPath || path.join(installRoot, 'implementation', 'owner-console', 'app-manifest.json')
+  );
+
+  if (!fs.existsSync(installRoot) || !fs.existsSync(manifestPath)) {
+    return {
+      ok: false,
+      code: 'INVALID_INSTALLATION_PATH',
+      error: `Governance installation files are missing at ${installRoot}.`,
+      recovery: 'Re-run install-governance.ps1 or verify the Governance installation directory.',
+    };
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return {
+      ok: false,
+      code: 'INVALID_APP_MANIFEST',
+      error: 'Governance app-manifest.json is corrupt or unreadable.',
+      recovery: 'Restore app-manifest.json from the Governance release package.',
+    };
+  }
+
+  const version = typeof manifest.version === 'string' ? manifest.version.trim() : '';
+  if (!/^\d+\.\d+\.\d+/.test(version)) {
+    return {
+      ok: false,
+      code: 'INVALID_APP_VERSION',
+      error: `Invalid application version in app-manifest.json: '${version}'.`,
+      recovery: 'Reinstall Governance from a verified release package.',
+    };
+  }
+  if (typeof options.expectedVersion === 'string' && options.expectedVersion.trim() !== version) {
+    return {
+      ok: false,
+      code: 'APP_VERSION_MISMATCH',
+      error: `Installed Governance version (${version}) does not match expected version (${options.expectedVersion}).`,
+      recovery: 'Run install-governance.ps1 to upgrade the installation.',
+    };
+  }
+
+  const requiredFiles = Array.isArray(manifest.requiredFiles) ? manifest.requiredFiles : [];
+  for (const rel of requiredFiles) {
+    const abs = path.resolve(installRoot, rel);
+    if (!fs.existsSync(abs)) {
+      return {
+        ok: false,
+        code: 'INVALID_INSTALLATION_PATH',
+        error: `Required Governance file missing: ${rel}`,
+        recovery: 'Re-run install-governance.ps1 to repair missing application files.',
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    installRoot,
+    version,
+    minNodeMajor: Number.isInteger(manifest.minNodeMajor) ? manifest.minNodeMajor : 20,
+    serverPath: path.resolve(installRoot, 'implementation', 'owner-console', 'src', 'server.js'),
+  };
+}
+
+function checkNodeDependency(minNodeMajor = 20, options = {}) {
+  const nodeExecutable = typeof options.nodeExecutable === 'string'
+    ? options.nodeExecutable
+    : process.execPath;
+  const existsFn = typeof options.existsFn === 'function' ? options.existsFn : fs.existsSync;
+
+  if (!nodeExecutable || !existsFn(nodeExecutable)) {
+    return {
+      ok: false,
+      code: 'NODE_UNAVAILABLE',
+      error: 'Node.js runtime executable was not found.',
+      recovery: `Install Node.js v${minNodeMajor}+ (LTS) from https://nodejs.org/ and retry launching Governance.`,
+    };
+  }
+
+  const nodeVersion = typeof options.nodeVersion === 'string' ? options.nodeVersion : process.versions.node;
+  const major = parseMajorVersion(nodeVersion);
+  if (major === null || major < minNodeMajor) {
+    return {
+      ok: false,
+      code: 'NODE_VERSION_UNSUPPORTED',
+      error: `Node.js v${nodeVersion || 'unknown'} is unsupported; Governance requires Node.js v${minNodeMajor}+.`,
+      recovery: `Upgrade Node.js to v${minNodeMajor}+ and retry launching Governance.`,
+    };
+  }
+
+  return { ok: true, nodeExecutable, nodeVersion };
+}
+
+function queryEdgePathFromRegistry() {
+  if (process.platform !== 'win32') return null;
+  const keys = [
+    'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\msedge.exe',
+    'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\msedge.exe',
+  ];
+  for (const key of keys) {
+    try {
+      const out = execFileSync('reg.exe', ['query', key, '/ve'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 3000,
+      });
+      const m = /\(Default\)\s+REG_\w+\s+(.+)$/im.exec(String(out || ''));
+      if (m && m[1].trim()) return m[1].trim().replace(/^"|"$/g, '');
+    } catch {}
+  }
+  return null;
+}
+
+function discoverEdgeExecutable(options = {}) {
+  const existsFn = typeof options.existsFn === 'function' ? options.existsFn : fs.existsSync;
+  if (typeof options.edgeExecutable === 'string' && options.edgeExecutable.trim()) {
+    const explicit = options.edgeExecutable.trim();
+    if (existsFn(explicit)) {
+      return { ok: true, edgeExecutable: explicit, source: 'explicit' };
+    }
+    return {
+      ok: false,
+      code: 'EDGE_NOT_FOUND',
+      error: `Configured Microsoft Edge executable was not found at ${explicit}.`,
+      recovery: 'Install or repair Microsoft Edge Stable and retry launching Governance.',
+    };
+  }
+
+  const candidates = [];
+  const regEdge = typeof options.queryEdgeRegistryFn === 'function'
+    ? options.queryEdgeRegistryFn()
+    : queryEdgePathFromRegistry();
+  if (regEdge) candidates.push({ path: regEdge, source: 'registry' });
+
+  const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const pf = process.env.ProgramFiles || 'C:\\Program Files';
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  candidates.push(
+    { path: path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), source: 'ProgramFiles(x86)' },
+    { path: path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), source: 'ProgramFiles' },
+    { path: path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), source: 'LocalAppData' },
+    { path: DEFAULT_EDGE_EXE, source: 'default' }
+  );
+
+  for (const c of candidates) {
+    if (c.path && existsFn(c.path)) {
+      return { ok: true, edgeExecutable: c.path, source: c.source };
+    }
+  }
+
+  return {
+    ok: false,
+    code: 'EDGE_NOT_FOUND',
+    error: 'Microsoft Edge Stable (msedge.exe) was not found on this machine.',
+    recovery: 'Install Microsoft Edge Stable from https://www.microsoft.com/edge and retry launching Governance.',
+  };
+}
 
 function readBootstrapFromPipe(pipePath, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
@@ -24,9 +216,7 @@ function readBootstrapFromPipe(pipePath, timeoutMs = 5000) {
     sock.setEncoding('utf8');
     sock.on('data', (c) => {
       raw += c;
-      if (raw.includes('\n')) {
-        sock.end();
-      }
+      if (raw.includes('\n')) sock.end();
     });
     sock.on('end', () => {
       clearTimeout(timer);
@@ -49,21 +239,49 @@ function readBootstrapFromPipe(pipePath, timeoutMs = 5000) {
 }
 
 function defaultOpenEdgeApp(url, edgeExe = DEFAULT_EDGE_EXE) {
-  if (fs.existsSync(edgeExe)) {
-    const child = spawn(edgeExe, [`--app=${url}`], {
-      detached: true,
-      stdio: 'ignore',
-    });
-    child.unref();
-    return { mode: 'edge-app', pid: child.pid, url };
+  if (!edgeExe || !fs.existsSync(edgeExe)) {
+    throw new Error('Microsoft Edge Stable (msedge.exe) is unavailable.');
   }
-  const fallback = spawn('cmd.exe', ['/c', 'start', '', url], {
+  const child = spawn(edgeExe, [`--app=${url}`, '--window-size=1280,840'], {
     detached: true,
-    windowsHide: true,
+    windowsHide: false,
     stdio: 'ignore',
   });
-  fallback.unref();
-  return { mode: 'default-browser-fallback', pid: fallback.pid, url };
+  child.unref();
+  return { mode: 'edge-app', pid: child.pid, url, edgeExe };
+}
+
+function defaultFocusWindow(browserPid) {
+  if (process.platform !== 'win32' || !Number.isInteger(browserPid) || browserPid <= 0) {
+    return false;
+  }
+  const ps = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public class GovWinFocus {',
+    '  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);',
+    '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '}',
+    '"@',
+    `$p = Get-Process -Id ${browserPid} -ErrorAction SilentlyContinue`,
+    'if ($p -and $p.MainWindowHandle -ne [IntPtr]::Zero) {',
+    '  [void][GovWinFocus]::ShowWindowAsync($p.MainWindowHandle, 9)',
+    '  [void][GovWinFocus]::SetForegroundWindow($p.MainWindowHandle)',
+    '  Write-Output "FOCUSED"',
+    '} else { Write-Output "NO_WINDOW" }',
+  ].join('\n');
+  try {
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 4000,
+    }).trim();
+    return out === 'FOCUSED';
+  } catch {
+    return false;
+  }
 }
 
 function defaultShowNativeDialog(code, url) {
@@ -113,63 +331,373 @@ function defaultShowNativeDialog(code, url) {
   return child;
 }
 
+function showNativeErrorDialog(title, message) {
+  if (process.platform !== 'win32') return null;
+  const psScript = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    '$raw = [Console]::In.ReadToEnd()',
+    '$data = $raw | ConvertFrom-Json',
+    '[void][System.Windows.Forms.MessageBox]::Show($data.message, $data.title, [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)',
+  ].join('\n');
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-Command', psScript], {
+    windowsHide: true,
+    stdio: ['pipe', 'ignore', 'ignore'],
+  });
+  child.stdin.write(JSON.stringify({
+    title: String(title || 'Governance Launcher Error'),
+    message: redactString(String(message || 'Startup failed.')),
+  }));
+  child.stdin.end();
+  return child;
+}
+
+function commandLineMatchesScript(commandLine, expectedScriptPath) {
+  if (typeof commandLine !== 'string' || !commandLine.trim()) return false;
+  const tokens = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < commandLine.length; i += 1) {
+    const ch = commandLine[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (!inQuotes && /\s/.test(ch)) {
+      if (cur.length > 0) { tokens.push(cur); cur = ''; }
+    } else cur += ch;
+  }
+  if (cur.length > 0) tokens.push(cur);
+  const expected = normalizeWinPath(expectedScriptPath);
+  for (let i = 1; i < tokens.length; i += 1) {
+    const arg = tokens[i];
+    if (!arg || arg.startsWith('-')) continue;
+    if (normalizeWinPath(arg) === expected) return true;
+  }
+  return false;
+}
+
+function isVerifiedServerProcess(proc, expectedLock, serverPath, currentSid) {
+  if (!proc || proc.status !== 'FOUND' || !proc.exists) return { ok: false, reason: 'NOT_FOUND' };
+  if (
+    typeof proc.executablePath !== 'string' || !proc.executablePath.trim() ||
+    typeof proc.commandLine !== 'string' || !proc.commandLine.trim() ||
+    typeof proc.ownerSid !== 'string' || !proc.ownerSid.trim() ||
+    typeof proc.creationDate !== 'string' || !Number.isFinite(Date.parse(proc.creationDate))
+  ) {
+    return { ok: false, reason: 'IDENTITY_UNVERIFIED' };
+  }
+  if (proc.ownerSid !== currentSid) return { ok: false, reason: 'SID_MISMATCH' };
+  if (!commandLineMatchesScript(proc.commandLine, serverPath)) return { ok: false, reason: 'COMMANDLINE_MISMATCH' };
+  if (expectedLock && expectedLock.startedAt) {
+    const procMs = Date.parse(proc.creationDate);
+    const lockMs = Date.parse(expectedLock.startedAt);
+    if (Number.isFinite(procMs) && Number.isFinite(lockMs) && procMs > lockMs + 5000) {
+      return { ok: false, reason: 'PID_REUSED' };
+    }
+  }
+  return { ok: true };
+}
+
+async function acquireLauncherCoordLock(runtimeDir, timeoutMs = 8000) {
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const coordPath = path.join(runtimeDir, LAUNCHER_COORD_LOCK_FILE);
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const fd = fs.openSync(coordPath, 'wx');
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n', 'utf8');
+      } catch {}
+      fs.closeSync(fd);
+      return coordPath;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      if (Date.now() >= deadline) {
+        throw Object.assign(new Error('Timed out waiting for Governance Launcher single-instance coordination lock.'), {
+          code: 'LAUNCHER_COORD_TIMEOUT',
+        });
+      }
+      await sleep(50);
+    }
+  }
+}
+
+async function inspectExistingInstance(runtimeDir, serverPath, options) {
+  const lockPath = path.join(runtimeDir, LAUNCHER_LOCK_FILE);
+  if (!fs.existsSync(lockPath)) return { active: false };
+
+  const inspectProcessFn = typeof options.inspectProcessFn === 'function'
+    ? options.inspectProcessFn
+    : winInspect.inspectWindowsProcess;
+  const getCurrentUserSidFn = typeof options.getCurrentUserSidFn === 'function'
+    ? options.getCurrentUserSidFn
+    : winInspect.getCurrentUserSid;
+  const checkTcpPortFn = typeof options.checkTcpPortFn === 'function'
+    ? options.checkTcpPortFn
+    : winInspect.checkTcpPortOpen;
+
+  let lock;
+  let rawLock;
+  try {
+    rawLock = fs.readFileSync(lockPath, 'utf8');
+    lock = JSON.parse(rawLock);
+  } catch {
+    return {
+      active: false,
+      ambiguous: true,
+      code: 'STALE_LAUNCHER_LOCK_CORRUPT',
+      error: 'Existing .launcher.lock is unreadable or malformed; refusing silent deletion.',
+    };
+  }
+
+  const serverPid = Number(lock && lock.serverPid);
+  const serverPort = Number(lock && lock.serverPort);
+  const proc = await inspectProcessFn(serverPid);
+  if (proc.status === 'INSPECTION_FAILED') {
+    return {
+      active: false,
+      ambiguous: true,
+      code: 'PROCESS_INSPECTION_FAILED',
+      error: 'Unable to inspect existing Owner Console process; failing closed without deleting .launcher.lock.',
+    };
+  }
+
+  const currentSid = await getCurrentUserSidFn();
+  const verified = isVerifiedServerProcess(proc, lock, serverPath, currentSid);
+  const portOpen = Number.isInteger(serverPort) && serverPort > 0
+    ? await checkTcpPortFn(serverPort, '127.0.0.1', 500)
+    : false;
+
+  if (verified.ok && portOpen) {
+    return { active: true, lock, proc };
+  }
+
+  if (proc.status === 'FOUND' && !verified.ok && verified.reason === 'IDENTITY_UNVERIFIED') {
+    return {
+      active: false,
+      ambiguous: true,
+      code: 'PROCESS_IDENTITY_UNVERIFIED',
+      error: 'Existing process identity could not be verified; refusing silent lock removal.',
+    };
+  }
+
+  if (portOpen) {
+    return {
+      active: false,
+      ambiguous: true,
+      code: 'PORT_CONFLICT',
+      error: `Port ${serverPort} is occupied by a non-Governance or unverified process.`,
+    };
+  }
+
+  // Positively established stale lock (NOT_FOUND or conclusively reused/different script, and port closed).
+  const archiveName = `.launcher.lock.stale.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.bak`;
+  fs.writeFileSync(path.join(runtimeDir, archiveName), rawLock, { encoding: 'utf8', flag: 'wx' });
+  fs.unlinkSync(lockPath);
+  return { active: false, recoveredStaleLock: archiveName };
+}
+
+async function shutdownLauncherOwnedResources(ownership, options = {}) {
+  if (!ownership || ownership.serverOwnedByLauncher !== true) {
+    return { ok: true, stoppedServer: false, reason: 'NOT_LAUNCHER_OWNED' };
+  }
+  const hasActiveWindowFn = typeof options.hasActiveWindowFn === 'function' ? options.hasActiveWindowFn : () => false;
+  if (hasActiveWindowFn()) {
+    return { ok: false, stoppedServer: false, code: 'ACTIVE_WINDOW_PRESENT' };
+  }
+
+  const inspectProcessFn = typeof options.inspectProcessFn === 'function'
+    ? options.inspectProcessFn
+    : winInspect.inspectWindowsProcess;
+  const getCurrentUserSidFn = typeof options.getCurrentUserSidFn === 'function'
+    ? options.getCurrentUserSidFn
+    : winInspect.getCurrentUserSid;
+  const terminatePidFn = typeof options.terminatePidFn === 'function'
+    ? options.terminatePidFn
+    : winInspect.terminateProcessByPid;
+
+  const proc = await inspectProcessFn(ownership.serverPid);
+  const currentSid = await getCurrentUserSidFn();
+  const verified = isVerifiedServerProcess(proc, { startedAt: ownership.startedAt }, ownership.serverPath, currentSid);
+  if (!verified.ok) {
+    return { ok: false, stoppedServer: false, code: 'PROCESS_IDENTITY_MISMATCH', reason: verified.reason };
+  }
+
+  await terminatePidFn(ownership.serverPid);
+  if (ownership.runtimeDir) {
+    const lockPath = path.join(ownership.runtimeDir, LAUNCHER_LOCK_FILE);
+    try {
+      if (fs.existsSync(lockPath)) {
+        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (parsed && parsed.serverPid === ownership.serverPid) {
+          fs.unlinkSync(lockPath);
+        }
+      }
+    } catch {}
+  }
+  return { ok: true, stoppedServer: true };
+}
+
 async function launchOwnerConsole(options = {}) {
+  const installCheck = validateInstallation(options);
+  if (!installCheck.ok) {
+    throw Object.assign(new Error(`${installCheck.error} ${installCheck.recovery}`), {
+      code: installCheck.code,
+      recovery: installCheck.recovery,
+    });
+  }
+
+  const nodeCheck = checkNodeDependency(installCheck.minNodeMajor, options);
+  if (!nodeCheck.ok) {
+    throw Object.assign(new Error(`${nodeCheck.error} ${nodeCheck.recovery}`), {
+      code: nodeCheck.code,
+      recovery: nodeCheck.recovery,
+    });
+  }
+
+  const edgeCheck = discoverEdgeExecutable(options);
+  if (!edgeCheck.ok) {
+    throw Object.assign(new Error(`${edgeCheck.error} ${edgeCheck.recovery}`), {
+      code: edgeCheck.code,
+      recovery: edgeCheck.recovery,
+    });
+  }
+
+  const runtimeDir = path.resolve(options.runtimeDir || getDefaultRuntimeDir());
   const port = Number.isInteger(options.port) ? options.port : Number(process.env.OWNER_CONSOLE_PORT || 5762);
   const brokerPort = Number.isInteger(options.brokerPort) ? options.brokerPort : Number(process.env.BROKER_PORT || 5761);
+  const startupTimeoutMs = Number.isInteger(options.startupTimeoutMs) ? options.startupTimeoutMs : 10000;
   const openBrowser = typeof options.openBrowser === 'function' ? options.openBrowser : defaultOpenEdgeApp;
+  const focusWindow = typeof options.focusWindow === 'function' ? options.focusWindow : defaultFocusWindow;
   const showDialog = typeof options.showDialog === 'function' ? options.showDialog : defaultShowNativeDialog;
+  const readPipeFn = typeof options.readBootstrapFromPipe === 'function' ? options.readBootstrapFromPipe : readBootstrapFromPipe;
+  const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
 
-  const env = {
-    ...process.env,
-    OWNER_CONSOLE_PORT: String(port),
-    BROKER_PORT: String(brokerPort),
-  };
-
-  const serverProc = spawn(process.execPath, [SERVER_PATH], {
-    env,
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  const info = await new Promise((resolve, reject) => {
-    let outBuf = '';
-    let errBuf = '';
-    const timer = setTimeout(() => {
-      try { serverProc.kill(); } catch {}
-      reject(new Error(`Owner Console startup timeout: ${errBuf || outBuf}`));
-    }, 10000);
-
-    serverProc.stdout.on('data', (chunk) => {
-      outBuf += chunk.toString('utf8');
-      const m = /Owner Console listening on (http:\/\/127\.0\.0\.1:\d+) \(Broker target: [^;]+; pipe: ([^)]+)\)/.exec(outBuf);
-      if (m) {
-        clearTimeout(timer);
-        resolve({ url: m[1], pipePath: m[2].trim() });
-      }
-    });
-    serverProc.stderr.on('data', (d) => { errBuf += d.toString('utf8'); });
-    serverProc.on('error', (err) => { clearTimeout(timer); reject(err); });
-    serverProc.on('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Owner Console exited early (${code}): ${errBuf}`));
-    });
-  });
-
+  const coordLockPath = await acquireLauncherCoordLock(runtimeDir, options.coordTimeoutMs);
   try {
-    const { code, expiresAt } = await readBootstrapFromPipe(info.pipePath);
-    const browserLaunch = await openBrowser(info.url);
-    const dialogProc = await showDialog(code, info.url);
-    return {
-      url: info.url,
-      pipePath: info.pipePath,
-      expiresAt,
-      serverProc,
-      browserLaunch,
-      dialogProc,
+    const existing = await inspectExistingInstance(runtimeDir, installCheck.serverPath, options);
+    if (existing.ambiguous) {
+      throw Object.assign(new Error(existing.error), { code: existing.code });
+    }
+
+    if (existing.active) {
+      const focused = await focusWindow(existing.lock.browserPid);
+      let browserLaunch = null;
+      if (!focused) {
+        browserLaunch = await openBrowser(existing.lock.url, edgeCheck.edgeExecutable);
+        try {
+          const updated = { ...existing.lock, browserPid: browserLaunch?.pid || existing.lock.browserPid };
+          fs.writeFileSync(path.join(runtimeDir, LAUNCHER_LOCK_FILE), JSON.stringify(updated, null, 2) + '\n', 'utf8');
+        } catch {}
+      }
+      return {
+        ok: true,
+        mode: 'focused_existing',
+        focusedWindow: focused,
+        url: existing.lock.url,
+        pipePath: existing.lock.pipePath,
+        browserLaunch,
+        ownership: {
+          serverOwnedByLauncher: false,
+          serverPid: existing.lock.serverPid,
+          browserOwnedByLauncher: Boolean(browserLaunch),
+          browserPid: browserLaunch ? browserLaunch.pid : existing.lock.browserPid,
+          brokerManagedBySupervisor: true,
+          runtimeDir,
+          serverPath: installCheck.serverPath,
+        },
+      };
+    }
+
+    // Spawn new Owner Console BFF with hidden window and zero credentials in CLI args/env.
+    const env = {
+      ...process.env,
+      OWNER_CONSOLE_PORT: String(port),
+      BROKER_PORT: String(brokerPort),
     };
-  } catch (err) {
-    try { serverProc.kill(); } catch {}
-    throw err;
+    if (options.stateDir) env.BROKER_STATE_DIR = options.stateDir;
+    delete env.BROKER_OWNER_TOKEN;
+    delete env.BROKER_API_TOKEN;
+    delete env.BROKER_PET_TOKEN;
+
+    const serverProc = spawnFn(nodeCheck.nodeExecutable, [installCheck.serverPath], {
+      cwd: path.dirname(installCheck.serverPath),
+      env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const info = await new Promise((resolve, reject) => {
+      let outBuf = '';
+      let errBuf = '';
+      const timer = setTimeout(() => {
+        try { serverProc.kill(); } catch {}
+        reject(Object.assign(new Error(`Owner Console startup timeout after ${startupTimeoutMs} ms: ${redactString(errBuf || outBuf)}`), {
+          code: 'BACKEND_START_TIMEOUT',
+        }));
+      }, startupTimeoutMs);
+
+      serverProc.stdout.on('data', (chunk) => {
+        outBuf += chunk.toString('utf8');
+        const m = /Owner Console listening on (http:\/\/127\.0\.0\.1:(\d+)) \(Broker target: [^;]+; pipe: ([^)]+)\)/.exec(outBuf);
+        if (m) {
+          clearTimeout(timer);
+          resolve({ url: m[1], actualPort: Number(m[2]), pipePath: m[3].trim() });
+        }
+      });
+      serverProc.stderr.on('data', (d) => { errBuf += d.toString('utf8'); });
+      serverProc.on('error', (err) => { clearTimeout(timer); reject(err); });
+      serverProc.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(Object.assign(new Error(`Owner Console exited early (${code}): ${redactString(errBuf)}`), {
+          code: 'BACKEND_EARLY_EXIT',
+        }));
+      });
+    });
+
+    try {
+      const { code, expiresAt } = await readPipeFn(info.pipePath);
+      const browserLaunch = await openBrowser(info.url, edgeCheck.edgeExecutable);
+      const dialogProc = await showDialog(code, info.url);
+
+      const lockMeta = {
+        lockVersion: 1,
+        launcherPid: process.pid,
+        serverPid: serverProc.pid,
+        serverPort: info.actualPort,
+        url: info.url,
+        pipePath: info.pipePath,
+        browserPid: browserLaunch?.pid || null,
+        installRoot: installCheck.installRoot,
+        version: installCheck.version,
+        startedAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(path.join(runtimeDir, LAUNCHER_LOCK_FILE), JSON.stringify(lockMeta, null, 2) + '\n', 'utf8');
+
+      return {
+        ok: true,
+        mode: 'launched_new',
+        url: info.url,
+        pipePath: info.pipePath,
+        expiresAt,
+        serverProc,
+        browserLaunch,
+        dialogProc,
+        ownership: {
+          serverOwnedByLauncher: true,
+          serverPid: serverProc.pid,
+          browserOwnedByLauncher: true,
+          browserPid: browserLaunch?.pid || null,
+          brokerManagedBySupervisor: true,
+          startedAt: lockMeta.startedAt,
+          runtimeDir,
+          serverPath: installCheck.serverPath,
+        },
+      };
+    } catch (err) {
+      try { serverProc.kill(); } catch {}
+      throw err;
+    }
+  } finally {
+    try { fs.unlinkSync(coordLockPath); } catch {}
   }
 }
 
@@ -178,20 +706,35 @@ if (require.main === module) {
     .then((res) => {
       process.stdout.write(JSON.stringify({
         ok: true,
+        mode: res.mode,
         url: res.url,
-        browserMode: res.browserLaunch?.mode || 'unknown',
-        serverPid: res.serverProc.pid,
+        browserMode: res.browserLaunch?.mode || 'focused',
+        serverPid: res.ownership?.serverPid || null,
       }) + '\n');
     })
     .catch((err) => {
-      process.stderr.write(`Launcher failed: ${err.message}\n`);
+      const msg = redactString(err && err.message ? err.message : 'Launcher failed.');
+      process.stderr.write(`Launcher failed: ${msg}\n`);
+      if (process.env.GOVERNANCE_NO_ERROR_DIALOG !== '1') {
+        showNativeErrorDialog('Governance Launcher Error', msg);
+      }
       process.exit(1);
     });
 }
 
 module.exports = {
+  LAUNCHER_LOCK_FILE,
+  LAUNCHER_COORD_LOCK_FILE,
+  validateInstallation,
+  checkNodeDependency,
+  discoverEdgeExecutable,
   readBootstrapFromPipe,
   defaultOpenEdgeApp,
+  defaultFocusWindow,
   defaultShowNativeDialog,
+  showNativeErrorDialog,
+  commandLineMatchesScript,
+  isVerifiedServerProcess,
+  shutdownLauncherOwnedResources,
   launchOwnerConsole,
 };

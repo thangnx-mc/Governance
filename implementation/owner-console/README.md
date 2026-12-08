@@ -2,14 +2,28 @@
 
 Zero-dependency local-first Node.js HTTP server + Operational UI bound to `127.0.0.1:5762`, managing the local Governance Broker (`127.0.0.1:5761`) lifecycle and inspecting Broker state without sending `Origin` headers or exposing credentials to browser JavaScript.
 
-## Run
+## Run (Windows Launcher & Packaging — `GOV-P2-3.4`)
 
-```powershell
-Set-Location C:\PROJECT\Governance\implementation\owner-console
-node bin\launch-owner-console.js
-# Starts server.js, reads single-use bootstrap code via CurrentUser-ACL Named Pipe,
-# opens Edge App Mode with clean URL, and displays the code in a native Windows dialog.
-```
+- **Windows GUI Launcher:** `implementation/owner-console/packaging/dist/GovernanceLauncher.exe` (compiled via `packaging/build-launcher.ps1` with `/target:winexe` and `packaging/governance.ico`; zero console window).
+- **Install / Upgrade (Owner-authorized):**
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File implementation\owner-console\packaging\install-governance.ps1
+  # Installs to %LOCALAPPDATA%\Governance\App and creates Desktop/Start Menu Governance.lnk shortcuts.
+  # Preserves %LOCALAPPDATA%\Governance\credentials\, Broker state, Edge Registry, and Edge profile.
+  ```
+- **Uninstall (Preserves State & Credentials):**
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File implementation\owner-console\packaging\uninstall-governance.ps1
+  ```
+- **Node.js CLI Launcher (Development / Isolated Testing):**
+  ```powershell
+  Set-Location C:\PROJECT\Governance\implementation\owner-console
+  node bin\launch-owner-console.js
+  # Validates installation & Node.js/Edge dependencies, enforces single-instance lock,
+  # starts server.js (windowsHide: true), reads single-use bootstrap code via Named Pipe,
+  # opens Edge App Mode with clean URL, and displays the code in a native Windows dialog.
+  ```
+- **Future Native Desktop Migration Boundary:** See [NATIVE-DESKTOP-MIGRATION.md](docs/NATIVE-DESKTOP-MIGRATION.md).
 
 Environment variables:
 - `OWNER_CONSOLE_PORT` (optional, default `5762`)
