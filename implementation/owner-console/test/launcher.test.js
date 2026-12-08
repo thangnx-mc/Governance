@@ -8,12 +8,14 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { startBroker } = require('../../broker/src/broker');
+const { inspectWindowsProcess, terminateProcessByPid } = require('../src/windows-inspect');
 const {
   LAUNCHER_LOCK_FILE,
   validateInstallation,
   checkNodeDependency,
   discoverEdgeExecutable,
   commandLineMatchesScript,
+  isVerifiedServerProcess,
   shutdownLauncherOwnedResources,
   launchOwnerConsole,
 } = require('../bin/launch-owner-console');
@@ -395,5 +397,195 @@ test('GOV-P2-3.4: Startup Timeout, Early Crash, Ambiguous Lock Refusal, and Pack
     assert.equal(fs.existsSync(fakeCredFile), true);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('GOV-P2-3.4-C1: Actual GovernanceLauncher.exe Startup Handshake, Long-Running Coordinator, Strict Identity, and Handshake Edge Cases', async () => {
+  const tmpRoot = makeTempDir('gov-p2-3-4-c1-');
+  const appDir = path.join(tmpRoot, 'App');
+  const desktopDir = path.join(tmpRoot, 'Desktop');
+  const startMenuDir = path.join(tmpRoot, 'StartMenu');
+  const runtimeDir = path.join(tmpRoot, 'runtime');
+  const brokerStateDir = path.join(tmpRoot, 'broker-state');
+  const instrumentPath = path.join(tmpRoot, 'instrument.jsonl');
+  const consolePort = await getFreePort();
+  const brokerPort = await getFreePort();
+
+  // C1-03: Strict isVerifiedServerProcess rejects wrong executable name / wrong path even when commandLine matches.
+  const serverScript = path.resolve(__dirname, '..', 'src', 'server.js');
+  const baseProc = {
+    status: 'FOUND',
+    exists: true,
+    pid: 11111,
+    name: path.basename(process.execPath),
+    executablePath: process.execPath,
+    commandLine: `"${process.execPath}" "${serverScript}"`,
+    ownerSid: 'S-1-5-21-CURRENT',
+    creationDate: new Date(Date.now() - 1000).toISOString(),
+  };
+  assert.equal(isVerifiedServerProcess(baseProc, { serverPid: 11111 }, serverScript, 'S-1-5-21-CURRENT', process.execPath).ok, true);
+  assert.equal(
+    isVerifiedServerProcess({ ...baseProc, name: 'evil.exe' }, { serverPid: 11111 }, serverScript, 'S-1-5-21-CURRENT', process.execPath).reason,
+    'EXECUTABLE_NAME_MISMATCH'
+  );
+  assert.equal(
+    isVerifiedServerProcess({ ...baseProc, executablePath: 'C:\\Temp\\evil\\node.exe' }, { serverPid: 11111 }, serverScript, 'S-1-5-21-CURRENT', process.execPath).reason,
+    'EXECUTABLE_PATH_MISMATCH'
+  );
+
+  const broker = await startBroker({
+    port: brokerPort,
+    stateDir: brokerStateDir,
+    ownerToken: 'own_' + 'a'.repeat(43),
+    token: 'wrk_' + 'b'.repeat(43),
+    petToken: 'pet_' + 'c'.repeat(43),
+  });
+
+  let spawnedLauncherPid = null;
+  let spawnedServerPid = null;
+
+  try {
+    // Install into isolated temp AppDir.
+    const installScript = path.resolve(__dirname, '..', 'packaging', 'install-governance.ps1');
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', installScript,
+      '-InstallDir', appDir,
+      '-DesktopDir', desktopDir,
+      '-StartMenuDir', startMenuDir,
+    ], { windowsHide: true });
+
+    const installedExe = path.join(appDir, 'GovernanceLauncher.exe');
+    assert.equal(fs.existsSync(installedExe), true);
+
+    // 1-12 (C1-04): Run the ACTUAL compiled GovernanceLauncher.exe!
+    const startedAtMs = Date.now();
+    execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_RUNTIME_DIR: runtimeDir,
+        OWNER_CONSOLE_PORT: String(consolePort),
+        BROKER_PORT: String(brokerPort),
+        BROKER_STATE_DIR: brokerStateDir,
+        GOVERNANCE_TEST_INSTRUMENT_PATH: instrumentPath,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS: '20000',
+      },
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 20000,
+    });
+    const elapsedMs = Date.now() - startedAtMs;
+    assert.ok(elapsedMs < 19000, `EXE exited in ${elapsedMs}ms without blocking indefinitely`);
+
+    // Verify .launcher.lock was written and both coordinator & server remain alive!
+    const lockPath = path.join(runtimeDir, LAUNCHER_LOCK_FILE);
+    assert.equal(fs.existsSync(lockPath), true);
+    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    spawnedLauncherPid = lock.launcherPid;
+    spawnedServerPid = lock.serverPid;
+    assert.ok(Number.isInteger(spawnedLauncherPid) && spawnedLauncherPid > 0);
+    assert.ok(Number.isInteger(spawnedServerPid) && spawnedServerPid > 0);
+
+    const coordProc = await inspectWindowsProcess(spawnedLauncherPid);
+    assert.equal(coordProc.status, 'FOUND');
+    assert.equal(coordProc.exists, true);
+
+    const srvProc = await inspectWindowsProcess(spawnedServerPid);
+    assert.equal(srvProc.status, 'FOUND');
+    assert.equal(srvProc.exists, true);
+
+    // Verify instrumented Edge App Mode launch (clean URL) and Bootstrap dialog launch.
+    const events = fs.readFileSync(instrumentPath, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => JSON.parse(line));
+    const edgeEvt = events.find((e) => e.event === 'edge_launch_attempted');
+    const dialogEvt = events.find((e) => e.event === 'dialog_launched');
+    assert.ok(edgeEvt && edgeEvt.url === `http://127.0.0.1:${consolePort}`);
+    assert.ok(dialogEvt && dialogEvt.url === `http://127.0.0.1:${consolePort}`);
+
+    // Verify Owner Console HTTP responds & unauthenticated API remains 401.
+    const rootPage = await httpGet(consolePort, '/');
+    assert.equal(rootPage.statusCode, 200);
+    const unauthApi = await httpGet(consolePort, '/api/broker/status');
+    assert.equal(unauthApi.statusCode, 401);
+
+    // Verify Broker is still running and untouched.
+    const brokerHealth = await new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: brokerPort,
+        path: '/health',
+        method: 'GET',
+        headers: { host: `127.0.0.1:${brokerPort}`, authorization: `Bearer ${'own_' + 'a'.repeat(43)}` },
+      }, (res) => resolve(res.statusCode));
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(brokerHealth, 200);
+
+    // C1-05 (2, 3, 4, 7): Test GovernanceLauncher.exe handshake validation, early exit, timeout, and large output non-deadlock.
+    const malformedScript = path.join(tmpRoot, 'malformed-coord.js');
+    fs.writeFileSync(malformedScript, 'console.log("GOVERNANCE_LAUNCHER_READY {\\"ok\\":false}"); process.exit(2);\n', 'utf8');
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: { ...process.env, GOVERNANCE_TEST_COORDINATOR_SCRIPT: malformedScript, GOVERNANCE_NO_ERROR_DIALOG: '1' },
+      windowsHide: true,
+      timeout: 8000,
+    }));
+
+    const timeoutScript = path.join(tmpRoot, 'timeout-coord.js');
+    fs.writeFileSync(timeoutScript, 'setTimeout(() => process.exit(0), 1000);\n', 'utf8');
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_TEST_COORDINATOR_SCRIPT: timeoutScript,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS: '300',
+      },
+      windowsHide: true,
+      timeout: 8000,
+    }));
+    await new Promise((r) => setTimeout(r, 1100));
+
+    const floodScript = path.join(tmpRoot, 'flood-coord.js');
+    fs.writeFileSync(
+      floodScript,
+      [
+        'for (let i = 0; i < 200; i++) {',
+        '  process.stdout.write("DIAG_" + "X".repeat(512) + "\\n");',
+        '  process.stderr.write("ERR_DIAG_" + "Y".repeat(512) + "\\n");',
+        '}',
+        'process.stdout.write("GOVERNANCE_LAUNCHER_READY " + JSON.stringify({ ok: true, pid: process.pid }) + "\\n");',
+        'setTimeout(() => process.exit(0), 50);',
+      ].join('\n'),
+      'utf8'
+    );
+    execFileSync(installedExe, [], {
+      env: { ...process.env, GOVERNANCE_TEST_COORDINATOR_SCRIPT: floodScript, GOVERNANCE_NO_ERROR_DIALOG: '1' },
+      windowsHide: true,
+      timeout: 10000,
+    });
+    await new Promise((r) => setTimeout(r, 350));
+  } finally {
+    // Clean up ONLY the verified test-owned server (+ its Named Pipe child) & coordinator processes.
+    if (spawnedServerPid) {
+      try { await terminateProcessByPid(spawnedServerPid); } catch {}
+    }
+    if (spawnedLauncherPid) {
+      try { await terminateProcessByPid(spawnedLauncherPid); } catch {}
+    }
+    await broker.close();
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      // Fallback for Windows transient handle / read-only attribute cleanup on temp dir.
+      try {
+        execFileSync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Remove-Item -Recurse -Force -LiteralPath '${tmpRoot.replace(/'/g, "''")}' -ErrorAction SilentlyContinue`,
+        ], { windowsHide: true });
+      } catch {}
+    }
   }
 });

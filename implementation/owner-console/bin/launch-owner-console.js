@@ -21,6 +21,7 @@ const { redactString } = require('../src/sanitize');
 const DEFAULT_EDGE_EXE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 const LAUNCHER_LOCK_FILE = '.launcher.lock';
 const LAUNCHER_COORD_LOCK_FILE = '.launcher.coord.lock';
+const READY_SIGNAL_PREFIX = 'GOVERNANCE_LAUNCHER_READY ';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -31,6 +32,9 @@ function normalizeWinPath(p) {
 }
 
 function getDefaultRuntimeDir() {
+  if (typeof process.env.GOVERNANCE_RUNTIME_DIR === 'string' && process.env.GOVERNANCE_RUNTIME_DIR.trim()) {
+    return path.resolve(process.env.GOVERNANCE_RUNTIME_DIR.trim());
+  }
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   return path.join(localAppData, 'Governance', 'owner-console');
 }
@@ -374,15 +378,27 @@ function commandLineMatchesScript(commandLine, expectedScriptPath) {
   return false;
 }
 
-function isVerifiedServerProcess(proc, expectedLock, serverPath, currentSid) {
+function isVerifiedServerProcess(proc, expectedLock, serverPath, currentSid, expectedNodeExe = process.execPath) {
   if (!proc || proc.status !== 'FOUND' || !proc.exists) return { ok: false, reason: 'NOT_FOUND' };
+  if (expectedLock && Number.isInteger(expectedLock.serverPid) && proc.pid !== expectedLock.serverPid) {
+    return { ok: false, reason: 'PID_MISMATCH' };
+  }
   if (
+    typeof proc.name !== 'string' || !proc.name.trim() ||
     typeof proc.executablePath !== 'string' || !proc.executablePath.trim() ||
     typeof proc.commandLine !== 'string' || !proc.commandLine.trim() ||
     typeof proc.ownerSid !== 'string' || !proc.ownerSid.trim() ||
-    typeof proc.creationDate !== 'string' || !Number.isFinite(Date.parse(proc.creationDate))
+    typeof proc.creationDate !== 'string' || !Number.isFinite(Date.parse(proc.creationDate)) ||
+    typeof currentSid !== 'string' || !currentSid.trim()
   ) {
     return { ok: false, reason: 'IDENTITY_UNVERIFIED' };
+  }
+  const expectedBase = path.basename(expectedNodeExe).toLowerCase();
+  if (proc.name.trim().toLowerCase() !== expectedBase) {
+    return { ok: false, reason: 'EXECUTABLE_NAME_MISMATCH' };
+  }
+  if (normalizeWinPath(proc.executablePath) !== normalizeWinPath(expectedNodeExe)) {
+    return { ok: false, reason: 'EXECUTABLE_PATH_MISMATCH' };
   }
   if (proc.ownerSid !== currentSid) return { ok: false, reason: 'SID_MISMATCH' };
   if (!commandLineMatchesScript(proc.commandLine, serverPath)) return { ok: false, reason: 'COMMANDLINE_MISMATCH' };
@@ -461,7 +477,10 @@ async function inspectExistingInstance(runtimeDir, serverPath, options) {
   }
 
   const currentSid = await getCurrentUserSidFn();
-  const verified = isVerifiedServerProcess(proc, lock, serverPath, currentSid);
+  const expectedNodeExe = (lock && typeof lock.serverExecutablePath === 'string' && lock.serverExecutablePath.trim())
+    ? lock.serverExecutablePath.trim()
+    : (options.nodeExecutable || process.execPath);
+  const verified = isVerifiedServerProcess(proc, lock, serverPath, currentSid, expectedNodeExe);
   const portOpen = Number.isInteger(serverPort) && serverPort > 0
     ? await checkTcpPortFn(serverPort, '127.0.0.1', 500)
     : false;
@@ -516,7 +535,14 @@ async function shutdownLauncherOwnedResources(ownership, options = {}) {
 
   const proc = await inspectProcessFn(ownership.serverPid);
   const currentSid = await getCurrentUserSidFn();
-  const verified = isVerifiedServerProcess(proc, { startedAt: ownership.startedAt }, ownership.serverPath, currentSid);
+  const expectedNodeExe = ownership.nodeExecutable || process.execPath;
+  const verified = isVerifiedServerProcess(
+    proc,
+    { serverPid: ownership.serverPid, startedAt: ownership.startedAt },
+    ownership.serverPath,
+    currentSid,
+    expectedNodeExe
+  );
   if (!verified.ok) {
     return { ok: false, stoppedServer: false, code: 'PROCESS_IDENTITY_MISMATCH', reason: verified.reason };
   }
@@ -565,9 +591,23 @@ async function launchOwnerConsole(options = {}) {
   const port = Number.isInteger(options.port) ? options.port : Number(process.env.OWNER_CONSOLE_PORT || 5762);
   const brokerPort = Number.isInteger(options.brokerPort) ? options.brokerPort : Number(process.env.BROKER_PORT || 5761);
   const startupTimeoutMs = Number.isInteger(options.startupTimeoutMs) ? options.startupTimeoutMs : 10000;
-  const openBrowser = typeof options.openBrowser === 'function' ? options.openBrowser : defaultOpenEdgeApp;
+  const openBrowser = typeof options.openBrowser === 'function'
+    ? options.openBrowser
+    : (process.env.GOVERNANCE_TEST_INSTRUMENT_PATH
+      ? async (url) => {
+          fs.appendFileSync(process.env.GOVERNANCE_TEST_INSTRUMENT_PATH, JSON.stringify({ event: 'edge_launch_attempted', url }) + '\n', 'utf8');
+          return { mode: 'instrumented-test-edge', pid: null, url };
+        }
+      : defaultOpenEdgeApp);
   const focusWindow = typeof options.focusWindow === 'function' ? options.focusWindow : defaultFocusWindow;
-  const showDialog = typeof options.showDialog === 'function' ? options.showDialog : defaultShowNativeDialog;
+  const showDialog = typeof options.showDialog === 'function'
+    ? options.showDialog
+    : (process.env.GOVERNANCE_TEST_INSTRUMENT_PATH
+      ? async (_code, url) => {
+          fs.appendFileSync(process.env.GOVERNANCE_TEST_INSTRUMENT_PATH, JSON.stringify({ event: 'dialog_launched', url }) + '\n', 'utf8');
+          return { pid: null, instrumented: true };
+        }
+      : defaultShowNativeDialog);
   const readPipeFn = typeof options.readBootstrapFromPipe === 'function' ? options.readBootstrapFromPipe : readBootstrapFromPipe;
   const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
 
@@ -662,6 +702,7 @@ async function launchOwnerConsole(options = {}) {
         lockVersion: 1,
         launcherPid: process.pid,
         serverPid: serverProc.pid,
+        serverExecutablePath: nodeCheck.nodeExecutable,
         serverPort: info.actualPort,
         url: info.url,
         pipePath: info.pipePath,
@@ -684,6 +725,7 @@ async function launchOwnerConsole(options = {}) {
         ownership: {
           serverOwnedByLauncher: true,
           serverPid: serverProc.pid,
+          nodeExecutable: nodeCheck.nodeExecutable,
           browserOwnedByLauncher: true,
           browserPid: browserLaunch?.pid || null,
           brokerManagedBySupervisor: true,
@@ -693,7 +735,19 @@ async function launchOwnerConsole(options = {}) {
         },
       };
     } catch (err) {
-      try { serverProc.kill(); } catch {}
+      // Clean up only the serverProc just spawned by this failed startup attempt.
+      if (serverProc && serverProc.exitCode === null && serverProc.signalCode === null) {
+        try { serverProc.kill(); } catch {}
+      }
+      try {
+        const lockPath = path.join(runtimeDir, LAUNCHER_LOCK_FILE);
+        if (fs.existsSync(lockPath)) {
+          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (parsed && parsed.serverPid === serverProc.pid) {
+            fs.unlinkSync(lockPath);
+          }
+        }
+      } catch {}
       throw err;
     }
   } finally {
@@ -704,13 +758,41 @@ async function launchOwnerConsole(options = {}) {
 if (require.main === module) {
   launchOwnerConsole()
     .then((res) => {
-      process.stdout.write(JSON.stringify({
+      const payload = {
         ok: true,
+        pid: process.pid,
         mode: res.mode,
         url: res.url,
         browserMode: res.browserLaunch?.mode || 'focused',
         serverPid: res.ownership?.serverPid || null,
-      }) + '\n');
+      };
+      // Emit explicit startup-success signal exactly once after all startup steps succeed.
+      process.stdout.write(`${READY_SIGNAL_PREFIX}${JSON.stringify(payload)}\n`);
+
+      // Keep coordinator alive while it owns the newly spawned Owner Console backend.
+      if (res.mode === 'launched_new' && res.serverProc && res.serverProc.exitCode === null) {
+        const cleanupLockIfOwned = () => {
+          try {
+            const lockPath = path.join(res.ownership.runtimeDir, LAUNCHER_LOCK_FILE);
+            if (fs.existsSync(lockPath)) {
+              const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+              if (parsed && parsed.serverPid === res.ownership.serverPid) {
+                fs.unlinkSync(lockPath);
+              }
+            }
+          } catch {}
+        };
+        res.serverProc.once('exit', () => {
+          cleanupLockIfOwned();
+          process.exit(0);
+        });
+        const gracefulCoordinatorExit = () => {
+          // Do not blindly kill backend or Broker on coordinator signal; exit cleanly.
+          process.exit(0);
+        };
+        process.once('SIGINT', gracefulCoordinatorExit);
+        process.once('SIGTERM', gracefulCoordinatorExit);
+      }
     })
     .catch((err) => {
       const msg = redactString(err && err.message ? err.message : 'Launcher failed.');
@@ -725,6 +807,7 @@ if (require.main === module) {
 module.exports = {
   LAUNCHER_LOCK_FILE,
   LAUNCHER_COORD_LOCK_FILE,
+  READY_SIGNAL_PREFIX,
   validateInstallation,
   checkNodeDependency,
   discoverEdgeExecutable,
