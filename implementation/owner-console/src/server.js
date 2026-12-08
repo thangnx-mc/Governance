@@ -28,11 +28,34 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
   res.end(body);
 }
 
+function parseJsonContentType(headerValue) {
+  if (typeof headerValue !== 'string' || !headerValue.trim()) return false;
+  const parts = headerValue.split(';');
+  const mediaType = parts[0].trim().toLowerCase();
+  if (mediaType !== 'application/json') return false;
+
+  let seenCharset = false;
+  for (const rawParam of parts.slice(1)) {
+    const param = rawParam.trim();
+    if (!param) return false;
+    const eqIdx = param.indexOf('=');
+    if (eqIdx <= 0) return false;
+    const key = param.slice(0, eqIdx).trim().toLowerCase();
+    let val = param.slice(eqIdx + 1).trim();
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1);
+    }
+    if (key !== 'charset' || seenCharset) return false;
+    if (val.toLowerCase() !== 'utf-8' && val.toLowerCase() !== 'utf8') return false;
+    seenCharset = true;
+  }
+  return true;
+}
+
 function readJsonBody(req, maxBytes = 4096) {
   return new Promise((resolve, reject) => {
-    const contentType = String(req.headers?.['content-type'] || '').toLowerCase();
-    if (!contentType.startsWith('application/json')) {
-      reject(Object.assign(new Error('Content-Type must be application/json.'), { statusCode: 415 }));
+    if (!parseJsonContentType(req.headers?.['content-type'])) {
+      reject(Object.assign(new Error('Content-Type must be application/json (optional charset=utf-8).'), { statusCode: 415 }));
       return;
     }
     let total = 0;
@@ -654,7 +677,7 @@ function createOwnerConsoleServer(options = {}) {
 if (require.main === module) {
   const instance = createOwnerConsoleServer();
   instance.start().then((info) => {
-    console.log(`Owner Console listening on ${info.url} (Broker target: http://127.0.0.1:${process.env.BROKER_PORT || 5761})`);
+    console.log(`Owner Console listening on ${info.url} (Broker target: http://127.0.0.1:${process.env.BROKER_PORT || 5761}; pipe: ${info.bootstrapPipePath})`);
   }).catch((err) => {
     console.error('Failed to start Owner Console:', err.message);
     process.exit(1);

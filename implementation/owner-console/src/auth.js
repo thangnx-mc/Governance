@@ -1,6 +1,9 @@
-// Owner Console local session authentication, Named Pipe bootstrap, CSRF, and rate limiting.
-// Implements GOV-P2-3.0 (C1 & C1-R1) without exposing secrets in URLs, CLI args, or logs.
+// Owner Console local session authentication, Windows-ACL-hardened Named Pipe bootstrap, CSRF, and rate limiting.
+// Implements GOV-P2-3.0 (C1 & C1-R1) and GOV-P2-3.1-C1 without exposing secrets in URLs, CLI args, or logs.
+// Note: Even with CurrentUser-restricted Named Pipe ACLs, DPAPI/pipe ACLs do not isolate against
+// malicious processes running under the same Windows CurrentUser account.
 
+const { spawn, execFileSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -13,6 +16,7 @@ const DEFAULT_BOOTSTRAP_TTL_MS = 60 * 1000;
 const DEFAULT_MAX_BOOTSTRAP_ATTEMPTS = 3;
 const DEFAULT_RATE_LIMIT_MAX = 10;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const DEFAULT_MAX_PIPE_ISSUANCES = 10;
 
 function sha256Digest(value) {
   return crypto.createHash('sha256').update(String(value), 'utf8').digest();
@@ -29,6 +33,69 @@ function parseCookies(cookieHeader) {
     if (key) out[key] = val;
   }
   return out;
+}
+
+function inspectWindowsPipeSddl(pipePath) {
+  const ps = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'using Microsoft.Win32.SafeHandles;',
+    'public class GovPipeSddl {',
+    '  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]',
+    '  static extern SafeFileHandle CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);',
+    '  [DllImport("advapi32.dll", SetLastError=true)]',
+    '  static extern uint GetSecurityInfo(SafeFileHandle handle, int ObjectType, uint SecurityInfo, out IntPtr pSidOwner, out IntPtr pSidGroup, out IntPtr pDacl, out IntPtr pSacl, out IntPtr pSecurityDescriptor);',
+    '  [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)]',
+    '  static extern bool ConvertSecurityDescriptorToStringSecurityDescriptor(IntPtr SecurityDescriptor, uint RequestedStringSDRevision, uint SecurityInformation, out IntPtr StringSecurityDescriptor, out uint StringSecurityDescriptorLen);',
+    '  [DllImport("kernel32.dll")]',
+    '  static extern IntPtr LocalFree(IntPtr hMem);',
+    '  public static string GetSddl(string pipePath) {',
+    '    using (var h = CreateFile(pipePath, 0x00020000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {',
+    '      if (h.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());',
+    '      IntPtr o, g, d, s, sd;',
+    '      uint rc = GetSecurityInfo(h, 6, 7, out o, out g, out d, out s, out sd);',
+    '      if (rc != 0) throw new System.ComponentModel.Win32Exception((int)rc);',
+    '      try {',
+    '        IntPtr strPtr; uint len;',
+    '        if (!ConvertSecurityDescriptorToStringSecurityDescriptor(sd, 1, 7, out strPtr, out len))',
+    '          throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());',
+    '        try { return Marshal.PtrToStringUni(strPtr); }',
+    '        finally { LocalFree(strPtr); }',
+    '      } finally { LocalFree(sd); }',
+    '    }',
+    '  }',
+    '}',
+    '"@',
+    `$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value`,
+    `$sddl = [GovPipeSddl]::GetSddl('${pipePath.replace(/'/g, "''")}')`,
+    '@{ userSid = $userSid; sddl = $sddl } | ConvertTo-Json -Compress',
+  ].join('\n');
+
+  const raw = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], {
+    encoding: 'utf8',
+    windowsHide: true,
+  }).trim();
+  const parsed = JSON.parse(raw);
+  const daclMatch = /D:([^(]*)(.*)$/.exec(parsed.sddl || '');
+  const daclFlags = daclMatch ? daclMatch[1] : '';
+  const aceMatches = daclMatch ? [...daclMatch[2].matchAll(/\(([^)]+)\)/g)].map((m) => m[1]) : [];
+  const hasProtectedDacl = daclFlags.includes('P');
+  const allowedExact = new Set([
+    'A;;0x1f019f;;;SY',
+    'A;;FA;;;SY',
+    `A;;0x1f019f;;;${parsed.userSid}`,
+    `A;;FA;;;${parsed.userSid}`,
+  ]);
+  const unexpectedAces = aceMatches.filter((ace) => !allowedExact.has(ace));
+  const ok =
+    hasProtectedDacl &&
+    aceMatches.length === 2 &&
+    unexpectedAces.length === 0 &&
+    (aceMatches.includes('A;;0x1f019f;;;SY') || aceMatches.includes('A;;FA;;;SY')) &&
+    (aceMatches.includes(`A;;0x1f019f;;;${parsed.userSid}`) || aceMatches.includes(`A;;FA;;;${parsed.userSid}`));
+  return { ok, userSid: parsed.userSid, sddl: parsed.sddl, aceMatches, unexpectedAces };
 }
 
 function createAuthManager(options = {}) {
@@ -48,11 +115,15 @@ function createAuthManager(options = {}) {
   const rateLimitWindowMs = Number.isInteger(options.rateLimitWindowMs) && options.rateLimitWindowMs > 0
     ? options.rateLimitWindowMs
     : DEFAULT_RATE_LIMIT_WINDOW_MS;
+  const maxPipeIssuances = Number.isInteger(options.maxPipeIssuances) && options.maxPipeIssuances > 0
+    ? options.maxPipeIssuances
+    : DEFAULT_MAX_PIPE_ISSUANCES;
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
 
+  const pipeName = `governance-console-bootstrap-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   const defaultPipePath = process.platform === 'win32'
-    ? `\\\\.\\pipe\\governance-console-bootstrap-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
-    : path.join(os.tmpdir(), `governance-console-bootstrap-${process.pid}-${crypto.randomBytes(4).toString('hex')}.sock`);
+    ? `\\\\.\\pipe\\${pipeName}`
+    : path.join(os.tmpdir(), `${pipeName}.sock`);
   const bootstrapPipePath = typeof options.bootstrapPipePath === 'string' && options.bootstrapPipePath.trim()
     ? options.bootstrapPipePath.trim()
     : defaultPipePath;
@@ -61,14 +132,39 @@ function createAuthManager(options = {}) {
   let activeBootstrap = null;
   let rateWindowStart = nowFn();
   let rateWindowCount = 0;
+  let pipeIssueWindowStart = nowFn();
+  let pipeIssueCount = 0;
   let pipeServer = null;
+  let winPipeChild = null;
 
   function signSessionId(sessionId) {
     return crypto.createHmac('sha256', sessionSecret).update(sessionId, 'utf8').digest('hex');
   }
 
+  function hasActiveBootstrap(now = nowFn()) {
+    if (!activeBootstrap) return false;
+    if (now >= activeBootstrap.expiresAt || activeBootstrap.attemptsRemaining <= 0) {
+      activeBootstrap = null;
+      return false;
+    }
+    return true;
+  }
+
+  // Deterministic, bounded issuance: never overwrites or invalidates an existing active bootstrap code.
   function issueBootstrapCode() {
     const now = nowFn();
+    if (hasActiveBootstrap(now)) {
+      return { ok: false, error: 'BOOTSTRAP_ALREADY_ACTIVE' };
+    }
+    if (now - pipeIssueWindowStart >= rateLimitWindowMs) {
+      pipeIssueWindowStart = now;
+      pipeIssueCount = 0;
+    }
+    if (pipeIssueCount >= maxPipeIssuances) {
+      return { ok: false, error: 'BOOTSTRAP_ISSUANCE_RATE_LIMITED' };
+    }
+    pipeIssueCount += 1;
+
     const code = crypto.randomBytes(16).toString('base64url');
     const expiresAt = now + bootstrapTtlMs;
     activeBootstrap = {
@@ -76,7 +172,7 @@ function createAuthManager(options = {}) {
       expiresAt,
       attemptsRemaining: maxBootstrapAttempts,
     };
-    return { code, expiresAt };
+    return { ok: true, code, expiresAt };
   }
 
   function createSession() {
@@ -120,9 +216,7 @@ function createAuthManager(options = {}) {
     const now = nowFn();
     const candidate = typeof submittedCode === 'string' ? submittedCode.trim() : '';
 
-    if (!activeBootstrap || now >= activeBootstrap.expiresAt || activeBootstrap.attemptsRemaining <= 0) {
-      activeBootstrap = null;
-      // Perform constant-time dummy comparison to avoid timing side channels.
+    if (!hasActiveBootstrap(now)) {
       crypto.timingSafeEqual(sha256Digest(candidate), sha256Digest('dummy-bootstrap-code'));
       return { ok: false, statusCode: 401, error: 'Invalid or expired bootstrap code.' };
     }
@@ -138,7 +232,6 @@ function createAuthManager(options = {}) {
       return { ok: false, statusCode: 401, error: 'Invalid or expired bootstrap code.' };
     }
 
-    // Single-use: purge bootstrap secret from memory immediately upon successful exchange.
     activeBootstrap = null;
     const session = createSession();
     return { ok: true, session };
@@ -184,7 +277,89 @@ function createAuthManager(options = {}) {
     }
   }
 
+  function startWindowsHardenedPipe() {
+    if (winPipeChild) return Promise.resolve(bootstrapPipePath);
+    const shortName = bootstrapPipePath.replace(/^\\\\\.\\pipe\\/, '');
+    const psScript = [
+      '$ErrorActionPreference = "Stop"',
+      `$pipeShort = '${shortName.replace(/'/g, "''")}'`,
+      '$psSec = New-Object System.IO.Pipes.PipeSecurity',
+      '$psSec.SetAccessRuleProtection($true, $false)',
+      '$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User',
+      '$sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")',
+      '$psSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($userSid, [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))',
+      '$psSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($sysSid, [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))',
+      '$srv = New-Object System.IO.Pipes.NamedPipeServerStream($pipeShort, [System.IO.Pipes.PipeDirection]::InOut, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::None, 4096, 4096, $psSec)',
+      '[Console]::Out.WriteLine("PIPE_READY")',
+      '[Console]::Out.Flush()',
+      'try {',
+      '  while ($true) {',
+      '    $srv.WaitForConnection()',
+      '    [Console]::Out.WriteLine("PIPE_CLIENT")',
+      '    [Console]::Out.Flush()',
+      '    $resp = [Console]::In.ReadLine()',
+      '    if ($null -eq $resp) { break }',
+      '    $bytes = [System.Text.Encoding]::UTF8.GetBytes($resp + "`n")',
+      '    $srv.Write($bytes, 0, $bytes.Length)',
+      '    $srv.Flush()',
+      '    try { while ($srv.ReadByte() -ne -1) {} } catch {}',
+      '    $srv.Disconnect()',
+      '  }',
+      '} finally { $srv.Dispose() }',
+    ].join('\n');
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+      winPipeChild = child;
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      let ready = false;
+      const timer = setTimeout(() => {
+        if (!ready) {
+          try { child.kill(); } catch {}
+          reject(new Error(`Windows Named Pipe startup timeout: ${stderrBuf}`));
+        }
+      }, 10000);
+
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        let idx;
+        while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (line === 'PIPE_READY' && !ready) {
+            ready = true;
+            clearTimeout(timer);
+            resolve(bootstrapPipePath);
+          } else if (line === 'PIPE_CLIENT') {
+            const issued = issueBootstrapCode();
+            try {
+              child.stdin.write(JSON.stringify(issued) + '\n');
+            } catch {}
+          }
+        }
+      });
+      child.stderr.on('data', (d) => { stderrBuf += d.toString('utf8'); });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        if (!ready) reject(err);
+      });
+      child.on('exit', (code) => {
+        clearTimeout(timer);
+        if (winPipeChild === child) winPipeChild = null;
+        if (!ready) reject(new Error(`Windows Named Pipe exited early (${code}): ${stderrBuf}`));
+      });
+    });
+  }
+
   function startBootstrapPipe() {
+    if (process.platform === 'win32' && options.useLegacyNodePipeForTest !== true) {
+      return startWindowsHardenedPipe();
+    }
     if (pipeServer) return Promise.resolve(bootstrapPipePath);
     if (process.platform !== 'win32' && fs.existsSync(bootstrapPipePath)) {
       try { fs.unlinkSync(bootstrapPipePath); } catch {}
@@ -192,7 +367,7 @@ function createAuthManager(options = {}) {
     pipeServer = net.createServer((socket) => {
       try {
         const issued = issueBootstrapCode();
-        socket.end(JSON.stringify({ code: issued.code, expiresAt: issued.expiresAt }) + '\n');
+        socket.end(JSON.stringify(issued) + '\n');
       } catch {
         try { socket.destroy(); } catch {}
       }
@@ -204,6 +379,15 @@ function createAuthManager(options = {}) {
   }
 
   function stopBootstrapPipe() {
+    if (winPipeChild) {
+      const proc = winPipeChild;
+      winPipeChild = null;
+      return new Promise((resolve) => {
+        const t = setTimeout(resolve, 2000);
+        proc.once('exit', () => { clearTimeout(t); resolve(); });
+        try { proc.kill(); } catch { clearTimeout(t); resolve(); }
+      });
+    }
     if (!pipeServer) return Promise.resolve();
     const active = pipeServer;
     pipeServer = null;
@@ -235,5 +419,6 @@ module.exports = {
   DEFAULT_SESSION_TTL_MS,
   DEFAULT_BOOTSTRAP_TTL_MS,
   DEFAULT_MAX_BOOTSTRAP_ATTEMPTS,
+  inspectWindowsPipeSddl,
   createAuthManager,
 };

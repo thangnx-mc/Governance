@@ -17,11 +17,21 @@ Environment variables:
 - `BROKER_PORT` (optional, default `5761`)
 - `BROKER_OWNER_TOKEN` (required for authenticated Broker read-only endpoints `/health`, `/tasks`, `/events`, `/subscriptions`)
 
-## Authentication & CSRF (`GOV-P2-3.1`)
+## Run (Approved Launcher Flow)
+
+```powershell
+Set-Location C:\PROJECT\Governance\implementation\owner-console
+node bin\launch-owner-console.js
+# Starts server.js, reads single-use bootstrap code via CurrentUser-ACL Named Pipe,
+# opens Edge App Mode with clean URL, and displays the code in a native Windows dialog.
+```
+
+## Authentication & CSRF (`GOV-P2-3.1` / `GOV-P2-3.1-C1`)
 
 - All `/api/*` endpoints require a valid `gov_session` `HttpOnly; SameSite=Strict; Path=/` cookie, except `POST /api/auth/bootstrap` (sole unauthenticated session-establishment exception).
-- On startup, the server listens on a local Named Pipe (`\\.\pipe\governance-console-bootstrap-<pid>` on Windows) that issues a single-use, `60s`-TTL, `3`-attempt-limited bootstrap code without exposing secrets in URLs, CLI arguments, or logs.
-- `POST /api/auth/bootstrap` enforces `application/json` body, exact allowed `Origin`, constant-time digest comparison (`crypto.timingSafeEqual`), replay rejection, and sliding-window rate limiting (`429`).
+- On startup, the server creates a Windows Named Pipe (`\\.\pipe\governance-console-bootstrap-<pid>-<hex>`) with protected `PipeSecurity` DACL restricted strictly to `CurrentUser` and `NT AUTHORITY\SYSTEM` (`S-1-5-18`) `FullControl` (zero `Everyone`/`WD` or `ANONYMOUS` access). Note: same-user malicious processes remain outside the `CurrentUser` pipe ACL boundary.
+- Pipe issuance is deterministic and bounded: repeated or concurrent pipe connections while an active unexpired code exists receive `BOOTSTRAP_ALREADY_ACTIVE` without invalidating the active code.
+- `POST /api/auth/bootstrap` enforces exact `application/json` (optional `charset=utf-8`) `Content-Type`, exact allowed `Origin`, constant-time digest comparison (`crypto.timingSafeEqual`), replay rejection, and sliding-window rate limiting (`429`).
 - All mutating `/api/*` requests (`POST /api/auth/logout`, `POST /api/diagnostics/run`) require both an exact allowed `Origin` and `X-Governance-CSRF` matching the active session.
 
 ## Test

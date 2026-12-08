@@ -9,6 +9,8 @@ const { spawn } = require('node:child_process');
 
 const { startBroker } = require('../../broker/src/broker');
 const { createOwnerConsoleServer } = require('../src/server');
+const { inspectWindowsPipeSddl, createAuthManager } = require('../src/auth');
+const { launchOwnerConsole } = require('../bin/launch-owner-console');
 
 function httpRequest(port, method, reqPath, headers = {}, bodyObj = undefined) {
   return new Promise((resolve, reject) => {
@@ -48,7 +50,12 @@ function readBootstrapFromPipe(pipePath) {
     const sock = net.createConnection(pipePath);
     let raw = '';
     sock.setEncoding('utf8');
-    sock.on('data', (c) => { raw += c; });
+    sock.on('data', (c) => {
+      raw += c;
+      if (raw.includes('\n')) {
+        sock.end();
+      }
+    });
     sock.on('end', () => {
       try { resolve(JSON.parse(raw.trim())); }
       catch (err) { reject(err); }
@@ -58,7 +65,9 @@ function readBootstrapFromPipe(pipePath) {
 }
 
 async function bootstrapSession(port, pipePath) {
-  const { code } = await readBootstrapFromPipe(pipePath);
+  const resPipe = await readBootstrapFromPipe(pipePath);
+  assert.equal(resPipe.ok, true, `Expected ok from pipe, got ${JSON.stringify(resPipe)}`);
+  const { code } = resPipe;
   const res = await httpRequest(
     port,
     'POST',
@@ -645,9 +654,147 @@ test('GOV-P2-3.1: Named Pipe bootstrap, session auth, CSRF, origin, replay, expi
     });
   });
   try {
-    assert.doesNotMatch(out + err, /bootstrap|gov_session|csrfToken|code=/i);
+    assert.doesNotMatch(out + err, /gov_session=|csrfToken|"code"\s*:|code=/i);
   } finally {
     child.kill();
     await new Promise((r) => child.once('exit', r));
+  }
+});
+
+test('GOV-P2-3.1-C1: Named Pipe ACL, bounded issuance, strict Content-Type, and launcher flow', async () => {
+  // 1. C1-02: Windows Named Pipe ACL verification (positive + negative against Node default pipe)
+  if (process.platform === 'win32') {
+    const hardAuth = createAuthManager();
+    const hardPipe = await hardAuth.startBootstrapPipe();
+    try {
+      const sddlRes = inspectWindowsPipeSddl(hardPipe);
+      assert.equal(sddlRes.ok, true, `Expected strict CurrentUser+SYSTEM SDDL, got ${sddlRes.sddl}`);
+      assert.equal(sddlRes.unexpectedAces.length, 0);
+      assert.equal(sddlRes.sddl.includes('WD'), false, 'Everyone (WD) must not have access');
+      assert.equal(sddlRes.sddl.includes('AN'), false, 'Anonymous (AN) must not have access');
+    } finally {
+      await hardAuth.stopBootstrapPipe();
+    }
+
+    const legacyAuth = createAuthManager({ useLegacyNodePipeForTest: true });
+    const legacyPipe = await legacyAuth.startBootstrapPipe();
+    try {
+      const negRes = inspectWindowsPipeSddl(legacyPipe);
+      assert.equal(negRes.ok, false, 'Default Node.js pipe DACL must fail strict ACL check');
+      assert.ok(negRes.unexpectedAces.some((a) => a.includes('WD') || a.includes('AN')));
+    } finally {
+      await legacyAuth.stopBootstrapPipe();
+    }
+  }
+
+  // 2. C1-03 & C1-04: Bounded pipe issuance (no silent invalidation) & strict Content-Type
+  let fakeNow = 1_700_000_000_000;
+  const deadPort = await getFreePort();
+  const app = createOwnerConsoleServer({
+    port: 0,
+    brokerPort: deadPort,
+    ownerToken: 'c1-owner-tok',
+    nowFn: () => fakeNow,
+    maxPipeIssuances: 2,
+    rateLimitWindowMs: 60_000,
+  });
+  const info = await app.start();
+  const validOrigin = `http://127.0.0.1:${info.port}`;
+
+  try {
+    // Concurrent / repeated pipe connections must not invalidate first active code
+    const [p1, p2] = await Promise.all([
+      readBootstrapFromPipe(info.bootstrapPipePath),
+      readBootstrapFromPipe(info.bootstrapPipePath),
+    ]);
+    const okOnes = [p1, p2].filter((x) => x.ok === true);
+    const rejOnes = [p1, p2].filter((x) => x.ok === false);
+    assert.equal(okOnes.length, 1);
+    assert.equal(rejOnes.length, 1);
+    assert.equal(rejOnes[0].error, 'BOOTSTRAP_ALREADY_ACTIVE');
+
+    // C1-04: Strict Content-Type checks on POST /api/auth/bootstrap
+    for (const badCt of [
+      'text/plain',
+      'application/jsonish',
+      'application/json-patch+json',
+      'application/json; charset=iso-8859-1',
+      'application/json; foo=bar',
+      'application/json; charset=utf-8; charset=utf-8',
+      'application/json; ',
+    ]) {
+      const r = await new Promise((resolve, reject) => {
+        const buf = Buffer.from(JSON.stringify({ code: okOnes[0].code }), 'utf8');
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port: info.port,
+            path: '/api/auth/bootstrap',
+            method: 'POST',
+            headers: {
+              host: `127.0.0.1:${info.port}`,
+              origin: validOrigin,
+              'content-type': badCt,
+              'content-length': buf.length,
+            },
+          },
+          (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); }
+        );
+        req.on('error', reject);
+        req.write(buf);
+        req.end();
+      });
+      assert.equal(r, 415, `Must reject Content-Type: ${badCt}`);
+    }
+
+    // Valid application/json; charset="UTF-8" succeeds with the original active code
+    const validCtRes = await httpRequest(
+      info.port,
+      'POST',
+      '/api/auth/bootstrap',
+      { origin: validOrigin, 'content-type': 'application/json; charset="UTF-8"' },
+      { code: okOnes[0].code }
+    );
+    assert.equal(validCtRes.statusCode, 200);
+
+    // Exhaust maxPipeIssuances (2nd succeeds, 3rd is rate-limited)
+    const issue2 = await readBootstrapFromPipe(info.bootstrapPipePath);
+    assert.equal(issue2.ok, true);
+    await httpRequest(info.port, 'POST', '/api/auth/bootstrap', { origin: validOrigin }, { code: issue2.code });
+    const issue3 = await readBootstrapFromPipe(info.bootstrapPipePath);
+    assert.equal(issue3.ok, false);
+    assert.equal(issue3.error, 'BOOTSTRAP_ISSUANCE_RATE_LIMITED');
+  } finally {
+    await info.close();
+  }
+
+  // 3. C1-01: Launcher flow (clean URL, code only via pipe -> dialog -> POST /api/auth/bootstrap)
+  const launchPort = await getFreePort();
+  let openedUrl = null;
+  let dialogCode = null;
+  const launched = await launchOwnerConsole({
+    port: launchPort,
+    brokerPort: deadPort,
+    openBrowser: (u) => { openedUrl = u; return { mode: 'test-hook', url: u }; },
+    showDialog: (c) => { dialogCode = c; return null; },
+  });
+  try {
+    assert.equal(openedUrl, `http://127.0.0.1:${launchPort}`);
+    assert.equal(openedUrl.includes('?'), false);
+    assert.equal(openedUrl.includes(dialogCode), false);
+    assert.ok(dialogCode && dialogCode.length >= 16);
+
+    const ex = await httpRequest(
+      launchPort,
+      'POST',
+      '/api/auth/bootstrap',
+      { origin: `http://127.0.0.1:${launchPort}` },
+      { code: dialogCode }
+    );
+    assert.equal(ex.statusCode, 200);
+    assert.ok(ex.json.csrfToken);
+  } finally {
+    launched.serverProc.kill();
+    await new Promise((r) => launched.serverProc.once('exit', r));
   }
 });
