@@ -13,7 +13,10 @@ const DPAPI_ENVELOPE_VERSION = 1;
 const DPAPI_SCOPE = 'CurrentUser';
 const KEY_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const BASE64URL_32_RE = /^[A-Za-z0-9_-]{43}$/;
 const DEFAULT_MAX_COLLISION_RETRIES = 5;
+const DEFAULT_STORE_LOCK_TIMEOUT_MS = 20000;
+const STORE_LOCK_POLL_MS = 25;
 
 const ROLE_CONFIGS = Object.freeze({
   owner: Object.freeze({
@@ -80,15 +83,18 @@ function validateRoleTokenFormat(role, token) {
   if (typeof token !== 'string') {
     throw new CredentialProviderError('CREDENTIAL_CORRUPT', `Invalid ${role} credential type.`);
   }
-  const trimmed = token.trim();
-  if (!trimmed.startsWith(cfg.tokenPrefix)) {
+  if (!token.startsWith(cfg.tokenPrefix)) {
     throw new CredentialProviderError('CREDENTIAL_CORRUPT', `Invalid ${role} credential prefix.`);
   }
-  const body = trimmed.slice(cfg.tokenPrefix.length);
-  if (!/^[A-Za-z0-9_-]{32,128}$/.test(body)) {
+  const body = token.slice(cfg.tokenPrefix.length);
+  if (!BASE64URL_32_RE.test(body)) {
     throw new CredentialProviderError('CREDENTIAL_CORRUPT', `Invalid ${role} credential format or length.`);
   }
-  return trimmed;
+  const decoded = Buffer.from(body, 'base64url');
+  if (decoded.length !== 32 || decoded.toString('base64url') !== body) {
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', `Invalid ${role} credential 32-byte Base64URL encoding.`);
+  }
+  return token;
 }
 
 function sha256Digest(value) {
@@ -377,22 +383,62 @@ async function generateDistinctTokenForRole(role, siblingTokens, options = {}) {
     : () => generateTokenForRole(role);
 
   for (let attempt = 0; attempt < maxRetries; attempt += 1) {
-    const candidate = validateRoleTokenFormat(role, genFn());
-    try {
-      assertPairwiseDistinctTokens({ ...siblingTokens, [role]: candidate });
-      return candidate;
-    } catch (err) {
-      if (err && err.code === 'CREDENTIAL_COLLISION') {
-        continue;
+    const candidate = genFn();
+    let collidedWith = null;
+    if (typeof candidate === 'string') {
+      for (const [sibRole, sibTok] of Object.entries(siblingTokens || {})) {
+        if (typeof sibTok === 'string' && tokensEqualConstantTime(candidate, sibTok)) {
+          collidedWith = sibRole;
+        }
       }
-      throw err;
     }
+    if (collidedWith) {
+      continue;
+    }
+    const validated = validateRoleTokenFormat(role, candidate);
+    assertPairwiseDistinctTokens({ ...siblingTokens, [role]: validated });
+    return validated;
   }
 
   throw new CredentialProviderError(
     'CREDENTIAL_COLLISION',
     `Unable to generate a distinct ${role} credential after ${maxRetries} attempts.`
   );
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function acquireStoreLock(dirPath, meta, timeoutMs = DEFAULT_STORE_LOCK_TIMEOUT_MS) {
+  const lockPath = path.join(dirPath, '.credentials.lock');
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const handle = await fs.promises.open(lockPath, 'wx');
+      try {
+        await handle.writeFile(JSON.stringify({ ...meta, pid: process.pid, acquiredAt: new Date().toISOString() }) + '\n', 'utf8');
+      } catch {}
+      return { handle, lockPath };
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') {
+        throw err;
+      }
+      if (Date.now() >= deadline) {
+        throw new CredentialProviderError(
+          'CREDENTIAL_LOCK_TIMEOUT',
+          'Timed out waiting for credential store lock; failing closed without removing existing lock.'
+        );
+      }
+      await sleep(STORE_LOCK_POLL_MS);
+    }
+  }
+}
+
+async function releaseStoreLock(lock) {
+  if (!lock) return;
+  try { await lock.handle.close(); } catch {}
+  try { await fs.promises.unlink(lock.lockPath); } catch {}
 }
 
 async function writeEncryptedRoleCredential(role, options = {}) {
@@ -402,7 +448,9 @@ async function writeEncryptedRoleCredential(role, options = {}) {
     ? options.filePath.trim()
     : getRoleCredentialPath(role, options.dir);
   const dirPath = path.dirname(targetPath);
-  const lockPath = `${targetPath}.lock`;
+  const lockTimeoutMs = Number.isInteger(options.lockTimeoutMs) && options.lockTimeoutMs > 0
+    ? options.lockTimeoutMs
+    : DEFAULT_STORE_LOCK_TIMEOUT_MS;
 
   if (!overwrite && fs.existsSync(targetPath)) {
     throw new CredentialProviderError(
@@ -412,21 +460,7 @@ async function writeEncryptedRoleCredential(role, options = {}) {
   }
 
   await fs.promises.mkdir(dirPath, { recursive: true });
-
-  let lockHandle;
-  try {
-    lockHandle = await fs.promises.open(lockPath, 'wx');
-  } catch (err) {
-    if (err && err.code === 'EEXIST') {
-      throw new CredentialProviderError(
-        'CREDENTIAL_ALREADY_EXISTS',
-        overwrite
-          ? `${role} credential rotation is already in progress.`
-          : `${role} credential already exists or provisioning is already in progress.`
-      );
-    }
-    throw err;
-  }
+  const storeLock = await acquireStoreLock(dirPath, { role, operation: overwrite ? 'rotate' : 'provision' }, lockTimeoutMs);
 
   try {
     if (!overwrite && fs.existsSync(targetPath)) {
@@ -472,8 +506,7 @@ async function writeEncryptedRoleCredential(role, options = {}) {
       filePath: targetPath,
     };
   } finally {
-    try { await lockHandle.close(); } catch {}
-    try { await fs.promises.unlink(lockPath); } catch {}
+    await releaseStoreLock(storeLock);
   }
 }
 

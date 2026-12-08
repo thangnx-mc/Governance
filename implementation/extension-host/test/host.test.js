@@ -1123,39 +1123,90 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
     assert.equal(tokensEqualConstantTime(oTok, pTok), false);
     assert.equal(tokensEqualConstantTime(wTok, pTok), false);
     assertPairwiseDistinctTokens({ owner: oTok, worker: wTok, pet: pTok });
-    assert.throws(() => validateRoleTokenFormat('owner', 'wrk_bad'), (e) => e.code === 'CREDENTIAL_CORRUPT');
 
-    // 14: Collision retry and bounded failure using deterministic generateTokenFn
-    let calls = 0;
-    const retryDir = path.join(tempRoot, 'collision-retry');
+    // C1-01: Exact 32-byte unpadded Base64URL (43-char suffix) format validation for all 3 roles
+    for (const [role, prefix] of [['owner', 'own_'], ['worker', 'wrk_'], ['pet', 'pet_']]) {
+      const validSuffix = crypto.randomBytes(32).toString('base64url');
+      assert.equal(validSuffix.length, 43);
+      assert.equal(validateRoleTokenFormat(role, `${prefix}${validSuffix}`), `${prefix}${validSuffix}`);
+
+      // Too short (42 chars), too long (44 chars), padded '=', invalid chars, wrong prefix, non-string
+      const wrongPrefix = role === 'owner' ? 'wrk_' : 'own_';
+      for (const badTok of [
+        `${prefix}${validSuffix.slice(0, 42)}`,
+        `${prefix}${validSuffix}A`,
+        `${prefix}${validSuffix.slice(0, 42)}=`,
+        `${prefix}${'+'.repeat(43)}`,
+        `${wrongPrefix}${validSuffix}`,
+        null,
+        12345,
+        {},
+      ]) {
+        assert.throws(
+          () => validateRoleTokenFormat(role, badTok),
+          (e) => e instanceof CredentialProviderError && e.code === 'CREDENTIAL_CORRUPT'
+        );
+      }
+    }
+
+    // C1-02: Genuine collision retry & bounded failure across all 3 role pairs (owner/worker, owner/pet, worker/pet)
+    const retryDir = path.join(tempRoot, 'collision-retry-genuine');
     await provisionRoleCredential('owner', { dir: retryDir });
     const existingOwner = await createRoleDpapiCredentialProvider('owner', { dir: retryDir }).getToken();
+
+    // 1. Owner/Worker: attempt 1 returns existingOwner -> detected -> retries -> attempt 2 returns distinct wrk_ -> succeeds
+    let owCalls = 0;
     const wRetry = await provisionRoleCredential('worker', {
       dir: retryDir,
       maxCollisionRetries: 3,
       generateTokenFn: () => {
-        calls += 1;
-        // First 2 attempts return invalid/colliding owner token (caught or retried); 3rd returns valid distinct worker token
-        return calls === 1 ? `wrk_${crypto.randomBytes(32).toString('base64url')}` : `wrk_${crypto.randomBytes(32).toString('base64url')}`;
+        owCalls += 1;
+        return owCalls === 1 ? existingOwner : `wrk_${crypto.randomBytes(32).toString('base64url')}`;
       },
     });
     assert.equal(wRetry.ok, true);
-    assert.equal(calls, 1);
-    assert.notEqual(existingOwner, await createRoleDpapiCredentialProvider('worker', { dir: retryDir }).getToken());
-
-    // Bounded failure when generateTokenFn always collides with a sibling in siblingTokens
+    assert.equal(owCalls, 2);
     const existingWorker = await createRoleDpapiCredentialProvider('worker', { dir: retryDir }).getToken();
+    assert.notEqual(existingWorker, existingOwner);
+
+    // 2. Owner/PET & Worker/PET: attempt 1 collides with existingOwner, attempt 2 collides with existingWorker, attempt 3 succeeds
+    let opCalls = 0;
+    const pRetry = await provisionRoleCredential('pet', {
+      dir: retryDir,
+      maxCollisionRetries: 4,
+      generateTokenFn: () => {
+        opCalls += 1;
+        if (opCalls === 1) return existingOwner;
+        if (opCalls === 2) return existingWorker;
+        return `pet_${crypto.randomBytes(32).toString('base64url')}`;
+      },
+    });
+    assert.equal(pRetry.ok, true);
+    assert.equal(opCalls, 3);
+    const existingPet = await createRoleDpapiCredentialProvider('pet', { dir: retryDir }).getToken();
+    assertPairwiseDistinctTokens({ owner: existingOwner, worker: existingWorker, pet: existingPet });
+
+    // 3. Bounded failure: every worker generation attempt returns existingOwner -> rejects with CREDENTIAL_COLLISION, no file created, owner unchanged
+    const boundedDir = path.join(tempRoot, 'collision-bounded');
+    await provisionRoleCredential('owner', { dir: boundedDir });
+    const boundedOwner = await createRoleDpapiCredentialProvider('owner', { dir: boundedDir }).getToken();
+    const ownerBeforeRaw = fs.readFileSync(getRoleCredentialPath('owner', boundedDir), 'utf8');
+    let boundCalls = 0;
     await assert.rejects(
-      () => rotateRoleCredential('worker', {
-        dir: retryDir,
+      () => provisionRoleCredential('worker', {
+        dir: boundedDir,
         maxCollisionRetries: 2,
-        generateTokenFn: () => existingWorker, // collides with sibling? Pass via assertPairwiseDistinctTokens check below
-      }).then(() => {
-        // Test direct collision with siblingTokens
-        assertPairwiseDistinctTokens({ owner: existingOwner, worker: existingOwner });
+        generateTokenFn: () => {
+          boundCalls += 1;
+          return boundedOwner;
+        },
       }),
-      (e) => e instanceof CredentialProviderError && (e.code === 'CREDENTIAL_CORRUPT' || e.code === 'CREDENTIAL_COLLISION')
+      (e) => e instanceof CredentialProviderError && e.code === 'CREDENTIAL_COLLISION'
     );
+    assert.equal(boundCalls, 2);
+    assert.equal(fs.existsSync(getRoleCredentialPath('worker', boundedDir)), false, 'Failed provision must not create worker file');
+    assert.equal(fs.readFileSync(getRoleCredentialPath('owner', boundedDir), 'utf8'), ownerBeforeRaw, 'Existing owner file must remain unchanged');
+    assert.equal(fs.existsSync(path.join(boundedDir, '.credentials.lock')), false, 'Failed operation must not leave store lock');
 
     // 15: Fail-closed when another existing role credential is corrupt
     const corruptSiblingDir = path.join(tempRoot, 'corrupt-sibling');
@@ -1213,5 +1264,57 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
     assert.equal(revJson.localFileDeleted, true);
     assert.equal(revJson.serverSideRevocationRequired, true);
     assert.match(revJson.note, /restarted/i);
+  });
+
+  test('C1-03: cross-role store lock serializes concurrent provisioning/rotation and cleans up on failure', async () => {
+    const concDir = path.join(tempRoot, 'cross-role-concurrency');
+
+    // 1. Concurrent Owner + Worker provisioning
+    const [rOwner, rWorker] = await Promise.all([
+      provisionRoleCredential('owner', { dir: concDir }),
+      provisionRoleCredential('worker', { dir: concDir }),
+    ]);
+    assert.equal(rOwner.ok, true);
+    assert.equal(rWorker.ok, true);
+    assert.equal(fs.existsSync(path.join(concDir, '.credentials.lock')), false);
+
+    // 2. Concurrent Worker (already exists -> test Pet + Owner rotate, or Worker + Pet provision in fresh dir)
+    const concDir2 = path.join(tempRoot, 'cross-role-wp');
+    const [rW2, rP2] = await Promise.all([
+      provisionRoleCredential('worker', { dir: concDir2 }),
+      provisionRoleCredential('pet', { dir: concDir2 }),
+    ]);
+    assert.equal(rW2.ok, true);
+    assert.equal(rP2.ok, true);
+
+    // Provision PET in concDir, then run concurrent rotations of all 3 roles
+    await provisionRoleCredential('pet', { dir: concDir });
+    const [rotO, rotW, rotP] = await Promise.all([
+      rotateRoleCredential('owner', { dir: concDir }),
+      rotateRoleCredential('worker', { dir: concDir }),
+      rotateRoleCredential('pet', { dir: concDir }),
+    ]);
+    assert.equal(rotO.ok, true);
+    assert.equal(rotW.ok, true);
+    assert.equal(rotP.ok, true);
+    assert.equal(fs.existsSync(path.join(concDir, '.credentials.lock')), false);
+
+    const oFinal = await createRoleDpapiCredentialProvider('owner', { dir: concDir }).getToken();
+    const wFinal = await createRoleDpapiCredentialProvider('worker', { dir: concDir }).getToken();
+    const pFinal = await createRoleDpapiCredentialProvider('pet', { dir: concDir }).getToken();
+    assertPairwiseDistinctTokens({ owner: oFinal, worker: wFinal, pet: pFinal });
+
+    // 3. Pre-existing live lock held by another caller fails closed with CREDENTIAL_LOCK_TIMEOUT without removing lock
+    const lockFile = path.join(concDir, '.credentials.lock');
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, external: true }), 'utf8');
+    try {
+      await assert.rejects(
+        () => rotateRoleCredential('owner', { dir: concDir, lockTimeoutMs: 120 }),
+        (e) => e instanceof CredentialProviderError && e.code === 'CREDENTIAL_LOCK_TIMEOUT'
+      );
+      assert.equal(fs.existsSync(lockFile), true, 'Must never silently remove an existing lock');
+    } finally {
+      fs.unlinkSync(lockFile);
+    }
   });
 });
