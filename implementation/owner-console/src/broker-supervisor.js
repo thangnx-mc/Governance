@@ -1,0 +1,942 @@
+// Broker Lifecycle Supervisor for Governance Owner Console (GOV-P2-3.3).
+// Implements deterministic lifecycle state machine, multi-signal Windows process identity
+// verification, DPAPI multi-role credential loading, isolated child-process environment,
+// authenticated external Broker adoption, graceful shutdown, and Owner-confirmed stale-lock recovery.
+
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const {
+  CredentialProviderError,
+  getDefaultCredentialDir,
+  getRoleCredentialPath,
+  dpapiUnprotect,
+  readAndDecryptRoleFile,
+  inspectRoleCredential,
+  verifyRestrictiveAcl,
+  validateRoleTokenFormat,
+  assertPairwiseDistinctTokens,
+} = require('../../extension-host/src/dpapi');
+const { redactString } = require('./sanitize');
+const winInspect = require('./windows-inspect');
+
+const LIFECYCLE_STATES = Object.freeze({
+  STOPPED: 'STOPPED',
+  STARTING: 'STARTING',
+  RUNNING_SUPERVISED: 'RUNNING_SUPERVISED',
+  ATTACHED_EXTERNAL: 'ATTACHED_EXTERNAL',
+  STOPPING: 'STOPPING',
+  RESTARTING: 'RESTARTING',
+  PORT_CONFLICT: 'PORT_CONFLICT',
+  STALE_LOCK_DETECTED: 'STALE_LOCK_DETECTED',
+  CREDENTIAL_ERROR: 'CREDENTIAL_ERROR',
+  ERROR: 'ERROR',
+});
+
+const RECOVERY_GUIDANCE = Object.freeze({
+  PORT_CONFLICT: 'Another process is listening on the configured Broker port and could not be verified as Governance Broker. Stop the conflicting process or configure a different BROKER_PORT.',
+  CREDENTIAL_NOT_PROVISIONED: 'Provision missing role credentials using implementation/extension-host/bin/manage-credential.js provision --role <owner|worker|pet>.',
+  CREDENTIAL_CORRUPT: 'Re-provision the corrupt credential file using manage-credential.js rotate/provision --role <owner|worker|pet> and restart the Broker.',
+  CREDENTIAL_ACL_INVALID: 'Repair NTFS ACLs on the credential directory/file so only CurrentUser and SYSTEM have FullControl, or re-provision the credential.',
+  STATE_DIR_LOCKED: 'The Broker state directory is locked by .broker.lock. Inspect whether an active Broker owns it or run Owner-confirmed stale-lock recovery.',
+  STALE_LOCK_DETECTED: 'A stale .broker.lock was detected with no active verified Broker. Review the stale-lock details and use Recover Stale Lock with explicit confirmation.',
+  PROCESS_IDENTITY_MISMATCH: 'Live Windows process identity, SID, executable, or command line did not match the expected Governance Broker. Action refused fail-closed.',
+  AUTHENTICATION_FAILED: 'Owner token authentication against the Broker failed. Verify owner-token.dpapi.json matches the running Broker.',
+  GRACEFUL_SHUTDOWN_TIMEOUT: 'Broker did not exit within the graceful shutdown timeout. Inspect active work or retry with explicit Owner-confirmed fallback termination.',
+  BROKER_START_TIMEOUT: 'Broker process did not pass lock, identity, and authenticated /health checks before startup timeout.',
+});
+
+const LOCK_FILENAME = '.broker.lock';
+const ALLOWED_CHILD_ENV_KEYS = [
+  'SystemRoot',
+  'ComSpec',
+  'PATH',
+  'Path',
+  'TEMP',
+  'TMP',
+  'LOCALAPPDATA',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'PATHEXT',
+  'WINDIR',
+  'APPDATA',
+  'NODE_ENV',
+];
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeWinPath(p) {
+  return typeof p === 'string' ? path.resolve(p).toLowerCase() : '';
+}
+
+function isValidHealthSchema(data) {
+  return Boolean(
+    data &&
+    typeof data === 'object' &&
+    typeof data.ok === 'boolean' &&
+    typeof data.paused === 'boolean' &&
+    Number.isInteger(data.count)
+  );
+}
+
+function getRecoveryMessage(code) {
+  return RECOVERY_GUIDANCE[code] || 'Inspect operational logs and Broker state directory before retrying.';
+}
+
+function createBrokerSupervisor(options = {}) {
+  const brokerHost = options.brokerHost || '127.0.0.1';
+  const brokerPort = Number.isInteger(options.brokerPort)
+    ? options.brokerPort
+    : Number(process.env.BROKER_PORT || 5761);
+  const brokerRepoRoot = path.resolve(__dirname, '..', '..', 'broker');
+  const brokerEntryScript = path.resolve(options.brokerEntryScript || path.join(brokerRepoRoot, 'src', 'broker.js'));
+  const brokerCwd = path.resolve(options.brokerCwd || brokerRepoRoot);
+  const stateDir = path.resolve(
+    options.stateDir || process.env.BROKER_STATE_DIR || path.join(brokerRepoRoot, 'state')
+  );
+  const lockPath = path.join(stateDir, LOCK_FILENAME);
+  const credentialDir = options.credentialDir
+    ? path.resolve(options.credentialDir)
+    : getDefaultCredentialDir();
+  const nodeExecutable = path.resolve(options.nodeExecutable || process.execPath);
+  const startTimeoutMs = Number.isInteger(options.startTimeoutMs) ? options.startTimeoutMs : 10000;
+  const shutdownTimeoutMs = Number.isInteger(options.shutdownTimeoutMs) ? options.shutdownTimeoutMs : 4000;
+
+  const unprotectFn = typeof options.unprotectFn === 'function' ? options.unprotectFn : dpapiUnprotect;
+  const verifyAclFn = typeof options.verifyAclFn === 'function' ? options.verifyAclFn : verifyRestrictiveAcl;
+  const inspectProcessFn = typeof options.inspectProcessFn === 'function'
+    ? options.inspectProcessFn
+    : winInspect.inspectWindowsProcess;
+  const getCurrentUserSidFn = typeof options.getCurrentUserSidFn === 'function'
+    ? options.getCurrentUserSidFn
+    : winInspect.getCurrentUserSid;
+  const checkTcpPortFn = typeof options.checkTcpPortFn === 'function'
+    ? options.checkTcpPortFn
+    : winInspect.checkTcpPortOpen;
+  const inspectTcpListenerPidFn = typeof options.inspectTcpListenerPidFn === 'function'
+    ? options.inspectTcpListenerPidFn
+    : winInspect.inspectTcpListenerPid;
+  const terminatePidFn = typeof options.terminatePidFn === 'function'
+    ? options.terminatePidFn
+    : winInspect.terminateProcessByPid;
+  const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
+  const brokerClient = options.brokerClient;
+
+  let currentState = LIFECYCLE_STATES.STOPPED;
+  let supervisedChild = null;
+  let attachedExternal = null;
+  let lastOperation = null;
+  let lastError = null;
+  let cachedOwnerToken = null;
+  const operationalEvents = [];
+
+  // Exclusive operation lock to prevent concurrent start/stop/restart races.
+  let opChain = Promise.resolve();
+  function withOperationLock(fn) {
+    const next = opChain.then(fn, fn);
+    opChain = next.then(() => {}, () => {});
+    return next;
+  }
+
+  function recordEvent(type, detail) {
+    operationalEvents.unshift({
+      timestamp: new Date().toISOString(),
+      type,
+      detail: redactString(String(detail || '')),
+    });
+    if (operationalEvents.length > 50) operationalEvents.length = 50;
+  }
+
+  function setLastError(code, message, stage = null) {
+    lastError = {
+      code: String(code || 'ERROR'),
+      message: redactString(String(message || 'Operation failed.')),
+      stage,
+      recovery: getRecoveryMessage(code),
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  function clearLastError() {
+    lastError = null;
+  }
+
+  function setLastOperation(action, status, detail = null) {
+    lastOperation = {
+      action,
+      status,
+      detail: detail ? redactString(String(detail)) : null,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  function readSanitizedLockMeta() {
+    try {
+      if (!fs.existsSync(lockPath)) return { exists: false };
+      const raw = fs.readFileSync(lockPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') {
+        return { exists: true, valid: false, error: 'Malformed .broker.lock JSON.' };
+      }
+      // Never return ownerToken (lock nonce) to callers or UI.
+      return {
+        exists: true,
+        valid: parsed.lockVersion === 1 && Number.isInteger(parsed.pid) && parsed.pid > 0,
+        lockVersion: parsed.lockVersion ?? null,
+        pid: Number.isInteger(parsed.pid) ? parsed.pid : null,
+        hostId: typeof parsed.hostId === 'string' ? parsed.hostId : null,
+        startedAt: typeof parsed.startedAt === 'string' ? parsed.startedAt : null,
+        lockPath,
+      };
+    } catch (err) {
+      return {
+        exists: fs.existsSync(lockPath),
+        valid: false,
+        error: redactString(err ? err.message : 'Unable to read .broker.lock'),
+        lockPath,
+      };
+    }
+  }
+
+  async function getCredentialsStatus() {
+    const roles = ['owner', 'worker', 'pet'];
+    const entries = await Promise.all(roles.map(async (role) => {
+      const filePath = getRoleCredentialPath(role, credentialDir);
+      const info = await inspectRoleCredential(role, { filePath });
+      let status = info.ok ? 'PROVISIONED' : (info.status || 'CREDENTIAL_CORRUPT');
+      let aclOk = false;
+      let ok = Boolean(info.ok);
+      if (info.ok) {
+        try {
+          await verifyAclFn(filePath);
+          aclOk = true;
+        } catch {
+          aclOk = false;
+          ok = false;
+          status = 'CREDENTIAL_ACL_INVALID';
+        }
+      }
+      return [role, {
+        role,
+        status,
+        ok,
+        keyId: info.keyId || null,
+        createdAt: info.createdAt || null,
+        aclOk,
+        fileName: path.basename(filePath),
+        recovery: ok ? null : getRecoveryMessage(status),
+      }];
+    }));
+    const results = Object.fromEntries(entries);
+    const allOk = roles.every((r) => results[r].ok);
+    return {
+      ok: allOk,
+      credentialDir,
+      roles: results,
+    };
+  }
+
+  async function loadAndValidateAllCredentials() {
+    const roles = ['owner', 'worker', 'pet'];
+    const loaded = {};
+    for (const role of roles) {
+      const filePath = getRoleCredentialPath(role, credentialDir);
+      try {
+        const tok = await readAndDecryptRoleFile(role, filePath, unprotectFn, { verifyAclFn });
+        validateRoleTokenFormat(role, tok);
+        loaded[role] = tok;
+      } catch (err) {
+        const code = err instanceof CredentialProviderError ? err.code : 'CREDENTIAL_CORRUPT';
+        const wrapped = new CredentialProviderError(
+          code,
+          `Role '${role}' credential error (${code}): ${redactString(err.message)}`
+        );
+        wrapped.role = role;
+        throw wrapped;
+      }
+    }
+    assertPairwiseDistinctTokens(loaded);
+    cachedOwnerToken = loaded.owner;
+    return loaded;
+  }
+
+  async function getOwnerTokenForHealth() {
+    if (typeof options.getStaticOwnerToken === 'function') {
+      const staticTok = options.getStaticOwnerToken();
+      if (staticTok) return staticTok;
+    }
+    try {
+      const filePath = getRoleCredentialPath('owner', credentialDir);
+      const tok = await readAndDecryptRoleFile('owner', filePath, unprotectFn, { verifyAclFn });
+      validateRoleTokenFormat('owner', tok);
+      cachedOwnerToken = tok;
+      return tok;
+    } catch {
+      return cachedOwnerToken || null;
+    }
+  }
+
+  function commandLineMatchesBroker(commandLine) {
+    if (typeof commandLine !== 'string' || !commandLine.trim()) return false;
+    const normCmd = commandLine.toLowerCase();
+    const normScript = normalizeWinPath(brokerEntryScript);
+    const scriptBase = path.basename(brokerEntryScript).toLowerCase();
+    return normCmd.includes(normScript) || normCmd.includes(scriptBase);
+  }
+
+  function executableMatchesNode(proc) {
+    if (!proc || !proc.exists) return false;
+    const expectedBase = path.basename(nodeExecutable).toLowerCase();
+    if (proc.name && proc.name.toLowerCase() !== expectedBase) return false;
+    if (proc.executablePath && normalizeWinPath(proc.executablePath) !== normalizeWinPath(nodeExecutable)) {
+      return false;
+    }
+    return true;
+  }
+
+  function isPidReused(proc, lockMeta) {
+    if (!proc || !proc.exists) return false;
+    if (proc.creationDate && lockMeta && lockMeta.startedAt) {
+      const procMs = Date.parse(proc.creationDate);
+      const lockMs = Date.parse(lockMeta.startedAt);
+      // If the live process started >5s AFTER the lockfile was created, PID was reused.
+      if (Number.isFinite(procMs) && Number.isFinite(lockMs) && procMs > lockMs + 5000) {
+        return true;
+      }
+    }
+    if (proc.commandLine && !commandLineMatchesBroker(proc.commandLine)) {
+      return true;
+    }
+    if (!executableMatchesNode(proc)) {
+      return true;
+    }
+    return false;
+  }
+
+  async function verifyBrokerIdentity({ expectedPid = null, requireHealth = true } = {}) {
+    const lockMeta = readSanitizedLockMeta();
+    if (!lockMeta.exists || !lockMeta.valid) {
+      return {
+        ok: false,
+        code: lockMeta.exists ? 'STALE_LOCK_DETECTED' : 'PROCESS_IDENTITY_MISMATCH',
+        reason: lockMeta.exists ? 'Broker lockfile is missing valid metadata.' : 'Broker lockfile does not exist.',
+        lockMeta,
+      };
+    }
+    if (expectedPid !== null && lockMeta.pid !== expectedPid) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: `Lockfile PID (${lockMeta.pid}) does not match expected PID (${expectedPid}).`,
+        lockMeta,
+      };
+    }
+
+    const pid = lockMeta.pid;
+    const proc = await inspectProcessFn(pid);
+    if (!proc || !proc.exists) {
+      return {
+        ok: false,
+        code: 'STALE_LOCK_DETECTED',
+        reason: `Lockfile PID ${pid} is not running.`,
+        lockMeta,
+        proc,
+      };
+    }
+
+    if (isPidReused(proc, lockMeta)) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: `PID ${pid} failed identity/reuse check (executable, commandLine, or CreationDate mismatch).`,
+        lockMeta,
+        proc,
+        pidReused: true,
+      };
+    }
+
+    const currentSid = await getCurrentUserSidFn();
+    if (proc.ownerSid && currentSid && proc.ownerSid !== currentSid) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: `Process SID (${proc.ownerSid}) does not match CurrentUser SID (${currentSid}).`,
+        lockMeta,
+        proc,
+      };
+    }
+
+    let healthRes = null;
+    if (requireHealth) {
+      const ownerToken = await getOwnerTokenForHealth();
+      if (!ownerToken) {
+        return {
+          ok: false,
+          code: 'AUTHENTICATION_FAILED',
+          reason: 'Owner DPAPI credential unavailable for authenticated /health verification.',
+          lockMeta,
+          proc,
+        };
+      }
+      healthRes = await brokerClient.getHealth(ownerToken);
+      if (!healthRes.ok || !isValidHealthSchema(healthRes.data)) {
+        return {
+          ok: false,
+          code: healthRes.statusCode === 401 || healthRes.statusCode === 403 ? 'AUTHENTICATION_FAILED' : 'PORT_CONFLICT',
+          reason: `Authenticated /health check failed: ${redactString(healthRes.error || 'invalid schema')}`,
+          lockMeta,
+          proc,
+          healthRes,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      pid,
+      executablePath: proc.executablePath || nodeExecutable,
+      commandLine: proc.commandLine || null,
+      ownerSid: proc.ownerSid || currentSid,
+      creationDate: proc.creationDate || null,
+      lockStartedAt: lockMeta.startedAt,
+      stateDir,
+      port: brokerPort,
+      health: healthRes ? healthRes.data : null,
+    };
+  }
+
+  async function reconcileState() {
+    if (supervisedChild) {
+      const exited = supervisedChild.child.exitCode !== null || supervisedChild.child.signalCode !== null;
+      if (exited) {
+        const oldPid = supervisedChild.pid;
+        const code = supervisedChild.child.exitCode;
+        const sig = supervisedChild.child.signalCode;
+        supervisedChild = null;
+        if (currentState !== LIFECYCLE_STATES.STOPPING && currentState !== LIFECYCLE_STATES.RESTARTING) {
+          setLastError('ERROR', `Supervised Broker PID ${oldPid} exited unexpectedly (code=${code}, signal=${sig}).`, 'runtime');
+          recordEvent('broker_crashed', `Supervised Broker PID ${oldPid} exited unexpectedly (code=${code}, signal=${sig}).`);
+        }
+      } else {
+        const identity = await verifyBrokerIdentity({ expectedPid: supervisedChild.pid, requireHealth: true });
+        if (identity.ok) {
+          currentState = LIFECYCLE_STATES.RUNNING_SUPERVISED;
+          return { state: currentState, ownership: 'SUPERVISED', identity, lockMeta: readSanitizedLockMeta() };
+        }
+        if (currentState === LIFECYCLE_STATES.STARTING || currentState === LIFECYCLE_STATES.STOPPING || currentState === LIFECYCLE_STATES.RESTARTING) {
+          return { state: currentState, ownership: 'SUPERVISED', identity, lockMeta: readSanitizedLockMeta() };
+        }
+        currentState = LIFECYCLE_STATES.ERROR;
+        setLastError(identity.code, identity.reason, 'verify');
+        return { state: currentState, ownership: 'SUPERVISED', identity, lockMeta: readSanitizedLockMeta() };
+      }
+    }
+
+    const lockMeta = readSanitizedLockMeta();
+    const portOpen = await checkTcpPortFn(brokerPort, brokerHost);
+
+    if (portOpen) {
+      const identity = await verifyBrokerIdentity({ requireHealth: true });
+      if (identity.ok) {
+        attachedExternal = {
+          pid: identity.pid,
+          executablePath: identity.executablePath,
+          commandLine: identity.commandLine,
+          ownerSid: identity.ownerSid,
+          stateDir: identity.stateDir,
+          port: brokerPort,
+          lockStartedAt: identity.lockStartedAt,
+          attachedAt: attachedExternal ? attachedExternal.attachedAt : new Date().toISOString(),
+        };
+        currentState = LIFECYCLE_STATES.ATTACHED_EXTERNAL;
+        return { state: currentState, ownership: 'ATTACHED_EXTERNAL', identity, lockMeta };
+      }
+      attachedExternal = null;
+      const listenerPid = await inspectTcpListenerPidFn(brokerPort, brokerHost);
+      currentState = LIFECYCLE_STATES.PORT_CONFLICT;
+      return {
+        state: currentState,
+        ownership: 'NONE',
+        identity: null,
+        lockMeta,
+        portConflict: {
+          port: brokerPort,
+          listenerPid,
+          reason: identity.reason,
+          code: identity.code,
+        },
+      };
+    }
+
+    attachedExternal = null;
+
+    if (lockMeta.exists) {
+      const proc = lockMeta.pid ? await inspectProcessFn(lockMeta.pid) : { exists: false };
+      const pidAlive = Boolean(proc && proc.exists);
+      const pidReused = pidAlive ? isPidReused(proc, lockMeta) : false;
+      currentState = LIFECYCLE_STATES.STALE_LOCK_DETECTED;
+      return {
+        state: currentState,
+        ownership: 'NONE',
+        identity: null,
+        lockMeta,
+        staleLock: {
+          lockPath,
+          pid: lockMeta.pid,
+          startedAt: lockMeta.startedAt,
+          hostId: lockMeta.hostId,
+          pidAlive,
+          pidReused,
+          reason: !lockMeta.valid
+            ? 'Malformed .broker.lock file.'
+            : (pidReused
+              ? `Lock PID ${lockMeta.pid} belongs to a different/reused process and no verified Broker is listening.`
+              : (pidAlive
+                ? `Lock PID ${lockMeta.pid} is alive but no verified Broker is listening on ${brokerHost}:${brokerPort}.`
+                : `Lock PID ${lockMeta.pid} is not running and no Broker is listening on ${brokerHost}:${brokerPort}.`)),
+        },
+      };
+    }
+
+    const credStatus = await getCredentialsStatus();
+    if (!credStatus.ok) {
+      currentState = LIFECYCLE_STATES.CREDENTIAL_ERROR;
+      return { state: currentState, ownership: 'NONE', identity: null, lockMeta, credStatus };
+    }
+
+    currentState = LIFECYCLE_STATES.STOPPED;
+    return { state: currentState, ownership: 'NONE', identity: null, lockMeta, credStatus };
+  }
+
+  async function getStatus() {
+    const rec = await reconcileState();
+    const credStatus = rec.credStatus || await getCredentialsStatus();
+    const health = rec.identity && rec.identity.health ? rec.identity.health : null;
+    return {
+      checkedAt: new Date().toISOString(),
+      state: rec.state,
+      ownership: rec.ownership,
+      port: brokerPort,
+      host: brokerHost,
+      stateDir,
+      pid: rec.identity ? rec.identity.pid : null,
+      processIdentity: rec.identity ? {
+        pid: rec.identity.pid,
+        executablePath: rec.identity.executablePath,
+        commandLine: rec.identity.commandLine,
+        ownerSid: rec.identity.ownerSid,
+        lockStartedAt: rec.identity.lockStartedAt,
+        stateDir: rec.identity.stateDir,
+      } : null,
+      health: health ? {
+        ok: health.ok,
+        paused: health.paused,
+        taskCount: health.count,
+      } : null,
+      staleLock: rec.staleLock || null,
+      portConflict: rec.portConflict || null,
+      credentialsOk: credStatus.ok,
+      lastOperation,
+      lastError,
+      recoveryGuidance: lastError ? lastError.recovery : (rec.staleLock ? getRecoveryMessage('STALE_LOCK_DETECTED') : (rec.portConflict ? getRecoveryMessage('PORT_CONFLICT') : null)),
+      operationalEvents: operationalEvents.slice(0, 15),
+    };
+  }
+
+  function buildIsolatedChildEnv(creds) {
+    const env = {};
+    for (const key of ALLOWED_CHILD_ENV_KEYS) {
+      if (process.env[key] !== undefined) {
+        env[key] = process.env[key];
+      }
+    }
+    env.BROKER_PORT = String(brokerPort);
+    env.BROKER_STATE_DIR = stateDir;
+    env.BROKER_API_TOKEN = creds.worker;
+    env.BROKER_OWNER_TOKEN = creds.owner;
+    env.BROKER_PET_TOKEN = creds.pet;
+    return env;
+  }
+
+  async function spawnAndVerifyBroker(creds) {
+    currentState = LIFECYCLE_STATES.STARTING;
+    const childEnv = buildIsolatedChildEnv(creds);
+    const child = spawnFn(nodeExecutable, [brokerEntryScript], {
+      cwd: brokerCwd,
+      env: childEnv,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stderrTail = '';
+    if (child.stderr) {
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk) => {
+        stderrTail = (stderrTail + chunk).slice(-1024);
+      });
+    }
+    if (child.stdout) {
+      child.stdout.resume();
+    }
+
+    const childPid = child.pid;
+    let earlyExit = null;
+    child.once('exit', (code, signal) => {
+      earlyExit = { code, signal };
+    });
+
+    const deadline = Date.now() + startTimeoutMs;
+    while (Date.now() < deadline) {
+      if (earlyExit) {
+        setLastError('ERROR', `Broker exited prematurely during startup (code=${earlyExit.code}, signal=${earlyExit.signal}): ${redactString(stderrTail)}`, 'start');
+        currentState = LIFECYCLE_STATES.ERROR;
+        return { ok: false, statusCode: 500, code: 'BROKER_START_FAILED', error: lastError.message };
+      }
+      const portOpen = await checkTcpPortFn(brokerPort, brokerHost, 300);
+      if (portOpen) {
+        const identity = await verifyBrokerIdentity({ expectedPid: childPid, requireHealth: true });
+        if (identity.ok) {
+          supervisedChild = {
+            child,
+            pid: childPid,
+            executablePath: identity.executablePath,
+            entryScript: brokerEntryScript,
+            stateDir,
+            port: brokerPort,
+            ownerSid: identity.ownerSid,
+            startedAt: new Date().toISOString(),
+          };
+          currentState = LIFECYCLE_STATES.RUNNING_SUPERVISED;
+          clearLastError();
+          return { ok: true, identity };
+        }
+      }
+      await sleep(100);
+    }
+
+    // Startup timed out: verify identity before attempting cleanup of the spawned child.
+    if (!earlyExit && childPid) {
+      const proc = await inspectProcessFn(childPid);
+      if (proc && proc.exists && executableMatchesNode(proc) && commandLineMatchesBroker(proc.commandLine || '')) {
+        try { await terminatePidFn(childPid); } catch {}
+      }
+    }
+    setLastError('BROKER_START_TIMEOUT', `Broker PID ${childPid} did not become healthy within ${startTimeoutMs} ms.`, 'start');
+    currentState = LIFECYCLE_STATES.ERROR;
+    return { ok: false, statusCode: 504, code: 'BROKER_START_TIMEOUT', error: lastError.message };
+  }
+
+  async function startBrokerProcess({ confirm } = {}) {
+    if (confirm !== true) {
+      return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit confirmation ({ confirm: true }) is required.' };
+    }
+    return withOperationLock(async () => {
+      const rec = await reconcileState();
+      if (rec.state === LIFECYCLE_STATES.RUNNING_SUPERVISED) {
+        return { ok: false, statusCode: 409, code: 'ALREADY_RUNNING_SUPERVISED', error: 'Broker is already running under Owner Console supervision.' };
+      }
+      if (rec.state === LIFECYCLE_STATES.ATTACHED_EXTERNAL) {
+        return { ok: false, statusCode: 409, code: 'ALREADY_RUNNING_EXTERNAL', error: 'An external Governance Broker is already running on this port.' };
+      }
+      if (rec.state === LIFECYCLE_STATES.PORT_CONFLICT) {
+        setLastError('PORT_CONFLICT', rec.portConflict.reason, 'precheck');
+        return { ok: false, statusCode: 409, code: 'PORT_CONFLICT', error: rec.portConflict.reason, recovery: getRecoveryMessage('PORT_CONFLICT') };
+      }
+      if (rec.state === LIFECYCLE_STATES.STALE_LOCK_DETECTED) {
+        setLastError('STALE_LOCK_DETECTED', rec.staleLock.reason, 'precheck');
+        return { ok: false, statusCode: 409, code: 'STALE_LOCK_DETECTED', error: rec.staleLock.reason, staleLock: rec.staleLock, recovery: getRecoveryMessage('STALE_LOCK_DETECTED') };
+      }
+
+      let creds;
+      try {
+        creds = await loadAndValidateAllCredentials();
+      } catch (credErr) {
+        const code = credErr.code || 'CREDENTIAL_ERROR';
+        currentState = LIFECYCLE_STATES.CREDENTIAL_ERROR;
+        setLastError(code, credErr.message, 'credentials');
+        setLastOperation('start', 'FAILED', `${code} (${credErr.role || 'distinctness'})`);
+        return {
+          ok: false,
+          statusCode: 400,
+          code,
+          role: credErr.role || null,
+          error: redactString(credErr.message),
+          recovery: getRecoveryMessage(code),
+        };
+      }
+
+      const spawnRes = await spawnAndVerifyBroker(creds);
+      if (!spawnRes.ok) {
+        setLastOperation('start', 'FAILED', spawnRes.code);
+        return { ...spawnRes, recovery: getRecoveryMessage(spawnRes.code) };
+      }
+      setLastOperation('start', 'SUCCESS', `Started supervised Broker PID ${spawnRes.identity.pid}`);
+      recordEvent('broker_started', `Started supervised Broker PID ${spawnRes.identity.pid} on ${brokerHost}:${brokerPort}`);
+      return { ok: true, statusCode: 200, status: await getStatus() };
+    });
+  }
+
+  async function waitForBrokerExitAndCleanup(targetPid, childObj = null) {
+    const deadline = Date.now() + shutdownTimeoutMs;
+    while (Date.now() < deadline) {
+      const childExited = childObj ? (childObj.exitCode !== null || childObj.signalCode !== null) : true;
+      const proc = await inspectProcessFn(targetPid);
+      const portOpen = await checkTcpPortFn(brokerPort, brokerHost, 200);
+      const lockExists = fs.existsSync(lockPath);
+      if (childExited && (!proc || !proc.exists) && !portOpen && !lockExists) {
+        return { ok: true };
+      }
+      await sleep(100);
+    }
+    return { ok: false };
+  }
+
+  async function executeVerifiedStop({ targetPid, childObj = null, isExternal = false, forceAfterTimeout = false }) {
+    const identity = await verifyBrokerIdentity({ expectedPid: targetPid, requireHealth: true });
+    if (!identity.ok) {
+      setLastError(identity.code, identity.reason, 'identity_reverify');
+      return { ok: false, statusCode: 409, code: identity.code, error: identity.reason, recovery: getRecoveryMessage(identity.code) };
+    }
+
+    const ownerToken = await getOwnerTokenForHealth();
+    if (!ownerToken) {
+      setLastError('AUTHENTICATION_FAILED', 'Owner credential missing for graceful shutdown.', 'auth');
+      return { ok: false, statusCode: 400, code: 'AUTHENTICATION_FAILED', error: 'Owner credential missing.' };
+    }
+
+    const shutRes = await brokerClient.postShutdown(ownerToken);
+    if (!shutRes.ok) {
+      setLastError('ERROR', `Graceful shutdown request failed: ${redactString(shutRes.error)}`, 'shutdown_rpc');
+      return { ok: false, statusCode: 502, code: 'SHUTDOWN_REQUEST_FAILED', error: lastError.message };
+    }
+
+    const exitedCleanly = await waitForBrokerExitAndCleanup(targetPid, childObj);
+    if (exitedCleanly.ok) {
+      if (!isExternal) supervisedChild = null;
+      else attachedExternal = null;
+      currentState = LIFECYCLE_STATES.STOPPED;
+      clearLastError();
+      return { ok: true };
+    }
+
+    if (!forceAfterTimeout) {
+      setLastError('GRACEFUL_SHUTDOWN_TIMEOUT', `Broker PID ${targetPid} did not exit within ${shutdownTimeoutMs} ms after POST /shutdown.`, 'shutdown_wait');
+      recordEvent('graceful_shutdown_timeout', `Graceful shutdown timed out for PID ${targetPid}; waiting for Owner decision.`);
+      return {
+        ok: false,
+        statusCode: 504,
+        code: 'GRACEFUL_SHUTDOWN_TIMEOUT',
+        error: lastError.message,
+        recovery: getRecoveryMessage('GRACEFUL_SHUTDOWN_TIMEOUT'),
+      };
+    }
+
+    // Re-verify process identity immediately before verified-PID fallback termination.
+    const reverifyProc = await inspectProcessFn(targetPid);
+    const lockMeta = readSanitizedLockMeta();
+    const currentSid = await getCurrentUserSidFn();
+    if (
+      !reverifyProc ||
+      !reverifyProc.exists ||
+      isPidReused(reverifyProc, lockMeta) ||
+      (reverifyProc.ownerSid && currentSid && reverifyProc.ownerSid !== currentSid)
+    ) {
+      setLastError('PROCESS_IDENTITY_MISMATCH', 'Process identity changed before fallback termination; refusing to terminate.', 'fallback_reverify');
+      return { ok: false, statusCode: 409, code: 'PROCESS_IDENTITY_MISMATCH', error: lastError.message, recovery: getRecoveryMessage('PROCESS_IDENTITY_MISMATCH') };
+    }
+
+    await terminatePidFn(targetPid);
+    recordEvent('fallback_pid_termination', `Executed Owner-confirmed verified-PID termination fallback for PID ${targetPid} after graceful shutdown timeout.`);
+    await sleep(250);
+    if (!isExternal) supervisedChild = null;
+    else attachedExternal = null;
+    currentState = LIFECYCLE_STATES.STOPPED;
+    return { ok: true, usedFallbackTermination: true };
+  }
+
+  async function stopBrokerProcess({ confirm, allowExternalStop = false, forceAfterTimeout = false } = {}) {
+    if (confirm !== true) {
+      return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit confirmation ({ confirm: true }) is required.' };
+    }
+    return withOperationLock(async () => {
+      const rec = await reconcileState();
+      if (rec.state === LIFECYCLE_STATES.ATTACHED_EXTERNAL) {
+        if (allowExternalStop !== true) {
+          return {
+            ok: false,
+            statusCode: 403,
+            code: 'EXTERNAL_BROKER_STOP_REFUSED',
+            error: 'Refused to stop externally owned Broker. Explicit external stop confirmation is required.',
+          };
+        }
+        const res = await executeVerifiedStop({
+          targetPid: rec.identity.pid,
+          isExternal: true,
+          forceAfterTimeout,
+        });
+        setLastOperation('stop_external', res.ok ? 'SUCCESS' : 'FAILED', res.ok ? `Stopped external PID ${rec.identity.pid}` : res.code);
+        if (res.ok) {
+          recordEvent('external_broker_stopped', `Stopped external Broker PID ${rec.identity.pid}`);
+          return { ok: true, statusCode: 200, usedFallbackTermination: Boolean(res.usedFallbackTermination), status: await getStatus() };
+        }
+        return res;
+      }
+
+      if (rec.state !== LIFECYCLE_STATES.RUNNING_SUPERVISED || !supervisedChild) {
+        return { ok: false, statusCode: 409, code: 'NOT_RUNNING_SUPERVISED', error: `Cannot stop Broker from state ${rec.state}.` };
+      }
+
+      currentState = LIFECYCLE_STATES.STOPPING;
+      const targetPid = supervisedChild.pid;
+      const res = await executeVerifiedStop({
+        targetPid,
+        childObj: supervisedChild.child,
+        isExternal: false,
+        forceAfterTimeout,
+      });
+      setLastOperation('stop', res.ok ? 'SUCCESS' : 'FAILED', res.ok ? `Stopped PID ${targetPid}` : res.code);
+      if (res.ok) {
+        recordEvent('broker_stopped', `Stopped supervised Broker PID ${targetPid}`);
+        return { ok: true, statusCode: 200, usedFallbackTermination: Boolean(res.usedFallbackTermination), status: await getStatus() };
+      }
+      return res;
+    });
+  }
+
+  async function restartBrokerProcess({ confirm } = {}) {
+    if (confirm !== true) {
+      return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit confirmation ({ confirm: true }) is required.' };
+    }
+    return withOperationLock(async () => {
+      const rec = await reconcileState();
+      if (rec.state === LIFECYCLE_STATES.ATTACHED_EXTERNAL) {
+        return { ok: false, statusCode: 403, code: 'EXTERNAL_BROKER_RESTART_REFUSED', error: 'Cannot restart an externally owned Broker.' };
+      }
+      if (rec.state !== LIFECYCLE_STATES.RUNNING_SUPERVISED || !supervisedChild) {
+        return { ok: false, statusCode: 409, code: 'NOT_RUNNING_SUPERVISED', error: `Cannot restart Broker from state ${rec.state}.` };
+      }
+
+      currentState = LIFECYCLE_STATES.RESTARTING;
+      const oldPid = supervisedChild.pid;
+      const stopRes = await executeVerifiedStop({ targetPid: oldPid, childObj: supervisedChild.child, isExternal: false });
+      if (!stopRes.ok) {
+        setLastOperation('restart', 'FAILED', `stage=stop (${stopRes.code})`);
+        return { ...stopRes, stage: 'stop' };
+      }
+
+      let creds;
+      try {
+        creds = await loadAndValidateAllCredentials();
+      } catch (credErr) {
+        const code = credErr.code || 'CREDENTIAL_ERROR';
+        currentState = LIFECYCLE_STATES.CREDENTIAL_ERROR;
+        setLastError(code, credErr.message, 'credentials');
+        setLastOperation('restart', 'FAILED', `stage=credentials (${code})`);
+        return { ok: false, statusCode: 400, code, stage: 'credentials', error: redactString(credErr.message), recovery: getRecoveryMessage(code) };
+      }
+
+      const spawnRes = await spawnAndVerifyBroker(creds);
+      if (!spawnRes.ok) {
+        setLastOperation('restart', 'FAILED', `stage=start (${spawnRes.code})`);
+        return { ...spawnRes, stage: 'start', recovery: getRecoveryMessage(spawnRes.code) };
+      }
+
+      setLastOperation('restart', 'SUCCESS', `Restarted PID ${oldPid} -> PID ${spawnRes.identity.pid}`);
+      recordEvent('broker_restarted', `Restarted supervised Broker PID ${oldPid} -> PID ${spawnRes.identity.pid}`);
+      return { ok: true, statusCode: 200, status: await getStatus() };
+    });
+  }
+
+  async function adoptExternalBroker() {
+    return withOperationLock(async () => {
+      if (supervisedChild && supervisedChild.child.exitCode === null && supervisedChild.child.signalCode === null) {
+        return { ok: false, statusCode: 409, code: 'ALREADY_RUNNING_SUPERVISED', error: 'Broker is already supervised by this Owner Console.' };
+      }
+      const identity = await verifyBrokerIdentity({ requireHealth: true });
+      if (!identity.ok) {
+        setLastError(identity.code, identity.reason, 'adopt');
+        setLastOperation('adopt', 'FAILED', identity.code);
+        return {
+          ok: false,
+          statusCode: identity.code === 'AUTHENTICATION_FAILED' ? 401 : 409,
+          code: identity.code,
+          error: identity.reason,
+          recovery: getRecoveryMessage(identity.code),
+        };
+      }
+
+      attachedExternal = {
+        pid: identity.pid,
+        executablePath: identity.executablePath,
+        commandLine: identity.commandLine,
+        ownerSid: identity.ownerSid,
+        stateDir: identity.stateDir,
+        port: brokerPort,
+        lockStartedAt: identity.lockStartedAt,
+        attachedAt: new Date().toISOString(),
+      };
+      currentState = LIFECYCLE_STATES.ATTACHED_EXTERNAL;
+      clearLastError();
+      setLastOperation('adopt', 'SUCCESS', `Adopted external Broker PID ${identity.pid}`);
+      recordEvent('external_broker_adopted', `Adopted external Broker PID ${identity.pid} (read-only ownership boundary)`);
+      return { ok: true, statusCode: 200, status: await getStatus() };
+    });
+  }
+
+  async function recoverStaleLock({ confirm } = {}) {
+    if (confirm !== true) {
+      return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit confirmation ({ confirm: true }) is required.' };
+    }
+    return withOperationLock(async () => {
+      const lockMeta = readSanitizedLockMeta();
+      if (!lockMeta.exists) {
+        return { ok: false, statusCode: 409, code: 'NO_STALE_LOCK', error: 'No .broker.lock file exists.' };
+      }
+
+      // Recheck all conditions immediately before mutation.
+      const portOpen = await checkTcpPortFn(brokerPort, brokerHost);
+      if (portOpen) {
+        return { ok: false, statusCode: 409, code: 'BROKER_OR_PORT_ACTIVE', error: 'Cannot recover lock while configured Broker port is actively listening.' };
+      }
+
+      if (lockMeta.pid) {
+        const proc = await inspectProcessFn(lockMeta.pid);
+        if (proc && proc.exists && !isPidReused(proc, lockMeta)) {
+          return { ok: false, statusCode: 409, code: 'LOCK_PID_STILL_ACTIVE_BROKER', error: `Lock PID ${lockMeta.pid} still matches a live Broker process.` };
+        }
+      }
+
+      const evidencePath = path.join(stateDir, `.broker.lock.stale.${Date.now()}.bak`);
+      fs.copyFileSync(lockPath, evidencePath);
+      fs.unlinkSync(lockPath);
+      clearLastError();
+      setLastOperation('recover_stale_lock', 'SUCCESS', `Archived stale lock to ${path.basename(evidencePath)}`);
+      recordEvent('stale_lock_recovered', `Archived stale .broker.lock (pid=${lockMeta.pid ?? 'unknown'}) to ${path.basename(evidencePath)}`);
+      return { ok: true, statusCode: 200, evidenceFile: path.basename(evidencePath), status: await getStatus() };
+    });
+  }
+
+  return {
+    LIFECYCLE_STATES,
+    getStatus,
+    getCredentialsStatus,
+    getOwnerTokenForHealth,
+    startBrokerProcess,
+    stopBrokerProcess,
+    restartBrokerProcess,
+    adoptExternalBroker,
+    recoverStaleLock,
+    verifyBrokerIdentity,
+  };
+}
+
+module.exports = {
+  LIFECYCLE_STATES,
+  RECOVERY_GUIDANCE,
+  getRecoveryMessage,
+  createBrokerSupervisor,
+};

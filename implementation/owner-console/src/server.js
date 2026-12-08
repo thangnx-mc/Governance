@@ -8,6 +8,8 @@ const path = require('node:path');
 const { createBrokerClient } = require('./broker-client');
 const { sanitizeTask, sanitizeEvent, sanitizeSubscription, redactString } = require('./sanitize');
 const { createAuthManager } = require('./auth');
+const { createBrokerSupervisor } = require('./broker-supervisor');
+const { inspectEdgeNativeMessaging } = require('./windows-inspect');
 
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 const MIME_TYPES = Object.freeze({
@@ -105,6 +107,36 @@ function createOwnerConsoleServer(options = {}) {
   const staleThresholdMs = Number.isInteger(options.staleThresholdMs) ? options.staleThresholdMs : 15000;
   const client = options.brokerClient || createBrokerClient(options);
   const auth = options.authManager || createAuthManager(options);
+  const supervisor = options.brokerSupervisor || createBrokerSupervisor({
+    brokerClient: client,
+    brokerHost: options.brokerHost,
+    brokerPort: options.brokerPort,
+    brokerEntryScript: options.brokerEntryScript,
+    brokerCwd: options.brokerCwd,
+    stateDir: options.stateDir,
+    credentialDir: options.credentialDir,
+    nodeExecutable: options.nodeExecutable,
+    startTimeoutMs: options.startTimeoutMs,
+    shutdownTimeoutMs: options.shutdownTimeoutMs,
+    unprotectFn: options.unprotectFn,
+    verifyAclFn: options.verifyAclFn,
+    inspectProcessFn: options.inspectProcessFn,
+    getCurrentUserSidFn: options.getCurrentUserSidFn,
+    checkTcpPortFn: options.checkTcpPortFn,
+    inspectTcpListenerPidFn: options.inspectTcpListenerPidFn,
+    terminatePidFn: options.terminatePidFn,
+    spawnFn: options.spawnFn,
+    getStaticOwnerToken: options.ownerToken !== undefined
+      ? () => String(options.ownerToken).trim()
+      : undefined,
+    ...(options.supervisorOptions || {}),
+  });
+  if (typeof client.setAsyncTokenResolver === 'function') {
+    client.setAsyncTokenResolver(() => supervisor.getOwnerTokenForHealth());
+  }
+  const inspectEdgeNmFn = typeof options.inspectEdgeNativeMessagingFn === 'function'
+    ? options.inspectEdgeNativeMessagingFn
+    : () => inspectEdgeNativeMessaging(options.edgeInspectOptions);
 
   const tracker = {
     lastSuccessfulAt: null,
@@ -176,8 +208,9 @@ function createOwnerConsoleServer(options = {}) {
     }
 
     const warnings = [];
-    if (!client.hasTokenConfigured()) {
-      warnings.push('BROKER_OWNER_TOKEN is not set in Owner Console environment; authenticated Broker endpoints will return 401.');
+    const credSummary = await supervisor.getCredentialsStatus();
+    if (!client.hasTokenConfigured() && !credSummary.roles.owner.ok) {
+      warnings.push('Owner credential is not provisioned in DPAPI store and BROKER_OWNER_TOKEN is not set; authenticated Broker endpoints will return 401.');
     }
     if (!healthRes.ok) {
       warnings.push(`Broker health check failed: ${redactString(healthRes.error)}`);
@@ -638,6 +671,54 @@ function createOwnerConsoleServer(options = {}) {
           sendJson(res, 200, await runReadOnlyDiagnostics());
           return;
         }
+        if (req.method === 'GET' && p === '/api/broker/status') {
+          sendJson(res, 200, await supervisor.getStatus());
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/credentials/status') {
+          sendJson(res, 200, await supervisor.getCredentialsStatus());
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/edge/native-messaging/status') {
+          sendJson(res, 200, await inspectEdgeNmFn());
+          return;
+        }
+        if (
+          req.method === 'POST' &&
+          (
+            p === '/api/broker/start' ||
+            p === '/api/broker/stop' ||
+            p === '/api/broker/restart' ||
+            p === '/api/broker/adopt' ||
+            p === '/api/broker/recover-stale-lock'
+          )
+        ) {
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          let result;
+          if (p === '/api/broker/start') {
+            result = await supervisor.startBrokerProcess({ confirm: body.confirm });
+          } else if (p === '/api/broker/stop') {
+            result = await supervisor.stopBrokerProcess({
+              confirm: body.confirm,
+              allowExternalStop: body.allowExternalStop === true,
+              forceAfterTimeout: body.forceAfterTimeout === true,
+            });
+          } else if (p === '/api/broker/restart') {
+            result = await supervisor.restartBrokerProcess({ confirm: body.confirm });
+          } else if (p === '/api/broker/adopt') {
+            result = await supervisor.adoptExternalBroker();
+          } else {
+            result = await supervisor.recoverStaleLock({ confirm: body.confirm });
+          }
+          sendJson(res, result.statusCode || (result.ok ? 200 : 400), result);
+          return;
+        }
       }
 
       sendJson(res, 404, { error: 'Not found.' });
@@ -659,6 +740,7 @@ function createOwnerConsoleServer(options = {}) {
             url: `http://${host}:${actualPort}`,
             bootstrapPipePath,
             auth,
+            supervisor,
             close: async () => {
               await auth.stopBootstrapPipe();
               await new Promise((resClose) => server.close(() => resClose()));
@@ -671,7 +753,7 @@ function createOwnerConsoleServer(options = {}) {
     });
   }
 
-  return { server, auth, start };
+  return { server, auth, supervisor, start };
 }
 
 if (require.main === module) {

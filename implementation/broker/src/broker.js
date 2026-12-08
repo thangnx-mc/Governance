@@ -193,9 +193,50 @@ function startBroker(options = {}) {
     return null;
   }
 
+  let isShuttingDown = false;
+  let closePromise = null;
+
+  async function shutdownGracefully(reason = 'close', graceTimeoutMs = 3000) {
+    if (closePromise) return closePromise;
+    isShuttingDown = true;
+    closePromise = (async () => {
+      await dispatcher.stop();
+      await new Promise((resClose) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          if (typeof server.closeAllConnections === 'function') {
+            server.closeAllConnections();
+          }
+          resClose();
+        }, graceTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+
+        server.close(() => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resClose();
+        });
+        if (typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+      });
+      store.writeLog('broker_stopped', `reason=${reason}`);
+      releaseLockIfOwned(lock.lockPath, lock.ownerToken);
+    })();
+    return closePromise;
+  }
+
   async function handleRequest(req, res) {
     if (!isAllowedHost(req) || req.headers?.origin !== undefined) {
       sendJson(res, 403, { error: 'Forbidden host or origin.' });
+      return;
+    }
+
+    if (isShuttingDown) {
+      sendJson(res, 503, { error: 'Broker is shutting down.' });
       return;
     }
 
@@ -273,6 +314,34 @@ function startBroker(options = {}) {
       }
 
       const body = req.method === 'POST' ? await readBody(req) : {};
+
+      if (req.method === 'POST' && p === '/shutdown') {
+        requireRoles('owner');
+        if (isShuttingDown) {
+          sendJson(res, 409, { error: 'Broker is already shutting down.' });
+          return;
+        }
+        isShuttingDown = true;
+        const graceMs = Number.isInteger(options.shutdownGraceMs) && options.shutdownGraceMs > 0
+          ? options.shutdownGraceMs
+          : 3000;
+        res.once('finish', () => {
+          shutdownGracefully('http_shutdown', graceMs)
+            .then(() => {
+              if (typeof options.onShutdown === 'function') {
+                options.onShutdown();
+              }
+            })
+            .catch(() => {});
+        });
+        sendJson(res, 200, {
+          ok: true,
+          shuttingDown: true,
+          pid: process.pid,
+          port,
+        });
+        return;
+      }
 
       if (req.method === 'POST' && p === '/tasks/next') {
         handleClaimNextTask();
@@ -463,12 +532,7 @@ function startBroker(options = {}) {
           dispatcher,
           lockPath: lock.lockPath,
           ownerToken: lock.ownerToken,
-          close: async () => {
-            await dispatcher.stop();
-            await new Promise((resClose) => server.close(() => resClose()));
-            store.writeLog('broker_stopped');
-            releaseLockIfOwned(lock.lockPath, lock.ownerToken);
-          },
+          close: () => shutdownGracefully('close', Number.isInteger(options.shutdownGraceMs) ? options.shutdownGraceMs : 3000),
         });
       } catch (startErr) {
         server.close(() => {
@@ -481,7 +545,9 @@ function startBroker(options = {}) {
 }
 
 if (require.main === module) {
-  startBroker()
+  startBroker({
+    onShutdown: () => process.exit(0),
+  })
     .then((b) => {
       process.stderr.write(`Broker listening on http://127.0.0.1:${b.port}\n`);
       const shutdown = () => b.close().then(() => process.exit(0));

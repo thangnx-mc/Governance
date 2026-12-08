@@ -12,13 +12,34 @@ function createBrokerClient(options = {}) {
     ? options.getToken
     : () => (options.ownerToken !== undefined ? String(options.ownerToken) : (process.env.BROKER_OWNER_TOKEN || '')).trim();
 
-  function requestGet(reqPath) {
+  let asyncTokenResolver = typeof options.getAsyncToken === 'function' ? options.getAsyncToken : null;
+
+  function setAsyncTokenResolver(fn) {
+    asyncTokenResolver = typeof fn === 'function' ? fn : null;
+  }
+
+  async function resolveToken(overrideToken) {
+    if (typeof overrideToken === 'string' && overrideToken.trim()) {
+      return overrideToken.trim();
+    }
+    const syncTok = getToken();
+    if (syncTok) return syncTok;
+    if (asyncTokenResolver) {
+      const asyncTok = await asyncTokenResolver();
+      return typeof asyncTok === 'string' ? asyncTok.trim() : '';
+    }
+    return '';
+  }
+
+  async function requestBroker(method, reqPath, overrideToken = null, bodyObj = undefined) {
     const startedAt = Date.now();
-    const token = getToken();
+    const token = await resolveToken(overrideToken);
+    const bodyBuf = bodyObj !== undefined ? Buffer.from(JSON.stringify(bodyObj), 'utf8') : null;
     return new Promise((resolve) => {
       const headers = {
         host: `${host}:${port}`,
         accept: 'application/json',
+        ...(bodyBuf ? { 'content-type': 'application/json', 'content-length': bodyBuf.length } : {}),
         ...(token ? { authorization: `Bearer ${token}` } : {}),
       };
 
@@ -27,7 +48,7 @@ function createBrokerClient(options = {}) {
           hostname: host,
           port,
           path: reqPath,
-          method: 'GET',
+          method,
           headers,
         },
         (res) => {
@@ -97,6 +118,7 @@ function createBrokerClient(options = {}) {
         });
       });
 
+      if (bodyBuf) req.write(bodyBuf);
       req.end();
     });
   }
@@ -104,11 +126,14 @@ function createBrokerClient(options = {}) {
   return {
     target: `http://${host}:${port}`,
     hasTokenConfigured: () => Boolean(getToken()),
-    getHealth: () => requestGet('/health'),
-    getTasks: () => requestGet('/tasks'),
-    getTask: (id) => requestGet(`/tasks/${encodeURIComponent(id)}`),
-    getEvents: (sinceSeq = 0, limit = 100) => requestGet(`/events?sinceSeq=${Number(sinceSeq) || 0}&limit=${Number(limit) || 100}`),
-    getSubscriptions: () => requestGet('/subscriptions'),
+    setAsyncTokenResolver,
+    getHealth: (overrideToken) => requestBroker('GET', '/health', overrideToken),
+    getTasks: (overrideToken) => requestBroker('GET', '/tasks', overrideToken),
+    getTask: (id, overrideToken) => requestBroker('GET', `/tasks/${encodeURIComponent(id)}`, overrideToken),
+    getEvents: (sinceSeq = 0, limit = 100, overrideToken) =>
+      requestBroker('GET', `/events?sinceSeq=${Number(sinceSeq) || 0}&limit=${Number(limit) || 100}`, overrideToken),
+    getSubscriptions: (overrideToken) => requestBroker('GET', '/subscriptions', overrideToken),
+    postShutdown: (overrideToken) => requestBroker('POST', '/shutdown', overrideToken, {}),
   };
 }
 
