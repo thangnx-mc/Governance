@@ -2,9 +2,9 @@
 
 ## 1. Document Metadata & Scope
 
-- **Task ID:** `GOV-P2-3.0` (updated with `GOV-P2-3.0-C1` security & lifecycle design corrections)
+- **Task ID:** `GOV-P2-3.0` (updated with `GOV-P2-3.0-C1` and `GOV-P2-3.0-C1-R1` corrections)
 - **Phase:** `P2 — Component Integration` (Design Only)
-- **Baseline Commit:** `cf58699be7581c57a386208061c2b5a1248a72bd`
+- **Baseline Commit:** `d019ed19ee79015dc12e77d3c61f5ad610065031`
 - **Target Platform:** Windows (current interactive user `CurrentUser`, local-first)
 - **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`**
 - **Scope Guardrails:** Design-only; zero source-code, credential, Registry, Edge, or machine modifications. No Windows service, automatic startup, unattended Runner, Chrome/Opera GX expansion, or automatic credential rotation/revocation.
@@ -110,13 +110,15 @@
    - `worker-token.dpapi.json` (entropy: `Governance.Broker.WorkerToken.v1`, prefix `wrk_...`)
    - `pet-token.dpapi.json` (existing, entropy: `Governance.Broker.PetToken.v1`, prefix `pet_...`)
    - Each file enforces protected NTFS DACL (`CurrentUser` SID + `S-1-5-18` `SYSTEM` `FullControl` only) and atomic lockfile-protected writes (`dpapi.js`).
-2. **Exact Pairwise Distinctness & Role Separation (`C1-02`):**
+2. **Exact Pairwise Distinctness & Constant-Time Validation (`C1-02` & `C1-R1-02`):**
    - Each role token must be generated independently using CSPRNG (`crypto.randomBytes(32)`).
-   - Provisioning, rotation, and Broker startup **must** validate explicit pairwise inequality using constant-time comparison (`timingSafeEqual`):
-     - `owner !== worker`
-     - `owner !== pet`
-     - `worker !== pet`
-   - Any collision fails closed before writing credentials or starting the Broker (`broker.js:161-166` also enforces this at startup).
+   - Logical distinctness requirements are: `owner != worker`, `owner != pet`, and `worker != pet` (notation only, not `!==` runtime comparison).
+   - **Constant-Time Validation Mechanism:**
+     1. Validate non-empty string type, expected prefix/format, and byte-length bounds before comparison.
+     2. Convert each token to a fixed-length digest (or equal-length UTF-8 `Buffer` after checking `Buffer.byteLength(a, 'utf8') === Buffer.byteLength(b, 'utf8')`) and compare using **`crypto.timingSafeEqual()`**.
+     3. Independently evaluate all three pairs: `(owner, worker)`, `(owner, pet)`, and `(worker, pet)`.
+     4. Fail closed before provisioning, rotation, or Broker startup if any format check fails or any pair collides.
+   - Keep the existing `broker.js:161-166` startup validation (`timingSafeEqual`) unchanged.
    - Console BFF loads `owner-token.dpapi.json` for its own Broker calls, and passes `worker` + `owner` + `pet` tokens solely to the spawned Broker child process env. Native Messaging Host and Edge Extension continue to access **only** `pet-token.dpapi.json`.
    - Zero plaintext tokens in browser JS, DOM, CLI arguments, logs, reports, or Git.
 3. **Lifecycle & Limitations:**
@@ -125,20 +127,26 @@
 
 ---
 
-## 7. Area C — Owner Authentication & Control Security (`C1-01` Corrected)
+## 7. Area C — Owner Authentication & Control Security (`C1-01` & `C1-R1-01` Corrected)
 
-1. **Secure Local Bootstrap Channel (Zero URL/CLI Secrets) (`C1-01`):**
-   - Bootstrap secrets **must never** appear in URL query strings (`?code=...`), `GET` requests, browser history, or process command-line arguments (`msedge.exe --app=...`).
-   - **Evaluated Channels:**
-     - *URL query string / CLI arg:* Rejected (leaks via `Win32_Process`, Edge history, and Referer).
-     - *Named Pipe + Interactive Owner Unlock Code (`POST` body) [RECOMMENDED]:* Launcher starts Console BFF and communicates over a `CurrentUser`-ACL-restricted Windows Named Pipe (`\\.\pipe\governance-console-bootstrap-<pid>`). Console BFF opens `msedge.exe --app=http://127.0.0.1:5762/` (clean URL, zero query params). The launcher presents a short-lived (60s TTL), single-use 256-bit or 8-character human-enterable **bootstrap code** via a native Windows prompt (`WScript.Shell` / Owner terminal) — or Console BFF renders a local Unlock screen — and the UI submits it via `POST /api/auth/bootstrap` in the **JSON request body**.
-   - **Single-Use, Expiration, Replay Rejection, & Cleanup:**
-     - `bootstrapCode` is single-use, expires after `60s`, is invalidated after `3` failed attempts, and is purged from memory immediately upon successful exchange or expiry. Replays return `401`.
-     - Successful exchange returns `Set-Cookie: gov_session=<hmacToken>; HttpOnly; SameSite=Strict; Path=/`.
+1. **Secure Local Bootstrap Channel & Sole Unauthenticated `/api/*` Exception (`C1-R1-01`):**
+   - **`POST /api/auth/bootstrap` is the sole unauthenticated session-establishment exception** under `/api/*`. All other `/api/*` endpoints (`GET` and `POST`, including `/api/session` and all operational/control routes) strictly require an active, verified `gov_session` cookie (`401` otherwise).
+   - **Non-Circular Launcher / BFF / Browser Exchange Flow:**
+     1. *Launcher -> BFF:* The Windows desktop launcher spawns Console BFF (`windowsHide: true`, zero secrets in CLI args or env) and opens a `CurrentUser`-ACL-restricted Windows Named Pipe (`\\.\pipe\governance-console-bootstrap-<pid>`).
+     2. *BFF -> Launcher:* Console BFF generates a single-use CSPRNG `bootstrapCode` (`60s` TTL) in memory, retains its SHA-256 digest (fixed 32-byte Buffer) for constant-time verification, sends the plaintext `bootstrapCode` **solely** to the Launcher over the Named Pipe, and closes the pipe.
+     3. *Launcher -> Owner & Edge:* Launcher opens `msedge.exe --app=http://127.0.0.1:5762/` (clean URL, zero query params or CLI secrets) and presents `bootstrapCode` to the Owner via a native Windows prompt/dialog.
+     4. *Owner/Browser -> BFF:* When unauthenticated, `/` renders the local Unlock form; the Owner submits `bootstrapCode` via `POST /api/auth/bootstrap` (`Content-Type: application/json`, body `{ code }`). BFF validates and issues `Set-Cookie: gov_session=<hmacToken>; HttpOnly; SameSite=Strict; Path=/`.
+   - **Mandatory Protections on `POST /api/auth/bootstrap`:**
+     1. `POST` method only, `application/json` body only (reject `GET`, URL query parameters, and non-JSON payloads).
+     2. Exact allowed `Origin` validation (`http://127.0.0.1:<port>` or `http://localhost:<port>`); reject missing (`origin === undefined`) or unexpected `Origin` (`403`).
+     3. Constant-time comparison (`crypto.timingSafeEqual` on equal-length SHA-256 digests) against the single-use, unexpired in-memory `bootstrapCode`.
+     4. `60`-second expiration TTL and maximum `3` failed attempts before permanently invalidating the code.
+     5. Replay rejection (`401`) and fail-closed cleanup (purge code from memory immediately upon successful exchange, expiry, or attempt exhaustion).
+     6. Zero bootstrap secrets in URLs, CLI arguments, browser history, or logs.
+     7. Uniform generic `401` error response (`"Invalid or expired bootstrap code."`) that never leaks whether a submitted code was close, partially valid, expired, or replayed.
    - **Trust Boundary & Same-User Limitation:**
      - Prevents leakage via browser history, URL bar/Referer, `Win32_Process` command lines, and cross-origin/external-tab requests.
      - Explicitly does **not** block a malicious process running under the same Windows `CurrentUser` from inspecting the user's Named Pipe, Edge process memory, or browser cookies.
-   - All `/api/*` endpoints (both `GET` and `POST`) require a valid `gov_session` cookie (rejecting unauthenticated local processes on `127.0.0.1:5762` with `401`).
 2. **CSRF & Confused-Deputy Prevention:**
    - All mutating Console endpoints (`POST /api/broker/start|stop|restart`, `POST /api/tasks/:id/approve|cancel`, `POST /api/queue/pause|resume`, `POST /api/credentials/*`) require:
      1. Valid `HttpOnly` `gov_session` cookie.
