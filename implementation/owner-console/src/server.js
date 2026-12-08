@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const { createBrokerClient } = require('./broker-client');
 const { sanitizeTask, sanitizeEvent, sanitizeSubscription, redactString } = require('./sanitize');
+const { createAuthManager } = require('./auth');
 
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 const MIME_TYPES = Object.freeze({
@@ -15,15 +16,51 @@ const MIME_TYPES = Object.freeze({
   '.js': 'application/javascript; charset=utf-8',
 });
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body, 'utf8'),
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
+    ...extraHeaders,
   });
   res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 4096) {
+  return new Promise((resolve, reject) => {
+    const contentType = String(req.headers?.['content-type'] || '').toLowerCase();
+    if (!contentType.startsWith('application/json')) {
+      reject(Object.assign(new Error('Content-Type must be application/json.'), { statusCode: 415 }));
+      return;
+    }
+    let total = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.destroy();
+        reject(Object.assign(new Error('Request body too large.'), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      try {
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(Object.assign(new Error('Request body must be a JSON object.'), { statusCode: 400 }));
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON body.'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', (err) => reject(Object.assign(err, { statusCode: 400 })));
+  });
 }
 
 function sendStatic(res, filePath, ext) {
@@ -44,6 +81,7 @@ function createOwnerConsoleServer(options = {}) {
   const port = Number.isInteger(options.port) ? options.port : Number(process.env.OWNER_CONSOLE_PORT || 5762);
   const staleThresholdMs = Number.isInteger(options.staleThresholdMs) ? options.staleThresholdMs : 15000;
   const client = options.brokerClient || createBrokerClient(options);
+  const auth = options.authManager || createAuthManager(options);
 
   const tracker = {
     lastSuccessfulAt: null,
@@ -60,9 +98,9 @@ function createOwnerConsoleServer(options = {}) {
     return rawHost === `127.0.0.1:${boundPort}` || rawHost === `localhost:${boundPort}`;
   }
 
-  function isAllowedOrigin(req, boundPort) {
+  function isAllowedOrigin(req, boundPort, requireOrigin = false) {
     const origin = req.headers?.origin;
-    if (origin === undefined) return true;
+    if (origin === undefined) return !requireOrigin;
     const norm = String(origin).trim().toLowerCase();
     return norm === `http://127.0.0.1:${boundPort}` || norm === `http://localhost:${boundPort}`;
   }
@@ -471,7 +509,8 @@ function createOwnerConsoleServer(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     const boundPort = server.address() ? server.address().port : port;
-    if (!isAllowedHost(req, boundPort) || !isAllowedOrigin(req, boundPort)) {
+    const isMutation = req.method !== 'GET' && req.method !== 'HEAD';
+    if (!isAllowedHost(req, boundPort) || !isAllowedOrigin(req, boundPort, isMutation)) {
       sendJson(res, 403, { error: 'Forbidden host or origin.' });
       return;
     }
@@ -493,27 +532,89 @@ function createOwnerConsoleServer(options = {}) {
         return;
       }
 
-      if (req.method === 'GET' && p === '/api/overview') {
-        sendJson(res, 200, await fetchOverview());
+      // Sole unauthenticated session-establishment exception under /api/*.
+      if (p === '/api/auth/bootstrap') {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' });
+          return;
+        }
+        if (url.search) {
+          sendJson(res, 400, { error: 'Bootstrap credentials must not be passed in URL query strings.' });
+          return;
+        }
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (bodyErr) {
+          sendJson(res, bodyErr.statusCode || 400, { error: bodyErr.message || 'Invalid request body.' });
+          return;
+        }
+        const exchange = auth.exchangeBootstrapCode(body.code);
+        if (!exchange.ok) {
+          sendJson(res, exchange.statusCode, { error: exchange.error });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            csrfToken: exchange.session.csrfToken,
+            expiresAt: exchange.session.expiresAt,
+          },
+          { 'set-cookie': exchange.session.setCookieHeader }
+        );
         return;
       }
-      if (req.method === 'GET' && p === '/api/connections') {
-        sendJson(res, 200, await fetchConnections());
-        return;
-      }
-      if (req.method === 'GET' && p === '/api/tasks') {
-        sendJson(res, 200, await fetchTasks());
-        return;
-      }
-      if (req.method === 'GET' && p === '/api/events') {
-        const sinceSeq = Number(url.searchParams.get('sinceSeq') || 0);
-        const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 100)));
-        sendJson(res, 200, await fetchEvents(sinceSeq, limit));
-        return;
-      }
-      if (req.method === 'POST' && p === '/api/diagnostics/run') {
-        sendJson(res, 200, await runReadOnlyDiagnostics());
-        return;
+
+      // All other /api/* routes require a valid gov_session cookie.
+      if (p.startsWith('/api/')) {
+        const session = auth.verifySessionCookie(req.headers?.cookie);
+        if (!session) {
+          sendJson(res, 401, { error: 'Authentication required.' });
+          return;
+        }
+
+        if (isMutation && !auth.verifyCsrfToken(session, req.headers?.['x-governance-csrf'])) {
+          sendJson(res, 403, { error: 'Invalid or missing CSRF token.' });
+          return;
+        }
+
+        if (req.method === 'GET' && p === '/api/session') {
+          sendJson(res, 200, {
+            authenticated: true,
+            csrfToken: session.csrfToken,
+            expiresAt: session.expiresAt,
+          });
+          return;
+        }
+        if (req.method === 'POST' && p === '/api/auth/logout') {
+          auth.revokeSession(session);
+          sendJson(res, 200, { ok: true }, { 'set-cookie': auth.formatClearSessionCookie() });
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/overview') {
+          sendJson(res, 200, await fetchOverview());
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/connections') {
+          sendJson(res, 200, await fetchConnections());
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/tasks') {
+          sendJson(res, 200, await fetchTasks());
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/events') {
+          const sinceSeq = Number(url.searchParams.get('sinceSeq') || 0);
+          const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 100)));
+          sendJson(res, 200, await fetchEvents(sinceSeq, limit));
+          return;
+        }
+        if (req.method === 'POST' && p === '/api/diagnostics/run') {
+          sendJson(res, 200, await runReadOnlyDiagnostics());
+          return;
+        }
       }
 
       sendJson(res, 404, { error: 'Not found.' });
@@ -525,19 +626,29 @@ function createOwnerConsoleServer(options = {}) {
   function start() {
     return new Promise((resolve, reject) => {
       server.once('error', reject);
-      server.listen(port, host, () => {
+      server.listen(port, host, async () => {
         const actualPort = server.address().port;
-        resolve({
-          host,
-          port: actualPort,
-          url: `http://${host}:${actualPort}`,
-          close: () => new Promise((resClose) => server.close(() => resClose())),
-        });
+        try {
+          const bootstrapPipePath = await auth.startBootstrapPipe();
+          resolve({
+            host,
+            port: actualPort,
+            url: `http://${host}:${actualPort}`,
+            bootstrapPipePath,
+            auth,
+            close: async () => {
+              await auth.stopBootstrapPipe();
+              await new Promise((resClose) => server.close(() => resClose()));
+            },
+          });
+        } catch (pipeErr) {
+          server.close(() => reject(pipeErr));
+        }
       });
     });
   }
 
-  return { server, start };
+  return { server, auth, start };
 }
 
 if (require.main === module) {

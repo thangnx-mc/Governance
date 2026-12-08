@@ -35,12 +35,22 @@
         <div class="topbar-right">
           <span id="last-poll" class="mono muted">Not yet polled</span>
           <button id="refresh-btn" class="btn" type="button">Refresh</button>
+          <button id="logout-btn" class="btn hidden" type="button">Logout</button>
         </div>
       </header>
 
       <div id="global-banner" class="banner hidden" role="status"></div>
 
-      <main class="content">
+      <section id="auth-panel" class="panel hidden" aria-label="Session Unlock">
+        <h2>Owner Session Locked</h2>
+        <p class="muted">Enter the single-use bootstrap code from the local Named Pipe launcher to establish an authenticated session.</p>
+        <form id="bootstrap-form">
+          <input id="bootstrap-code" type="password" autocomplete="off" placeholder="Bootstrap code" required>
+          <button id="bootstrap-submit" class="btn" type="submit">Unlock Session</button>
+        </form>
+      </section>
+
+      <main id="main-views" class="content">
         <section id="view-dashboard" class="view active"></section>
         <section id="view-connections" class="view"></section>
         <section id="view-tasks" class="view"></section>

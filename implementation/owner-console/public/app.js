@@ -9,6 +9,7 @@
 
   let activeView = 'dashboard';
   let latestDiagnostics = null;
+  let csrfToken = null;
 
   function el(tag, attrs = {}, children = []) {
     const node = document.createElement(tag);
@@ -48,10 +49,45 @@
     banner.textContent = msg;
   }
 
+  function setAuthenticatedUi(isAuthed) {
+    const authPanel = document.getElementById('auth-panel');
+    const mainViews = document.getElementById('main-views');
+    const logoutBtn = document.getElementById('logout-btn');
+    const refreshBtn = document.getElementById('refresh-btn');
+    if (authPanel) authPanel.classList.toggle('hidden', isAuthed);
+    if (mainViews) mainViews.classList.toggle('hidden', !isAuthed);
+    if (logoutBtn) logoutBtn.classList.toggle('hidden', !isAuthed);
+    if (refreshBtn) refreshBtn.disabled = !isAuthed;
+  }
+
   async function apiGet(path) {
-    const res = await fetch(path, { cache: 'no-store' });
+    const res = await fetch(path, { cache: 'no-store', credentials: 'same-origin' });
+    if (res.status === 401) {
+      csrfToken = null;
+      setAuthenticatedUi(false);
+      throw new Error('Authentication required.');
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
+  }
+
+  async function apiPost(path, bodyObj) {
+    const headers = { 'content-type': 'application/json' };
+    if (csrfToken) headers['x-governance-csrf'] = csrfToken;
+    const res = await fetch(path, {
+      method: 'POST',
+      cache: 'no-store',
+      credentials: 'same-origin',
+      headers,
+      body: JSON.stringify(bodyObj || {}),
+    });
+    if (res.status === 401 && path !== '/api/auth/bootstrap') {
+      csrfToken = null;
+      setAuthenticatedUi(false);
+    }
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+    return json;
   }
 
   function renderDashboard(data) {
@@ -254,8 +290,7 @@
       btn.disabled = true;
       btn.textContent = 'Running...';
       try {
-        const res = await fetch('/api/diagnostics/run', { method: 'POST', cache: 'no-store' });
-        latestDiagnostics = await res.json();
+        latestDiagnostics = await apiPost('/api/diagnostics/run', {});
         renderDiagnostics(latestDiagnostics);
       } catch (err) {
         setBanner(`Diagnostics failed: ${err.message}`, true);
@@ -324,6 +359,52 @@
     });
   });
 
+  async function initSession() {
+    setAuthenticatedUi(false);
+    try {
+      const sess = await fetch('/api/session', { cache: 'no-store', credentials: 'same-origin' });
+      if (sess.ok) {
+        const data = await sess.json();
+        csrfToken = data.csrfToken || null;
+        setAuthenticatedUi(true);
+        setBanner(null, false);
+        await refreshActiveView();
+        return;
+      }
+    } catch {}
+    setAuthenticatedUi(false);
+  }
+
+  const bootstrapForm = document.getElementById('bootstrap-form');
+  if (bootstrapForm) {
+    bootstrapForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const input = document.getElementById('bootstrap-code');
+      const code = input ? input.value : '';
+      try {
+        const res = await apiPost('/api/auth/bootstrap', { code });
+        if (input) input.value = '';
+        csrfToken = res.csrfToken || null;
+        setAuthenticatedUi(true);
+        setBanner(null, false);
+        await refreshActiveView();
+      } catch (err) {
+        if (input) input.value = '';
+        setBanner(`Unlock failed: ${err.message}`, true);
+      }
+    });
+  }
+
+  const logoutBtn = document.getElementById('logout-btn');
+  if (logoutBtn) {
+    logoutBtn.addEventListener('click', async () => {
+      try { await apiPost('/api/auth/logout', {}); } catch {}
+      csrfToken = null;
+      setAuthenticatedUi(false);
+      setBanner('Session logged out.', false);
+    });
+  }
+
   document.getElementById('refresh-btn').addEventListener('click', refreshActiveView);
-  refreshActiveView();
+  initSession();
 })();

@@ -17,6 +17,13 @@ Environment variables:
 - `BROKER_PORT` (optional, default `5761`)
 - `BROKER_OWNER_TOKEN` (required for authenticated Broker read-only endpoints `/health`, `/tasks`, `/events`, `/subscriptions`)
 
+## Authentication & CSRF (`GOV-P2-3.1`)
+
+- All `/api/*` endpoints require a valid `gov_session` `HttpOnly; SameSite=Strict; Path=/` cookie, except `POST /api/auth/bootstrap` (sole unauthenticated session-establishment exception).
+- On startup, the server listens on a local Named Pipe (`\\.\pipe\governance-console-bootstrap-<pid>` on Windows) that issues a single-use, `60s`-TTL, `3`-attempt-limited bootstrap code without exposing secrets in URLs, CLI arguments, or logs.
+- `POST /api/auth/bootstrap` enforces `application/json` body, exact allowed `Origin`, constant-time digest comparison (`crypto.timingSafeEqual`), replay rejection, and sliding-window rate limiting (`429`).
+- All mutating `/api/*` requests (`POST /api/auth/logout`, `POST /api/diagnostics/run`) require both an exact allowed `Origin` and `X-Governance-CSRF` matching the active session.
+
 ## Test
 
 ```powershell
