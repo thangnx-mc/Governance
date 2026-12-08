@@ -821,11 +821,14 @@ function createBrokerSupervisor(options = {}) {
   async function waitForBrokerExitAndCleanup(targetPid, childObj = null) {
     const deadline = Date.now() + shutdownTimeoutMs;
     while (Date.now() < deadline) {
-      const childExited = childObj ? (childObj.exitCode !== null || childObj.signalCode !== null) : true;
-      const proc = await inspectProcessFn(targetPid);
+      const childExited = childObj ? (childObj.exitCode !== null || childObj.signalCode !== null) : false;
+      const proc = normalizeProcessResult(await inspectProcessFn(targetPid));
+      // External Brokers require positive NOT_FOUND confirmation; supervised Brokers rely on
+      // ChildProcess exitCode/signalCode (and never treat INSPECTION_FAILED as exit while alive).
+      const processConfirmedExited = childObj ? childExited : (proc.status === 'NOT_FOUND');
       const portOpen = await checkTcpPortFn(brokerPort, brokerHost, 200);
       const lockExists = fs.existsSync(lockPath);
-      if (childExited && (!proc || !proc.exists) && !portOpen && !lockExists) {
+      if (processConfirmedExited && !portOpen && !lockExists) {
         return { ok: true };
       }
       await sleep(100);

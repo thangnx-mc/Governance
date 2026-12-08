@@ -823,3 +823,151 @@ test('GOV-P2-3.3-C1: Fail-Closed Process Identity, Process Inspection Semantics,
     fs.rmSync(rootTmp, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-3.3-C1-R1: Fail-Closed Shutdown Process Verification (External & Supervised)', async () => {
+  const rootTmp = makeTempDir('gov-p2-3-3-c1-r1-');
+  const credDir = path.join(rootTmp, 'creds');
+  const stateDir = path.join(rootTmp, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const tokens = await provisionAllReal(credDir);
+  const brokerPort = await getFreePort();
+  const brokerScript = path.resolve(__dirname, '..', '..', 'broker', 'src', 'broker.js');
+  const lockPath = path.join(stateDir, LOCK_FILENAME);
+
+  try {
+    const baseProc = {
+      status: 'FOUND',
+      exists: true,
+      pid: 42424,
+      name: path.basename(process.execPath),
+      executablePath: process.execPath,
+      commandLine: `"${process.execPath}" "${brokerScript}"`,
+      ownerSid: 'S-1-5-21-CURRENT',
+      creationDate: new Date(Date.now() - 1000).toISOString(),
+    };
+
+    const writeFakeLock = (pid = 42424) => {
+      fs.writeFileSync(lockPath, JSON.stringify({
+        lockVersion: 1,
+        pid,
+        hostId: os.hostname(),
+        startedAt: new Date(Date.now() - 500).toISOString(),
+        ownerToken: 'lock-nonce-r1',
+      }), 'utf8');
+    };
+
+    // 1. External Broker shutdown followed by INSPECTION_FAILED (even with port closed & lock removed) must NOT report STOPPED.
+    writeFakeLock();
+    let phase1 = 'verify';
+    const supExtFail = createBrokerSupervisor({
+      brokerPort,
+      stateDir,
+      credentialDir: credDir,
+      shutdownTimeoutMs: 250,
+      checkTcpPortFn: async () => phase1 === 'verify',
+      inspectProcessFn: async () => (phase1 === 'verify'
+        ? baseProc
+        : { status: 'INSPECTION_FAILED', exists: false, pid: 42424, error: 'CIM failure' }),
+      getCurrentUserSidFn: async () => 'S-1-5-21-CURRENT',
+      brokerClient: {
+        getHealth: async () => ({ ok: true, statusCode: 200, data: { ok: true, paused: false, count: 0 } }),
+        postShutdown: async () => {
+          phase1 = 'shutdown';
+          try { fs.unlinkSync(lockPath); } catch {}
+          return { ok: true, statusCode: 200, data: { ok: true } };
+        },
+      },
+    });
+    const resExtFail = await supExtFail.stopBrokerProcess({ confirm: true, allowExternalStop: true });
+    assert.equal(resExtFail.ok, false);
+    assert.equal(resExtFail.code, 'GRACEFUL_SHUTDOWN_TIMEOUT');
+
+    // 2. External Broker shutdown followed by FOUND (even with port closed & lock removed) must NOT report STOPPED.
+    writeFakeLock();
+    let phase2 = 'verify';
+    const supExtFound = createBrokerSupervisor({
+      brokerPort,
+      stateDir,
+      credentialDir: credDir,
+      shutdownTimeoutMs: 250,
+      checkTcpPortFn: async () => phase2 === 'verify',
+      inspectProcessFn: async () => baseProc,
+      getCurrentUserSidFn: async () => 'S-1-5-21-CURRENT',
+      brokerClient: {
+        getHealth: async () => ({ ok: true, statusCode: 200, data: { ok: true, paused: false, count: 0 } }),
+        postShutdown: async () => {
+          phase2 = 'shutdown';
+          try { fs.unlinkSync(lockPath); } catch {}
+          return { ok: true, statusCode: 200, data: { ok: true } };
+        },
+      },
+    });
+    const resExtFound = await supExtFound.stopBrokerProcess({ confirm: true, allowExternalStop: true });
+    assert.equal(resExtFound.ok, false);
+    assert.equal(resExtFound.code, 'GRACEFUL_SHUTDOWN_TIMEOUT');
+
+    // 3. External Broker shutdown followed by NOT_FOUND, closed port, and released lock reports STOPPED.
+    writeFakeLock();
+    let phase3 = 'verify';
+    const supExtGone = createBrokerSupervisor({
+      brokerPort,
+      stateDir,
+      credentialDir: credDir,
+      shutdownTimeoutMs: 500,
+      checkTcpPortFn: async () => phase3 === 'verify',
+      inspectProcessFn: async () => (phase3 === 'verify'
+        ? baseProc
+        : { status: 'NOT_FOUND', exists: false, pid: 42424 }),
+      getCurrentUserSidFn: async () => 'S-1-5-21-CURRENT',
+      brokerClient: {
+        getHealth: async () => ({ ok: true, statusCode: 200, data: { ok: true, paused: false, count: 0 } }),
+        postShutdown: async () => {
+          phase3 = 'shutdown';
+          try { fs.unlinkSync(lockPath); } catch {}
+          return { ok: true, statusCode: 200, data: { ok: true } };
+        },
+      },
+    });
+    const resExtGone = await supExtGone.stopBrokerProcess({ confirm: true, allowExternalStop: true });
+    assert.equal(resExtGone.ok, true);
+    assert.equal(resExtGone.status.state, 'STOPPED');
+
+    // 4. Supervised ChildProcess still alive (exitCode === null) with INSPECTION_FAILED must NOT report STOPPED.
+    const supPort = await getFreePort();
+    const supStateDir = path.join(rootTmp, 'sup-state');
+    fs.mkdirSync(supStateDir, { recursive: true });
+    let failInspectAfterShutdown = false;
+    const supReal = createBrokerSupervisor({
+      brokerPort: supPort,
+      stateDir: supStateDir,
+      credentialDir: credDir,
+      shutdownTimeoutMs: 250,
+      inspectProcessFn: async (pid) => {
+        if (failInspectAfterShutdown) {
+          return { status: 'INSPECTION_FAILED', exists: false, pid, error: 'Simulated inspection failure' };
+        }
+        return inspectWindowsProcess(pid);
+      },
+      brokerClient: {
+        getHealth: (tok) => createBrokerClient({ brokerPort: supPort }).getHealth(tok),
+        postShutdown: async () => {
+          failInspectAfterShutdown = true;
+          // Do not close Broker so ChildProcess stays alive (exitCode === null)
+          return { ok: true, statusCode: 200, data: { ok: true } };
+        },
+      },
+    });
+    const startSup = await supReal.startBrokerProcess({ confirm: true });
+    assert.equal(startSup.ok, true);
+    const liveSupPid = startSup.status.pid;
+    try {
+      const stopSupTimeout = await supReal.stopBrokerProcess({ confirm: true });
+      assert.equal(stopSupTimeout.ok, false);
+      assert.equal(stopSupTimeout.code, 'GRACEFUL_SHUTDOWN_TIMEOUT');
+    } finally {
+      try { process.kill(liveSupPid); } catch {}
+    }
+  } finally {
+    fs.rmSync(rootTmp, { recursive: true, force: true });
+  }
+});
