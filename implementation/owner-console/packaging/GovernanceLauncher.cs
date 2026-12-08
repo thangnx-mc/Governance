@@ -321,6 +321,7 @@ namespace GovernanceLauncher
             bool readyReceived = false;
             bool exitedEarly = false;
             bool timedOut = false;
+            bool freezeSpawnedRecords = false;
             int earlyExitCode = 1;
             int coordinatorPid = -1;
 
@@ -348,6 +349,10 @@ namespace GovernanceLauncher
                 if (line.StartsWith(SpawnedPrefix, StringComparison.Ordinal))
                 {
                     string jsonPart = line.Substring(SpawnedPrefix.Length).Trim();
+                    lock (handshakeLock)
+                    {
+                        if (freezeSpawnedRecords) return;
+                    }
                     TryRecordSpawnedInfo(jsonPart, coordinatorPid, handshakeLock, ref spawnedServerPid, ref spawnedServerPath, ref spawnedNodeExe, ref spawnedRuntimeDir, ref spawnedStartedAt);
                     return;
                 }
@@ -533,14 +538,25 @@ namespace GovernanceLauncher
                 return 1;
             }
 
-            // C1-R4-03: Drain async stdout/stderr completely (bounded) before deciding early-exit cleanup.
+            // C1-R4-03 & C1-R5-01/02: Drain async stdout/stderr completely (bounded) before deciding early-exit cleanup.
             try { proc.StandardInput.Close(); } catch { }
-            int drainExitMs = Math.Max(100, Math.Min(500, RemainingMs(cleanupDeadlineUtc)));
+            int drainExitMs = Math.Max(50, Math.Min(500, RemainingMs(cleanupDeadlineUtc)));
             try { proc.WaitForExit(drainExitMs); } catch { }
-            int drainOutMs = Math.Max(100, Math.Min(1000, RemainingMs(cleanupDeadlineUtc)));
-            try { stdoutDoneEvent.WaitOne(drainOutMs); } catch { }
-            int drainErrMs = Math.Max(50, Math.Min(500, RemainingMs(cleanupDeadlineUtc)));
-            try { stderrDoneEvent.WaitOne(drainErrMs); } catch { }
+
+            int maxOutCap = ReadIntEnv("GOVERNANCE_TEST_STDOUT_DRAIN_TIMEOUT_MS", 1000, 50, 5000);
+            int drainOutMs = Math.Max(20, Math.Min(maxOutCap, RemainingMs(cleanupDeadlineUtc)));
+            bool stdoutDrained = false;
+            try { stdoutDrained = stdoutDoneEvent.WaitOne(drainOutMs); } catch { stdoutDrained = false; }
+
+            int maxErrCap = ReadIntEnv("GOVERNANCE_TEST_STDERR_DRAIN_TIMEOUT_MS", 500, 50, 5000);
+            int drainErrMs = Math.Max(20, Math.Min(maxErrCap, RemainingMs(cleanupDeadlineUtc)));
+            bool stderrDrained = false;
+            try { stderrDrained = stderrDoneEvent.WaitOne(drainErrMs); } catch { stderrDrained = false; }
+
+            lock (handshakeLock)
+            {
+                freezeSpawnedRecords = true;
+            }
             try { proc.CancelOutputRead(); } catch { }
             try { proc.CancelErrorRead(); } catch { }
 
@@ -576,10 +592,20 @@ namespace GovernanceLauncher
                     return 1;
                 }
             }
+            else if (earlySrvPid <= 0 && !stdoutDrained)
+            {
+                // C1-R5-02: Never treat an incomplete stdout drain as proof that no SPAWNED record exists.
+                ShowError(
+                    "Governance Launcher coordinator PID " + coordinatorPid + " exited early (code " + earlyExitCode +
+                    ") and stdout drain timed out before EOF; cannot verify whether a backend process was spawned (fail-closed)."
+                );
+                return 1;
+            }
 
             if (string.IsNullOrWhiteSpace(errMsg))
             {
-                errMsg = "Governance Launcher coordinator exited with code " + earlyExitCode + " before completing startup.";
+                errMsg = "Governance Launcher coordinator exited with code " + earlyExitCode + " before completing startup" +
+                    (!stderrDrained ? " (stderr drain timed out)." : ".");
             }
             ShowError(errMsg);
             return earlyExitCode != 0 ? earlyExitCode : 1;

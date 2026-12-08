@@ -1313,3 +1313,202 @@ test('GOV-P2-3.4-C1-R4: Exact PID Evidence, Spawn-Time Identity Bounds, and Imme
     }
   }
 });
+
+test('GOV-P2-3.4-C1-R5: Output Drain Completion Enforcement & Fail-Closed No-Orphan Handling', async () => {
+  const tmpRoot = makeTempDir('gov-p2-3-4-c1-r5-');
+  const appDir = path.join(tmpRoot, 'App');
+  const desktopDir = path.join(tmpRoot, 'Desktop');
+  const startMenuDir = path.join(tmpRoot, 'StartMenu');
+  const runtimeDir = path.join(tmpRoot, 'runtime');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const brokerPort = await getFreePort();
+
+  const unrelatedNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000);'], {
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  const trackedPids = [];
+
+  try {
+    const installScript = path.resolve(__dirname, '..', 'packaging', 'install-governance.ps1');
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', installScript,
+      '-InstallDir', appDir,
+      '-DesktopDir', desktopDir,
+      '-StartMenuDir', startMenuDir,
+    ], { windowsHide: true });
+
+    const installedExe = path.join(appDir, 'GovernanceLauncher.exe');
+    const serverScriptPath = path.join(appDir, 'implementation', 'owner-console', 'src', 'server.js');
+
+    // 2. Delayed stdout EOF after coordinator exit, with SPAWNED already received:
+    // Grandchild holds stdout pipe open for 1200ms while coordinator exits; EXE bounds drain to 100ms and cleans up server.js!
+    const delayedSpawnFile = path.join(tmpRoot, 'delayed-eof-spawn.json');
+    const delayedCoord = path.join(tmpRoot, 'delayed-eof-coord.js');
+    fs.writeFileSync(delayedCoord, [
+      `const fs = require('node:fs');`,
+      `const { spawn } = require('node:child_process');`,
+      `const holder = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 1200)'], {`,
+      `  detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'ignore'],`,
+      `});`,
+      `holder.unref();`,
+      `const srv = spawn(process.execPath, [${JSON.stringify(serverScriptPath)}], {`,
+      `  cwd: ${JSON.stringify(path.dirname(serverScriptPath))},`,
+      `  env: { ...process.env, OWNER_CONSOLE_PORT: '${await getFreePort()}', BROKER_PORT: '${brokerPort}' },`,
+      `  windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'],`,
+      `});`,
+      `fs.writeFileSync(${JSON.stringify(delayedSpawnFile)}, JSON.stringify({ serverPid: srv.pid, holderPid: holder.pid }), 'utf8');`,
+      `process.stdout.write('GOVERNANCE_LAUNCHER_SPAWNED ' + JSON.stringify({`,
+      `  pid: process.pid, serverPid: srv.pid, nodeExecutable: process.execPath,`,
+      `  serverPath: ${JSON.stringify(serverScriptPath)}, runtimeDir: ${JSON.stringify(runtimeDir)},`,
+      `  startedAt: new Date().toISOString(),`,
+      `}) + '\\n', () => setTimeout(() => process.exit(4), 60));`,
+    ].join('\n'), 'utf8');
+
+    const t0 = Date.now();
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_TEST_COORDINATOR_SCRIPT: delayedCoord,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_TEST_STDOUT_DRAIN_TIMEOUT_MS: '100',
+        GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '6000',
+      },
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      timeout: 10000,
+    }));
+    const delayedInfo = JSON.parse(fs.readFileSync(delayedSpawnFile, 'utf8'));
+    trackedPids.push(delayedInfo.serverPid, delayedInfo.holderPid);
+    assert.ok(Date.now() - t0 < 5000);
+    assert.equal((await inspectWindowsProcess(delayedInfo.serverPid)).status, 'NOT_FOUND');
+
+    // 3. Stdout drain timeout BEFORE SPAWNED is received: must fail closed with explicit stdout-drain-timeout error.
+    const noSpawnHolderFile = path.join(tmpRoot, 'nospawn-holder.txt');
+    const noSpawnCoord = path.join(tmpRoot, 'nospawn-timeout-coord.js');
+    fs.writeFileSync(noSpawnCoord, [
+      `const fs = require('node:fs');`,
+      `const { spawn } = require('node:child_process');`,
+      `const holder = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 1200)'], {`,
+      `  detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'ignore'],`,
+      `});`,
+      `holder.unref();`,
+      `fs.writeFileSync(${JSON.stringify(noSpawnHolderFile)}, String(holder.pid), 'utf8');`,
+      `process.exit(3);`,
+    ].join('\n'), 'utf8');
+
+    let noSpawnStderr = '';
+    try {
+      execFileSync(installedExe, [], {
+        env: {
+          ...process.env,
+          GOVERNANCE_TEST_COORDINATOR_SCRIPT: noSpawnCoord,
+          GOVERNANCE_NO_ERROR_DIALOG: '1',
+          GOVERNANCE_TEST_STDOUT_DRAIN_TIMEOUT_MS: '100',
+          GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '4000',
+        },
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+        timeout: 8000,
+      });
+      assert.fail('Expected non-zero exit when stdout drain times out before SPAWNED');
+    } catch (err) {
+      noSpawnStderr = err && err.stderr ? err.stderr.toString('utf8') : '';
+    }
+    trackedPids.push(Number(fs.readFileSync(noSpawnHolderFile, 'utf8').trim()));
+    assert.ok(noSpawnStderr.includes('stdout drain timed out before EOF'), `Unexpected stderr: ${noSpawnStderr}`);
+
+    // 4. Incomplete process identity during fallback cleanup: unrelatedNode remains untouched & attempt metadata is preserved.
+    const psIncomplete = path.join(tmpRoot, 'r5-incomplete.ps1');
+    fs.writeFileSync(psIncomplete, `Write-Output '{"status":"FOUND","pid":${unrelatedNode.pid},"name":"node.exe"}'; exit 0\n`, 'utf8');
+    const attemptInfoFile = path.join(tmpRoot, 'r5-attempt-path.txt');
+    const incompleteCoord = path.join(tmpRoot, 'r5-incomplete-coord.js');
+    fs.writeFileSync(incompleteCoord, [
+      `const fs = require('node:fs');`,
+      `const path = require('node:path');`,
+      `const ap = path.join(${JSON.stringify(runtimeDir)}, '.launcher.attempt.' + process.pid + '.json');`,
+      `fs.writeFileSync(ap, JSON.stringify({ pid: process.pid, serverPid: ${unrelatedNode.pid} }), 'utf8');`,
+      `fs.writeFileSync(${JSON.stringify(attemptInfoFile)}, ap, 'utf8');`,
+      `process.stdout.write('GOVERNANCE_LAUNCHER_SPAWNED ' + JSON.stringify({`,
+      `  pid: process.pid, serverPid: ${unrelatedNode.pid}, nodeExecutable: process.execPath,`,
+      `  serverPath: ${JSON.stringify(serverScriptPath)}, runtimeDir: ${JSON.stringify(runtimeDir)},`,
+      `  startedAt: new Date().toISOString(),`,
+      `}) + '\\n', () => process.exit(5));`,
+    ].join('\n'), 'utf8');
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_TEST_COORDINATOR_SCRIPT: incompleteCoord,
+        GOVERNANCE_TEST_INSPECT_SCRIPT: psIncomplete,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '2500',
+      },
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 8000,
+    }));
+    const savedAttemptPath = fs.readFileSync(attemptInfoFile, 'utf8').trim();
+    assert.equal(fs.existsSync(savedAttemptPath), true, 'Attempt metadata must be preserved on incomplete identity');
+    assert.equal((await inspectWindowsProcess(unrelatedNode.pid)).status, 'FOUND', 'Unrelated process must remain alive');
+
+    // 5. Stderr drain timeout: no unbounded wait and backend cleanup still completes cleanly.
+    const stderrSpawnFile = path.join(tmpRoot, 'stderr-timeout-spawn.json');
+    const stderrCoord = path.join(tmpRoot, 'stderr-timeout-coord.js');
+    fs.writeFileSync(stderrCoord, [
+      `const fs = require('node:fs');`,
+      `const { spawn } = require('node:child_process');`,
+      `const errHolder = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 1200)'], {`,
+      `  detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'inherit'],`,
+      `});`,
+      `errHolder.unref();`,
+      `const srv = spawn(process.execPath, [${JSON.stringify(serverScriptPath)}], {`,
+      `  cwd: ${JSON.stringify(path.dirname(serverScriptPath))},`,
+      `  env: { ...process.env, OWNER_CONSOLE_PORT: '${await getFreePort()}', BROKER_PORT: '${brokerPort}' },`,
+      `  windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'],`,
+      `});`,
+      `fs.writeFileSync(${JSON.stringify(stderrSpawnFile)}, JSON.stringify({ serverPid: srv.pid, holderPid: errHolder.pid }), 'utf8');`,
+      `process.stdout.write('GOVERNANCE_LAUNCHER_SPAWNED ' + JSON.stringify({`,
+      `  pid: process.pid, serverPid: srv.pid, nodeExecutable: process.execPath,`,
+      `  serverPath: ${JSON.stringify(serverScriptPath)}, runtimeDir: ${JSON.stringify(runtimeDir)},`,
+      `  startedAt: new Date().toISOString(),`,
+      `}) + '\\n', () => setTimeout(() => process.exit(4), 60));`,
+    ].join('\n'), 'utf8');
+
+    const tErr0 = Date.now();
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_TEST_COORDINATOR_SCRIPT: stderrCoord,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_TEST_STDERR_DRAIN_TIMEOUT_MS: '100',
+        GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '6000',
+      },
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 10000,
+    }));
+    const stderrInfo = JSON.parse(fs.readFileSync(stderrSpawnFile, 'utf8'));
+    trackedPids.push(stderrInfo.serverPid, stderrInfo.holderPid);
+    assert.ok(Date.now() - tErr0 < 5000);
+    assert.equal((await inspectWindowsProcess(stderrInfo.serverPid)).status, 'NOT_FOUND');
+  } finally {
+    for (const p of trackedPids) {
+      try { await terminateProcessByPid(p); } catch {}
+    }
+    if (unrelatedNode && unrelatedNode.pid) {
+      try { await terminateProcessByPid(unrelatedNode.pid); } catch {}
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      try {
+        execFileSync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Remove-Item -Recurse -Force -LiteralPath '${tmpRoot.replace(/'/g, "''")}' -ErrorAction SilentlyContinue`,
+        ], { windowsHide: true });
+      } catch {}
+    }
+  }
+});
