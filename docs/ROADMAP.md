@@ -9,8 +9,9 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ## Current Baseline Snapshot
 
-- **Implemented & Verified Locally:** Governance Broker (`implementation/broker/`, Agent-executed tests: `phase1.test.js` `31/31 PASS`, `ef51.test.js` `7/7 PASS`; Architect independently reviewed implementation, test changes, and available evidence), Broker MCP Server (`broker-mcp.js`), `EF-5.1` / `EF-5.1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), Owner Console `1.0` / `1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), `GOV-P1-1.0`, `GOV-P1-1.1`, `GOV-P1-1.1-C1`, `GOV-P1-1.3`, and `GOV-P1-1.3-C1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`; `GOV-P1-1.2` was not executed, remains deferred to `P4` for `P1-F02`, and has no Architect `PASS` or Owner acceptance status), generic Antigravity Desktop `stdio` MCP (`VERIFIED`), and Antigravity + `agentloop-readonly` (`TESTED / PASS`).
-- **Unverified / Unsupported / Not Implemented:** Antigravity + `broker-mcp.js` (`NOT VERIFIED`), Extension `EXT-01`–`EXT-04` (`NOT VERIFIED`), Broker-to-Desktop arbitrary push (`UNSUPPORTED`), Unattended Runner (`NOT IMPLEMENTED / NOT APPROVED`), and `TASK-EF-5.3.0` (`NO-GO` for unattended Runner remains in force; closed as verification spike only).
+- **Implemented & Verified Locally:** Governance Broker (`implementation/broker/`, Agent-executed tests: `phase1.test.js` `31/31 PASS`, `ef51.test.js` `7/7 PASS`, including `POST /shutdown`), Broker MCP Server (`broker-mcp.js`), `EF-5.1` / `EF-5.1.1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), `GOV-P1-1.0`–`GOV-P1-1.3-C1` (Architect review `PASS`, Owner acceptance `PENDING OWNER`), Extension Host & Multi-Role Windows DPAPI Credential Store (`GOV-P2-2.1`–`2.5`, `GOV-P2-3.2-C1`, `host.test.js` `19/19 PASS`), MV3 Edge Extension (`GOV-P2-2.2`–`2.4`, `oedbgdahjdbpahemcfnmjcleccdhlgpi`, `extension.test.js` `10/10 PASS`), Permanent Edge Native Messaging setup (`GOV-P2-2.6`), Owner Console Auth/CSRF, Broker Lifecycle Supervisor, Operational UI, and Transitional Windows GUI Launcher (`GOV-P2-3.1`–`3.4-C1-R5`, `owner-console.test.js` + `lifecycle.test.js` + `launcher.test.js` `19/19 PASS`; `GOV-P2-3.3`–`3.4-C1-R5` pending independent Architect review and Owner acceptance), generic Antigravity Desktop `stdio` MCP (`VERIFIED`), and Antigravity + `agentloop-readonly` (`TESTED / PASS`).
+- **Proposed / Pending Review:** `GOV-P2-4.0` Auto-start All & Operational Control Design (`reports/architecture/GOV-P2-4.0-AUTOSTART-ALL-AND-OPERATIONAL-CONTROL-DESIGN.md`, `PENDING INDEPENDENT ARCHITECT REVIEW`).
+- **Unverified / Unsupported / Not Implemented:** Antigravity + `broker-mcp.js` (`NOT VERIFIED`), Broker-to-Desktop arbitrary push (`UNSUPPORTED`), remote Antigravity MCP / Edge extension enable-disable (`UNSUPPORTED`), Unattended Runner (`NOT IMPLEMENTED / NOT APPROVED`), and `TASK-EF-5.3.0` (`NO-GO` for unattended Runner remains in force; closed as verification spike only).
 
 ---
 
@@ -44,17 +45,18 @@ This is the single canonical phase plan for evolving **Governance** into a **nea
 
 ---
 
-## `P2` — Component Integration (`[UNSTARTED — NOT AUTHORIZED]`)
+## `P2` — Component Integration & Operational Control (`[IN PROGRESS — Core P2-2.x/3.x Implemented; P2-3.3/3.4 Pending Architect Review; P2-4.0 Design Proposed]`)
 
-- **Objectives:** Verify real protocol communication across Extension ↔ Broker and Antigravity Desktop ↔ `broker-mcp.js` (starting with read-only Broker operations) while preserving Broker as the central orchestration boundary.
+- **Review Status:** `GOV-P2-2.5`–`3.2-C1` completed with independent Architect `PASS`; `GOV-P2-3.3`–`3.4-C1-R5` implemented & locally verified (`PENDING INDEPENDENT ARCHITECT REVIEW`); `GOV-P2-4.0` Auto-start All & Operational Control design authored (`PENDING INDEPENDENT ARCHITECT REVIEW`); overall `P2` Owner acceptance remains `PENDING OWNER`.
+- **Objectives:** Verify real protocol communication across Edge Extension ↔ Native Messaging Host ↔ Broker, deliver DPAPI credential protection, evolve Owner Console into a secure local operational control app with Broker lifecycle supervision, transitional Windows GUI Launcher, and Auto-start All (`GOV-P2-4.0` `[PROPOSED]`), while preserving Broker as the central orchestration boundary.
 - **Main Workstreams:**
-  - Verify Extension ↔ Broker HTTP/auth/origin contracts (`EXT-01`–`EXT-04` scoped local verification).
-  - Verify Antigravity Desktop ↔ `broker-mcp.js` `stdio` JSON-RPC handshake and read-only tool calls (`broker_task_state`) with explicit Owner authorization before any config change.
-  - Verify actual protocol requests/responses (not merely process startup).
-- **Dependencies:** `P1` foundation contracts; explicit Owner authorization for any `~/.gemini/config/mcp_config.json` test configuration.
-- **Deliverables:** Integration verification reports with exact protocol request/response transcripts.
-- **Exit Criteria:** Verified protocol-level communication on both boundaries without bypassing Broker or assuming Broker-to-Desktop push (`UNSUPPORTED`).
-- **Explicitly Deferred Capabilities:** Broker-to-Desktop arbitrary push (`UNSUPPORTED`), unattended CLI Runner (`P3`–`P4`), and multi-task autonomous loops.
+  - **Completed & Locally Verified:** Read-only MV3 Edge Extension + Native Messaging Host (`host.js`, `extension.test.js` `10/10 PASS`), multi-role DPAPI `CurrentUser` store (`owner`/`worker`/`pet`, `host.test.js` `19/19 PASS`), permanent Edge HKCU setup (`GOV-P2-2.6`), Owner Console session auth + `CurrentUser`-ACL Named Pipe + `X-Governance-CSRF` (`GOV-P2-3.1-C1`), Broker Lifecycle Supervisor (`GOV-P2-3.3-C1-R1`), and Transitional Windows GUI Launcher (`GovernanceLauncher.exe`, `GOV-P2-3.4-C1-R5`, `19/19 PASS`).
+  - **Proposed (`GOV-P2-4.0`):** One-click Launcher-mediated auth (`POST /api/auth/launcher-exchange`), ordered Auto-start All with session `manualStopFlags`, and honest MCP/Extension `stdio` readiness probes.
+  - **Pending / Unverified:** Antigravity Desktop ↔ `broker-mcp.js` live `stdio` verification (`NOT VERIFIED`; `~/.gemini/config/mcp_config.json` intentionally unmodified).
+- **Dependencies:** `P1` foundation contracts; explicit Owner authorization for any `~/.gemini/config/mcp_config.json` test configuration or `GOV-P2-4.1`–`4.4` implementation.
+- **Deliverables:** Integration & implementation reports under `reports/agentloop/` and `reports/architecture/`.
+- **Exit Criteria:** Independent Architect `PASS` and Owner acceptance on `P2` operational control and protocol integration without bypassing Broker or assuming unsupported Desktop/Browser push.
+- **Explicitly Deferred / Unsupported Capabilities:** Broker-to-Desktop arbitrary push (`UNSUPPORTED`), remote Antigravity MCP / Edge extension enable-disable (`UNSUPPORTED`), unattended CLI Runner (`P3`–`P4`), and multi-task autonomous loops (`P5`).
 
 ---
 
