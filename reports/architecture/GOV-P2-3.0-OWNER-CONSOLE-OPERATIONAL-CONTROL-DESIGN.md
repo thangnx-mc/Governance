@@ -2,11 +2,11 @@
 
 ## 1. Document Metadata & Scope
 
-- **Task ID:** `GOV-P2-3.0`
+- **Task ID:** `GOV-P2-3.0` (updated with `GOV-P2-3.0-C1` security & lifecycle design corrections)
 - **Phase:** `P2 — Component Integration` (Design Only)
-- **Baseline Commit:** `61cbacefd83a328ea1b731d354149a29fe50bde7`
+- **Baseline Commit:** `cf58699be7581c57a386208061c2b5a1248a72bd`
 - **Target Platform:** Windows (current interactive user `CurrentUser`, local-first)
-- **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ARCHITECTURE APPROVAL`**
+- **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`**
 - **Scope Guardrails:** Design-only; zero source-code, credential, Registry, Edge, or machine modifications. No Windows service, automatic startup, unattended Runner, Chrome/Opera GX expansion, or automatic credential rotation/revocation.
 
 ---
@@ -79,47 +79,65 @@
 
 ---
 
-## 5. Area A — Broker Process Lifecycle Design
+## 5. Area A — Broker Process Lifecycle Design (`C1-03` & `C1-04` Corrected)
 
-1. **Duplicate Prevention & Existing Broker Detection:**
-   - Before spawning, Console Supervisor checks: (a) `127.0.0.1:5761` TCP + `GET /health`, and (b) `<stateDir>/.broker.lock` (`pid`, `ownerToken`, `startedAt`).
-   - If a healthy Broker responds on `5761`: Supervisor **adopts** it in `ATTACHED_EXTERNAL` mode (observability + authenticated API control) without spawning a duplicate process.
-   - If `5761` is bound by a non-Broker process (`EADDRINUSE` / non-Broker response): fail closed with `PORT_CONFLICT` guidance.
-2. **Process Identity & Ownership Verification Before Termination:**
-   - Supervisor tracks its own spawned `childProcess` handle AND cross-checks `.broker.lock` `pid` against `Win32_Process` (`Name -eq 'node.exe'` and `CommandLine` matching `implementation/broker/src/broker.js` or `start-broker-with-pet.js`).
-   - Never terminate a PID merely from `.broker.lock` without verifying command-line identity (prevents killing an unrelated process after Windows PID reuse).
-3. **Start / Stop / Restart Semantics:**
-   - **Start:** Load DPAPI credentials into memory -> spawn Broker child (`windowsHide: true`, distinct `BROKER_API_TOKEN`, `BROKER_OWNER_TOKEN`, `BROKER_PET_TOKEN` in child env only) -> wait for `/health` `200` and `.broker.lock` ownership -> transition UI to `RUNNING (SUPERVISED)`.
-   - **Stop (Graceful):** Send controlled shutdown (or `POST /shutdown` authenticated `owner`-only local endpoint / IPC pipe if added to `broker.js`, falling back to verified-PID termination only on timeout), then wait for `.broker.lock` removal and port `5761` release. *(Note: On Windows, `child.kill()` terminates without running Node `SIGINT` handlers; adding a clean local IPC or `owner`-authenticated shutdown hook preserves `.broker.lock` cleanup.)*
-   - **Restart:** Atomic `Stop -> verify lock & port closed -> reload DPAPI credentials -> Start`.
-4. **Stale `.broker.lock` Handling:**
-   - Preserve fail-closed `.broker.lock` behavior in `broker.js`. If `.broker.lock` exists and the recorded PID is dead/non-Broker, surface `STALE_LOCK_DETECTED` in UI and require explicit Owner confirmation before archiving/removing the stale lock.
+1. **Lock Ownership vs. Broker Authentication (`C1-03`):**
+   - `.broker.lock` `ownerToken` (`broker.js:37, 50-55`) is strictly a **16-byte random lock-ownership nonce** (`crypto.randomBytes(16).toString('hex')`) used by `releaseLockIfOwned()` (`broker.js:14-32`) so one Broker instance cannot delete another instance's lockfile.
+   - `.broker.lock` `ownerToken` is **not** `BROKER_OWNER_TOKEN` and must **never** be used as an HTTP authentication credential.
+   - Lock ownership, Broker HTTP API authentication (`Authorization: Bearer <BROKER_OWNER_TOKEN>`), PID identity (`Win32_Process` `Name -eq 'node.exe'` and `CommandLine` matching `broker.js` / `start-broker-with-pet.js`), and OS process ownership (`CurrentUser` SID) are verified independently.
+2. **Duplicate Prevention, Authenticated Adoption, & Ownership Boundaries (`C1-04`):**
+   - Before spawning, Console Supervisor checks `127.0.0.1:5761`, `<stateDir>/.broker.lock`, and `Win32_Process`.
+   - **Authenticated Broker Adoption (`ATTACHED_EXTERNAL`):** Supervisor adopts an existing listener on `5761` **only** after:
+     1. Authenticated `GET /health` using `owner-token.dpapi.json` succeeds (`200` + expected schema), AND
+     2. `.broker.lock` `pid` matches a live `Win32_Process` owned by `CurrentUser` whose command line is Governance Broker.
+   - If `5761` is bound by a non-Broker or unauthenticated listener (`EADDRINUSE` / `401` / non-Governance response): fail closed with `PORT_CONFLICT` guidance; never terminate an unknown process.
+   - **`SUPERVISED` vs. `ATTACHED_EXTERNAL`:**
+     - `SUPERVISED`: Spawned by this Console Supervisor instance (holds `ChildProcess` handle). Stop/Restart allowed with explicit Owner confirmation.
+     - `ATTACHED_EXTERNAL`: Started outside this Console instance. Supervisor **must never** automatically stop or restart an externally owned Broker merely because it occupies port `5761`. Stop/Restart is refused by default unless the Owner completes an explicit **ownership-transfer / confirmed-stop** prompt after PID + `CurrentUser` + `CommandLine` verification.
+3. **Start / Graceful Stop / Restart Semantics (`C1-04`):**
+   - **Start:** Load DPAPI credentials into memory -> spawn Broker child (`windowsHide: true`, distinct `BROKER_API_TOKEN`, `BROKER_OWNER_TOKEN`, `BROKER_PET_TOKEN` in child env only) -> wait for authenticated `/health` `200` and `.broker.lock` -> transition UI to `RUNNING (SUPERVISED)`.
+   - **Graceful Shutdown Prerequisite:** Because Windows `child.kill()` terminates without running Node `SIGINT` handlers, an `owner`-authenticated `POST /shutdown` (loopback-only, no `Origin`) or local IPC shutdown hook in `broker.js` invoking `broker.close()` and releasing `.broker.lock` **must** be implemented and verified before enabling `Stop` / `Restart` in the UI. Verified-PID termination is permitted only as an Owner-confirmed fallback if graceful shutdown times out.
+   - **Restart:** Atomic `Graceful Stop -> verify .broker.lock & port 5761 closed -> reload DPAPI credentials -> Start`.
+4. **Stale `.broker.lock` & PID Reuse Handling:**
+   - Preserve fail-closed `.broker.lock` behavior in `broker.js`. If `.broker.lock` exists and the recorded PID is dead or belongs to a non-Broker process (PID reuse), surface `STALE_LOCK_DETECTED` and require explicit Owner confirmation before archiving/removing the stale lock.
 
 ---
 
-## 6. Area B — Credential Storage & Lifecycle Design
+## 6. Area B — Credential Storage & Lifecycle Design (`C1-02` Corrected)
 
 1. **Three Separate DPAPI `CurrentUser` Files under `%LOCALAPPDATA%\Governance\credentials\`:**
    - `owner-token.dpapi.json` (entropy: `Governance.Broker.OwnerToken.v1`, prefix `own_...`)
    - `worker-token.dpapi.json` (entropy: `Governance.Broker.WorkerToken.v1`, prefix `wrk_...`)
    - `pet-token.dpapi.json` (existing, entropy: `Governance.Broker.PetToken.v1`, prefix `pet_...`)
    - Each file enforces protected NTFS DACL (`CurrentUser` SID + `S-1-5-18` `SYSTEM` `FullControl` only) and atomic lockfile-protected writes (`dpapi.js`).
-2. **Role Separation & Independence:**
-   - Provisioning/rotation helpers validate pairwise inequality (`owner !== worker !== pet`).
+2. **Exact Pairwise Distinctness & Role Separation (`C1-02`):**
+   - Each role token must be generated independently using CSPRNG (`crypto.randomBytes(32)`).
+   - Provisioning, rotation, and Broker startup **must** validate explicit pairwise inequality using constant-time comparison (`timingSafeEqual`):
+     - `owner !== worker`
+     - `owner !== pet`
+     - `worker !== pet`
+   - Any collision fails closed before writing credentials or starting the Broker (`broker.js:161-166` also enforces this at startup).
    - Console BFF loads `owner-token.dpapi.json` for its own Broker calls, and passes `worker` + `owner` + `pet` tokens solely to the spawned Broker child process env. Native Messaging Host and Edge Extension continue to access **only** `pet-token.dpapi.json`.
    - Zero plaintext tokens in browser JS, DOM, CLI arguments, logs, reports, or Git.
 3. **Lifecycle & Limitations:**
-   - **Provision / Rotate / Revoke:** Manual Owner-triggered operations only (no automatic rotation/revocation). Rotation/revocation of `worker` or `owner` tokens requires Broker restart to take effect server-side (same explicit semantics as `GOV-P2-2.5-C1`).
+   - **Provision / Rotate / Revoke:** Manual Owner-triggered operations only (no automatic rotation/revocation). Rotation/revocation of `worker`, `owner`, or `pet` tokens requires Broker restart to take effect server-side (same explicit semantics as `GOV-P2-2.5-C1`).
    - **Backup / Recovery Limitation:** DPAPI `CurrentUser` blobs are bound to the Windows user's DPAPI Master Key; if the Windows user profile/SID is lost without password/key backup, blobs are unrecoverable and must be re-provisioned. Same-user malicious processes remain outside DPAPI `CurrentUser`'s isolation boundary.
 
 ---
 
-## 7. Area C — Owner Authentication & Control Security
+## 7. Area C — Owner Authentication & Control Security (`C1-01` Corrected)
 
-1. **Bootstrap & Session Authentication on `127.0.0.1:5762`:**
-   - On Console startup, BFF generates a 256-bit ephemeral `sessionSecret` and a single-use 256-bit `bootstrapCode` in memory.
-   - BFF launches the desktop window at `http://127.0.0.1:5762/auth/bootstrap?code=<bootstrapCode>` (or passes via a local temp file/URL immediately exchanged and stripped via `history.replaceState`).
-   - `/auth/bootstrap` validates the single-use `code` (expires in 30s, 1-time use), sets `Set-Cookie: gov_session=<hmacToken>; HttpOnly; SameSite=Strict; Path=/`, and redirects to `/`.
+1. **Secure Local Bootstrap Channel (Zero URL/CLI Secrets) (`C1-01`):**
+   - Bootstrap secrets **must never** appear in URL query strings (`?code=...`), `GET` requests, browser history, or process command-line arguments (`msedge.exe --app=...`).
+   - **Evaluated Channels:**
+     - *URL query string / CLI arg:* Rejected (leaks via `Win32_Process`, Edge history, and Referer).
+     - *Named Pipe + Interactive Owner Unlock Code (`POST` body) [RECOMMENDED]:* Launcher starts Console BFF and communicates over a `CurrentUser`-ACL-restricted Windows Named Pipe (`\\.\pipe\governance-console-bootstrap-<pid>`). Console BFF opens `msedge.exe --app=http://127.0.0.1:5762/` (clean URL, zero query params). The launcher presents a short-lived (60s TTL), single-use 256-bit or 8-character human-enterable **bootstrap code** via a native Windows prompt (`WScript.Shell` / Owner terminal) — or Console BFF renders a local Unlock screen — and the UI submits it via `POST /api/auth/bootstrap` in the **JSON request body**.
+   - **Single-Use, Expiration, Replay Rejection, & Cleanup:**
+     - `bootstrapCode` is single-use, expires after `60s`, is invalidated after `3` failed attempts, and is purged from memory immediately upon successful exchange or expiry. Replays return `401`.
+     - Successful exchange returns `Set-Cookie: gov_session=<hmacToken>; HttpOnly; SameSite=Strict; Path=/`.
+   - **Trust Boundary & Same-User Limitation:**
+     - Prevents leakage via browser history, URL bar/Referer, `Win32_Process` command lines, and cross-origin/external-tab requests.
+     - Explicitly does **not** block a malicious process running under the same Windows `CurrentUser` from inspecting the user's Named Pipe, Edge process memory, or browser cookies.
    - All `/api/*` endpoints (both `GET` and `POST`) require a valid `gov_session` cookie (rejecting unauthenticated local processes on `127.0.0.1:5762` with `401`).
 2. **CSRF & Confused-Deputy Prevention:**
    - All mutating Console endpoints (`POST /api/broker/start|stop|restart`, `POST /api/tasks/:id/approve|cancel`, `POST /api/queue/pause|resume`, `POST /api/credentials/*`) require:
@@ -127,21 +145,25 @@
      2. `Origin` header matching `http://127.0.0.1:<port>` (or `http://localhost:<port>`), rejecting `origin === undefined` on mutations.
      3. Custom `X-Governance-CSRF: <csrfToken>` header bound to the session (obtained from authenticated `GET /api/session`), preventing HTML form / simple-request CSRF.
 3. **Explicit Owner Confirmation:**
-   - Destructive or state-changing actions (`Stop Broker`, `Restart Broker`, `Clear Stale Lock`, `Rotate/Revoke Credential`, `Pause/Resume Queue`, `Approve/Cancel Task`) require an explicit UI confirmation dialog and `{ confirm: true }` payload before BFF executes or forwards to Broker.
+   - Destructive or state-changing actions (`Stop Broker`, `Restart Broker`, `Transfer/Stop External Broker`, `Clear Stale Lock`, `Rotate/Revoke Credential`, `Pause/Resume Queue`, `Approve/Cancel Task`) require an explicit UI confirmation dialog and `{ confirm: true }` payload before BFF executes or forwards to Broker.
 
 ---
 
-## 8. Areas D & E — Owner Console UI & Windows Desktop Packaging
+## 8. Areas D & E — Owner Console UI & Windows Desktop Packaging (`C1-05` Corrected)
 
 1. **UI Dashboard Modules:**
-   - **Broker Lifecycle & Health Card:** State (`STOPPED` / `STARTING` / `RUNNING_SUPERVISED` / `ATTACHED_EXTERNAL` / `ERROR`), PID, port `5761`, queue `paused` badge, `Start` / `Stop` / `Restart` buttons.
+   - **Broker Lifecycle & Health Card:** State (`STOPPED` / `STARTING` / `RUNNING_SUPERVISED` / `ATTACHED_EXTERNAL` / `ERROR`), PID, port `5761`, queue `paused` badge, `Start` / `Stop` / `Restart` buttons (with `Stop`/`Restart` gated on `SUPERVISED` mode + graceful shutdown support).
    - **Extension & Native Messaging Card:** Read-only inspection of `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge`, manifest file existence, and Extension ID (`oedbgdahjdbpahemcfnmjcleccdhlgpi`).
    - **Credential Status Card:** Provisioned/Missing/Corrupt status, `keyId`, `createdAt`, and ACL health for `owner`, `worker`, and `pet` DPAPI files (never displaying secret values).
    - **Task Monitor & Event Timeline:** Existing sanitized views extended with Owner-confirmed task/queue actions (`Approve`, `Cancel`, `Pause/Resume`) once authorized in implementation.
    - **Diagnostics & Recovery Panel:** Actionable recovery steps for `PORT_CONFLICT`, `STALE_LOCK_DETECTED`, `CREDENTIAL_NOT_PROVISIONED`, and `CREDENTIAL_CORRUPT`.
-2. **Windows Desktop Packaging Recommendation:**
-   - **Recommended:** **Edge App Mode (`msedge.exe --app=http://127.0.0.1:5762/auth/bootstrap?code=...`)** launched by a lightweight Node/VBScript/`.vbs` (or `wscript.exe`) Desktop/Start Menu shortcut so **zero CMD/PowerShell window** appears for ordinary Owner operation, with zero new npm dependencies.
-   - **Deferred Alternative:** Node Single Executable Application (SEA) or Electron/Tauri wrapper if standalone installer/auto-update is later required (currently unnecessary complexity and SmartScreen signing overhead).
+2. **Windows Desktop Packaging Accuracy (`C1-05`):**
+   - **Explicit Classification:** **Edge App Mode (`msedge.exe --app=http://127.0.0.1:5762/`) is a browser-hosted application window, NOT a standalone `.exe`.**
+   - **Runtime Dependencies:** Requires both **Microsoft Edge Stable (`msedge.exe`)** and **local Node.js (`node.exe` v24+)** running the Owner Console BFF.
+   - **Zero-Console Shortcut Launch & Unavailable-Runtime Recovery:**
+     - Desktop / Start Menu `.lnk` shortcut invokes `wscript.exe` (hidden VBScript/JS launcher) which spawns `node.exe` (`windowsHide: true`, zero CMD/PowerShell window), waits for `127.0.0.1:5762` readiness, and launches `msedge.exe --app=http://127.0.0.1:5762/` (clean URL, zero secrets).
+     - **Recovery if Edge or Node.js is unavailable:** If `node.exe` is missing, the launcher displays a native Windows `Popup` error instructing the Owner to install/restore Node.js and exits cleanly; if `msedge.exe` is missing, the launcher notifies the Owner and falls back to opening `http://127.0.0.1:5762/` in the default Windows browser (without `--app` chrome).
+   - **Deferred Alternatives:** Node Single Executable Application (SEA), Electron, or Tauri remain deferred alternatives unless future distribution requirements justify binary bundling and SmartScreen code-signing overhead.
 
 ---
 
@@ -167,7 +189,14 @@
 
 ## 11. Risks, Trade-offs & Decisions Requiring Owner Approval
 
-1. **Graceful Broker Shutdown Mechanism:** Windows `child.kill()` does not run Node `SIGINT` cleanup for `.broker.lock`; recommend adding an `owner`-authenticated `POST /shutdown` (or local named-pipe signal) in `broker.js`.
-2. **Packaging Choice:** Approve **Edge App Mode + hidden shortcut** (zero dependencies) vs. heavy Electron/SEA binary packaging.
-3. **Credential Provisioning Scope:** Approve extending DPAPI `CurrentUser` storage to `owner-token.dpapi.json` and `worker-token.dpapi.json` (still subject to the same-user threat boundary).
+### Technical Recommendations (Design Baseline)
+- **Bootstrap:** Named Pipe (`CurrentUser` ACL) + `POST /api/auth/bootstrap` body exchange with `gov_session` (`HttpOnly; SameSite=Strict`) + `X-Governance-CSRF` (zero URL/CLI secrets).
+- **Credential Distinctness:** Independent CSPRNG generation + constant-time pairwise inequality (`owner !== worker`, `owner !== pet`, `worker !== pet`).
+- **Broker Adoption & Shutdown:** Authenticated adoption (`ATTACHED_EXTERNAL`) separated from `SUPERVISED`; graceful `POST /shutdown` (or IPC) required before enabling `Stop`/`Restart`.
+- **Desktop Packaging:** Browser-hosted Edge App Mode (`msedge.exe --app=http://127.0.0.1:5762/`) via hidden `wscript.exe` shortcut with Node/Edge missing-runtime recovery.
+
+### Decisions Requiring Explicit Owner Approval
+1. **Graceful Broker Shutdown Mechanism:** Approve adding an `owner`-authenticated `POST /shutdown` (or local IPC shutdown hook) in `broker.js` so `.broker.lock` is cleanly released on Windows `Stop`/`Restart`.
+2. **Packaging Choice:** Approve browser-hosted **Edge App Mode + hidden shortcut** (depends on Edge + Node.js) vs. standalone `.exe` packaging (Node SEA / Electron / Tauri).
+3. **Credential Provisioning Scope:** Approve extending DPAPI `CurrentUser` storage to `owner-token.dpapi.json` and `worker-token.dpapi.json` (retaining same-user threat limitation).
 4. **Canonical Docs Sync:** Approve updating `docs/ROADMAP.md` and `docs/ARCHITECTURE.md` in a subsequent doc-sync task to reflect completed `P2` milestones.
