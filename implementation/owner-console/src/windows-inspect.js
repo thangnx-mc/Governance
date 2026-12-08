@@ -51,17 +51,34 @@ function parseWmiDate(raw) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
-async function inspectWindowsProcess(pid) {
+async function inspectWindowsProcess(pid, options = {}) {
   const numericPid = Number(pid);
   if (!Number.isInteger(numericPid) || numericPid <= 0) {
-    return { exists: false, pid: numericPid };
+    return { status: 'INSPECTION_FAILED', exists: false, pid: numericPid, error: 'Invalid PID for process inspection.' };
   }
   if (process.platform !== 'win32') {
     try {
       process.kill(numericPid, 0);
-      return { exists: true, pid: numericPid, name: null, executablePath: null, commandLine: null, ownerSid: null, creationDate: null };
-    } catch {
-      return { exists: false, pid: numericPid };
+      return {
+        status: 'FOUND',
+        exists: true,
+        pid: numericPid,
+        name: null,
+        executablePath: null,
+        commandLine: null,
+        ownerSid: null,
+        creationDate: null,
+      };
+    } catch (err) {
+      if (err && err.code === 'ESRCH') {
+        return { status: 'NOT_FOUND', exists: false, pid: numericPid };
+      }
+      return {
+        status: 'INSPECTION_FAILED',
+        exists: false,
+        pid: numericPid,
+        error: err ? String(err.message || err.code || 'Process inspection failed.') : 'Process inspection failed.',
+      };
     }
   }
 
@@ -75,12 +92,22 @@ async function inspectWindowsProcess(pid) {
     '@{ exists = $true; pid = [int]$p.ProcessId; name = $p.Name; executablePath = $p.ExecutablePath; commandLine = $p.CommandLine; ownerSid = $sid; creationDate = $created } | ConvertTo-Json -Compress',
   ].join('\n');
 
+  const queryFn = typeof options.runPowershellFn === 'function' ? options.runPowershellFn : runPowershellJson;
   try {
-    const info = await runPowershellJson(ps);
-    if (!info || info.exists !== true) {
-      return { exists: false, pid: numericPid };
+    const info = await queryFn(ps);
+    if (!info || typeof info.exists !== 'boolean') {
+      return {
+        status: 'INSPECTION_FAILED',
+        exists: false,
+        pid: numericPid,
+        error: 'Unexpected empty or malformed Win32_Process inspection response.',
+      };
+    }
+    if (info.exists === false) {
+      return { status: 'NOT_FOUND', exists: false, pid: numericPid };
     }
     return {
+      status: 'FOUND',
       exists: true,
       pid: Number(info.pid),
       name: info.name || null,
@@ -89,8 +116,13 @@ async function inspectWindowsProcess(pid) {
       ownerSid: info.ownerSid || null,
       creationDate: parseWmiDate(info.creationDate),
     };
-  } catch {
-    return { exists: false, pid: numericPid, inspectError: true };
+  } catch (err) {
+    return {
+      status: 'INSPECTION_FAILED',
+      exists: false,
+      pid: numericPid,
+      error: err ? String(err.message || 'Win32_Process CIM query failed.') : 'Win32_Process CIM query failed.',
+    };
   }
 }
 

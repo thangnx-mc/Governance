@@ -13,7 +13,7 @@ const { provisionRoleCredential, readAndDecryptRoleFile } = require('../../exten
 const { createOwnerConsoleServer } = require('../src/server');
 const { createBrokerSupervisor } = require('../src/broker-supervisor');
 const { createBrokerClient } = require('../src/broker-client');
-const { inspectEdgeNativeMessaging } = require('../src/windows-inspect');
+const { inspectEdgeNativeMessaging, inspectWindowsProcess } = require('../src/windows-inspect');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -526,7 +526,9 @@ test('GOV-P2-3.3: Adoption Rejections, Port Conflict, Stale Lock & PID Reuse, Cr
           pid,
           name: path.basename(process.execPath),
           executablePath: process.execPath,
-          commandLine: callCount <= 1 ? 'node.exe broker.js' : 'node.exe tampered.js',
+          commandLine: callCount <= 1
+            ? `"${process.execPath}" "${path.resolve(__dirname, '..', '..', 'broker', 'src', 'broker.js')}"`
+            : `"${process.execPath}" "${path.resolve(__dirname, '..', '..', 'broker', 'src', 'tampered.js')}"`,
           ownerSid: 'S-1-5-21-CURRENT',
           creationDate: new Date(Date.now() - 1000).toISOString(),
         };
@@ -588,4 +590,236 @@ test('GOV-P2-3.3: Adoption Rejections, Port Conflict, Stale Lock & PID Reuse, Cr
   assert.ok(['VERIFIED_OK', 'NOT_REGISTERED', 'UNKNOWN', 'MANIFEST_MISSING', 'LAUNCHER_MISSING', 'EXTENSION_ID_MISMATCH'].includes(edgeReal.status));
 
   fs.rmSync(rootTmp, { recursive: true, force: true });
+});
+
+test('GOV-P2-3.3-C1: Fail-Closed Process Identity, Process Inspection Semantics, and Stale-Lock Recovery Concurrency', async () => {
+  const rootTmp = makeTempDir('gov-p2-3-3-c1-');
+  const credDir = path.join(rootTmp, 'creds');
+  const stateDir = path.join(rootTmp, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const tokens = await provisionAllReal(credDir);
+  const brokerPort = await getFreePort();
+  const brokerScript = path.resolve(__dirname, '..', '..', 'broker', 'src', 'broker.js');
+  const lockPath = path.join(stateDir, LOCK_FILENAME);
+
+  try {
+    // 8. Real Windows process inspection returns NOT_FOUND only for a successful query confirming absence.
+    const realDead = await inspectWindowsProcess(999999);
+    assert.equal(realDead.status, 'NOT_FOUND');
+    assert.equal(realDead.exists, false);
+
+    // 9. CIM access/query failure returns INSPECTION_FAILED.
+    const cimFail = await inspectWindowsProcess(process.pid, {
+      runPowershellFn: async () => { throw new Error('CIM query access denied'); },
+    });
+    assert.equal(cimFail.status, 'INSPECTION_FAILED');
+    assert.equal(cimFail.exists, false);
+    assert.ok(cimFail.error.includes('CIM query access denied'));
+
+    // Start an isolated Broker in-process on brokerPort to test identity verification checks 1-7.
+    const b = await startBroker({
+      port: brokerPort,
+      stateDir,
+      ownerToken: tokens.owner,
+      token: tokens.worker,
+      petToken: tokens.pet,
+    });
+    try {
+      const baseProc = {
+        status: 'FOUND',
+        exists: true,
+        pid: process.pid,
+        name: path.basename(process.execPath),
+        executablePath: process.execPath,
+        commandLine: `"${process.execPath}" "${brokerScript}"`,
+        ownerSid: 'S-1-5-21-CURRENT',
+        creationDate: new Date(Date.now() - 1000).toISOString(),
+      };
+
+      const makeSup = (procOverride) => createBrokerSupervisor({
+        brokerPort,
+        stateDir,
+        credentialDir: credDir,
+        brokerClient: createBrokerClient({ brokerPort }),
+        inspectProcessFn: async () => procOverride,
+        getCurrentUserSidFn: async () => 'S-1-5-21-CURRENT',
+      });
+
+      // 1. Missing owner SID rejects process identity.
+      const resNoSid = await makeSup({ ...baseProc, ownerSid: null }).verifyBrokerIdentity();
+      assert.equal(resNoSid.ok, false);
+      assert.equal(resNoSid.code, 'PROCESS_IDENTITY_UNVERIFIED');
+
+      // 2. Missing executable path rejects process identity.
+      const resNoExe = await makeSup({ ...baseProc, executablePath: null }).verifyBrokerIdentity();
+      assert.equal(resNoExe.ok, false);
+      assert.equal(resNoExe.code, 'PROCESS_IDENTITY_UNVERIFIED');
+
+      // 3. Missing command line rejects process identity.
+      const resNoCmd = await makeSup({ ...baseProc, commandLine: null }).verifyBrokerIdentity();
+      assert.equal(resNoCmd.ok, false);
+      assert.equal(resNoCmd.code, 'PROCESS_IDENTITY_UNVERIFIED');
+
+      // 4. Missing CreationDate rejects process identity.
+      const resNoDate = await makeSup({ ...baseProc, creationDate: null }).verifyBrokerIdentity();
+      assert.equal(resNoDate.ok, false);
+      assert.equal(resNoDate.code, 'PROCESS_IDENTITY_UNVERIFIED');
+
+      // 5. Wrong executable path rejects process identity.
+      const resBadExe = await makeSup({ ...baseProc, executablePath: 'C:\\Temp\\fake\\node.exe' }).verifyBrokerIdentity();
+      assert.equal(resBadExe.ok, false);
+      assert.equal(resBadExe.code, 'PROCESS_IDENTITY_MISMATCH');
+
+      // 6. Similar but unrelated command line containing 'broker.js' is rejected.
+      const resEvilSubstr = await makeSup({
+        ...baseProc,
+        commandLine: `"${process.execPath}" "C:\\Temp\\evil\\broker.js"`,
+      }).verifyBrokerIdentity();
+      assert.equal(resEvilSubstr.ok, false);
+      assert.equal(resEvilSubstr.code, 'PROCESS_IDENTITY_MISMATCH');
+
+      const resEvalSubstr = await makeSup({
+        ...baseProc,
+        commandLine: `"${process.execPath}" -e "console.log('broker.js')"`,
+      }).verifyBrokerIdentity();
+      assert.equal(resEvalSubstr.ok, false);
+      assert.equal(resEvalSubstr.code, 'PROCESS_IDENTITY_MISMATCH');
+
+      // 7. Exact expected Broker entry script is accepted.
+      const resExact = await makeSup(baseProc).verifyBrokerIdentity();
+      assert.equal(resExact.ok, true);
+      assert.equal(resExact.pid, process.pid);
+
+      // 13. Fallback termination refuses incomplete process identity.
+      let killed = false;
+      const supTimeoutIncomplete = createBrokerSupervisor({
+        brokerPort,
+        stateDir,
+        credentialDir: credDir,
+        brokerClient: {
+          getHealth: (tok) => createBrokerClient({ brokerPort }).getHealth(tok),
+          postShutdown: async () => ({ ok: true, statusCode: 200, data: { ok: true } }),
+        },
+        shutdownTimeoutMs: 150,
+        inspectProcessFn: (() => {
+          let n = 0;
+          return async () => {
+            n += 1;
+            // First check passes; fallback re-verify returns incomplete identity (missing ownerSid).
+            return n <= 2 ? baseProc : { ...baseProc, ownerSid: null };
+          };
+        })(),
+        getCurrentUserSidFn: async () => 'S-1-5-21-CURRENT',
+        terminatePidFn: async () => { killed = true; },
+      });
+      const fallbackRefused = await supTimeoutIncomplete.stopBrokerProcess({
+        confirm: true,
+        allowExternalStop: true,
+        forceAfterTimeout: true,
+      });
+      assert.equal(fallbackRefused.ok, false);
+      assert.equal(fallbackRefused.code, 'PROCESS_IDENTITY_UNVERIFIED');
+      assert.equal(killed, false);
+    } finally {
+      await b.close();
+    }
+
+    // 10. Stale-lock recovery refuses INSPECTION_FAILED.
+    fs.writeFileSync(lockPath, JSON.stringify({
+      lockVersion: 1,
+      pid: 999999,
+      hostId: os.hostname(),
+      startedAt: new Date(Date.now() - 60000).toISOString(),
+      ownerToken: 'stale-nonce',
+    }), 'utf8');
+    const supInspectFail = createBrokerSupervisor({
+      brokerPort,
+      stateDir,
+      credentialDir: credDir,
+      brokerClient: createBrokerClient({ brokerPort }),
+      inspectProcessFn: async () => ({ status: 'INSPECTION_FAILED', exists: false, error: 'Access denied' }),
+    });
+    const recInspectFail = await supInspectFail.recoverStaleLock({ confirm: true });
+    assert.equal(recInspectFail.ok, false);
+    assert.equal(recInspectFail.code, 'PROCESS_INSPECTION_FAILED');
+    assert.equal(fs.existsSync(lockPath), true);
+
+    // 11. Stale-lock recovery still succeeds for a positively verified dead PID.
+    const supDead = createBrokerSupervisor({
+      brokerPort,
+      stateDir,
+      credentialDir: credDir,
+      brokerClient: createBrokerClient({ brokerPort }),
+      inspectProcessFn: async () => ({ status: 'NOT_FOUND', exists: false, pid: 999999 }),
+    });
+    const recDead = await supDead.recoverStaleLock({ confirm: true });
+    assert.equal(recDead.ok, true);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 14. Two Supervisor instances cannot delete a newly created lock through a stale-lock recovery race.
+    const originalStaleContent = JSON.stringify({
+      lockVersion: 1,
+      pid: 999999,
+      hostId: os.hostname(),
+      startedAt: new Date(Date.now() - 60000).toISOString(),
+      ownerToken: 'old-stale-nonce',
+    });
+    fs.writeFileSync(lockPath, originalStaleContent, 'utf8');
+
+    const newBrokerLockContent = JSON.stringify({
+      lockVersion: 1,
+      pid: process.pid,
+      hostId: os.hostname(),
+      startedAt: new Date().toISOString(),
+      ownerToken: 'new-live-broker-nonce',
+    });
+
+    let releaseFirstHook;
+    const hookEntered = new Promise((r) => {
+      // resolved when supA enters onBeforeRecoveryUnlink
+      var _r = r;
+      global.__govHookEntered = _r;
+    });
+    const hookGate = new Promise((r) => { releaseFirstHook = r; });
+
+    const supA = createBrokerSupervisor({
+      brokerPort,
+      stateDir,
+      credentialDir: credDir,
+      brokerClient: createBrokerClient({ brokerPort }),
+      inspectProcessFn: async () => ({ status: 'NOT_FOUND', exists: false, pid: 999999 }),
+      onBeforeRecoveryUnlink: async () => {
+        global.__govHookEntered();
+        await hookGate;
+      },
+    });
+    const supB = createBrokerSupervisor({
+      brokerPort,
+      stateDir,
+      credentialDir: credDir,
+      brokerClient: createBrokerClient({ brokerPort }),
+      inspectProcessFn: async () => ({ status: 'NOT_FOUND', exists: false, pid: 999999 }),
+    });
+
+    // Start supA; while supA holds .broker.recovery.lock, supB must be rejected (RECOVERY_IN_PROGRESS),
+    // and if a new Broker replaces .broker.lock before supA unlinks, supA must abort (LOCK_CHANGED_DURING_RECOVERY).
+    const pA = supA.recoverStaleLock({ confirm: true });
+    await hookEntered;
+    const resB = await supB.recoverStaleLock({ confirm: true });
+    assert.equal(resB.ok, false);
+    assert.equal(resB.code, 'RECOVERY_IN_PROGRESS');
+
+    // Simulate a new Broker replacing .broker.lock while supA is paused before unlink.
+    fs.writeFileSync(lockPath, newBrokerLockContent, 'utf8');
+    releaseFirstHook();
+    const resA = await pA;
+    assert.equal(resA.ok, false);
+    assert.equal(resA.code, 'LOCK_CHANGED_DURING_RECOVERY');
+    // The newly created Broker lock must remain intact, AND the original stale lock evidence must be preserved!
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), newBrokerLockContent);
+    assert.equal(fs.readFileSync(path.join(stateDir, resA.evidenceFile), 'utf8'), originalStaleContent);
+  } finally {
+    delete global.__govHookEntered;
+    fs.rmSync(rootTmp, { recursive: true, force: true });
+  }
 });

@@ -42,12 +42,18 @@ const RECOVERY_GUIDANCE = Object.freeze({
   STATE_DIR_LOCKED: 'The Broker state directory is locked by .broker.lock. Inspect whether an active Broker owns it or run Owner-confirmed stale-lock recovery.',
   STALE_LOCK_DETECTED: 'A stale .broker.lock was detected with no active verified Broker. Review the stale-lock details and use Recover Stale Lock with explicit confirmation.',
   PROCESS_IDENTITY_MISMATCH: 'Live Windows process identity, SID, executable, or command line did not match the expected Governance Broker. Action refused fail-closed.',
+  PROCESS_IDENTITY_UNVERIFIED: 'Required Windows process identity fields (executablePath, commandLine, ownerSid, or CreationDate) were unavailable. Action refused fail-closed.',
+  PROCESS_INSPECTION_FAILED: 'Windows process inspection failed; cannot safely establish process presence or identity. Action refused fail-closed.',
+  LOCK_CHANGED_DURING_RECOVERY: 'Broker lockfile changed concurrently during stale-lock recovery. Recovery aborted fail-closed.',
+  RECOVERY_IN_PROGRESS: 'Another stale-lock recovery operation is already in progress for this state directory.',
   AUTHENTICATION_FAILED: 'Owner token authentication against the Broker failed. Verify owner-token.dpapi.json matches the running Broker.',
   GRACEFUL_SHUTDOWN_TIMEOUT: 'Broker did not exit within the graceful shutdown timeout. Inspect active work or retry with explicit Owner-confirmed fallback termination.',
   BROKER_START_TIMEOUT: 'Broker process did not pass lock, identity, and authenticated /health checks before startup timeout.',
 });
 
 const LOCK_FILENAME = '.broker.lock';
+const RECOVERY_LOCK_FILENAME = '.broker.recovery.lock';
+const crypto = require('node:crypto');
 const ALLOWED_CHILD_ENV_KEYS = [
   'SystemRoot',
   'ComSpec',
@@ -99,6 +105,7 @@ function createBrokerSupervisor(options = {}) {
     options.stateDir || process.env.BROKER_STATE_DIR || path.join(brokerRepoRoot, 'state')
   );
   const lockPath = path.join(stateDir, LOCK_FILENAME);
+  const recoveryLockPath = path.join(stateDir, RECOVERY_LOCK_FILENAME);
   const credentialDir = options.credentialDir
     ? path.resolve(options.credentialDir)
     : getDefaultCredentialDir();
@@ -280,26 +287,77 @@ function createBrokerSupervisor(options = {}) {
     }
   }
 
+  function normalizeProcessResult(rawProc) {
+    if (!rawProc || typeof rawProc !== 'object') {
+      return { status: 'INSPECTION_FAILED', exists: false, error: 'Missing process inspection result.' };
+    }
+    if (rawProc.status === 'INSPECTION_FAILED' || rawProc.inspectError === true) {
+      return {
+        ...rawProc,
+        status: 'INSPECTION_FAILED',
+        exists: false,
+        error: rawProc.error || 'Process inspection failed.',
+      };
+    }
+    if (rawProc.status === 'FOUND' || rawProc.exists === true) {
+      return { ...rawProc, status: 'FOUND', exists: true };
+    }
+    if (rawProc.status === 'NOT_FOUND' || rawProc.exists === false) {
+      return { ...rawProc, status: 'NOT_FOUND', exists: false };
+    }
+    return { status: 'INSPECTION_FAILED', exists: false, error: 'Unknown process inspection status.' };
+  }
+
+  function extractCommandLineTokens(commandLine) {
+    if (typeof commandLine !== 'string' || !commandLine.trim()) return [];
+    const tokens = [];
+    let current = '';
+    let inQuotes = false;
+    for (let i = 0; i < commandLine.length; i += 1) {
+      const ch = commandLine[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+      } else if (!inQuotes && /\s/.test(ch)) {
+        if (current.length > 0) {
+          tokens.push(current);
+          current = '';
+        }
+      } else {
+        current += ch;
+      }
+    }
+    if (current.length > 0) tokens.push(current);
+    return tokens;
+  }
+
   function commandLineMatchesBroker(commandLine) {
-    if (typeof commandLine !== 'string' || !commandLine.trim()) return false;
-    const normCmd = commandLine.toLowerCase();
-    const normScript = normalizeWinPath(brokerEntryScript);
-    const scriptBase = path.basename(brokerEntryScript).toLowerCase();
-    return normCmd.includes(normScript) || normCmd.includes(scriptBase);
+    const tokens = extractCommandLineTokens(commandLine);
+    if (tokens.length < 2) return false;
+    const expectedScript = normalizeWinPath(brokerEntryScript);
+    for (let i = 1; i < tokens.length; i += 1) {
+      const arg = tokens[i];
+      if (!arg || arg.startsWith('-')) continue;
+      // Only accept an argument token that resolves directly to the exact expected brokerEntryScript.
+      const resolved = normalizeWinPath(path.isAbsolute(arg) ? arg : path.resolve(brokerCwd, arg));
+      if (resolved === expectedScript) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function executableMatchesNode(proc) {
-    if (!proc || !proc.exists) return false;
+    if (!proc || proc.status !== 'FOUND' || !proc.exists) return false;
+    if (typeof proc.name !== 'string' || !proc.name.trim()) return false;
+    if (typeof proc.executablePath !== 'string' || !proc.executablePath.trim()) return false;
     const expectedBase = path.basename(nodeExecutable).toLowerCase();
-    if (proc.name && proc.name.toLowerCase() !== expectedBase) return false;
-    if (proc.executablePath && normalizeWinPath(proc.executablePath) !== normalizeWinPath(nodeExecutable)) {
-      return false;
-    }
+    if (proc.name.trim().toLowerCase() !== expectedBase) return false;
+    if (normalizeWinPath(proc.executablePath) !== normalizeWinPath(nodeExecutable)) return false;
     return true;
   }
 
   function isPidReused(proc, lockMeta) {
-    if (!proc || !proc.exists) return false;
+    if (!proc || proc.status !== 'FOUND' || !proc.exists) return false;
     if (proc.creationDate && lockMeta && lockMeta.startedAt) {
       const procMs = Date.parse(proc.creationDate);
       const lockMs = Date.parse(lockMeta.startedAt);
@@ -308,13 +366,98 @@ function createBrokerSupervisor(options = {}) {
         return true;
       }
     }
-    if (proc.commandLine && !commandLineMatchesBroker(proc.commandLine)) {
+    if (typeof proc.commandLine === 'string' && proc.commandLine.trim() && !commandLineMatchesBroker(proc.commandLine)) {
       return true;
     }
-    if (!executableMatchesNode(proc)) {
+    if (typeof proc.executablePath === 'string' && proc.executablePath.trim() && !executableMatchesNode(proc)) {
       return true;
     }
     return false;
+  }
+
+  function verifyStrictProcessRecord(rawProc, lockMeta, currentSid, expectedPid = null) {
+    const proc = normalizeProcessResult(rawProc);
+    if (proc.status === 'INSPECTION_FAILED') {
+      return {
+        ok: false,
+        code: 'PROCESS_INSPECTION_FAILED',
+        reason: `Windows process inspection failed: ${redactString(proc.error || 'unknown error')}`,
+        proc,
+      };
+    }
+    if (proc.status === 'NOT_FOUND' || !proc.exists) {
+      return {
+        ok: false,
+        code: 'STALE_LOCK_DETECTED',
+        reason: `Lockfile PID ${lockMeta ? lockMeta.pid : expectedPid} is not running.`,
+        proc,
+      };
+    }
+    if (expectedPid !== null && proc.pid !== expectedPid) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: `Live process PID (${proc.pid}) does not match expected PID (${expectedPid}).`,
+        proc,
+      };
+    }
+    if (lockMeta && proc.pid !== lockMeta.pid) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: `Live process PID (${proc.pid}) does not match .broker.lock PID (${lockMeta.pid}).`,
+        proc,
+      };
+    }
+    if (
+      typeof proc.name !== 'string' || !proc.name.trim() ||
+      typeof proc.executablePath !== 'string' || !proc.executablePath.trim() ||
+      typeof proc.commandLine !== 'string' || !proc.commandLine.trim() ||
+      typeof proc.ownerSid !== 'string' || !proc.ownerSid.trim() ||
+      typeof proc.creationDate !== 'string' || !Number.isFinite(Date.parse(proc.creationDate)) ||
+      typeof currentSid !== 'string' || !currentSid.trim()
+    ) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_UNVERIFIED',
+        reason: 'Missing required process identity fields (name, executablePath, commandLine, ownerSid, or CreationDate).',
+        proc,
+      };
+    }
+    if (proc.ownerSid !== currentSid) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: `Process SID (${proc.ownerSid}) does not match CurrentUser SID (${currentSid}).`,
+        proc,
+      };
+    }
+    if (!executableMatchesNode(proc)) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: 'Process executable name or path does not match configured Node executable.',
+        proc,
+      };
+    }
+    if (!commandLineMatchesBroker(proc.commandLine)) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: 'Process command line does not match exact expected Governance Broker entry script.',
+        proc,
+      };
+    }
+    if (isPidReused(proc, lockMeta)) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: `PID ${proc.pid} failed PID reuse check (CreationDate > lock startedAt + 5s).`,
+        proc,
+        pidReused: true,
+      };
+    }
+    return { ok: true, proc };
   }
 
   async function verifyBrokerIdentity({ expectedPid = null, requireHealth = true } = {}) {
@@ -337,38 +480,20 @@ function createBrokerSupervisor(options = {}) {
     }
 
     const pid = lockMeta.pid;
-    const proc = await inspectProcessFn(pid);
-    if (!proc || !proc.exists) {
-      return {
-        ok: false,
-        code: 'STALE_LOCK_DETECTED',
-        reason: `Lockfile PID ${pid} is not running.`,
-        lockMeta,
-        proc,
-      };
-    }
-
-    if (isPidReused(proc, lockMeta)) {
-      return {
-        ok: false,
-        code: 'PROCESS_IDENTITY_MISMATCH',
-        reason: `PID ${pid} failed identity/reuse check (executable, commandLine, or CreationDate mismatch).`,
-        lockMeta,
-        proc,
-        pidReused: true,
-      };
-    }
-
+    const rawProc = await inspectProcessFn(pid);
     const currentSid = await getCurrentUserSidFn();
-    if (proc.ownerSid && currentSid && proc.ownerSid !== currentSid) {
+    const strict = verifyStrictProcessRecord(rawProc, lockMeta, currentSid, expectedPid);
+    if (!strict.ok) {
       return {
         ok: false,
-        code: 'PROCESS_IDENTITY_MISMATCH',
-        reason: `Process SID (${proc.ownerSid}) does not match CurrentUser SID (${currentSid}).`,
+        code: strict.code,
+        reason: strict.reason,
         lockMeta,
-        proc,
+        proc: strict.proc,
+        pidReused: Boolean(strict.pidReused),
       };
     }
+    const proc = strict.proc;
 
     let healthRes = null;
     if (requireHealth) {
@@ -398,10 +523,10 @@ function createBrokerSupervisor(options = {}) {
     return {
       ok: true,
       pid,
-      executablePath: proc.executablePath || nodeExecutable,
-      commandLine: proc.commandLine || null,
-      ownerSid: proc.ownerSid || currentSid,
-      creationDate: proc.creationDate || null,
+      executablePath: proc.executablePath,
+      commandLine: proc.commandLine,
+      ownerSid: proc.ownerSid,
+      creationDate: proc.creationDate,
       lockStartedAt: lockMeta.startedAt,
       stateDir,
       port: brokerPort,
@@ -475,8 +600,19 @@ function createBrokerSupervisor(options = {}) {
     attachedExternal = null;
 
     if (lockMeta.exists) {
-      const proc = lockMeta.pid ? await inspectProcessFn(lockMeta.pid) : { exists: false };
-      const pidAlive = Boolean(proc && proc.exists);
+      const rawProc = lockMeta.pid ? await inspectProcessFn(lockMeta.pid) : { status: 'NOT_FOUND', exists: false };
+      const proc = normalizeProcessResult(rawProc);
+      if (proc.status === 'INSPECTION_FAILED') {
+        currentState = LIFECYCLE_STATES.ERROR;
+        setLastError('PROCESS_INSPECTION_FAILED', proc.error || 'Windows process inspection failed.', 'reconcile');
+        return {
+          state: currentState,
+          ownership: 'NONE',
+          identity: null,
+          lockMeta,
+        };
+      }
+      const pidAlive = proc.status === 'FOUND' && proc.exists;
       const pidReused = pidAlive ? isPidReused(proc, lockMeta) : false;
       currentState = LIFECYCLE_STATES.STALE_LOCK_DETECTED;
       return {
@@ -618,10 +754,12 @@ function createBrokerSupervisor(options = {}) {
       await sleep(100);
     }
 
-    // Startup timed out: verify identity before attempting cleanup of the spawned child.
+    // Startup timed out: strictly verify process identity before attempting cleanup of the spawned child.
     if (!earlyExit && childPid) {
-      const proc = await inspectProcessFn(childPid);
-      if (proc && proc.exists && executableMatchesNode(proc) && commandLineMatchesBroker(proc.commandLine || '')) {
+      const rawProc = await inspectProcessFn(childPid);
+      const currentSid = await getCurrentUserSidFn();
+      const strict = verifyStrictProcessRecord(rawProc, null, currentSid, childPid);
+      if (strict.ok) {
         try { await terminatePidFn(childPid); } catch {}
       }
     }
@@ -735,18 +873,14 @@ function createBrokerSupervisor(options = {}) {
       };
     }
 
-    // Re-verify process identity immediately before verified-PID fallback termination.
+    // Re-verify strict process identity immediately before verified-PID fallback termination.
     const reverifyProc = await inspectProcessFn(targetPid);
     const lockMeta = readSanitizedLockMeta();
     const currentSid = await getCurrentUserSidFn();
-    if (
-      !reverifyProc ||
-      !reverifyProc.exists ||
-      isPidReused(reverifyProc, lockMeta) ||
-      (reverifyProc.ownerSid && currentSid && reverifyProc.ownerSid !== currentSid)
-    ) {
-      setLastError('PROCESS_IDENTITY_MISMATCH', 'Process identity changed before fallback termination; refusing to terminate.', 'fallback_reverify');
-      return { ok: false, statusCode: 409, code: 'PROCESS_IDENTITY_MISMATCH', error: lastError.message, recovery: getRecoveryMessage('PROCESS_IDENTITY_MISMATCH') };
+    const strict = verifyStrictProcessRecord(reverifyProc, lockMeta.exists ? lockMeta : null, currentSid, targetPid);
+    if (!strict.ok) {
+      setLastError(strict.code, `Fallback termination refused: ${strict.reason}`, 'fallback_reverify');
+      return { ok: false, statusCode: 409, code: strict.code, error: lastError.message, recovery: getRecoveryMessage(strict.code) };
     }
 
     await terminatePidFn(targetPid);
@@ -892,31 +1026,94 @@ function createBrokerSupervisor(options = {}) {
       return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit confirmation ({ confirm: true }) is required.' };
     }
     return withOperationLock(async () => {
-      const lockMeta = readSanitizedLockMeta();
-      if (!lockMeta.exists) {
-        return { ok: false, statusCode: 409, code: 'NO_STALE_LOCK', error: 'No .broker.lock file exists.' };
-      }
-
-      // Recheck all conditions immediately before mutation.
-      const portOpen = await checkTcpPortFn(brokerPort, brokerHost);
-      if (portOpen) {
-        return { ok: false, statusCode: 409, code: 'BROKER_OR_PORT_ACTIVE', error: 'Cannot recover lock while configured Broker port is actively listening.' };
-      }
-
-      if (lockMeta.pid) {
-        const proc = await inspectProcessFn(lockMeta.pid);
-        if (proc && proc.exists && !isPidReused(proc, lockMeta)) {
-          return { ok: false, statusCode: 409, code: 'LOCK_PID_STILL_ACTIVE_BROKER', error: `Lock PID ${lockMeta.pid} still matches a live Broker process.` };
+      fs.mkdirSync(stateDir, { recursive: true });
+      let recoveryFd = null;
+      try {
+        recoveryFd = fs.openSync(recoveryLockPath, 'wx');
+        fs.writeFileSync(recoveryFd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + '\n', 'utf8');
+        fs.closeSync(recoveryFd);
+        recoveryFd = 'LOCKED';
+      } catch {
+        if (recoveryFd !== null && recoveryFd !== 'LOCKED') {
+          try { fs.closeSync(recoveryFd); } catch {}
         }
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'RECOVERY_IN_PROGRESS',
+          error: 'Another stale-lock recovery operation is already in progress.',
+          recovery: getRecoveryMessage('RECOVERY_IN_PROGRESS'),
+        };
       }
 
-      const evidencePath = path.join(stateDir, `.broker.lock.stale.${Date.now()}.bak`);
-      fs.copyFileSync(lockPath, evidencePath);
-      fs.unlinkSync(lockPath);
-      clearLastError();
-      setLastOperation('recover_stale_lock', 'SUCCESS', `Archived stale lock to ${path.basename(evidencePath)}`);
-      recordEvent('stale_lock_recovered', `Archived stale .broker.lock (pid=${lockMeta.pid ?? 'unknown'}) to ${path.basename(evidencePath)}`);
-      return { ok: true, statusCode: 200, evidenceFile: path.basename(evidencePath), status: await getStatus() };
+      try {
+        if (!fs.existsSync(lockPath)) {
+          return { ok: false, statusCode: 409, code: 'NO_STALE_LOCK', error: 'No .broker.lock file exists.' };
+        }
+        const initialRaw = fs.readFileSync(lockPath, 'utf8');
+        const lockMeta = readSanitizedLockMeta();
+
+        // Recheck port before inspecting process.
+        const portOpen = await checkTcpPortFn(brokerPort, brokerHost);
+        if (portOpen) {
+          return { ok: false, statusCode: 409, code: 'BROKER_OR_PORT_ACTIVE', error: 'Cannot recover lock while configured Broker port is actively listening.' };
+        }
+
+        if (lockMeta.pid) {
+          const rawProc = await inspectProcessFn(lockMeta.pid);
+          const proc = normalizeProcessResult(rawProc);
+          if (proc.status === 'INSPECTION_FAILED') {
+            setLastError('PROCESS_INSPECTION_FAILED', proc.error || 'Process inspection failed during stale-lock recovery.', 'recover_stale_lock');
+            return {
+              ok: false,
+              statusCode: 503,
+              code: 'PROCESS_INSPECTION_FAILED',
+              error: lastError.message,
+              recovery: getRecoveryMessage('PROCESS_INSPECTION_FAILED'),
+            };
+          }
+          if (proc.status === 'FOUND' && proc.exists && !isPidReused(proc, lockMeta)) {
+            return { ok: false, statusCode: 409, code: 'LOCK_PID_STILL_ACTIVE_BROKER', error: `Lock PID ${lockMeta.pid} still matches a live Broker process.` };
+          }
+        }
+
+        const evidenceName = `.broker.lock.stale.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.bak`;
+        const evidencePath = path.join(stateDir, evidenceName);
+        fs.writeFileSync(evidencePath, initialRaw, { encoding: 'utf8', flag: 'wx' });
+
+        if (typeof options.onBeforeRecoveryUnlink === 'function') {
+          await options.onBeforeRecoveryUnlink({ lockPath, evidencePath, stateDir });
+        }
+
+        // Re-verify port and exact lockfile contents immediately before unlink.
+        const portOpenBeforeUnlink = await checkTcpPortFn(brokerPort, brokerHost);
+        if (portOpenBeforeUnlink) {
+          return { ok: false, statusCode: 409, code: 'BROKER_OR_PORT_ACTIVE', error: 'Broker port became active before stale-lock removal.' };
+        }
+        if (!fs.existsSync(lockPath)) {
+          return { ok: false, statusCode: 409, code: 'NO_STALE_LOCK', error: 'Lockfile was already removed by another process.' };
+        }
+        const currentRaw = fs.readFileSync(lockPath, 'utf8');
+        if (currentRaw !== initialRaw) {
+          setLastError('LOCK_CHANGED_DURING_RECOVERY', 'Lockfile contents changed concurrently during stale-lock recovery; aborting without removal.', 'recover_stale_lock');
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'LOCK_CHANGED_DURING_RECOVERY',
+            error: lastError.message,
+            evidenceFile: evidenceName,
+            recovery: getRecoveryMessage('LOCK_CHANGED_DURING_RECOVERY'),
+          };
+        }
+
+        fs.unlinkSync(lockPath);
+        clearLastError();
+        setLastOperation('recover_stale_lock', 'SUCCESS', `Archived stale lock to ${evidenceName}`);
+        recordEvent('stale_lock_recovered', `Archived stale .broker.lock (pid=${lockMeta.pid ?? 'unknown'}) to ${evidenceName}`);
+        return { ok: true, statusCode: 200, evidenceFile: evidenceName, status: await getStatus() };
+      } finally {
+        try { fs.unlinkSync(recoveryLockPath); } catch {}
+      }
     });
   }
 
