@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
@@ -580,6 +580,214 @@ test('GOV-P2-3.4-C1: Actual GovernanceLauncher.exe Startup Handshake, Long-Runni
       fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     } catch {
       // Fallback for Windows transient handle / read-only attribute cleanup on temp dir.
+      try {
+        execFileSync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Remove-Item -Recurse -Force -LiteralPath '${tmpRoot.replace(/'/g, "''")}' -ErrorAction SilentlyContinue`,
+        ], { windowsHide: true });
+      } catch {}
+    }
+  }
+});
+
+test('GOV-P2-3.4-C1-R1: Startup Timeout Cancellation (Pre/Post Backend Spawn) & Strict Handshake Identity', async () => {
+  const tmpRoot = makeTempDir('gov-p2-3-4-c1-r1-');
+  const appDir = path.join(tmpRoot, 'App');
+  const desktopDir = path.join(tmpRoot, 'Desktop');
+  const startMenuDir = path.join(tmpRoot, 'StartMenu');
+  const runtimeDir = path.join(tmpRoot, 'runtime');
+  const existingRuntimeDir = path.join(tmpRoot, 'existing-runtime');
+  const brokerStateDir = path.join(tmpRoot, 'broker-state');
+  const consolePort = await getFreePort();
+  const existingConsolePort = await getFreePort();
+  const brokerPort = await getFreePort();
+
+  const broker = await startBroker({
+    port: brokerPort,
+    stateDir: brokerStateDir,
+    ownerToken: 'own_' + 'a'.repeat(43),
+    token: 'wrk_' + 'b'.repeat(43),
+    petToken: 'pet_' + 'c'.repeat(43),
+  });
+
+  // Start an unrelated Node.js process and an existing Owner Console instance to verify neither is touched.
+  const unrelatedNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000);'], {
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  let existingLaunch = null;
+
+  try {
+    existingLaunch = await launchOwnerConsole({
+      port: existingConsolePort,
+      brokerPort,
+      runtimeDir: existingRuntimeDir,
+      edgeExecutable: process.execPath,
+      openBrowser: async (url) => ({ mode: 'existing-test-edge', pid: 44444, url }),
+      showDialog: async () => ({ pid: 44445 }),
+    });
+    assert.equal(existingLaunch.mode, 'launched_new');
+
+    const installScript = path.resolve(__dirname, '..', 'packaging', 'install-governance.ps1');
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', installScript,
+      '-InstallDir', appDir,
+      '-DesktopDir', desktopDir,
+      '-StartMenuDir', startMenuDir,
+    ], { windowsHide: true });
+
+    const installedExe = path.join(appDir, 'GovernanceLauncher.exe');
+
+    // C1-R1-02: Strict Handshake Identity rejections (wrong PID, duplicate PID, wrong types, trailing data, malformed JSON).
+    const badHandshakes = [
+      'GOVERNANCE_LAUNCHER_READY {"ok":true,"pid":9999999}\n',
+      'GOVERNANCE_LAUNCHER_READY {"ok":true,"pid":1,"pid":' + process.pid + '}\n',
+      'GOVERNANCE_LAUNCHER_READY {"ok":"true","pid":123}\n',
+      'GOVERNANCE_LAUNCHER_READY {"ok":true,"pid":"123"}\n',
+      'GOVERNANCE_LAUNCHER_READY {"ok":true,"pid":12.5}\n',
+      'GOVERNANCE_LAUNCHER_READY {"ok":true,"pid":123} trailing\n',
+      'GOVERNANCE_LAUNCHER_READY {not-json}\n',
+    ];
+    for (let i = 0; i < badHandshakes.length; i += 1) {
+      const badScript = path.join(tmpRoot, `bad-hs-${i}.js`);
+      const body = badHandshakes[i].replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
+      fs.writeFileSync(badScript, `process.stdout.write('${body}'); setTimeout(() => process.exit(0), 50);\n`, 'utf8');
+      assert.throws(() => execFileSync(installedExe, [], {
+        env: { ...process.env, GOVERNANCE_TEST_COORDINATOR_SCRIPT: badScript, GOVERNANCE_NO_ERROR_DIALOG: '1' },
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 8000,
+      }), `Expected handshake case ${i} to be rejected`);
+    }
+
+    // C1-R1-03 (Stage 1 - before backend spawn): Coordinator stays alive 60s unless cancelled; EXE times out and cancels exact coordinator PID.
+    const preSpawnPidFile = path.join(tmpRoot, 'prespawn-pid.txt');
+    const preSpawnScript = path.join(tmpRoot, 'prespawn-hang.js');
+    fs.writeFileSync(preSpawnScript, [
+      `const fs = require('node:fs');`,
+      `fs.writeFileSync(${JSON.stringify(preSpawnPidFile)}, String(process.pid), 'utf8');`,
+      `setInterval(() => {}, 60000);`,
+      `process.stdin.on('data', (c) => { if (String(c).includes('GOVERNANCE_LAUNCHER_CANCEL')) process.exit(124); });`,
+      `process.stdin.resume();`,
+    ].join('\n'), 'utf8');
+
+    const t0 = Date.now();
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_TEST_COORDINATOR_SCRIPT: preSpawnScript,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS: '350',
+        GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '3000',
+      },
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 8000,
+    }));
+    const tPreElapsed = Date.now() - t0;
+    assert.ok(tPreElapsed < 4500, `Pre-spawn timeout+cancel took ${tPreElapsed}ms`);
+    const prePid = Number(fs.readFileSync(preSpawnPidFile, 'utf8').trim());
+    assert.ok(prePid > 0);
+    const preCheck = await inspectWindowsProcess(prePid);
+    assert.equal(preCheck.status, 'NOT_FOUND', 'Pre-spawn coordinator must no longer be alive after cancellation');
+
+    // C1-R1-03 (Stage 2 - after backend spawn, before readiness): Real launchOwnerConsole spawns real server.js,
+    // then stalls in openBrowser; EXE times out, cancels coordinator, and both coordinator & spawned server.js are terminated!
+    const postSpawnInfoFile = path.join(tmpRoot, 'postspawn-info.json');
+    const postSpawnScript = path.join(tmpRoot, 'postspawn-hang.js');
+    const launcherModulePath = path.join(appDir, 'implementation', 'owner-console', 'bin', 'launch-owner-console.js');
+    fs.writeFileSync(postSpawnScript, [
+      `const fs = require('node:fs');`,
+      `const { launchOwnerConsole, CANCEL_SIGNAL_LINE } = require(${JSON.stringify(launcherModulePath)});`,
+      `const ac = new AbortController();`,
+      `let buf = '';`,
+      `process.stdin.on('data', (c) => {`,
+      `  buf += c.toString('utf8');`,
+      `  if (buf.includes(CANCEL_SIGNAL_LINE)) ac.abort();`,
+      `});`,
+      `process.stdin.resume();`,
+      `launchOwnerConsole({`,
+      `  signal: ac.signal,`,
+      `  port: ${consolePort},`,
+      `  brokerPort: ${brokerPort},`,
+      `  runtimeDir: ${JSON.stringify(runtimeDir)},`,
+      `  edgeExecutable: process.execPath,`,
+      `  spawnFn: (...args) => {`,
+      `    const child = require('node:child_process').spawn(...args);`,
+      `    fs.writeFileSync(${JSON.stringify(postSpawnInfoFile)}, JSON.stringify({ coordPid: process.pid, serverPid: child.pid }), 'utf8');`,
+      `    return child;`,
+      `  },`,
+      `  openBrowser: () => new Promise((resolve) => {`,
+      `    // Deliberately hang until cancelled so coordinator remains alive past EXE timeout.`,
+      `    ac.signal.addEventListener('abort', () => resolve({ mode: 'aborted' }), { once: true });`,
+      `  }),`,
+      `  showDialog: async () => ({ pid: null }),`,
+      `}).then(() => process.exit(0)).catch(() => process.exit(1));`,
+    ].join('\n'), 'utf8');
+
+    const t1 = Date.now();
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_TEST_COORDINATOR_SCRIPT: postSpawnScript,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS: '1500',
+        GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '4000',
+      },
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 12000,
+    }));
+    const tPostElapsed = Date.now() - t1;
+    assert.ok(tPostElapsed < 8000, `Post-spawn timeout+cancel took ${tPostElapsed}ms`);
+
+    const postInfo = JSON.parse(fs.readFileSync(postSpawnInfoFile, 'utf8'));
+    assert.ok(postInfo.coordPid > 0 && postInfo.serverPid > 0);
+
+    // Give Windows a brief moment to finalize process table cleanup, then verify BOTH are NOT_FOUND.
+    await new Promise((r) => setTimeout(r, 250));
+    const coordCheck = await inspectWindowsProcess(postInfo.coordPid);
+    const serverCheck = await inspectWindowsProcess(postInfo.serverPid);
+    assert.equal(coordCheck.status, 'NOT_FOUND', 'Cancelled coordinator must no longer be alive');
+    assert.equal(serverCheck.status, 'NOT_FOUND', 'Spawned Owner Console backend must be terminated on cancellation');
+    assert.equal(fs.existsSync(path.join(runtimeDir, LAUNCHER_LOCK_FILE)), false, 'Cancelled attempt lock must not remain');
+
+    // Verify no delayed Owner Console startup occurs on consolePort.
+    await assert.rejects(() => httpGet(consolePort, '/'));
+
+    // Verify unrelated Node.js process, existing Owner Console, and Broker ALL remain alive!
+    const unrelatedCheck = await inspectWindowsProcess(unrelatedNode.pid);
+    assert.equal(unrelatedCheck.status, 'FOUND', 'Unrelated Node.js process must remain alive');
+
+    const existingCheck = await inspectWindowsProcess(existingLaunch.ownership.serverPid);
+    assert.equal(existingCheck.status, 'FOUND', 'Existing Owner Console backend must remain alive');
+    const existingHttp = await httpGet(existingConsolePort, '/');
+    assert.equal(existingHttp.statusCode, 200);
+
+    const brokerHealth = await new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: brokerPort,
+        path: '/health',
+        method: 'GET',
+        headers: { host: `127.0.0.1:${brokerPort}`, authorization: `Bearer ${'own_' + 'a'.repeat(43)}` },
+      }, (res) => resolve(res.statusCode));
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(brokerHealth, 200);
+  } finally {
+    if (unrelatedNode && unrelatedNode.pid) {
+      try { await terminateProcessByPid(unrelatedNode.pid); } catch {}
+    }
+    if (existingLaunch && existingLaunch.ownership) {
+      try { await shutdownLauncherOwnedResources(existingLaunch.ownership); } catch {}
+    }
+    await broker.close();
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
       try {
         execFileSync('powershell.exe', [
           '-NoProfile', '-NonInteractive', '-Command',

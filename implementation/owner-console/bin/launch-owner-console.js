@@ -22,6 +22,7 @@ const DEFAULT_EDGE_EXE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\
 const LAUNCHER_LOCK_FILE = '.launcher.lock';
 const LAUNCHER_COORD_LOCK_FILE = '.launcher.coord.lock';
 const READY_SIGNAL_PREFIX = 'GOVERNANCE_LAUNCHER_READY ';
+const CANCEL_SIGNAL_LINE = 'GOVERNANCE_LAUNCHER_CANCEL';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -562,7 +563,38 @@ async function shutdownLauncherOwnedResources(ownership, options = {}) {
   return { ok: true, stoppedServer: true };
 }
 
+async function cleanupSpawnedServerOnAbort(serverProc, runtimeDir) {
+  if (serverProc && serverProc.pid && serverProc.exitCode === null && serverProc.signalCode === null) {
+    try {
+      await winInspect.terminateProcessByPid(serverProc.pid);
+    } catch {
+      try { serverProc.kill(); } catch {}
+    }
+  }
+  if (runtimeDir && serverProc && serverProc.pid) {
+    try {
+      const lockPath = path.join(runtimeDir, LAUNCHER_LOCK_FILE);
+      if (fs.existsSync(lockPath)) {
+        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (parsed && parsed.serverPid === serverProc.pid && parsed.launcherPid === process.pid) {
+          fs.unlinkSync(lockPath);
+        }
+      }
+    } catch {}
+  }
+}
+
+function throwIfAborted(signal) {
+  if (signal && signal.aborted) {
+    throw Object.assign(new Error('Governance Launcher startup was cancelled.'), {
+      code: 'LAUNCHER_CANCELLED',
+    });
+  }
+}
+
 async function launchOwnerConsole(options = {}) {
+  const signal = options.signal || null;
+  throwIfAborted(signal);
   const installCheck = validateInstallation(options);
   if (!installCheck.ok) {
     throw Object.assign(new Error(`${installCheck.error} ${installCheck.recovery}`), {
@@ -613,7 +645,9 @@ async function launchOwnerConsole(options = {}) {
 
   const coordLockPath = await acquireLauncherCoordLock(runtimeDir, options.coordTimeoutMs);
   try {
+    throwIfAborted(signal);
     const existing = await inspectExistingInstance(runtimeDir, installCheck.serverPath, options);
+    throwIfAborted(signal);
     if (existing.ambiguous) {
       throw Object.assign(new Error(existing.error), { code: existing.code });
     }
@@ -665,38 +699,67 @@ async function launchOwnerConsole(options = {}) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const info = await new Promise((resolve, reject) => {
-      let outBuf = '';
-      let errBuf = '';
-      const timer = setTimeout(() => {
-        try { serverProc.kill(); } catch {}
-        reject(Object.assign(new Error(`Owner Console startup timeout after ${startupTimeoutMs} ms: ${redactString(errBuf || outBuf)}`), {
-          code: 'BACKEND_START_TIMEOUT',
-        }));
-      }, startupTimeoutMs);
-
-      serverProc.stdout.on('data', (chunk) => {
-        outBuf += chunk.toString('utf8');
-        const m = /Owner Console listening on (http:\/\/127\.0\.0\.1:(\d+)) \(Broker target: [^;]+; pipe: ([^)]+)\)/.exec(outBuf);
-        if (m) {
+    let info;
+    try {
+      info = await new Promise((resolve, reject) => {
+        let outBuf = '';
+        let errBuf = '';
+        let settled = false;
+        const finish = (err, val) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
-          resolve({ url: m[1], actualPort: Number(m[2]), pipePath: m[3].trim() });
+          if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+          if (err) reject(err);
+          else resolve(val);
+        };
+        const timer = setTimeout(() => {
+          finish(Object.assign(new Error(`Owner Console startup timeout after ${startupTimeoutMs} ms: ${redactString(errBuf || outBuf)}`), {
+            code: 'BACKEND_START_TIMEOUT',
+          }));
+        }, startupTimeoutMs);
+
+        const onAbort = () => {
+          finish(Object.assign(new Error('Governance Launcher startup was cancelled while waiting for backend readiness.'), {
+            code: 'LAUNCHER_CANCELLED',
+          }));
+        };
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
         }
+
+        serverProc.stdout.on('data', (chunk) => {
+          outBuf += chunk.toString('utf8');
+          const m = /Owner Console listening on (http:\/\/127\.0\.0\.1:(\d+)) \(Broker target: [^;]+; pipe: ([^)]+)\)/.exec(outBuf);
+          if (m) {
+            finish(null, { url: m[1], actualPort: Number(m[2]), pipePath: m[3].trim() });
+          }
+        });
+        serverProc.stderr.on('data', (d) => { errBuf += d.toString('utf8'); });
+        serverProc.on('error', (err) => finish(err));
+        serverProc.on('exit', (code) => {
+          finish(Object.assign(new Error(`Owner Console exited early (${code}): ${redactString(errBuf)}`), {
+            code: 'BACKEND_EARLY_EXIT',
+          }));
+        });
       });
-      serverProc.stderr.on('data', (d) => { errBuf += d.toString('utf8'); });
-      serverProc.on('error', (err) => { clearTimeout(timer); reject(err); });
-      serverProc.on('exit', (code) => {
-        clearTimeout(timer);
-        reject(Object.assign(new Error(`Owner Console exited early (${code}): ${redactString(errBuf)}`), {
-          code: 'BACKEND_EARLY_EXIT',
-        }));
-      });
-    });
+    } catch (waitErr) {
+      await cleanupSpawnedServerOnAbort(serverProc, runtimeDir);
+      throw waitErr;
+    }
 
     try {
+      throwIfAborted(signal);
       const { code, expiresAt } = await readPipeFn(info.pipePath);
+      throwIfAborted(signal);
       const browserLaunch = await openBrowser(info.url, edgeCheck.edgeExecutable);
+      throwIfAborted(signal);
       const dialogProc = await showDialog(code, info.url);
+      throwIfAborted(signal);
 
       const lockMeta = {
         lockVersion: 1,
@@ -735,19 +798,8 @@ async function launchOwnerConsole(options = {}) {
         },
       };
     } catch (err) {
-      // Clean up only the serverProc just spawned by this failed startup attempt.
-      if (serverProc && serverProc.exitCode === null && serverProc.signalCode === null) {
-        try { serverProc.kill(); } catch {}
-      }
-      try {
-        const lockPath = path.join(runtimeDir, LAUNCHER_LOCK_FILE);
-        if (fs.existsSync(lockPath)) {
-          const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-          if (parsed && parsed.serverPid === serverProc.pid) {
-            fs.unlinkSync(lockPath);
-          }
-        }
-      } catch {}
+      // Clean up only the serverProc just spawned by this failed/cancelled startup attempt.
+      await cleanupSpawnedServerOnAbort(serverProc, runtimeDir);
       throw err;
     }
   } finally {
@@ -756,8 +808,33 @@ async function launchOwnerConsole(options = {}) {
 }
 
 if (require.main === module) {
-  launchOwnerConsole()
+  const startupAbort = new AbortController();
+  let stdinBuf = '';
+  const onStdinData = (chunk) => {
+    stdinBuf += chunk.toString('utf8');
+    const lines = stdinBuf.split(/\r?\n/);
+    stdinBuf = lines.pop() || '';
+    for (const line of lines) {
+      if (line.trim() === CANCEL_SIGNAL_LINE) {
+        startupAbort.abort();
+      }
+    }
+  };
+  if (process.stdin && typeof process.stdin.on === 'function') {
+    process.stdin.on('data', onStdinData);
+    process.stdin.resume();
+  }
+
+  launchOwnerConsole({ signal: startupAbort.signal })
     .then((res) => {
+      if (process.stdin && typeof process.stdin.off === 'function') {
+        process.stdin.off('data', onStdinData);
+        process.stdin.pause();
+      }
+      if (startupAbort.signal.aborted) {
+        process.exit(1);
+        return;
+      }
       const payload = {
         ok: true,
         pid: process.pid,
@@ -808,6 +885,7 @@ module.exports = {
   LAUNCHER_LOCK_FILE,
   LAUNCHER_COORD_LOCK_FILE,
   READY_SIGNAL_PREFIX,
+  CANCEL_SIGNAL_LINE,
   validateInstallation,
   checkNodeDependency,
   discoverEdgeExecutable,

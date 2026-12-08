@@ -1,11 +1,12 @@
 // Governance Transitional Windows GUI Launcher (.NET Framework 4.x WinExe).
 // Zero console window; resolves install root dynamically; verifies Node.js runtime;
-// uses bounded asynchronous stdout/stderr startup handshake with launch-owner-console.js
-// so the GUI wrapper exits 0 immediately after GOVERNANCE_LAUNCHER_READY without blocking
-// on or terminating the long-running Node.js coordinator.
+// enforces strict JSON handshake (ok===true, exact pid===proc.Id, no duplicate keys/trailing data)
+// and bounded controlled cancellation (GOVERNANCE_LAUNCHER_CANCEL) on startup timeout.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -14,11 +15,207 @@ using System.Windows.Forms;
 
 namespace GovernanceLauncher
 {
+    internal sealed class StrictJsonParser
+    {
+        private readonly string _src;
+        private int _pos;
+
+        private StrictJsonParser(string src)
+        {
+            _src = src ?? string.Empty;
+            _pos = 0;
+        }
+
+        public static Dictionary<string, object> ParseSingleObject(string json)
+        {
+            var p = new StrictJsonParser(json);
+            p.SkipWs();
+            if (p._pos >= p._src.Length || p._src[p._pos] != '{')
+            {
+                throw new FormatException("Expected JSON object.");
+            }
+            var obj = p.ReadObject();
+            p.SkipWs();
+            if (p._pos != p._src.Length)
+            {
+                throw new FormatException("Unexpected trailing characters after JSON object.");
+            }
+            return obj;
+        }
+
+        private void SkipWs()
+        {
+            while (_pos < _src.Length && char.IsWhiteSpace(_src[_pos])) _pos++;
+        }
+
+        private object ReadValue()
+        {
+            SkipWs();
+            if (_pos >= _src.Length) throw new FormatException("Unexpected end of JSON.");
+            char c = _src[_pos];
+            if (c == '{') return ReadObject();
+            if (c == '[') return ReadArray();
+            if (c == '"') return ReadString();
+            if (c == 't') { ExpectLiteral("true"); return true; }
+            if (c == 'f') { ExpectLiteral("false"); return false; }
+            if (c == 'n') { ExpectLiteral("null"); return null; }
+            if (c == '-' || (c >= '0' && c <= '9')) return ReadNumber();
+            throw new FormatException("Invalid JSON value token.");
+        }
+
+        private void ExpectLiteral(string lit)
+        {
+            if (_pos + lit.Length > _src.Length || string.CompareOrdinal(_src, _pos, lit, 0, lit.Length) != 0)
+            {
+                throw new FormatException("Invalid JSON literal.");
+            }
+            _pos += lit.Length;
+        }
+
+        private Dictionary<string, object> ReadObject()
+        {
+            _pos++; // '{'
+            var dict = new Dictionary<string, object>(StringComparer.Ordinal);
+            SkipWs();
+            if (_pos < _src.Length && _src[_pos] == '}')
+            {
+                _pos++;
+                return dict;
+            }
+            while (true)
+            {
+                SkipWs();
+                if (_pos >= _src.Length || _src[_pos] != '"') throw new FormatException("Expected object key.");
+                string key = ReadString();
+                if (dict.ContainsKey(key)) throw new FormatException("Duplicate JSON key: " + key);
+                SkipWs();
+                if (_pos >= _src.Length || _src[_pos] != ':') throw new FormatException("Expected ':'.");
+                _pos++;
+                object val = ReadValue();
+                dict[key] = val;
+                SkipWs();
+                if (_pos >= _src.Length) throw new FormatException("Unterminated JSON object.");
+                if (_src[_pos] == '}') { _pos++; break; }
+                if (_src[_pos] != ',') throw new FormatException("Expected ',' or '}'.");
+                _pos++;
+            }
+            return dict;
+        }
+
+        private List<object> ReadArray()
+        {
+            _pos++; // '['
+            var list = new List<object>();
+            SkipWs();
+            if (_pos < _src.Length && _src[_pos] == ']') { _pos++; return list; }
+            while (true)
+            {
+                list.Add(ReadValue());
+                SkipWs();
+                if (_pos >= _src.Length) throw new FormatException("Unterminated JSON array.");
+                if (_src[_pos] == ']') { _pos++; break; }
+                if (_src[_pos] != ',') throw new FormatException("Expected ',' or ']'.");
+                _pos++;
+            }
+            return list;
+        }
+
+        private string ReadString()
+        {
+            _pos++; // '"'
+            var sb = new StringBuilder();
+            while (_pos < _src.Length)
+            {
+                char c = _src[_pos++];
+                if (c == '"') return sb.ToString();
+                if (c < 0x20) throw new FormatException("Unescaped control char in JSON string.");
+                if (c == '\\')
+                {
+                    if (_pos >= _src.Length) throw new FormatException("Unterminated JSON escape.");
+                    char esc = _src[_pos++];
+                    switch (esc)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (_pos + 4 > _src.Length) throw new FormatException("Invalid \\u escape.");
+                            string hex = _src.Substring(_pos, 4);
+                            sb.Append((char)int.Parse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                            _pos += 4;
+                            break;
+                        default:
+                            throw new FormatException("Invalid JSON escape sequence.");
+                    }
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            throw new FormatException("Unterminated JSON string.");
+        }
+
+        private object ReadNumber()
+        {
+            int start = _pos;
+            if (_src[_pos] == '-') _pos++;
+            if (_pos >= _src.Length || _src[_pos] < '0' || _src[_pos] > '9') throw new FormatException("Invalid JSON number.");
+            if (_src[_pos] == '0')
+            {
+                _pos++;
+            }
+            else
+            {
+                while (_pos < _src.Length && _src[_pos] >= '0' && _src[_pos] <= '9') _pos++;
+            }
+            bool isFloat = false;
+            if (_pos < _src.Length && _src[_pos] == '.')
+            {
+                isFloat = true;
+                _pos++;
+                if (_pos >= _src.Length || _src[_pos] < '0' || _src[_pos] > '9') throw new FormatException("Invalid JSON fraction.");
+                while (_pos < _src.Length && _src[_pos] >= '0' && _src[_pos] <= '9') _pos++;
+            }
+            if (_pos < _src.Length && (_src[_pos] == 'e' || _src[_pos] == 'E'))
+            {
+                isFloat = true;
+                _pos++;
+                if (_pos < _src.Length && (_src[_pos] == '+' || _src[_pos] == '-')) _pos++;
+                if (_pos >= _src.Length || _src[_pos] < '0' || _src[_pos] > '9') throw new FormatException("Invalid JSON exponent.");
+                while (_pos < _src.Length && _src[_pos] >= '0' && _src[_pos] <= '9') _pos++;
+            }
+            string numStr = _src.Substring(start, _pos - start);
+            if (!isFloat)
+            {
+                long l;
+                if (!long.TryParse(numStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out l))
+                {
+                    throw new FormatException("JSON integer out of range.");
+                }
+                return l;
+            }
+            double d;
+            if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out d))
+            {
+                throw new FormatException("Invalid JSON double.");
+            }
+            return d;
+        }
+    }
+
     internal static class Program
     {
         private const string AppTitle = "Governance Owner Console";
         private const string ReadyPrefix = "GOVERNANCE_LAUNCHER_READY ";
+        private const string CancelSignalLine = "GOVERNANCE_LAUNCHER_CANCEL";
         private const int DefaultStartupTimeoutMs = 30000;
+        private const int DefaultCancelTimeoutMs = 5000;
         private const int MaxStderrChars = 4096;
 
         [STAThread]
@@ -71,8 +268,9 @@ namespace GovernanceLauncher
                     launcherScript = overrideScript.Trim();
                 }
 
-                int startupTimeoutMs = ReadTimeoutMs();
-                return RunCoordinatorHandshake(nodeExe, launcherScript, startupTimeoutMs);
+                int startupTimeoutMs = ReadIntEnv("GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS", DefaultStartupTimeoutMs, 100);
+                int cancelTimeoutMs = ReadIntEnv("GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS", DefaultCancelTimeoutMs, 200);
+                return RunCoordinatorHandshake(nodeExe, launcherScript, startupTimeoutMs, cancelTimeoutMs);
             }
             catch (Exception ex)
             {
@@ -81,7 +279,7 @@ namespace GovernanceLauncher
             }
         }
 
-        private static int RunCoordinatorHandshake(string nodeExe, string launcherScript, int startupTimeoutMs)
+        private static int RunCoordinatorHandshake(string nodeExe, string launcherScript, int startupTimeoutMs, int cancelTimeoutMs)
         {
             var psi = new ProcessStartInfo
             {
@@ -98,20 +296,27 @@ namespace GovernanceLauncher
 
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var doneEvent = new ManualResetEvent(false);
-            var stderrLock = new object();
+            var handshakeLock = new object();
             var stderrTail = new StringBuilder();
             bool readyReceived = false;
             bool exitedEarly = false;
+            bool timedOut = false;
             int earlyExitCode = 1;
+            int coordinatorPid = -1;
 
             proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
                 if (e.Data == null) return;
                 string line = e.Data.Trim();
-                if (line.StartsWith(ReadyPrefix, StringComparison.Ordinal))
+                if (!line.StartsWith(ReadyPrefix, StringComparison.Ordinal)) return;
+                string jsonPart = line.Substring(ReadyPrefix.Length).Trim();
+
+                lock (handshakeLock)
                 {
-                    string jsonPart = line.Substring(ReadyPrefix.Length).Trim();
-                    if (IsValidReadyJson(jsonPart))
+                    if (readyReceived || exitedEarly || timedOut) return;
+                    try { if (proc.HasExited) return; } catch { return; }
+
+                    if (IsValidReadyJson(jsonPart, coordinatorPid))
                     {
                         readyReceived = true;
                         try { doneEvent.Set(); } catch { }
@@ -122,7 +327,7 @@ namespace GovernanceLauncher
             proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
                 if (e.Data == null) return;
-                lock (stderrLock)
+                lock (handshakeLock)
                 {
                     if (stderrTail.Length < MaxStderrChars)
                     {
@@ -137,9 +342,13 @@ namespace GovernanceLauncher
 
             proc.Exited += delegate
             {
-                exitedEarly = true;
-                try { earlyExitCode = proc.ExitCode; } catch { earlyExitCode = 1; }
-                try { doneEvent.Set(); } catch { }
+                lock (handshakeLock)
+                {
+                    if (readyReceived) return;
+                    exitedEarly = true;
+                    try { earlyExitCode = proc.ExitCode; } catch { earlyExitCode = 1; }
+                    try { doneEvent.Set(); } catch { }
+                }
             };
 
             if (!proc.Start())
@@ -147,33 +356,92 @@ namespace GovernanceLauncher
                 ShowError("Failed to start Governance Launcher coordinator process.");
                 return 1;
             }
-            try { proc.StandardInput.Close(); } catch { }
+            coordinatorPid = proc.Id;
 
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
 
             bool signaled = doneEvent.WaitOne(startupTimeoutMs);
 
-            if (readyReceived)
+            bool isReady;
+            bool isEarlyExit;
+            lock (handshakeLock)
             {
-                // Detach from async streams without waiting for or killing the long-running coordinator.
+                isReady = readyReceived;
+                isEarlyExit = exitedEarly;
+                if (!isReady && !isEarlyExit && !signaled)
+                {
+                    timedOut = true;
+                }
+            }
+
+            if (isReady)
+            {
+                // Close StandardInput (EOF) without sending cancel, detach async readers, and exit 0
+                // while the coordinator and backend remain alive.
+                try { proc.StandardInput.Close(); } catch { }
                 try { proc.CancelOutputRead(); } catch { }
                 try { proc.CancelErrorRead(); } catch { }
                 return 0;
             }
 
-            if (!signaled && !exitedEarly)
+            if (timedOut)
             {
                 try { proc.CancelOutputRead(); } catch { }
                 try { proc.CancelErrorRead(); } catch { }
-                ShowError("Governance Launcher timed out after " + startupTimeoutMs + " ms waiting for startup readiness.");
+
+                // Initiate controlled cancellation of the exact coordinator process we started.
+                try
+                {
+                    proc.StandardInput.WriteLine(CancelSignalLine);
+                    proc.StandardInput.Flush();
+                    proc.StandardInput.Close();
+                }
+                catch { }
+
+                bool exitedOnCancel = false;
+                try { exitedOnCancel = proc.WaitForExit(cancelTimeoutMs); } catch { exitedOnCancel = false; }
+
+                if (!exitedOnCancel)
+                {
+                    // Fallback: terminate ONLY this exact coordinator process PID if unresponsive.
+                    try
+                    {
+                        if (!proc.HasExited)
+                        {
+                            proc.Kill();
+                            exitedOnCancel = proc.WaitForExit(2000);
+                        }
+                        else
+                        {
+                            exitedOnCancel = true;
+                        }
+                    }
+                    catch
+                    {
+                        exitedOnCancel = false;
+                    }
+                }
+
+                if (!exitedOnCancel)
+                {
+                    ShowError(
+                        "Governance Launcher timed out after " + startupTimeoutMs + " ms and could not verify exit of coordinator PID " + coordinatorPid + "."
+                    );
+                    return 1;
+                }
+
+                ShowError(
+                    "Governance Launcher timed out after " + startupTimeoutMs + " ms waiting for startup readiness (cancelled coordinator PID " + coordinatorPid + ")."
+                );
                 return 1;
             }
 
             // Coordinator exited before emitting a valid GOVERNANCE_LAUNCHER_READY signal.
+            try { proc.StandardInput.Close(); } catch { }
             Thread.Sleep(100);
             string errMsg;
-            lock (stderrLock)
+            lock (handshakeLock)
             {
                 errMsg = stderrTail.ToString().Trim();
             }
@@ -185,33 +453,40 @@ namespace GovernanceLauncher
             return earlyExitCode != 0 ? earlyExitCode : 1;
         }
 
-        private static bool IsValidReadyJson(string json)
+        private static bool IsValidReadyJson(string json, int expectedPid)
         {
-            if (string.IsNullOrWhiteSpace(json)) return false;
-            string trimmed = json.Trim();
-            if (!trimmed.StartsWith("{", StringComparison.Ordinal) || !trimmed.EndsWith("}", StringComparison.Ordinal))
+            if (string.IsNullOrWhiteSpace(json) || expectedPid <= 0) return false;
+            try
+            {
+                Dictionary<string, object> obj = StrictJsonParser.ParseSingleObject(json);
+                object okVal;
+                object pidVal;
+                if (!obj.TryGetValue("ok", out okVal) || !(okVal is bool) || !(bool)okVal)
+                {
+                    return false;
+                }
+                if (!obj.TryGetValue("pid", out pidVal) || !(pidVal is long))
+                {
+                    return false;
+                }
+                long pidLong = (long)pidVal;
+                return pidLong > 0 && pidLong == (long)expectedPid;
+            }
+            catch
             {
                 return false;
             }
-            bool hasOkTrue = Regex.IsMatch(trimmed, "\"ok\"\\s*:\\s*true\\b");
-            Match pidMatch = Regex.Match(trimmed, "\"pid\"\\s*:\\s*(\\d+)\\b");
-            int pidVal;
-            if (!hasOkTrue || !pidMatch.Success || !int.TryParse(pidMatch.Groups[1].Value, out pidVal) || pidVal <= 0)
-            {
-                return false;
-            }
-            return true;
         }
 
-        private static int ReadTimeoutMs()
+        private static int ReadIntEnv(string name, int defaultValue, int minValue)
         {
-            string raw = Environment.GetEnvironmentVariable("GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS");
+            string raw = Environment.GetEnvironmentVariable(name);
             int parsed;
-            if (!string.IsNullOrWhiteSpace(raw) && int.TryParse(raw.Trim(), out parsed) && parsed >= 100)
+            if (!string.IsNullOrWhiteSpace(raw) && int.TryParse(raw.Trim(), out parsed) && parsed >= minValue)
             {
                 return parsed;
             }
-            return DefaultStartupTimeoutMs;
+            return defaultValue;
         }
 
         private static string ResolveInstallRoot()
