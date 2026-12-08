@@ -314,6 +314,8 @@ namespace GovernanceLauncher
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var doneEvent = new ManualResetEvent(false);
             var cancelAckEvent = new ManualResetEvent(false);
+            var stdoutDoneEvent = new ManualResetEvent(false);
+            var stderrDoneEvent = new ManualResetEvent(false);
             var handshakeLock = new object();
             var stderrTail = new StringBuilder();
             bool readyReceived = false;
@@ -336,7 +338,11 @@ namespace GovernanceLauncher
 
             proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
-                if (e.Data == null) return;
+                if (e.Data == null)
+                {
+                    try { stdoutDoneEvent.Set(); } catch { }
+                    return;
+                }
                 string line = e.Data.Trim();
 
                 if (line.StartsWith(SpawnedPrefix, StringComparison.Ordinal))
@@ -371,7 +377,11 @@ namespace GovernanceLauncher
 
             proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
-                if (e.Data == null) return;
+                if (e.Data == null)
+                {
+                    try { stderrDoneEvent.Set(); } catch { }
+                    return;
+                }
                 lock (handshakeLock)
                 {
                     if (stderrTail.Length < MaxStderrChars)
@@ -523,9 +533,14 @@ namespace GovernanceLauncher
                 return 1;
             }
 
-            // C1-R3-01: Coordinator exited early before READY. Never assume spawned backend also exited!
+            // C1-R4-03: Drain async stdout/stderr completely (bounded) before deciding early-exit cleanup.
             try { proc.StandardInput.Close(); } catch { }
-            Thread.Sleep(50);
+            int drainExitMs = Math.Max(100, Math.Min(500, RemainingMs(cleanupDeadlineUtc)));
+            try { proc.WaitForExit(drainExitMs); } catch { }
+            int drainOutMs = Math.Max(100, Math.Min(1000, RemainingMs(cleanupDeadlineUtc)));
+            try { stdoutDoneEvent.WaitOne(drainOutMs); } catch { }
+            int drainErrMs = Math.Max(50, Math.Min(500, RemainingMs(cleanupDeadlineUtc)));
+            try { stderrDoneEvent.WaitOne(drainErrMs); } catch { }
             try { proc.CancelOutputRead(); } catch { }
             try { proc.CancelErrorRead(); } catch { }
 
@@ -696,17 +711,23 @@ namespace GovernanceLauncher
                 issue = "backend PID " + expectedPid + " has invalid CreationDate";
                 return false;
             }
-            if (!string.IsNullOrWhiteSpace(spawnedStartedAt))
+            if (string.IsNullOrWhiteSpace(spawnedStartedAt))
             {
-                DateTime spawnDt;
-                if (DateTime.TryParse(spawnedStartedAt, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out spawnDt))
-                {
-                    if (procCreated > spawnDt.AddSeconds(5))
-                    {
-                        issue = "backend PID " + expectedPid + " CreationDate indicates PID reuse";
-                        return false;
-                    }
-                }
+                issue = "missing spawnedStartedAt timestamp for PID " + expectedPid;
+                return false;
+            }
+            DateTime spawnDt;
+            if (!DateTime.TryParse(spawnedStartedAt, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out spawnDt))
+            {
+                issue = "invalid spawnedStartedAt timestamp for PID " + expectedPid;
+                return false;
+            }
+            // Reject both pre-existing processes (created >5s before spawn) and PID-reused processes (created >5s after spawn).
+            if (procCreated < spawnDt.AddSeconds(-5) || procCreated > spawnDt.AddSeconds(5))
+            {
+                issue = "backend PID " + expectedPid + " CreationDate (" + info.CreationDate + ") is outside valid spawn window [" +
+                    spawnDt.AddSeconds(-5).ToString("o") + ", " + spawnDt.AddSeconds(5).ToString("o") + "]";
+                return false;
             }
             return true;
         }
@@ -917,7 +938,16 @@ namespace GovernanceLauncher
                 if (st == "NOT_FOUND") return new WinProcInfo { Status = "NOT_FOUND", Pid = pid };
                 if (st != "FOUND") return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "Unexpected inspection status" };
 
-                long foundPid = (obj.ContainsKey("pid") && obj["pid"] is long) ? (long)obj["pid"] : pid;
+                object pidObj;
+                if (!obj.TryGetValue("pid", out pidObj) || !(pidObj is long))
+                {
+                    return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "Inspection FOUND response missing integer pid" };
+                }
+                long foundPid = (long)pidObj;
+                if (foundPid <= 0 || foundPid != (long)pid)
+                {
+                    return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "Inspection FOUND pid (" + foundPid + ") does not match requested pid (" + pid + ")" };
+                }
                 return new WinProcInfo
                 {
                     Status = "FOUND",
@@ -950,6 +980,8 @@ namespace GovernanceLauncher
                 if (!obj.TryGetValue("serverPid", out sObj) || !(sObj is long) || (long)sObj <= 0) return;
                 lock (handshakeLock)
                 {
+                    // Reject duplicate SPAWNED records once a valid record has been captured.
+                    if (srvPid > 0) return;
                     srvPid = (int)(long)sObj;
                     srvPath = obj.ContainsKey("serverPath") ? obj["serverPath"] as string : null;
                     nodeExe = obj.ContainsKey("nodeExecutable") ? obj["nodeExecutable"] as string : null;

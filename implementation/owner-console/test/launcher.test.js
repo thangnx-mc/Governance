@@ -1164,3 +1164,152 @@ test('GOV-P2-3.4-C1-R3: Early Coordinator Exit Cleanup, Bounded PowerShell Inspe
     }
   }
 });
+
+test('GOV-P2-3.4-C1-R4: Exact PID Evidence, Spawn-Time Identity Bounds, and Immediate Early-Exit Output Drain', async () => {
+  const tmpRoot = makeTempDir('gov-p2-3-4-c1-r4-');
+  const appDir = path.join(tmpRoot, 'App');
+  const desktopDir = path.join(tmpRoot, 'Desktop');
+  const startMenuDir = path.join(tmpRoot, 'StartMenu');
+  const runtimeDir = path.join(tmpRoot, 'runtime');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const brokerPort = await getFreePort();
+
+  const unrelatedNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000);'], {
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  const trackedPids = [];
+
+  try {
+    const installScript = path.resolve(__dirname, '..', 'packaging', 'install-governance.ps1');
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', installScript,
+      '-InstallDir', appDir,
+      '-DesktopDir', desktopDir,
+      '-StartMenuDir', startMenuDir,
+    ], { windowsHide: true });
+
+    const installedExe = path.join(appDir, 'GovernanceLauncher.exe');
+    const serverScriptPath = path.join(appDir, 'implementation', 'owner-console', 'src', 'server.js');
+    const currentSid = (await inspectWindowsProcess(unrelatedNode.pid)).ownerSid;
+    const nowIso = new Date().toISOString();
+
+    const runWithInspectObj = (inspectObj, startedAtOverride = nowIso) => {
+      const psFile = path.join(tmpRoot, `r4-ps-${Date.now()}-${Math.random().toString(16).slice(2)}.ps1`);
+      fs.writeFileSync(psFile, `Write-Output '${JSON.stringify(inspectObj).replace(/'/g, "''")}'; exit 0\n`, 'utf8');
+      const coordFile = path.join(tmpRoot, `r4-coord-${Date.now()}-${Math.random().toString(16).slice(2)}.js`);
+      fs.writeFileSync(coordFile, [
+        `process.stdout.write('GOVERNANCE_LAUNCHER_SPAWNED ' + JSON.stringify({`,
+        `  pid: process.pid,`,
+        `  serverPid: ${unrelatedNode.pid},`,
+        `  nodeExecutable: ${JSON.stringify(process.execPath)},`,
+        `  serverPath: ${JSON.stringify(serverScriptPath)},`,
+        `  runtimeDir: ${JSON.stringify(runtimeDir)},`,
+        `  startedAt: ${JSON.stringify(startedAtOverride)},`,
+        `}) + '\\n');`,
+        `process.exit(5);`,
+      ].join('\n'), 'utf8');
+
+      assert.throws(() => execFileSync(installedExe, [], {
+        env: {
+          ...process.env,
+          GOVERNANCE_TEST_COORDINATOR_SCRIPT: coordFile,
+          GOVERNANCE_TEST_INSPECT_SCRIPT: psFile,
+          GOVERNANCE_NO_ERROR_DIALOG: '1',
+          GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '2500',
+        },
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 8000,
+      }));
+    };
+
+    const baseFound = {
+      status: 'FOUND',
+      pid: unrelatedNode.pid,
+      name: path.basename(process.execPath),
+      executablePath: process.execPath,
+      commandLine: `"${process.execPath}" "${serverScriptPath}"`,
+      ownerSid: currentSid,
+      creationDate: nowIso,
+    };
+
+    // 1 & 2. Missing, null, string/malformed, and mismatched PID in FOUND response must fail closed.
+    const noPid = { ...baseFound };
+    delete noPid.pid;
+    runWithInspectObj(noPid);
+    runWithInspectObj({ ...baseFound, pid: null });
+    runWithInspectObj({ ...baseFound, pid: String(unrelatedNode.pid) });
+    runWithInspectObj({ ...baseFound, pid: unrelatedNode.pid + 10000 });
+
+    // 3 & 4. CreationDate materially earlier (-60s) or later (+60s) than spawnedStartedAt must fail closed.
+    runWithInspectObj({ ...baseFound, creationDate: new Date(Date.now() - 60000).toISOString() }, nowIso);
+    runWithInspectObj({ ...baseFound, creationDate: new Date(Date.now() + 60000).toISOString() }, nowIso);
+
+    // 9. Verify unrelatedNode remained alive across ALL invalid PID & CreationDate cases!
+    const unrelatedAlive = await inspectWindowsProcess(unrelatedNode.pid);
+    assert.equal(unrelatedAlive.status, 'FOUND', 'Unrelated Node.js must remain alive on all invalid PID/CreationDate checks');
+
+    // 5, 6, 7, 8. Immediate early-exit (0ms delay after writing SPAWNED) repeated 5 times:
+    // Every iteration must drain SPAWNED, accept valid CreationDate within ±5s tolerance, and terminate server.js!
+    for (let iter = 0; iter < 5; iter += 1) {
+      const iterPort = await getFreePort();
+      const spawnFile = path.join(tmpRoot, `imm-spawn-${iter}.json`);
+      const immCoord = path.join(tmpRoot, `imm-coord-${iter}.js`);
+      fs.writeFileSync(immCoord, [
+        `const fs = require('node:fs');`,
+        `const { spawn } = require('node:child_process');`,
+        `const srv = spawn(process.execPath, [${JSON.stringify(serverScriptPath)}], {`,
+        `  cwd: ${JSON.stringify(path.dirname(serverScriptPath))},`,
+        `  env: { ...process.env, OWNER_CONSOLE_PORT: '${iterPort}', BROKER_PORT: '${brokerPort}' },`,
+        `  windowsHide: true,`,
+        `  stdio: ['ignore', 'ignore', 'ignore'],`,
+        `});`,
+        `fs.writeFileSync(${JSON.stringify(spawnFile)}, JSON.stringify({ serverPid: srv.pid }), 'utf8');`,
+        `process.stdout.write('GOVERNANCE_LAUNCHER_SPAWNED ' + JSON.stringify({`,
+        `  pid: process.pid,`,
+        `  serverPid: srv.pid,`,
+        `  nodeExecutable: process.execPath,`,
+        `  serverPath: ${JSON.stringify(serverScriptPath)},`,
+        `  runtimeDir: ${JSON.stringify(runtimeDir)},`,
+        `  startedAt: new Date().toISOString(),`,
+        `}) + '\\n', () => process.exit(6));`,
+      ].join('\n'), 'utf8');
+
+      assert.throws(() => execFileSync(installedExe, [], {
+        env: {
+          ...process.env,
+          GOVERNANCE_TEST_COORDINATOR_SCRIPT: immCoord,
+          GOVERNANCE_NO_ERROR_DIALOG: '1',
+          GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '6000',
+        },
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 10000,
+      }));
+
+      const iterInfo = JSON.parse(fs.readFileSync(spawnFile, 'utf8'));
+      trackedPids.push(iterInfo.serverPid);
+      const srvCheck = await inspectWindowsProcess(iterInfo.serverPid);
+      assert.equal(srvCheck.status, 'NOT_FOUND', `Iteration ${iter}: immediate early-exit must drain SPAWNED and terminate server.js`);
+    }
+  } finally {
+    for (const p of trackedPids) {
+      try { await terminateProcessByPid(p); } catch {}
+    }
+    if (unrelatedNode && unrelatedNode.pid) {
+      try { await terminateProcessByPid(unrelatedNode.pid); } catch {}
+    }
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      try {
+        execFileSync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Remove-Item -Recurse -Force -LiteralPath '${tmpRoot.replace(/'/g, "''")}' -ErrorAction SilentlyContinue`,
+        ], { windowsHide: true });
+      } catch {}
+    }
+  }
+});
