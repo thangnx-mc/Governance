@@ -29,23 +29,28 @@ Constrained local stdio bridge between a future Chromium Browser Extension (Goog
 
 ---
 
-## 3. Persistent PET Credential Provisioning (`src/dpapi.js`, `src/credential-provider.js`, `bin/manage-pet-credential.js`)
+## 3. Multi-Role DPAPI Credential Store (`src/dpapi.js`, `src/credential-provider.js`, `bin/manage-credential.js`)
 
-- **Production Default (`createDpapiCredentialProvider`):** `host.js` defaults to Windows DPAPI (`DataProtectionScope.CurrentUser`) with application entropy (`Governance.Broker.PetToken.v1`), reading `%LOCALAPPDATA%\Governance\credentials\pet-token.dpapi.json` asynchronously and failing closed (`CREDENTIAL_NOT_PROVISIONED` or `CREDENTIAL_CORRUPT`) before issuing any Broker HTTP request.
-- **Rotation & Retry:** The Host caches the decrypted token in memory for the stdio session; on Broker HTTP `401`, `broker-client.js` invalidates and reloads the DPAPI credential at most once before retrying once.
+- **Role Mapping (`%LOCALAPPDATA%\Governance\credentials\`):**
+  - `owner`: `owner-token.dpapi.json` | Entropy `Governance.Broker.OwnerToken.v1` | Prefix `own_`
+  - `worker`: `worker-token.dpapi.json` | Entropy `Governance.Broker.WorkerToken.v1` | Prefix `wrk_`
+  - `pet`: `pet-token.dpapi.json` | Entropy `Governance.Broker.PetToken.v1` | Prefix `pet_`
+- **Production Host Default (`createDpapiCredentialProvider`):** `host.js` defaults strictly to the `pet` role (`createRoleDpapiCredentialProvider('pet')`) using Windows DPAPI (`DataProtectionScope.CurrentUser`), failing closed (`CREDENTIAL_NOT_PROVISIONED` or `CREDENTIAL_CORRUPT`) before issuing any Broker HTTP request. `owner` and `worker` credentials are never exposed to the Native Messaging Host or Browser Extension.
+- **Note on Broker Integration:** Owner and Worker DPAPI credentials are **not** yet wired into Broker lifecycle supervision; that integration belongs to `GOV-P2-3.3`.
+- **Rotation & Retry:** The Host caches the decrypted PET token in memory for the stdio session; on Broker HTTP `401`, `broker-client.js` invalidates and reloads the DPAPI credential at most once before retrying once.
 - **Test Injection Only:** `createEnvCredentialProvider` and `createStaticTestCredentialProvider` remain available strictly through explicit dependency injection in tests (no production env fallback flag exists).
-- **Lifecycle CLI (`bin/manage-pet-credential.js`):**
-  - `node bin\manage-pet-credential.js provision` — generates a 32-byte CSPRNG PET token, encrypts via DPAPI `CurrentUser`, writes atomically, and enforces/verifies restrictive NTFS ACLs (`CurrentUser` + `NT AUTHORITY\SYSTEM` only). Fails if already provisioned.
-  - `node bin\manage-pet-credential.js rotate` — atomically replaces the encrypted PET credential with a new key ID and token.
-  - `node bin\manage-pet-credential.js revoke` — deletes the local encrypted PET credential file only (`serverSideRevocationRequired: true`). Deleting the local file does **not** revoke an already-running Broker's in-memory PET token or an already-running Host's cached token.
+- **Lifecycle CLI (`bin/manage-credential.js`, plus backward-compatible `bin/manage-pet-credential.js`):**
+  - `node bin\manage-credential.js <owner|worker|pet> provision` — generates a 32-byte CSPRNG token with the role prefix, validates constant-time pairwise distinctness (`owner != worker`, `owner != pet`, `worker != pet` via `crypto.timingSafeEqual` on SHA-256 digests) against existing sibling role files (failing closed if any sibling is corrupt/unreadable), encrypts via DPAPI `CurrentUser`, writes atomically via lockfile + temp file + rename, and enforces/verifies exact `FullControl` NTFS DACLs (`CurrentUser` + `NT AUTHORITY\SYSTEM` only). Fails if already provisioned.
+  - `node bin\manage-credential.js <owner|worker|pet> rotate` — atomically replaces the encrypted role credential with a new key ID and distinct 32-byte CSPRNG token.
+  - `node bin\manage-credential.js <owner|worker|pet> revoke` — deletes the local encrypted credential file only (`serverSideRevocationRequired: true`). Deleting the local file does **not** revoke an already-running Broker's in-memory token or an already-running client's cached token.
   - **Safe Operational Revocation Sequence:**
-    1. Stop the Broker process holding the active PET token.
-    2. Run `node bin\manage-pet-credential.js revoke` to delete the local DPAPI file.
-    3. Restart the Broker without a PET credential (or provision a replacement credential and start the Broker with the replacement).
-    4. Old tokens now receive `401 Unauthorized` from the restarted Broker, and new Host sessions without a provisioned file fail closed with `CREDENTIAL_NOT_PROVISIONED`.
-  - `node bin\manage-pet-credential.js status` — reports provisioning status and `keyId` without decrypting or printing secrets.
+    1. Stop the Broker process holding the active role token.
+    2. Run `node bin\manage-credential.js <role> revoke` to delete the local DPAPI file.
+    3. Restart the Broker without that role credential (or provision/rotate a replacement credential and start the Broker with the replacement).
+    4. Old tokens now receive `401 Unauthorized` from the restarted Broker, and new clients without a provisioned file fail closed with `CREDENTIAL_NOT_PROVISIONED`.
+  - `node bin\manage-credential.js <owner|worker|pet> status` — reports role, provisioning status, `keyId`, `createdAt`, and `filePath` without decrypting or printing secrets or ciphertext.
 - **Broker Startup (`implementation/broker/bin/start-broker-with-pet.js`):** Loads the DPAPI PET credential directly into the Broker process (`BROKER_API_TOKEN` and `BROKER_OWNER_TOKEN` continue to come from the Broker's own environment) so Edge and the Native Messaging Host never inherit `BROKER_PET_TOKEN`.
-- **Trust Boundary:** DPAPI `CurrentUser` + restrictive NTFS ACLs prevent plaintext credential files, Registry leakage, and cross-user reads, but do **not** isolate against malicious processes running under the same Windows user account.
+- **Trust Boundary & Recovery Limitation:** DPAPI `CurrentUser` + restrictive NTFS ACLs prevent plaintext credential files, Registry leakage, and cross-user reads, but do **not** isolate against malicious processes running under the same Windows user account. DPAPI `CurrentUser` blobs are bound to the Windows user's DPAPI Master Key; if the Windows user profile or Master Key is lost without backup, existing blobs cannot be decrypted and must be re-provisioned.
 
 ---
 

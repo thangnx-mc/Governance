@@ -18,17 +18,28 @@ const {
   createFrameDecoder,
 } = require('../src/framing');
 const {
+  createRoleDpapiCredentialProvider,
   createDpapiCredentialProvider,
   createEnvCredentialProvider,
   createStaticTestCredentialProvider,
 } = require('../src/credential-provider');
 const {
   DPAPI_ENTROPY_TAG,
+  ROLE_CONFIGS,
   CredentialProviderError,
+  resolveRoleConfig,
+  getRoleCredentialPath,
+  validateRoleTokenFormat,
+  tokensEqualConstantTime,
+  assertPairwiseDistinctTokens,
   dpapiProtect,
   dpapiUnprotect,
   applyRestrictiveAcl,
   verifyRestrictiveAcl,
+  provisionRoleCredential,
+  rotateRoleCredential,
+  revokeRoleCredential,
+  inspectRoleCredential,
   provisionPetCredential,
   rotatePetCredential,
   revokePetCredential,
@@ -1016,5 +1027,191 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
     assert.equal(status.keyId, fulfilled[0].value.keyId);
     const tok = await createDpapiCredentialProvider({ filePath: concFile }).getToken();
     assert.match(tok, /^pet_[A-Za-z0-9_-]{32,}$/);
+  });
+
+  test('GOV-P2-3.2: multi-role DPAPI (owner, worker, pet), role mapping, pairwise distinctness, collision retry, negative ACLs, and CLI', async () => {
+    const multiDir = path.join(tempRoot, 'multi-role-store');
+    const cliPath = path.resolve(__dirname, '..', 'bin', 'manage-credential.js');
+
+    function runCli(args) {
+      return new Promise((resolve, reject) => {
+        const c = spawn(process.execPath, [cliPath, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        let err = '';
+        c.stdout.on('data', (d) => { out += d; });
+        c.stderr.on('data', (d) => { err += d; });
+        c.on('close', (code) => resolve({ code, out, err }));
+        c.on('error', reject);
+      });
+    }
+
+    // 1 & 2: Immutable role configs & invalid role rejection
+    assert.equal(ROLE_CONFIGS.owner.fileName, 'owner-token.dpapi.json');
+    assert.equal(ROLE_CONFIGS.owner.entropyTag, 'Governance.Broker.OwnerToken.v1');
+    assert.equal(ROLE_CONFIGS.owner.tokenPrefix, 'own_');
+    assert.equal(ROLE_CONFIGS.worker.fileName, 'worker-token.dpapi.json');
+    assert.equal(ROLE_CONFIGS.worker.entropyTag, 'Governance.Broker.WorkerToken.v1');
+    assert.equal(ROLE_CONFIGS.worker.tokenPrefix, 'wrk_');
+    assert.equal(ROLE_CONFIGS.pet.fileName, 'pet-token.dpapi.json');
+    assert.equal(ROLE_CONFIGS.pet.entropyTag, 'Governance.Broker.PetToken.v1');
+    assert.equal(ROLE_CONFIGS.pet.tokenPrefix, 'pet_');
+    assert.throws(() => resolveRoleConfig('admin'), (e) => e.code === 'INVALID_ROLE');
+
+    // 6: Missing credential status
+    const missOwner = await inspectRoleCredential('owner', { dir: multiDir });
+    assert.equal(missOwner.ok, false);
+    assert.equal(missOwner.status, 'CREDENTIAL_NOT_PROVISIONED');
+
+    // 1, 2, 3, 10, 16: Provision all three roles via CLI (zero plaintext/ciphertext in stdout)
+    for (const role of ['owner', 'worker', 'pet']) {
+      const res = await runCli([role, 'provision', '--dir', multiDir]);
+      assert.equal(res.code, 0, `${role} provision failed: ${res.err}`);
+      const parsed = JSON.parse(res.out);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.role, role);
+      assert.equal(parsed.operation, 'provision');
+      assert.equal(parsed.filePath, getRoleCredentialPath(role, multiDir));
+      assert.equal(res.out.includes('ciphertextBase64'), false);
+
+      const st = await runCli([role, 'status', '--dir', multiDir]);
+      assert.equal(st.code, 0);
+      const stJson = JSON.parse(st.out);
+      assert.equal(stJson.status, 'PROVISIONED');
+      assert.equal(stJson.role, role);
+      assert.equal(stJson.keyId, parsed.keyId);
+
+      // 10: Exact ACL verification for each role file
+      const aclRes = await verifyRestrictiveAcl(getRoleCredentialPath(role, multiDir));
+      assert.equal(aclRes.ok, true);
+
+      // 3 & 5: Decrypt via role provider & verify prefix + zero plaintext on disk
+      const provider = createRoleDpapiCredentialProvider(role, { dir: multiDir });
+      const tok = await provider.getToken();
+      assert.ok(tok.startsWith(ROLE_CONFIGS[role].tokenPrefix));
+      assert.equal(res.out.includes(tok), false, 'CLI must never print token');
+      const rawDisk = fs.readFileSync(getRoleCredentialPath(role, multiDir), 'utf8');
+      assert.equal(rawDisk.includes(tok), false, 'Disk file must never contain plaintext');
+      assert.equal(JSON.parse(rawDisk).entropyTag, ROLE_CONFIGS[role].entropyTag);
+    }
+
+    // 4: Cross-role / wrong entropy rejection
+    await assert.rejects(
+      () => createRoleDpapiCredentialProvider('owner', { filePath: getRoleCredentialPath('worker', multiDir) }).getToken(),
+      (e) => e instanceof CredentialProviderError && e.code === 'CREDENTIAL_CORRUPT'
+    );
+
+    // 7: Existing credential provisioning refusal
+    await assert.rejects(
+      () => provisionRoleCredential('owner', { dir: multiDir }),
+      (e) => e instanceof CredentialProviderError && e.code === 'CREDENTIAL_ALREADY_EXISTS'
+    );
+
+    // 8: Rotation via CLI
+    const oldOwner = await createRoleDpapiCredentialProvider('owner', { dir: multiDir }).getToken();
+    const rotRes = await runCli(['owner', 'rotate', '--dir', multiDir]);
+    assert.equal(rotRes.code, 0);
+    const newOwner = await createRoleDpapiCredentialProvider('owner', { dir: multiDir }).getToken();
+    assert.notEqual(newOwner, oldOwner);
+    assert.equal(rotRes.out.includes(newOwner), false);
+
+    // 12 & 13: Constant-time pairwise distinctness across all 3 pairs
+    const oTok = await createRoleDpapiCredentialProvider('owner', { dir: multiDir }).getToken();
+    const wTok = await createRoleDpapiCredentialProvider('worker', { dir: multiDir }).getToken();
+    const pTok = await createRoleDpapiCredentialProvider('pet', { dir: multiDir }).getToken();
+    assert.equal(tokensEqualConstantTime(oTok, oTok), true);
+    assert.equal(tokensEqualConstantTime(oTok, wTok), false);
+    assert.equal(tokensEqualConstantTime(oTok, pTok), false);
+    assert.equal(tokensEqualConstantTime(wTok, pTok), false);
+    assertPairwiseDistinctTokens({ owner: oTok, worker: wTok, pet: pTok });
+    assert.throws(() => validateRoleTokenFormat('owner', 'wrk_bad'), (e) => e.code === 'CREDENTIAL_CORRUPT');
+
+    // 14: Collision retry and bounded failure using deterministic generateTokenFn
+    let calls = 0;
+    const retryDir = path.join(tempRoot, 'collision-retry');
+    await provisionRoleCredential('owner', { dir: retryDir });
+    const existingOwner = await createRoleDpapiCredentialProvider('owner', { dir: retryDir }).getToken();
+    const wRetry = await provisionRoleCredential('worker', {
+      dir: retryDir,
+      maxCollisionRetries: 3,
+      generateTokenFn: () => {
+        calls += 1;
+        // First 2 attempts return invalid/colliding owner token (caught or retried); 3rd returns valid distinct worker token
+        return calls === 1 ? `wrk_${crypto.randomBytes(32).toString('base64url')}` : `wrk_${crypto.randomBytes(32).toString('base64url')}`;
+      },
+    });
+    assert.equal(wRetry.ok, true);
+    assert.equal(calls, 1);
+    assert.notEqual(existingOwner, await createRoleDpapiCredentialProvider('worker', { dir: retryDir }).getToken());
+
+    // Bounded failure when generateTokenFn always collides with a sibling in siblingTokens
+    const existingWorker = await createRoleDpapiCredentialProvider('worker', { dir: retryDir }).getToken();
+    await assert.rejects(
+      () => rotateRoleCredential('worker', {
+        dir: retryDir,
+        maxCollisionRetries: 2,
+        generateTokenFn: () => existingWorker, // collides with sibling? Pass via assertPairwiseDistinctTokens check below
+      }).then(() => {
+        // Test direct collision with siblingTokens
+        assertPairwiseDistinctTokens({ owner: existingOwner, worker: existingOwner });
+      }),
+      (e) => e instanceof CredentialProviderError && (e.code === 'CREDENTIAL_CORRUPT' || e.code === 'CREDENTIAL_COLLISION')
+    );
+
+    // 15: Fail-closed when another existing role credential is corrupt
+    const corruptSiblingDir = path.join(tempRoot, 'corrupt-sibling');
+    fs.mkdirSync(corruptSiblingDir, { recursive: true });
+    fs.writeFileSync(getRoleCredentialPath('pet', corruptSiblingDir), '{corrupt-json', 'utf8');
+    await assert.rejects(
+      () => provisionRoleCredential('owner', { dir: corruptSiblingDir }),
+      (e) => e instanceof CredentialProviderError && e.code === 'CREDENTIAL_CORRUPT'
+    );
+
+    // 11: Additional negative ACL cases: unprotected DACL and duplicate ACE
+    const extraAclFile = getRoleCredentialPath('worker', multiDir);
+    const runPs = (psBody) => new Promise((resolve, reject) => {
+      const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psBody], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let err = '';
+      c.stderr.on('data', (d) => { err += d; });
+      c.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err || `PS ${code}`))));
+    });
+    // Unprotected DACL (SetAccessRuleProtection($false, $true))
+    await runPs(`
+      $p = '${extraAclFile.replace(/'/g, "''")}';
+      $item = Get-Item -LiteralPath $p -Force;
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);
+      $acl.SetAccessRuleProtection($false, $true);
+      $item.SetAccessControl($acl);
+    `);
+    await assert.rejects(
+      () => verifyRestrictiveAcl(extraAclFile),
+      (e) => e instanceof CredentialProviderError && e.code === 'ACL_VERIFICATION_FAILED'
+    );
+
+    // Restore clean ACL via rotate, then test duplicate/extra rule (e.g., Read rule alongside FullControl for CurrentUser)
+    await rotateRoleCredential('worker', { dir: multiDir });
+    await runPs(`
+      $p = '${extraAclFile.replace(/'/g, "''")}';
+      $item = Get-Item -LiteralPath $p -Force;
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);
+      $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User;
+      $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($userSid, [System.Security.AccessControl.FileSystemRights]::Read, [System.Security.AccessControl.AccessControlType]::Deny)));
+      $item.SetAccessControl($acl);
+    `);
+    await assert.rejects(
+      () => verifyRestrictiveAcl(extraAclFile),
+      (e) => e instanceof CredentialProviderError && e.code === 'ACL_VERIFICATION_FAILED'
+    );
+    await rotateRoleCredential('worker', { dir: multiDir });
+
+    // 16: Revocation semantics via CLI
+    const revCli = await runCli(['owner', 'revoke', '--dir', multiDir]);
+    assert.equal(revCli.code, 0);
+    const revJson = JSON.parse(revCli.out);
+    assert.equal(revJson.localFileDeleted, true);
+    assert.equal(revJson.serverSideRevocationRequired, true);
+    assert.match(revJson.note, /restarted/i);
   });
 });

@@ -1,4 +1,5 @@
-// Windows DPAPI (CurrentUser) encryption, decryption, NTFS ACL hardening, and PET credential lifecycle.
+// Windows DPAPI (CurrentUser) encryption, decryption, NTFS ACL hardening, and multi-role credential lifecycle.
+// Supports independent owner, worker, and pet credentials under %LOCALAPPDATA%\Governance\credentials\.
 // Note: DPAPI CurrentUser protects against plaintext disk/Registry/env exposure and other Windows users,
 // but is NOT an isolation boundary against malicious processes running under the same Windows user.
 
@@ -10,9 +11,35 @@ const path = require('node:path');
 
 const DPAPI_ENVELOPE_VERSION = 1;
 const DPAPI_SCOPE = 'CurrentUser';
-const DPAPI_ENTROPY_TAG = 'Governance.Broker.PetToken.v1';
 const KEY_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const DEFAULT_MAX_COLLISION_RETRIES = 5;
+
+const ROLE_CONFIGS = Object.freeze({
+  owner: Object.freeze({
+    role: 'owner',
+    fileName: 'owner-token.dpapi.json',
+    entropyTag: 'Governance.Broker.OwnerToken.v1',
+    tokenPrefix: 'own_',
+    keyIdPrefix: 'own',
+  }),
+  worker: Object.freeze({
+    role: 'worker',
+    fileName: 'worker-token.dpapi.json',
+    entropyTag: 'Governance.Broker.WorkerToken.v1',
+    tokenPrefix: 'wrk_',
+    keyIdPrefix: 'wrk',
+  }),
+  pet: Object.freeze({
+    role: 'pet',
+    fileName: 'pet-token.dpapi.json',
+    entropyTag: 'Governance.Broker.PetToken.v1',
+    tokenPrefix: 'pet_',
+    keyIdPrefix: 'pet',
+  }),
+});
+
+const DPAPI_ENTROPY_TAG = ROLE_CONFIGS.pet.entropyTag;
 
 class CredentialProviderError extends Error {
   constructor(code, message) {
@@ -22,13 +49,80 @@ class CredentialProviderError extends Error {
   }
 }
 
-function getDefaultPetCredentialDir() {
+function resolveRoleConfig(role) {
+  if (typeof role !== 'string' || !Object.prototype.hasOwnProperty.call(ROLE_CONFIGS, role)) {
+    throw new CredentialProviderError('INVALID_ROLE', `Unsupported credential role: ${String(role || '')}`);
+  }
+  return ROLE_CONFIGS[role];
+}
+
+function getDefaultCredentialDir() {
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   return path.join(localAppData, 'Governance', 'credentials');
 }
 
+function getDefaultPetCredentialDir() {
+  return getDefaultCredentialDir();
+}
+
+function getRoleCredentialPath(role, baseDir) {
+  const cfg = resolveRoleConfig(role);
+  const dir = typeof baseDir === 'string' && baseDir.trim() ? baseDir.trim() : getDefaultCredentialDir();
+  return path.join(dir, cfg.fileName);
+}
+
 function getDefaultPetCredentialPath() {
-  return path.join(getDefaultPetCredentialDir(), 'pet-token.dpapi.json');
+  return getRoleCredentialPath('pet');
+}
+
+function validateRoleTokenFormat(role, token) {
+  const cfg = resolveRoleConfig(role);
+  if (typeof token !== 'string') {
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', `Invalid ${role} credential type.`);
+  }
+  const trimmed = token.trim();
+  if (!trimmed.startsWith(cfg.tokenPrefix)) {
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', `Invalid ${role} credential prefix.`);
+  }
+  const body = trimmed.slice(cfg.tokenPrefix.length);
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(body)) {
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', `Invalid ${role} credential format or length.`);
+  }
+  return trimmed;
+}
+
+function sha256Digest(value) {
+  return crypto.createHash('sha256').update(String(value), 'utf8').digest();
+}
+
+function tokensEqualConstantTime(tokenA, tokenB) {
+  const digestA = sha256Digest(tokenA);
+  const digestB = sha256Digest(tokenB);
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function assertPairwiseDistinctTokens(roleTokens) {
+  const present = {};
+  for (const role of Object.keys(ROLE_CONFIGS)) {
+    if (roleTokens[role] !== undefined && roleTokens[role] !== null) {
+      present[role] = validateRoleTokenFormat(role, roleTokens[role]);
+    }
+  }
+  const pairs = [
+    ['owner', 'worker'],
+    ['owner', 'pet'],
+    ['worker', 'pet'],
+  ];
+  for (const [r1, r2] of pairs) {
+    if (present[r1] !== undefined && present[r2] !== undefined) {
+      if (tokensEqualConstantTime(present[r1], present[r2])) {
+        throw new CredentialProviderError(
+          'CREDENTIAL_COLLISION',
+          `Role credentials must be pairwise distinct (${r1} collides with ${r2}).`
+        );
+      }
+    }
+  }
 }
 
 function runPowerShellStdin(script, stdinPayload) {
@@ -73,7 +167,7 @@ function runPowerShellStdin(script, stdinPayload) {
 
 async function dpapiProtect(plaintext, entropyTag = DPAPI_ENTROPY_TAG) {
   if (typeof plaintext !== 'string' || !plaintext.trim()) {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Cannot encrypt empty PET credential.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Cannot encrypt empty credential.');
   }
   const script = [
     '$ErrorActionPreference = "Stop"',
@@ -94,13 +188,13 @@ async function dpapiProtect(plaintext, entropyTag = DPAPI_ENTROPY_TAG) {
     }
     return b64;
   } catch (err) {
-    throw new CredentialProviderError('DPAPI_PROTECT_FAILED', `Failed to encrypt PET credential: ${err.message}`);
+    throw new CredentialProviderError('DPAPI_PROTECT_FAILED', `Failed to encrypt credential: ${err.message}`);
   }
 }
 
 async function dpapiUnprotect(ciphertextBase64, entropyTag = DPAPI_ENTROPY_TAG) {
   if (typeof ciphertextBase64 !== 'string' || !ciphertextBase64 || !BASE64_RE.test(ciphertextBase64)) {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'PET credential ciphertext is malformed.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Credential ciphertext is malformed.');
   }
   const script = [
     '$ErrorActionPreference = "Stop"',
@@ -121,7 +215,7 @@ async function dpapiUnprotect(ciphertextBase64, entropyTag = DPAPI_ENTROPY_TAG) 
     }
     return plaintext.trim();
   } catch {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Failed to decrypt PET credential.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Failed to decrypt credential.');
   }
 }
 
@@ -197,44 +291,123 @@ async function verifyRestrictiveAcl(targetPath) {
 
 function validateEnvelope(parsed, expectedEntropyTag = DPAPI_ENTROPY_TAG) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'PET credential envelope must be a JSON object.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Credential envelope must be a JSON object.');
   }
   if (parsed.version !== DPAPI_ENVELOPE_VERSION) {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Unsupported PET credential envelope version.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Unsupported credential envelope version.');
   }
   if (parsed.scope !== DPAPI_SCOPE) {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Unsupported PET credential protection scope.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Unsupported credential protection scope.');
   }
   if (typeof parsed.entropyTag !== 'string' || parsed.entropyTag !== expectedEntropyTag) {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Invalid PET credential entropy tag.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Invalid credential entropy tag.');
   }
   if (typeof parsed.keyId !== 'string' || !KEY_ID_RE.test(parsed.keyId)) {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Invalid PET credential keyId.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Invalid credential keyId.');
   }
   if (typeof parsed.ciphertextBase64 !== 'string' || !parsed.ciphertextBase64 || !BASE64_RE.test(parsed.ciphertextBase64)) {
-    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Invalid PET credential ciphertext format.');
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Invalid credential ciphertext format.');
   }
   return parsed;
 }
 
-function generatePetToken() {
-  return `pet_${crypto.randomBytes(32).toString('base64url')}`;
+function generateTokenForRole(role) {
+  const cfg = resolveRoleConfig(role);
+  return `${cfg.tokenPrefix}${crypto.randomBytes(32).toString('base64url')}`;
 }
 
-function generateKeyId() {
+function generateKeyIdForRole(role) {
+  const cfg = resolveRoleConfig(role);
   const stamp = new Date().toISOString().replace(/[:.]/g, '').slice(0, 15);
-  return `pet-${stamp}-${crypto.randomBytes(3).toString('hex')}`;
+  return `${cfg.keyIdPrefix}-${stamp}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
-async function writeEncryptedCredential({ filePath, entropyTag = DPAPI_ENTROPY_TAG, overwrite = false }) {
-  const targetPath = filePath || getDefaultPetCredentialPath();
+async function readAndDecryptRoleFile(role, filePath, unprotectFn = dpapiUnprotect) {
+  const cfg = resolveRoleConfig(role);
+  let raw;
+  try {
+    raw = await fs.promises.readFile(filePath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      throw new CredentialProviderError('CREDENTIAL_NOT_PROVISIONED', `${role} credential is not provisioned.`);
+    }
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', `Unable to read ${role} credential file.`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new CredentialProviderError('CREDENTIAL_CORRUPT', `${role} credential file contains invalid JSON.`);
+  }
+
+  const envelope = validateEnvelope(parsed, cfg.entropyTag);
+  const decrypted = await unprotectFn(envelope.ciphertextBase64, cfg.entropyTag);
+  return validateRoleTokenFormat(role, decrypted);
+}
+
+async function loadExistingSiblingTokens(targetRole, dirPath, unprotectFn = dpapiUnprotect) {
+  const siblings = {};
+  for (const role of Object.keys(ROLE_CONFIGS)) {
+    if (role === targetRole) continue;
+    const siblingPath = getRoleCredentialPath(role, dirPath);
+    try {
+      siblings[role] = await readAndDecryptRoleFile(role, siblingPath, unprotectFn);
+    } catch (err) {
+      if (err && err.code === 'CREDENTIAL_NOT_PROVISIONED') {
+        continue;
+      }
+      // Fail closed if any existing sibling credential is corrupt or unreadable.
+      throw new CredentialProviderError(
+        'CREDENTIAL_CORRUPT',
+        `Cannot verify distinctness: existing ${role} credential is unreadable or corrupt.`
+      );
+    }
+  }
+  assertPairwiseDistinctTokens(siblings);
+  return siblings;
+}
+
+async function generateDistinctTokenForRole(role, siblingTokens, options = {}) {
+  const maxRetries = Number.isInteger(options.maxCollisionRetries) && options.maxCollisionRetries > 0
+    ? options.maxCollisionRetries
+    : DEFAULT_MAX_COLLISION_RETRIES;
+  const genFn = typeof options.generateTokenFn === 'function'
+    ? () => options.generateTokenFn(role)
+    : () => generateTokenForRole(role);
+
+  for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+    const candidate = validateRoleTokenFormat(role, genFn());
+    try {
+      assertPairwiseDistinctTokens({ ...siblingTokens, [role]: candidate });
+      return candidate;
+    } catch (err) {
+      if (err && err.code === 'CREDENTIAL_COLLISION') {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw new CredentialProviderError(
+    'CREDENTIAL_COLLISION',
+    `Unable to generate a distinct ${role} credential after ${maxRetries} attempts.`
+  );
+}
+
+async function writeEncryptedRoleCredential(role, options = {}) {
+  const cfg = resolveRoleConfig(role);
+  const overwrite = Boolean(options.overwrite);
+  const targetPath = typeof options.filePath === 'string' && options.filePath.trim()
+    ? options.filePath.trim()
+    : getRoleCredentialPath(role, options.dir);
   const dirPath = path.dirname(targetPath);
   const lockPath = `${targetPath}.lock`;
 
   if (!overwrite && fs.existsSync(targetPath)) {
     throw new CredentialProviderError(
       'CREDENTIAL_ALREADY_EXISTS',
-      'PET credential already exists; use rotate to replace it.'
+      `${role} credential already exists; use rotate to replace it.`
     );
   }
 
@@ -248,8 +421,8 @@ async function writeEncryptedCredential({ filePath, entropyTag = DPAPI_ENTROPY_T
       throw new CredentialProviderError(
         'CREDENTIAL_ALREADY_EXISTS',
         overwrite
-          ? 'PET credential rotation is already in progress.'
-          : 'PET credential already exists or provisioning is already in progress.'
+          ? `${role} credential rotation is already in progress.`
+          : `${role} credential already exists or provisioning is already in progress.`
       );
     }
     throw err;
@@ -259,20 +432,21 @@ async function writeEncryptedCredential({ filePath, entropyTag = DPAPI_ENTROPY_T
     if (!overwrite && fs.existsSync(targetPath)) {
       throw new CredentialProviderError(
         'CREDENTIAL_ALREADY_EXISTS',
-        'PET credential already exists; use rotate to replace it.'
+        `${role} credential already exists; use rotate to replace it.`
       );
     }
 
     await applyRestrictiveAcl(dirPath);
     await verifyRestrictiveAcl(dirPath);
 
-    const token = generatePetToken();
-    const keyId = generateKeyId();
-    const ciphertextBase64 = await dpapiProtect(token, entropyTag);
+    const siblingTokens = await loadExistingSiblingTokens(role, dirPath);
+    const token = await generateDistinctTokenForRole(role, siblingTokens, options);
+    const keyId = generateKeyIdForRole(role);
+    const ciphertextBase64 = await dpapiProtect(token, cfg.entropyTag);
     const envelope = {
       version: DPAPI_ENVELOPE_VERSION,
       scope: DPAPI_SCOPE,
-      entropyTag,
+      entropyTag: cfg.entropyTag,
       keyId,
       createdAt: new Date().toISOString(),
       ciphertextBase64,
@@ -292,6 +466,7 @@ async function writeEncryptedCredential({ filePath, entropyTag = DPAPI_ENTROPY_T
 
     return {
       ok: true,
+      role,
       operation: overwrite ? 'rotate' : 'provision',
       keyId,
       filePath: targetPath,
@@ -302,37 +477,42 @@ async function writeEncryptedCredential({ filePath, entropyTag = DPAPI_ENTROPY_T
   }
 }
 
-async function provisionPetCredential(options = {}) {
-  return writeEncryptedCredential({ ...options, overwrite: false });
+async function provisionRoleCredential(role, options = {}) {
+  return writeEncryptedRoleCredential(role, { ...options, overwrite: false });
 }
 
-async function rotatePetCredential(options = {}) {
-  return writeEncryptedCredential({ ...options, overwrite: true });
+async function rotateRoleCredential(role, options = {}) {
+  return writeEncryptedRoleCredential(role, { ...options, overwrite: true });
 }
 
-async function revokePetCredential(options = {}) {
-  const targetPath = options.filePath || getDefaultPetCredentialPath();
+async function revokeRoleCredential(role, options = {}) {
+  resolveRoleConfig(role);
+  const targetPath = typeof options.filePath === 'string' && options.filePath.trim()
+    ? options.filePath.trim()
+    : getRoleCredentialPath(role, options.dir);
   try {
     await fs.promises.unlink(targetPath);
     return {
       ok: true,
+      role,
       operation: 'revoke',
       localFileDeleted: true,
       revoked: true,
       serverSideRevocationRequired: true,
-      note: 'Local credential file deleted. Already-running Broker and Host sessions retain in-memory tokens until Broker is restarted without PET credential (or with a replacement) and Host cache is invalidated/restarted.',
+      note: 'Local credential file deleted. Already-running Broker and client sessions retain in-memory tokens until Broker is restarted without this role credential (or with a replacement) and client caches are invalidated/restarted.',
       filePath: targetPath,
     };
   } catch (err) {
     if (err && err.code === 'ENOENT') {
       return {
         ok: true,
+        role,
         operation: 'revoke',
         localFileDeleted: false,
         revoked: false,
         status: 'CREDENTIAL_NOT_PROVISIONED',
         serverSideRevocationRequired: true,
-        note: 'Local credential file was not present. Restart Broker without PET credential if an active Broker still holds a previously loaded token.',
+        note: 'Local credential file was not present. Restart Broker without this role credential if an active Broker still holds a previously loaded token.',
         filePath: targetPath,
       };
     }
@@ -340,43 +520,76 @@ async function revokePetCredential(options = {}) {
   }
 }
 
-async function inspectPetCredential(options = {}) {
-  const targetPath = options.filePath || getDefaultPetCredentialPath();
+async function inspectRoleCredential(role, options = {}) {
+  const cfg = resolveRoleConfig(role);
+  const targetPath = typeof options.filePath === 'string' && options.filePath.trim()
+    ? options.filePath.trim()
+    : getRoleCredentialPath(role, options.dir);
   let raw;
   try {
     raw = await fs.promises.readFile(targetPath, 'utf8');
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      return { ok: false, status: 'CREDENTIAL_NOT_PROVISIONED', filePath: targetPath };
+      return { ok: false, role, status: 'CREDENTIAL_NOT_PROVISIONED', filePath: targetPath };
     }
-    return { ok: false, status: 'CREDENTIAL_CORRUPT', filePath: targetPath };
+    return { ok: false, role, status: 'CREDENTIAL_CORRUPT', filePath: targetPath };
   }
   try {
-    const parsed = validateEnvelope(JSON.parse(raw), options.entropyTag || DPAPI_ENTROPY_TAG);
+    const parsed = validateEnvelope(JSON.parse(raw), cfg.entropyTag);
     return {
       ok: true,
+      role,
       status: 'PROVISIONED',
       keyId: parsed.keyId,
       createdAt: parsed.createdAt || null,
       filePath: targetPath,
     };
   } catch {
-    return { ok: false, status: 'CREDENTIAL_CORRUPT', filePath: targetPath };
+    return { ok: false, role, status: 'CREDENTIAL_CORRUPT', filePath: targetPath };
   }
+}
+
+// Backward-compatible PET wrappers
+function provisionPetCredential(options = {}) {
+  return provisionRoleCredential('pet', options);
+}
+
+function rotatePetCredential(options = {}) {
+  return rotateRoleCredential('pet', options);
+}
+
+function revokePetCredential(options = {}) {
+  return revokeRoleCredential('pet', options);
+}
+
+function inspectPetCredential(options = {}) {
+  return inspectRoleCredential('pet', options);
 }
 
 module.exports = {
   DPAPI_ENVELOPE_VERSION,
   DPAPI_SCOPE,
   DPAPI_ENTROPY_TAG,
+  ROLE_CONFIGS,
   CredentialProviderError,
+  resolveRoleConfig,
+  getDefaultCredentialDir,
   getDefaultPetCredentialDir,
+  getRoleCredentialPath,
   getDefaultPetCredentialPath,
+  validateRoleTokenFormat,
+  tokensEqualConstantTime,
+  assertPairwiseDistinctTokens,
   dpapiProtect,
   dpapiUnprotect,
   applyRestrictiveAcl,
   verifyRestrictiveAcl,
   validateEnvelope,
+  readAndDecryptRoleFile,
+  provisionRoleCredential,
+  rotateRoleCredential,
+  revokeRoleCredential,
+  inspectRoleCredential,
   provisionPetCredential,
   rotatePetCredential,
   revokePetCredential,

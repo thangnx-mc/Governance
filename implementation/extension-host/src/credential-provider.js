@@ -1,65 +1,41 @@
-// Credential provider abstraction for the Native Messaging Host.
+// Credential provider abstraction for the Native Messaging Host and Governance Broker tools.
 // Production default uses Windows DPAPI (CurrentUser) + restrictive NTFS ACLs.
 // Note: DPAPI CurrentUser is NOT an isolation boundary against malicious local processes
 // running under the same Windows user account.
 // Env and static providers are preserved strictly for explicit dependency injection in tests.
 
-const fs = require('node:fs');
 const {
-  DPAPI_ENTROPY_TAG,
   CredentialProviderError,
-  getDefaultPetCredentialPath,
+  resolveRoleConfig,
+  getRoleCredentialPath,
   dpapiUnprotect,
-  validateEnvelope,
+  readAndDecryptRoleFile,
 } = require('./dpapi');
 
-function createDpapiCredentialProvider(options = {}) {
+function createRoleDpapiCredentialProvider(role, options = {}) {
+  resolveRoleConfig(role);
   const filePath = typeof options.filePath === 'string' && options.filePath.trim()
     ? options.filePath.trim()
-    : getDefaultPetCredentialPath();
-  const entropyTag = typeof options.entropyTag === 'string' && options.entropyTag.trim()
-    ? options.entropyTag.trim()
-    : DPAPI_ENTROPY_TAG;
+    : getRoleCredentialPath(role, options.dir);
   const unprotectFn = typeof options.unprotectFn === 'function' ? options.unprotectFn : dpapiUnprotect;
 
   let cachedToken = null;
   let inFlight = null;
 
-  async function loadAndDecrypt() {
-    let raw;
-    try {
-      raw = await fs.promises.readFile(filePath, 'utf8');
-    } catch (err) {
-      if (err && err.code === 'ENOENT') {
-        throw new CredentialProviderError('CREDENTIAL_NOT_PROVISIONED', 'PET credential is not provisioned.');
-      }
-      throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Unable to read PET credential file.');
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'PET credential file contains invalid JSON.');
-    }
-
-    const envelope = validateEnvelope(parsed, entropyTag);
-    const token = await unprotectFn(envelope.ciphertextBase64, envelope.entropyTag);
-    if (typeof token !== 'string' || !token.trim()) {
-      throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Decrypted PET credential is empty.');
-    }
-    cachedToken = token.trim();
-    return cachedToken;
-  }
-
   return {
-    source: 'dpapi:CurrentUser',
+    role,
+    source: `dpapi:CurrentUser:${role}`,
     async getToken() {
       if (cachedToken !== null) return cachedToken;
       if (!inFlight) {
-        inFlight = loadAndDecrypt().finally(() => {
-          inFlight = null;
-        });
+        inFlight = readAndDecryptRoleFile(role, filePath, unprotectFn)
+          .then((tok) => {
+            cachedToken = tok;
+            return tok;
+          })
+          .finally(() => {
+            inFlight = null;
+          });
       }
       return inFlight;
     },
@@ -67,6 +43,10 @@ function createDpapiCredentialProvider(options = {}) {
       cachedToken = null;
     },
   };
+}
+
+function createDpapiCredentialProvider(options = {}) {
+  return createRoleDpapiCredentialProvider('pet', options);
 }
 
 function createEnvCredentialProvider(options = {}) {
@@ -98,6 +78,7 @@ function createStaticTestCredentialProvider(token) {
 
 module.exports = {
   CredentialProviderError,
+  createRoleDpapiCredentialProvider,
   createDpapiCredentialProvider,
   createEnvCredentialProvider,
   createStaticTestCredentialProvider,
