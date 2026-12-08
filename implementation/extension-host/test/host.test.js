@@ -18,9 +18,21 @@ const {
   createFrameDecoder,
 } = require('../src/framing');
 const {
+  createDpapiCredentialProvider,
   createEnvCredentialProvider,
   createStaticTestCredentialProvider,
 } = require('../src/credential-provider');
+const {
+  DPAPI_ENTROPY_TAG,
+  CredentialProviderError,
+  dpapiProtect,
+  dpapiUnprotect,
+  verifyRestrictiveAcl,
+  provisionPetCredential,
+  rotatePetCredential,
+  revokePetCredential,
+  inspectPetCredential,
+} = require('../src/dpapi');
 const { createBrokerClient, redactText } = require('../src/broker-client');
 const {
   ALLOWED_OPS,
@@ -224,15 +236,23 @@ describe('extension-host <-> isolated Broker integration', () => {
   });
 
   test('AC-04 & AC-07 & AC-10: child process stdio separation, invalid token 401, 404, and Broker unavailable', async () => {
-    // 1. Real child process with valid petToken -> stdout has ONLY framed JSON; stderr has diagnostics; zero token leaks
-    const child = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'host.js')], {
-      env: {
-        ...process.env,
-        BROKER_PORT: String(port),
-        BROKER_PET_TOKEN: petToken,
-      },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    // 1. Real child process with explicitly injected env provider -> stdout has ONLY framed JSON; stderr has diagnostics; zero token leaks
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        "const { runStdioHost } = require('./src/host'); const { createEnvCredentialProvider } = require('./src/credential-provider'); runStdioHost({ credentialProvider: createEnvCredentialProvider() }).then(() => process.exit(0));",
+      ],
+      {
+        cwd: path.resolve(__dirname, '..'),
+        env: {
+          ...process.env,
+          BROKER_PORT: String(port),
+          BROKER_PET_TOKEN: petToken,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }
+    );
 
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -412,7 +432,9 @@ describe('extension-host <-> isolated Broker integration', () => {
     }
 
     // 4. Env config above 1 MB clamps cleanly and normal responses still succeed; env below 1 MB reduces limit
-    const childHigh = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'host.js')], {
+    const envHostScript = "const { runStdioHost } = require('./src/host'); const { createEnvCredentialProvider } = require('./src/credential-provider'); const maxIn = Number(process.env.GOVERNANCE_HOST_MAX_INBOUND_BYTES || 65536); const rawOut = Number(process.env.GOVERNANCE_HOST_MAX_OUTBOUND_BYTES); runStdioHost({ maxInboundBytes: maxIn, maxOutboundBytes: Number.isInteger(rawOut) && rawOut > 0 ? rawOut : undefined, credentialProvider: createEnvCredentialProvider() }).then(() => process.exit(0));";
+    const childHigh = spawn(process.execPath, ['-e', envHostScript], {
+      cwd: path.resolve(__dirname, '..'),
       env: {
         ...process.env,
         BROKER_PORT: String(port),
@@ -429,7 +451,8 @@ describe('extension-host <-> isolated Broker integration', () => {
     const highFrames = readAllFramesFromBuffer(Buffer.concat(highOut));
     assert.equal(highFrames[0].value.ok, true);
 
-    const childLow = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'host.js')], {
+    const childLow = spawn(process.execPath, ['-e', envHostScript], {
+      cwd: path.resolve(__dirname, '..'),
       env: {
         ...process.env,
         BROKER_PORT: String(port),
@@ -495,5 +518,300 @@ describe('extension-host Chrome & Edge manifest templates', () => {
       assert.match(m.description, /TEMPLATE ONLY/);
     }
     assert.equal(chrome.path, edge.path);
+  });
+});
+
+describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle', { skip: process.platform !== 'win32' }, () => {
+  let tempRoot;
+  let localAppDataDir;
+  let credFile;
+
+  before(() => {
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-p2-2-5-dpapi-'));
+    localAppDataDir = path.join(tempRoot, 'LocalAppData');
+    credFile = path.join(localAppDataDir, 'Governance', 'credentials', 'pet-token.dpapi.json');
+  });
+
+  after(() => {
+    if (tempRoot && fs.existsSync(tempRoot)) {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('1 & 5 & 6: Windows DPAPI round-trip, no plaintext on disk, and strict NTFS ACL verification', async () => {
+    const sample = `pet_${crypto.randomBytes(32).toString('base64url')}`;
+    const cipherB64 = await dpapiProtect(sample, DPAPI_ENTROPY_TAG);
+    assert.notEqual(cipherB64.includes(sample), true);
+    const plain = await dpapiUnprotect(cipherB64, DPAPI_ENTROPY_TAG);
+    assert.equal(plain, sample);
+
+    // Wrong entropy fails closed
+    await assert.rejects(
+      () => dpapiUnprotect(cipherB64, 'Wrong.Entropy.v1'),
+      (err) => err instanceof CredentialProviderError && err.code === 'CREDENTIAL_CORRUPT'
+    );
+
+    // Provision via lifecycle helper into isolated temp path
+    const prov = await provisionPetCredential({ filePath: credFile });
+    assert.equal(prov.ok, true);
+    assert.equal(prov.operation, 'provision');
+    assert.equal(prov.filePath, credFile);
+
+    // Must not silently overwrite without explicit rotate
+    await assert.rejects(
+      () => provisionPetCredential({ filePath: credFile }),
+      (err) => err instanceof CredentialProviderError && err.code === 'CREDENTIAL_ALREADY_EXISTS'
+    );
+
+    const diskRaw = fs.readFileSync(credFile, 'utf8');
+    const diskJson = JSON.parse(diskRaw);
+    assert.equal(diskJson.version, 1);
+    assert.equal(diskJson.scope, 'CurrentUser');
+    assert.equal(diskJson.entropyTag, DPAPI_ENTROPY_TAG);
+    assert.equal(diskJson.keyId, prov.keyId);
+
+    const provider = createDpapiCredentialProvider({ filePath: credFile });
+    const decrypted = await provider.getToken();
+    assert.match(decrypted, /^pet_[A-Za-z0-9_-]{32,}$/);
+    assert.equal(diskRaw.includes(decrypted), false, 'Persisted file must never contain plaintext token');
+
+    // Verify restrictive NTFS ACLs on both directory and file
+    const dirAcl = await verifyRestrictiveAcl(path.dirname(credFile));
+    const fileAcl = await verifyRestrictiveAcl(credFile);
+    assert.equal(dirAcl.ok, true);
+    assert.equal(dirAcl.protected, true);
+    assert.equal(fileAcl.ok, true);
+    assert.equal(fileAcl.protected, true);
+  });
+
+  test('2 & 3 & 4 & 13: missing, corrupt JSON/schema, wrong entropy fail closed without HTTP requests or worker/owner fallback', async () => {
+    let httpCalled = 0;
+    const spySrv = http.createServer((req, res) => {
+      httpCalled += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((resolve) => spySrv.listen(0, '127.0.0.1', resolve));
+    const spyPort = spySrv.address().port;
+
+    try {
+      const missingPath = path.join(tempRoot, 'nonexistent-pet.dpapi.json');
+      const hMissing = createHostHandler({
+        port: spyPort,
+        credentialProvider: createDpapiCredentialProvider({ filePath: missingPath }),
+      });
+      const rMissing = await hMissing.handleMessage({ id: 'm1', op: 'health' });
+      assert.equal(rMissing.ok, false);
+      assert.equal(rMissing.error.code, 'CREDENTIAL_NOT_PROVISIONED');
+      assert.equal(httpCalled, 0, 'Must fail closed before issuing HTTP request');
+
+      // Invalid JSON
+      const badJsonPath = path.join(tempRoot, 'bad-json.dpapi.json');
+      fs.writeFileSync(badJsonPath, '{not-json', 'utf8');
+      const hBadJson = createHostHandler({
+        port: spyPort,
+        credentialProvider: createDpapiCredentialProvider({ filePath: badJsonPath }),
+      });
+      const rBadJson = await hBadJson.handleMessage({ id: 'm2', op: 'health' });
+      assert.equal(rBadJson.ok, false);
+      assert.equal(rBadJson.error.code, 'CREDENTIAL_CORRUPT');
+      assert.equal(httpCalled, 0);
+
+      // Invalid envelope schema
+      const badSchemaPath = path.join(tempRoot, 'bad-schema.dpapi.json');
+      fs.writeFileSync(badSchemaPath, JSON.stringify({ version: 2, scope: 'LocalMachine' }), 'utf8');
+      const hBadSchema = createHostHandler({
+        port: spyPort,
+        credentialProvider: createDpapiCredentialProvider({ filePath: badSchemaPath }),
+      });
+      const rBadSchema = await hBadSchema.handleMessage({ id: 'm3', op: 'health' });
+      assert.equal(rBadSchema.ok, false);
+      assert.equal(rBadSchema.error.code, 'CREDENTIAL_CORRUPT');
+      assert.equal(httpCalled, 0);
+
+      // Host spawned with BROKER_API_TOKEN & BROKER_OWNER_TOKEN in env and no DPAPI file must never fall back
+      const child = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'host.js')], {
+        env: {
+          ...process.env,
+          LOCALAPPDATA: path.join(tempRoot, 'EmptyLocalAppData'),
+          BROKER_PORT: String(spyPort),
+          BROKER_API_TOKEN: 'tok_worker_should_never_be_used',
+          BROKER_OWNER_TOKEN: 'tok_owner_should_never_be_used',
+          BROKER_PET_TOKEN: 'tok_pet_env_should_be_ignored_in_prod',
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const outChunks = [];
+      child.stdout.on('data', (c) => outChunks.push(c));
+      child.stdin.write(encodeMessage({ id: 'no-fallback', op: 'health' }));
+      child.stdin.end();
+      assert.equal(await new Promise((resolve) => child.once('exit', resolve)), 0);
+      const frames = readAllFramesFromBuffer(Buffer.concat(outChunks));
+      assert.equal(frames[0].value.ok, false);
+      assert.equal(frames[0].value.error.code, 'CREDENTIAL_NOT_PROVISIONED');
+      assert.equal(httpCalled, 0);
+    } finally {
+      await new Promise((resolve) => spySrv.close(resolve));
+    }
+  });
+
+  test('7 & 8 & 9 & 10 & 11 & 12: E2E DPAPI Host + Broker startup, rotation (401->reload->200), failed rotation limit, and revocation', async () => {
+    const cliPath = path.resolve(__dirname, '..', 'bin', 'manage-pet-credential.js');
+    const cliProvOut = await new Promise((resolve, reject) => {
+      const c = spawn(process.execPath, [cliPath, 'rotate', '--file', credFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      c.stdout.on('data', (d) => { out += d; });
+      c.stderr.on('data', (d) => { err += d; });
+      c.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(`CLI failed ${code}: ${err}`))));
+    });
+    const cliInfo = JSON.parse(cliProvOut);
+    assert.equal(cliInfo.ok, true);
+    assert.equal(cliInfo.operation, 'rotate');
+
+    const petToken1 = await createDpapiCredentialProvider({ filePath: credFile }).getToken();
+    assert.equal(cliProvOut.includes(petToken1), false, 'CLI output must never print token');
+
+    // Start isolated Broker via start-broker-with-pet.js (only Broker receives DPAPI PET token)
+    const srv = require('node:net').createServer();
+    let bPort;
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', () => {
+      bPort = srv.address().port;
+      srv.close(resolve);
+    }));
+    const bStateDir = path.join(tempRoot, 'broker-dpapi-state');
+    const workerTok = `tok_w_${crypto.randomBytes(12).toString('hex')}`;
+    const ownerTok = `tok_o_${crypto.randomBytes(12).toString('hex')}`;
+
+    const startScript = path.resolve(__dirname, '..', '..', 'broker', 'bin', 'start-broker-with-pet.js');
+    const brokerProc = spawn(process.execPath, [startScript, '--pet-file', credFile], {
+      env: {
+        ...process.env,
+        BROKER_PORT: String(bPort),
+        BROKER_STATE_DIR: bStateDir,
+        BROKER_API_TOKEN: workerTok,
+        BROKER_OWNER_TOKEN: ownerTok,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    await new Promise((resolve, reject) => {
+      let errBuf = '';
+      const t = setTimeout(() => reject(new Error(`Broker startup timeout: ${errBuf}`)), 8000);
+      brokerProc.stderr.on('data', (d) => {
+        errBuf += d.toString('utf8');
+        if (errBuf.includes('Broker listening')) {
+          clearTimeout(t);
+          resolve();
+        }
+      });
+      brokerProc.on('exit', (code) => {
+        clearTimeout(t);
+        reject(new Error(`Broker exited early (${code}): ${errBuf}`));
+      });
+    });
+
+    try {
+      // 7 & 8: Normal Host child process (NO BROKER_PET_TOKEN in env) authenticates via DPAPI
+      const hostChild = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'host.js')], {
+        env: {
+          ...process.env,
+          LOCALAPPDATA: localAppDataDir,
+          BROKER_PORT: String(bPort),
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const hostOut = [];
+      const hostErr = [];
+      hostChild.stdout.on('data', (d) => hostOut.push(d));
+      hostChild.stderr.on('data', (d) => hostErr.push(d));
+      hostChild.stdin.write(encodeMessage({ id: 'dpapi-h1', op: 'health' }));
+      hostChild.stdin.end();
+      assert.equal(await new Promise((resolve) => hostChild.once('exit', resolve)), 0);
+      const frames = readAllFramesFromBuffer(Buffer.concat(hostOut));
+      assert.equal(frames[0].value.ok, true);
+      assert.equal(frames[0].value.data.ok, true);
+      assert.equal(Buffer.concat(hostErr).toString('utf8').includes(petToken1), false);
+
+      // 12: PET token cannot access owner/worker-only endpoints
+      const postTaskStatus = await new Promise((resolve, reject) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: bPort,
+          path: '/tasks',
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${petToken1}`,
+            'Content-Type': 'application/json',
+          },
+        }, (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode));
+        });
+        req.on('error', reject);
+        req.end(JSON.stringify({ idempotencyKey: 'pet-forbidden' }));
+      });
+      assert.equal(postTaskStatus, 403);
+    } finally {
+      brokerProc.kill();
+      await new Promise((resolve) => brokerProc.once('exit', resolve));
+    }
+
+    // 9: Rotation: Host caches old token -> Broker switches to new token -> 401 triggers 1 reload -> 200 OK
+    const sharedProvider = createDpapiCredentialProvider({ filePath: credFile });
+    const cachedOld = await sharedProvider.getToken();
+    assert.equal(cachedOld, petToken1);
+
+    await rotatePetCredential({ filePath: credFile });
+    const petToken2 = await createDpapiCredentialProvider({ filePath: credFile }).getToken();
+    assert.notEqual(petToken2, petToken1);
+
+    const rotBroker = await startBroker({
+      port: bPort,
+      stateDir: path.join(tempRoot, 'broker-rot-state'),
+      token: workerTok,
+      ownerToken: ownerTok,
+      petToken: petToken2,
+    });
+    try {
+      const hostHandler = createHostHandler({ port: bPort, credentialProvider: sharedProvider });
+      const rRot = await hostHandler.handleMessage({ id: 'rot1', op: 'health' });
+      assert.equal(rRot.ok, true);
+      assert.equal(rRot.data.ok, true);
+    } finally {
+      await rotBroker.close();
+    }
+
+    // 10: Failed rotation does NOT cause repeated retries (at most 2 HTTP attempts: initial 401 + 1 reload retry)
+    let authAttempts = 0;
+    const always401Srv = http.createServer((req, res) => {
+      authAttempts += 1;
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Unauthorized.' }));
+    });
+    await new Promise((resolve) => always401Srv.listen(0, '127.0.0.1', resolve));
+    try {
+      const failRotHandler = createHostHandler({
+        port: always401Srv.address().port,
+        credentialProvider: sharedProvider,
+      });
+      const rFailRot = await failRotHandler.handleMessage({ id: 'rot-fail', op: 'health' });
+      assert.equal(rFailRot.ok, false);
+      assert.equal(rFailRot.error.code, 'UNAUTHORIZED');
+      assert.equal(authAttempts, 2, 'Must retry at most once after 401 cache invalidation');
+    } finally {
+      await new Promise((resolve) => always401Srv.close(resolve));
+    }
+
+    // 11: Revocation causes fail-closed CREDENTIAL_NOT_PROVISIONED
+    const rev = await revokePetCredential({ filePath: credFile });
+    assert.equal(rev.revoked, true);
+    const statusAfterRevoke = await inspectPetCredential({ filePath: credFile });
+    assert.equal(statusAfterRevoke.status, 'CREDENTIAL_NOT_PROVISIONED');
+    sharedProvider.invalidate();
+    await assert.rejects(
+      () => sharedProvider.getToken(),
+      (err) => err instanceof CredentialProviderError && err.code === 'CREDENTIAL_NOT_PROVISIONED'
+    );
   });
 });

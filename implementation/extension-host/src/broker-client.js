@@ -4,9 +4,11 @@
 
 const http = require('node:http');
 
+const { CredentialProviderError } = require('./credential-provider');
+
 const DEFAULT_TIMEOUT_MS = 2500;
 const DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024;
-const SENSITIVE_VALUE_RE = /(whsec_[A-Za-z0-9+/=_-]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+)/gi;
+const SENSITIVE_VALUE_RE = /(whsec_[A-Za-z0-9+/=_-]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+|pet_[A-Za-z0-9_-]{16,})/gi;
 
 function redactText(value) {
   if (typeof value !== 'string') return '';
@@ -39,20 +41,31 @@ function createBrokerClient(options = {}) {
     : DEFAULT_MAX_RESPONSE_BYTES;
   const credentialProvider = options.credentialProvider;
 
-  function requestGet(reqPath) {
-    if (typeof reqPath !== 'string' || !reqPath.startsWith('/')) {
-      return Promise.reject(new BrokerClientError('INVALID_PATH', null, 'Broker request path must start with /.'));
+  async function resolveToken() {
+    if (!credentialProvider || typeof credentialProvider.getToken !== 'function') {
+      throw new BrokerClientError('CREDENTIAL_NOT_PROVISIONED', null, 'PET credential is not provisioned.');
     }
+    let token;
+    try {
+      token = await Promise.resolve(credentialProvider.getToken());
+    } catch (err) {
+      if (err instanceof CredentialProviderError || err?.code === 'CREDENTIAL_NOT_PROVISIONED' || err?.code === 'CREDENTIAL_CORRUPT') {
+        throw new BrokerClientError(err.code, null, err.message);
+      }
+      throw new BrokerClientError('CREDENTIAL_CORRUPT', null, 'Failed to resolve PET credential.');
+    }
+    if (typeof token !== 'string' || !token.trim()) {
+      throw new BrokerClientError('CREDENTIAL_NOT_PROVISIONED', null, 'PET credential is not provisioned.');
+    }
+    return token.trim();
+  }
 
-    const token = credentialProvider && typeof credentialProvider.getToken === 'function'
-      ? credentialProvider.getToken()
-      : null;
-
+  function sendSingleGet(reqPath, token) {
     return new Promise((resolve, reject) => {
       const headers = {
         host: `${host}:${rawPort}`,
         accept: 'application/json',
-        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        authorization: `Bearer ${token}`,
       };
 
       let settled = false;
@@ -151,6 +164,29 @@ function createBrokerClient(options = {}) {
 
       req.end();
     });
+  }
+
+  async function requestGet(reqPath) {
+    if (typeof reqPath !== 'string' || !reqPath.startsWith('/')) {
+      throw new BrokerClientError('INVALID_PATH', null, 'Broker request path must start with /.');
+    }
+
+    const token = await resolveToken();
+    try {
+      return await sendSingleGet(reqPath, token);
+    } catch (err) {
+      if (
+        err instanceof BrokerClientError &&
+        err.statusCode === 401 &&
+        credentialProvider &&
+        typeof credentialProvider.invalidate === 'function'
+      ) {
+        credentialProvider.invalidate();
+        const reloadedToken = await resolveToken();
+        return sendSingleGet(reqPath, reloadedToken);
+      }
+      throw err;
+    }
   }
 
   return { requestGet };

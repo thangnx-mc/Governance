@@ -29,10 +29,18 @@ Constrained local stdio bridge between a future Chromium Browser Extension (Goog
 
 ---
 
-## 3. Credential Provider Abstraction (`src/credential-provider.js`)
+## 3. Persistent PET Credential Provisioning (`src/dpapi.js`, `src/credential-provider.js`, `bin/manage-pet-credential.js`)
 
-- `createEnvCredentialProvider({ envVar: 'BROKER_PET_TOKEN' })` reads ephemeral/test tokens from the controlled process environment.
-- **Limitation:** Process environment variables and plaintext local files do **not** provide an absolute security boundary against same-user local processes on Windows. This abstraction allows a future task to plug in Windows DPAPI (`CurrentUser`) + restrictive NTFS ACLs without redesigning `host.js`.
+- **Production Default (`createDpapiCredentialProvider`):** `host.js` defaults to Windows DPAPI (`DataProtectionScope.CurrentUser`) with application entropy (`Governance.Broker.PetToken.v1`), reading `%LOCALAPPDATA%\Governance\credentials\pet-token.dpapi.json` asynchronously and failing closed (`CREDENTIAL_NOT_PROVISIONED` or `CREDENTIAL_CORRUPT`) before issuing any Broker HTTP request.
+- **Rotation & Retry:** The Host caches the decrypted token in memory for the stdio session; on Broker HTTP `401`, `broker-client.js` invalidates and reloads the DPAPI credential at most once before retrying once.
+- **Test Injection Only:** `createEnvCredentialProvider` and `createStaticTestCredentialProvider` remain available strictly through explicit dependency injection in tests (no production env fallback flag exists).
+- **Lifecycle CLI (`bin/manage-pet-credential.js`):**
+  - `node bin\manage-pet-credential.js provision` — generates a 32-byte CSPRNG PET token, encrypts via DPAPI `CurrentUser`, writes atomically, and enforces/verifies restrictive NTFS ACLs (`CurrentUser` + `NT AUTHORITY\SYSTEM` only). Fails if already provisioned.
+  - `node bin\manage-pet-credential.js rotate` — atomically replaces the encrypted PET credential with a new key ID and token.
+  - `node bin\manage-pet-credential.js revoke` — deletes the encrypted PET credential file.
+  - `node bin\manage-pet-credential.js status` — reports provisioning status and `keyId` without decrypting or printing secrets.
+- **Broker Startup (`implementation/broker/bin/start-broker-with-pet.js`):** Loads the DPAPI PET credential directly into the Broker process (`BROKER_API_TOKEN` and `BROKER_OWNER_TOKEN` continue to come from the Broker's own environment) so Edge and the Native Messaging Host never inherit `BROKER_PET_TOKEN`.
+- **Trust Boundary:** DPAPI `CurrentUser` + restrictive NTFS ACLs prevent plaintext credential files, Registry leakage, and cross-user reads, but do **not** isolate against malicious processes running under the same Windows user account.
 
 ---
 

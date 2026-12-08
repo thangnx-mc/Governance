@@ -8,7 +8,7 @@ const {
   encodeMessage,
   createFrameDecoder,
 } = require('./framing');
-const { createEnvCredentialProvider } = require('./credential-provider');
+const { createDpapiCredentialProvider } = require('./credential-provider');
 const { BrokerClientError, createBrokerClient, redactText } = require('./broker-client');
 
 const ALLOWED_TOP_KEYS = new Set(['id', 'op', 'params']);
@@ -102,7 +102,7 @@ function createHostHandler(options = {}) {
     port: options.port,
     timeoutMs: options.timeoutMs,
     maxResponseBytes: options.maxResponseBytes,
-    credentialProvider: options.credentialProvider || createEnvCredentialProvider(),
+    credentialProvider: options.credentialProvider || createDpapiCredentialProvider(),
   });
 
   async function handleMessage(msg) {
