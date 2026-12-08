@@ -806,6 +806,8 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
     // 11: Revocation causes fail-closed CREDENTIAL_NOT_PROVISIONED
     const rev = await revokePetCredential({ filePath: credFile });
     assert.equal(rev.revoked, true);
+    assert.equal(rev.localFileDeleted, true);
+    assert.equal(rev.serverSideRevocationRequired, true);
     const statusAfterRevoke = await inspectPetCredential({ filePath: credFile });
     assert.equal(statusAfterRevoke.status, 'CREDENTIAL_NOT_PROVISIONED');
     sharedProvider.invalidate();
@@ -813,5 +815,142 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
       () => sharedProvider.getToken(),
       (err) => err instanceof CredentialProviderError && err.code === 'CREDENTIAL_NOT_PROVISIONED'
     );
+  });
+
+  test('C1-01: revocation semantics distinguish local deletion, Host cache, and Broker restart revocation', async () => {
+    const revCredFile = path.join(tempRoot, 'rev-sem', 'pet-token.dpapi.json');
+    await provisionPetCredential({ filePath: revCredFile });
+    const provider = createDpapiCredentialProvider({ filePath: revCredFile });
+    const tok = await provider.getToken();
+
+    const srv = require('node:net').createServer();
+    let rPort;
+    await new Promise((resolve) => srv.listen(0, '127.0.0.1', () => {
+      rPort = srv.address().port;
+      srv.close(resolve);
+    }));
+    const workerTok = `tok_w_${crypto.randomBytes(10).toString('hex')}`;
+    const ownerTok = `tok_o_${crypto.randomBytes(10).toString('hex')}`;
+    const rStateDir = path.join(tempRoot, 'broker-rev-sem');
+
+    // 1. Existing Broker accepts the token before revocation
+    let b = await startBroker({ port: rPort, stateDir: rStateDir, token: workerTok, ownerToken: ownerTok, petToken: tok });
+    const cachedHost = createHostHandler({ port: rPort, credentialProvider: provider });
+    const beforeDel = await cachedHost.handleMessage({ id: 'rev-1', op: 'health' });
+    assert.equal(beforeDel.ok, true);
+
+    // 2. Deleting local DPAPI file alone does NOT revoke already-running Broker or cached Host session
+    const revOut = await revokePetCredential({ filePath: revCredFile });
+    assert.equal(revOut.localFileDeleted, true);
+    assert.equal(revOut.serverSideRevocationRequired, true);
+    const afterLocalDeleteOnly = await cachedHost.handleMessage({ id: 'rev-2', op: 'health' });
+    assert.equal(afterLocalDeleteOnly.ok, true, 'Running Broker and cached Host still accept in-memory token until Broker restart');
+
+    // 3. New Host/provider without credential fails closed with CREDENTIAL_NOT_PROVISIONED
+    const freshHost = createHostHandler({ port: rPort, credentialProvider: createDpapiCredentialProvider({ filePath: revCredFile }) });
+    const freshRes = await freshHost.handleMessage({ id: 'rev-3', op: 'health' });
+    assert.equal(freshRes.ok, false);
+    assert.equal(freshRes.error.code, 'CREDENTIAL_NOT_PROVISIONED');
+
+    // 4. Restarting Broker without PET token revokes the old token server-side (HTTP 401)
+    await b.close();
+    b = await startBroker({ port: rPort, stateDir: rStateDir, token: workerTok, ownerToken: ownerTok });
+    try {
+      const staleHostAfterRestart = createHostHandler({
+        port: rPort,
+        credentialProvider: createStaticTestCredentialProvider(tok),
+      });
+      const rejected = await staleHostAfterRestart.handleMessage({ id: 'rev-4', op: 'health' });
+      assert.equal(rejected.ok, false);
+      assert.equal(rejected.error.code, 'UNAUTHORIZED');
+      assert.equal(rejected.error.statusCode, 401);
+    } finally {
+      await b.close();
+    }
+  });
+
+  test('C1-03: verifyRestrictiveAcl enforces exact FullControl DACL and rejects unexpected SID, Deny rule, or reduced rights', async () => {
+    const aclTestFile = path.join(tempRoot, 'acl-checks', 'pet-token.dpapi.json');
+    await provisionPetCredential({ filePath: aclTestFile });
+    const validRes = await verifyRestrictiveAcl(aclTestFile);
+    assert.equal(validRes.ok, true);
+
+    const runPsAcl = (psBody) => new Promise((resolve, reject) => {
+      const c = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psBody], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let err = '';
+      c.stderr.on('data', (d) => { err += d; });
+      c.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err || `PS ${code}`))));
+    });
+
+    // Unexpected SID (BUILTIN\Users S-1-5-32-545)
+    await runPsAcl(`
+      $p = '${aclTestFile.replace(/'/g, "''")}';
+      $item = Get-Item -LiteralPath $p -Force;
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);
+      $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545');
+      $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::Read, [System.Security.AccessControl.AccessControlType]::Allow)));
+      $item.SetAccessControl($acl);
+    `);
+    await assert.rejects(
+      () => verifyRestrictiveAcl(aclTestFile),
+      (err) => err instanceof CredentialProviderError && err.code === 'ACL_VERIFICATION_FAILED'
+    );
+
+    // Restore clean via rotate, then add unexpected Deny rule
+    await rotatePetCredential({ filePath: aclTestFile });
+    await runPsAcl(`
+      $p = '${aclTestFile.replace(/'/g, "''")}';
+      $item = Get-Item -LiteralPath $p -Force;
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);
+      $usersSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545');
+      $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::Write, [System.Security.AccessControl.AccessControlType]::Deny)));
+      $item.SetAccessControl($acl);
+    `);
+    await assert.rejects(
+      () => verifyRestrictiveAcl(aclTestFile),
+      (err) => err instanceof CredentialProviderError && err.code === 'ACL_VERIFICATION_FAILED'
+    );
+
+    // Restore clean via rotate, then replace CurrentUser FullControl with Read-only (missing required FullControl)
+    await rotatePetCredential({ filePath: aclTestFile });
+    await runPsAcl(`
+      $p = '${aclTestFile.replace(/'/g, "''")}';
+      $item = Get-Item -LiteralPath $p -Force;
+      $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);
+      $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User;
+      foreach ($r in @($acl.Access)) {
+        if ($r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $userSid.Value) {
+          [void]$acl.RemoveAccessRule($r);
+        }
+      }
+      $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($userSid, [System.Security.AccessControl.FileSystemRights]::Read, [System.Security.AccessControl.AccessControlType]::Allow)));
+      $item.SetAccessControl($acl);
+    `);
+    await assert.rejects(
+      () => verifyRestrictiveAcl(aclTestFile),
+      (err) => err instanceof CredentialProviderError && err.code === 'ACL_VERIFICATION_FAILED'
+    );
+  });
+
+  test('C1-04: concurrent provision calls cannot both succeed or silently overwrite', async () => {
+    const concFile = path.join(tempRoot, 'concurrent-prov', 'pet-token.dpapi.json');
+    const results = await Promise.allSettled([
+      provisionPetCredential({ filePath: concFile }),
+      provisionPetCredential({ filePath: concFile }),
+    ]);
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 1, 'Exactly one concurrent provision must succeed');
+    assert.equal(rejected.length, 1, 'Second concurrent provision must fail');
+    assert.equal(rejected[0].reason.code, 'CREDENTIAL_ALREADY_EXISTS');
+
+    const status = await inspectPetCredential({ filePath: concFile });
+    assert.equal(status.ok, true);
+    assert.equal(status.keyId, fulfilled[0].value.keyId);
+    const tok = await createDpapiCredentialProvider({ filePath: concFile }).getToken();
+    assert.match(tok, /^pet_[A-Za-z0-9_-]{32,}$/);
   });
 });

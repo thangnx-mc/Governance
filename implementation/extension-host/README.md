@@ -37,7 +37,12 @@ Constrained local stdio bridge between a future Chromium Browser Extension (Goog
 - **Lifecycle CLI (`bin/manage-pet-credential.js`):**
   - `node bin\manage-pet-credential.js provision` — generates a 32-byte CSPRNG PET token, encrypts via DPAPI `CurrentUser`, writes atomically, and enforces/verifies restrictive NTFS ACLs (`CurrentUser` + `NT AUTHORITY\SYSTEM` only). Fails if already provisioned.
   - `node bin\manage-pet-credential.js rotate` — atomically replaces the encrypted PET credential with a new key ID and token.
-  - `node bin\manage-pet-credential.js revoke` — deletes the encrypted PET credential file.
+  - `node bin\manage-pet-credential.js revoke` — deletes the local encrypted PET credential file only (`serverSideRevocationRequired: true`). Deleting the local file does **not** revoke an already-running Broker's in-memory PET token or an already-running Host's cached token.
+  - **Safe Operational Revocation Sequence:**
+    1. Stop the Broker process holding the active PET token.
+    2. Run `node bin\manage-pet-credential.js revoke` to delete the local DPAPI file.
+    3. Restart the Broker without a PET credential (or provision a replacement credential and start the Broker with the replacement).
+    4. Old tokens now receive `401 Unauthorized` from the restarted Broker, and new Host sessions without a provisioned file fail closed with `CREDENTIAL_NOT_PROVISIONED`.
   - `node bin\manage-pet-credential.js status` — reports provisioning status and `keyId` without decrypting or printing secrets.
 - **Broker Startup (`implementation/broker/bin/start-broker-with-pet.js`):** Loads the DPAPI PET credential directly into the Broker process (`BROKER_API_TOKEN` and `BROKER_OWNER_TOKEN` continue to come from the Broker's own environment) so Edge and the Native Messaging Host never inherit `BROKER_PET_TOKEN`.
 - **Trust Boundary:** DPAPI `CurrentUser` + restrictive NTFS ACLs prevent plaintext credential files, Registry leakage, and cross-user reads, but do **not** isolate against malicious processes running under the same Windows user account.

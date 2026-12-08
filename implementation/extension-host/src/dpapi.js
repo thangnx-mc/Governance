@@ -163,15 +163,18 @@ async function verifyRestrictiveAcl(targetPath) {
     '$acl = (Get-Item -LiteralPath $p -Force).GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)',
     '$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
     '$sysSid = "S-1-5-18"',
+    '$fullRight = [System.Security.AccessControl.FileSystemRights]::FullControl',
     '$sids = @()',
     '$bad = @()',
     'foreach ($r in $acl.Access) {',
     '  $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value',
     '  if ($r.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { $bad += "NonAllow:$sid" }',
     '  elseif ($sid -ne $userSid -and $sid -ne $sysSid) { $bad += "UnexpectedSid:$sid" }',
+    '  elseif (($r.FileSystemRights -band $fullRight) -ne $fullRight) { $bad += "InsufficientRights:$sid" }',
+    '  elseif ($sids -contains $sid) { $bad += "DuplicateRule:$sid" }',
     '  else { $sids += $sid }',
     '}',
-    '$ok = $acl.AreAccessRulesProtected -and ($bad.Count -eq 0) -and ($sids -contains $userSid) -and ($sids -contains $sysSid)',
+    '$ok = $acl.AreAccessRulesProtected -and ($bad.Count -eq 0) -and ($sids.Count -eq 2) -and ($sids -contains $userSid) -and ($sids -contains $sysSid)',
     '$out = @{ ok = $ok; protected = $acl.AreAccessRulesProtected; allowedSids = @($sids | Select-Object -Unique); bad = $bad } | ConvertTo-Json -Compress',
     '[Console]::Out.Write($out)',
   ].join('\n');
@@ -226,6 +229,7 @@ function generateKeyId() {
 async function writeEncryptedCredential({ filePath, entropyTag = DPAPI_ENTROPY_TAG, overwrite = false }) {
   const targetPath = filePath || getDefaultPetCredentialPath();
   const dirPath = path.dirname(targetPath);
+  const lockPath = `${targetPath}.lock`;
 
   if (!overwrite && fs.existsSync(targetPath)) {
     throw new CredentialProviderError(
@@ -235,39 +239,67 @@ async function writeEncryptedCredential({ filePath, entropyTag = DPAPI_ENTROPY_T
   }
 
   await fs.promises.mkdir(dirPath, { recursive: true });
-  await applyRestrictiveAcl(dirPath);
-  await verifyRestrictiveAcl(dirPath);
 
-  const token = generatePetToken();
-  const keyId = generateKeyId();
-  const ciphertextBase64 = await dpapiProtect(token, entropyTag);
-  const envelope = {
-    version: DPAPI_ENVELOPE_VERSION,
-    scope: DPAPI_SCOPE,
-    entropyTag,
-    keyId,
-    createdAt: new Date().toISOString(),
-    ciphertextBase64,
-  };
-
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+  let lockHandle;
   try {
-    await fs.promises.writeFile(tmpPath, JSON.stringify(envelope, null, 2) + '\n', 'utf8');
-    await applyRestrictiveAcl(tmpPath);
-    await verifyRestrictiveAcl(tmpPath);
-    await fs.promises.rename(tmpPath, targetPath);
-    await verifyRestrictiveAcl(targetPath);
+    lockHandle = await fs.promises.open(lockPath, 'wx');
   } catch (err) {
-    try { await fs.promises.unlink(tmpPath); } catch {}
+    if (err && err.code === 'EEXIST') {
+      throw new CredentialProviderError(
+        'CREDENTIAL_ALREADY_EXISTS',
+        overwrite
+          ? 'PET credential rotation is already in progress.'
+          : 'PET credential already exists or provisioning is already in progress.'
+      );
+    }
     throw err;
   }
 
-  return {
-    ok: true,
-    operation: overwrite ? 'rotate' : 'provision',
-    keyId,
-    filePath: targetPath,
-  };
+  try {
+    if (!overwrite && fs.existsSync(targetPath)) {
+      throw new CredentialProviderError(
+        'CREDENTIAL_ALREADY_EXISTS',
+        'PET credential already exists; use rotate to replace it.'
+      );
+    }
+
+    await applyRestrictiveAcl(dirPath);
+    await verifyRestrictiveAcl(dirPath);
+
+    const token = generatePetToken();
+    const keyId = generateKeyId();
+    const ciphertextBase64 = await dpapiProtect(token, entropyTag);
+    const envelope = {
+      version: DPAPI_ENVELOPE_VERSION,
+      scope: DPAPI_SCOPE,
+      entropyTag,
+      keyId,
+      createdAt: new Date().toISOString(),
+      ciphertextBase64,
+    };
+
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+    try {
+      await fs.promises.writeFile(tmpPath, JSON.stringify(envelope, null, 2) + '\n', 'utf8');
+      await applyRestrictiveAcl(tmpPath);
+      await verifyRestrictiveAcl(tmpPath);
+      await fs.promises.rename(tmpPath, targetPath);
+      await verifyRestrictiveAcl(targetPath);
+    } catch (err) {
+      try { await fs.promises.unlink(tmpPath); } catch {}
+      throw err;
+    }
+
+    return {
+      ok: true,
+      operation: overwrite ? 'rotate' : 'provision',
+      keyId,
+      filePath: targetPath,
+    };
+  } finally {
+    try { await lockHandle.close(); } catch {}
+    try { await fs.promises.unlink(lockPath); } catch {}
+  }
 }
 
 async function provisionPetCredential(options = {}) {
@@ -282,10 +314,27 @@ async function revokePetCredential(options = {}) {
   const targetPath = options.filePath || getDefaultPetCredentialPath();
   try {
     await fs.promises.unlink(targetPath);
-    return { ok: true, operation: 'revoke', revoked: true, filePath: targetPath };
+    return {
+      ok: true,
+      operation: 'revoke',
+      localFileDeleted: true,
+      revoked: true,
+      serverSideRevocationRequired: true,
+      note: 'Local credential file deleted. Already-running Broker and Host sessions retain in-memory tokens until Broker is restarted without PET credential (or with a replacement) and Host cache is invalidated/restarted.',
+      filePath: targetPath,
+    };
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      return { ok: true, operation: 'revoke', revoked: false, status: 'CREDENTIAL_NOT_PROVISIONED', filePath: targetPath };
+      return {
+        ok: true,
+        operation: 'revoke',
+        localFileDeleted: false,
+        revoked: false,
+        status: 'CREDENTIAL_NOT_PROVISIONED',
+        serverSideRevocationRequired: true,
+        note: 'Local credential file was not present. Restart Broker without PET credential if an active Broker still holds a previously loaded token.',
+        filePath: targetPath,
+      };
     }
     throw err;
   }
