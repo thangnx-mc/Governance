@@ -170,7 +170,7 @@ async function verifyRestrictiveAcl(targetPath) {
     '  $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value',
     '  if ($r.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { $bad += "NonAllow:$sid" }',
     '  elseif ($sid -ne $userSid -and $sid -ne $sysSid) { $bad += "UnexpectedSid:$sid" }',
-    '  elseif (($r.FileSystemRights -band $fullRight) -ne $fullRight) { $bad += "InsufficientRights:$sid" }',
+    '  elseif ($r.FileSystemRights -ne $fullRight) { $bad += "UnexpectedRights:$sid" }',
     '  elseif ($sids -contains $sid) { $bad += "DuplicateRule:$sid" }',
     '  else { $sids += $sid }',
     '}',

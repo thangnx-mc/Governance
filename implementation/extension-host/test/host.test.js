@@ -27,6 +27,7 @@ const {
   CredentialProviderError,
   dpapiProtect,
   dpapiUnprotect,
+  applyRestrictiveAcl,
   verifyRestrictiveAcl,
   provisionPetCredential,
   rotatePetCredential,
@@ -933,6 +934,69 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
       () => verifyRestrictiveAcl(aclTestFile),
       (err) => err instanceof CredentialProviderError && err.code === 'ACL_VERIFICATION_FAILED'
     );
+
+    try {
+      // Restore clean via rotate, then replace SYSTEM (S-1-5-18) FullControl with Read-only
+      await rotatePetCredential({ filePath: aclTestFile });
+      await runPsAcl(`
+        $p = '${aclTestFile.replace(/'/g, "''")}';
+        $item = Get-Item -LiteralPath $p -Force;
+        $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);
+        $sysSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18');
+        foreach ($r in @($acl.Access)) {
+          if ($r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') {
+            [void]$acl.RemoveAccessRule($r);
+          }
+        }
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, [System.Security.AccessControl.FileSystemRights]::Read, [System.Security.AccessControl.AccessControlType]::Allow)));
+        $item.SetAccessControl($acl);
+      `);
+      await assert.rejects(
+        () => verifyRestrictiveAcl(aclTestFile),
+        (err) => err instanceof CredentialProviderError && err.code === 'ACL_VERIFICATION_FAILED'
+      );
+
+      // Restore clean via rotate, then remove SYSTEM (S-1-5-18) ACE (missing SYSTEM ACE)
+      await rotatePetCredential({ filePath: aclTestFile });
+      await runPsAcl(`
+        $p = '${aclTestFile.replace(/'/g, "''")}';
+        $item = Get-Item -LiteralPath $p -Force;
+        $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);
+        foreach ($r in @($acl.Access)) {
+          if ($r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18') {
+            [void]$acl.RemoveAccessRule($r);
+          }
+        }
+        $item.SetAccessControl($acl);
+      `);
+      await assert.rejects(
+        () => verifyRestrictiveAcl(aclTestFile),
+        (err) => err instanceof CredentialProviderError && err.code === 'ACL_VERIFICATION_FAILED'
+      );
+
+      // Restore clean via rotate, then remove CurrentUser ACE (missing CurrentUser ACE)
+      await rotatePetCredential({ filePath: aclTestFile });
+      await runPsAcl(`
+        $p = '${aclTestFile.replace(/'/g, "''")}';
+        $item = Get-Item -LiteralPath $p -Force;
+        $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access);
+        $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
+        foreach ($r in @($acl.Access)) {
+          if ($r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $userSid) {
+            [void]$acl.RemoveAccessRule($r);
+          }
+        }
+        $item.SetAccessControl($acl);
+      `);
+      await assert.rejects(
+        () => verifyRestrictiveAcl(aclTestFile),
+        (err) => err instanceof CredentialProviderError && err.code === 'ACL_VERIFICATION_FAILED'
+      );
+    } finally {
+      // Restore CurrentUser DACL (CurrentUser is owner -> WRITE_DAC) before disposing
+      await applyRestrictiveAcl(aclTestFile);
+      await revokePetCredential({ filePath: aclTestFile });
+    }
   });
 
   test('C1-04: concurrent provision calls cannot both succeed or silently overwrite', async () => {
