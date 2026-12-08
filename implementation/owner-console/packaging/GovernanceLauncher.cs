@@ -1,8 +1,8 @@
 // Governance Transitional Windows GUI Launcher (.NET Framework 4.x WinExe).
 // Zero console window; resolves install root dynamically; verifies Node.js runtime;
-// enforces strict JSON handshake (ok===true, exact pid===proc.Id, no duplicate keys/trailing data),
-// unified cancellation deadline, CANCEL_ACK verification, and independent fallback backend
-// identity/termination verification so an unresponsive coordinator cannot leave an orphaned backend.
+// enforces strict JSON handshake, unified end-to-end cleanup deadline, early-exit backend
+// cleanup, truly bounded async PowerShell/CIM inspection, and strict two-phase backend
+// identity verification (with CreationDate PID-reuse protection) before fallback termination.
 
 using System;
 using System.Collections.Generic;
@@ -116,7 +116,7 @@ namespace GovernanceLauncher
                 SkipWs();
                 if (_pos >= _src.Length) throw new FormatException("Unterminated JSON array.");
                 if (_src[_pos] == ']') { _pos++; break; }
-                if (_pos != _src.Length && _src[_pos] != ',') throw new FormatException("Expected ',' or ']'.");
+                if (_src[_pos] != ',') throw new FormatException("Expected ',' or ']'.");
                 _pos++;
             }
             return list;
@@ -214,10 +214,12 @@ namespace GovernanceLauncher
     internal sealed class WinProcInfo
     {
         public string Status; // FOUND | NOT_FOUND | INSPECTION_FAILED
+        public long Pid;
         public string Name;
         public string ExecutablePath;
         public string CommandLine;
         public string OwnerSid;
+        public string CreationDate;
         public string Error;
     }
 
@@ -324,6 +326,7 @@ namespace GovernanceLauncher
             string spawnedServerPath = null;
             string spawnedNodeExe = null;
             string spawnedRuntimeDir = null;
+            string spawnedStartedAt = null;
 
             bool cancelAckReceived = false;
             bool cancelAckOk = false;
@@ -339,7 +342,7 @@ namespace GovernanceLauncher
                 if (line.StartsWith(SpawnedPrefix, StringComparison.Ordinal))
                 {
                     string jsonPart = line.Substring(SpawnedPrefix.Length).Trim();
-                    TryRecordSpawnedInfo(jsonPart, coordinatorPid, handshakeLock, ref spawnedServerPid, ref spawnedServerPath, ref spawnedNodeExe, ref spawnedRuntimeDir);
+                    TryRecordSpawnedInfo(jsonPart, coordinatorPid, handshakeLock, ref spawnedServerPid, ref spawnedServerPath, ref spawnedNodeExe, ref spawnedRuntimeDir, ref spawnedStartedAt);
                     return;
                 }
 
@@ -428,9 +431,11 @@ namespace GovernanceLauncher
                 return 0;
             }
 
+            // Single unified end-to-end cleanup deadline shared across coordinator + backend verification.
+            DateTime cleanupDeadlineUtc = DateTime.UtcNow.AddMilliseconds(cancelTimeoutMs);
+
             if (timedOut)
             {
-                // Initiate controlled cancellation and keep OutputDataReceived alive to receive CANCEL_ACK.
                 try
                 {
                     proc.StandardInput.WriteLine(CancelSignalLine);
@@ -439,9 +444,11 @@ namespace GovernanceLauncher
                 }
                 catch { }
 
+                int coordWaitMs = Math.Max(200, Math.Min(cancelTimeoutMs, Math.Max(200, (int)(cancelTimeoutMs * 0.65))));
                 bool coordExited = false;
-                try { coordExited = proc.WaitForExit(cancelTimeoutMs); } catch { coordExited = false; }
-                cancelAckEvent.WaitOne(250);
+                try { coordExited = proc.WaitForExit(coordWaitMs); } catch { coordExited = false; }
+                int ackWaitMs = Math.Max(0, Math.Min(250, RemainingMs(cleanupDeadlineUtc)));
+                if (ackWaitMs > 0) cancelAckEvent.WaitOne(ackWaitMs);
 
                 if (!coordExited)
                 {
@@ -450,7 +457,8 @@ namespace GovernanceLauncher
                         if (!proc.HasExited)
                         {
                             proc.Kill();
-                            coordExited = proc.WaitForExit(2000);
+                            int killWaitMs = Math.Max(100, Math.Min(1500, RemainingMs(cleanupDeadlineUtc)));
+                            coordExited = proc.WaitForExit(killWaitMs);
                         }
                         else
                         {
@@ -467,20 +475,16 @@ namespace GovernanceLauncher
                 try { proc.CancelErrorRead(); } catch { }
 
                 int srvPid;
-                string srvPath;
-                string srvNodeExe;
-                string srvRuntimeDir;
-                bool ackRec;
-                bool ackOk;
-                bool ackGone;
-                string ackCode;
-                string ackErr;
+                string srvPath, srvNodeExe, srvRuntimeDir, srvStartedAt;
+                bool ackRec, ackOk, ackGone;
+                string ackCode, ackErr;
                 lock (handshakeLock)
                 {
                     srvPid = spawnedServerPid;
                     srvPath = spawnedServerPath;
                     srvNodeExe = spawnedNodeExe;
                     srvRuntimeDir = spawnedRuntimeDir;
+                    srvStartedAt = spawnedStartedAt;
                     ackRec = cancelAckReceived;
                     ackOk = cancelAckOk;
                     ackGone = cancelAckBackendGone;
@@ -488,12 +492,13 @@ namespace GovernanceLauncher
                     ackErr = cancelAckError;
                 }
 
-                // If coordinator confirmed backend termination, we're done; otherwise independently verify/clean up backend!
                 bool backendConfirmedGone = (srvPid <= 0) || (ackRec && ackOk && ackGone);
                 string backendIssue = null;
                 if (!backendConfirmedGone && srvPid > 0)
                 {
-                    backendConfirmedGone = VerifyAndCleanupOwnedBackend(srvPid, srvNodeExe, srvPath, srvRuntimeDir, coordinatorPid, out backendIssue);
+                    backendConfirmedGone = VerifyAndCleanupOwnedBackend(
+                        srvPid, srvNodeExe, srvPath, srvRuntimeDir, srvStartedAt, coordinatorPid, cleanupDeadlineUtc, out backendIssue
+                    );
                 }
 
                 if (!coordExited || !backendConfirmedGone)
@@ -518,14 +523,45 @@ namespace GovernanceLauncher
                 return 1;
             }
 
-            // Coordinator exited before emitting a valid GOVERNANCE_LAUNCHER_READY signal.
+            // C1-R3-01: Coordinator exited early before READY. Never assume spawned backend also exited!
             try { proc.StandardInput.Close(); } catch { }
-            Thread.Sleep(100);
+            Thread.Sleep(50);
+            try { proc.CancelOutputRead(); } catch { }
+            try { proc.CancelErrorRead(); } catch { }
+
+            int earlySrvPid;
+            string earlySrvPath, earlySrvNodeExe, earlySrvRuntimeDir, earlySrvStartedAt;
+            bool earlyAckRec, earlyAckOk, earlyAckGone;
             string errMsg;
             lock (handshakeLock)
             {
+                earlySrvPid = spawnedServerPid;
+                earlySrvPath = spawnedServerPath;
+                earlySrvNodeExe = spawnedNodeExe;
+                earlySrvRuntimeDir = spawnedRuntimeDir;
+                earlySrvStartedAt = spawnedStartedAt;
+                earlyAckRec = cancelAckReceived;
+                earlyAckOk = cancelAckOk;
+                earlyAckGone = cancelAckBackendGone;
                 errMsg = stderrTail.ToString().Trim();
             }
+
+            if (earlySrvPid > 0 && !(earlyAckRec && earlyAckOk && earlyAckGone))
+            {
+                string earlyIssue;
+                bool earlyGone = VerifyAndCleanupOwnedBackend(
+                    earlySrvPid, earlySrvNodeExe, earlySrvPath, earlySrvRuntimeDir, earlySrvStartedAt, coordinatorPid, cleanupDeadlineUtc, out earlyIssue
+                );
+                if (!earlyGone)
+                {
+                    ShowError(
+                        "Governance Launcher coordinator PID " + coordinatorPid + " exited early (code " + earlyExitCode +
+                        ") and backend cleanup failed closed: " + (earlyIssue ?? ("backend PID " + earlySrvPid + " unverified")) + "."
+                    );
+                    return 1;
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(errMsg))
             {
                 errMsg = "Governance Launcher coordinator exited with code " + earlyExitCode + " before completing startup.";
@@ -534,41 +570,211 @@ namespace GovernanceLauncher
             return earlyExitCode != 0 ? earlyExitCode : 1;
         }
 
-        private static bool VerifyAndCleanupOwnedBackend(int serverPid, string expectedNodeExe, string expectedServerPath, string runtimeDir, int coordPid, out string issue)
+        private static int RemainingMs(DateTime deadlineUtc)
+        {
+            double ms = (deadlineUtc - DateTime.UtcNow).TotalMilliseconds;
+            return ms > 0 ? (int)ms : 0;
+        }
+
+        private static List<string> ExtractCommandLineTokens(string commandLine)
+        {
+            var tokens = new List<string>();
+            if (string.IsNullOrWhiteSpace(commandLine)) return tokens;
+            var cur = new StringBuilder();
+            bool inQuotes = false;
+            for (int i = 0; i < commandLine.Length; i++)
+            {
+                char ch = commandLine[i];
+                if (ch == '"')
+                {
+                    inQuotes = !inQuotes;
+                }
+                else if (!inQuotes && char.IsWhiteSpace(ch))
+                {
+                    if (cur.Length > 0) { tokens.Add(cur.ToString()); cur.Length = 0; }
+                }
+                else
+                {
+                    cur.Append(ch);
+                }
+            }
+            if (cur.Length > 0) tokens.Add(cur.ToString());
+            return tokens;
+        }
+
+        private static bool CommandLineMatchesExactScript(string commandLine, string expectedScriptPath)
+        {
+            if (string.IsNullOrWhiteSpace(commandLine) || string.IsNullOrWhiteSpace(expectedScriptPath)) return false;
+            string expectedNorm;
+            try { expectedNorm = Path.GetFullPath(expectedScriptPath); } catch { return false; }
+            List<string> tokens = ExtractCommandLineTokens(commandLine);
+            if (tokens.Count < 2) return false;
+            for (int i = 1; i < tokens.Count; i++)
+            {
+                string arg = tokens[i];
+                if (string.IsNullOrWhiteSpace(arg) || arg.StartsWith("-", StringComparison.Ordinal)) continue;
+                try
+                {
+                    if (string.Equals(Path.GetFullPath(arg), expectedNorm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private static bool VerifyStrictBackendIdentity(
+            WinProcInfo info,
+            int expectedPid,
+            string expectedNodeExe,
+            string expectedServerPath,
+            string currentSid,
+            string spawnedStartedAt,
+            out string issue)
         {
             issue = null;
-            WinProcInfo info = InspectWindowsProcess(serverPid);
-            if (info.Status == "NOT_FOUND")
+            if (info == null || info.Status == "INSPECTION_FAILED")
+            {
+                issue = "backend PID " + expectedPid + " inspection failed (" + (info != null ? (info.Error ?? "unknown") : "null") + ")";
+                return false;
+            }
+            if (info.Status != "FOUND" || info.Pid != expectedPid)
+            {
+                issue = "backend PID " + expectedPid + " status/PID mismatch (" + info.Status + ", pid=" + info.Pid + ")";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(expectedNodeExe) || string.IsNullOrWhiteSpace(expectedServerPath))
+            {
+                issue = "missing expected Node executable or server.js path for PID " + expectedPid;
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(info.Name) ||
+                string.IsNullOrWhiteSpace(info.ExecutablePath) ||
+                string.IsNullOrWhiteSpace(info.CommandLine) ||
+                string.IsNullOrWhiteSpace(info.OwnerSid) ||
+                string.IsNullOrWhiteSpace(info.CreationDate))
+            {
+                issue = "backend PID " + expectedPid + " has incomplete identity fields";
+                return false;
+            }
+
+            string expectedBase = Path.GetFileName(expectedNodeExe);
+            if (!string.Equals(info.Name.Trim(), expectedBase, StringComparison.OrdinalIgnoreCase))
+            {
+                issue = "backend PID " + expectedPid + " executable name mismatch";
+                return false;
+            }
+            try
+            {
+                if (!string.Equals(Path.GetFullPath(info.ExecutablePath), Path.GetFullPath(expectedNodeExe), StringComparison.OrdinalIgnoreCase))
+                {
+                    issue = "backend PID " + expectedPid + " executablePath mismatch";
+                    return false;
+                }
+            }
+            catch
+            {
+                issue = "backend PID " + expectedPid + " executablePath invalid";
+                return false;
+            }
+            if (!string.Equals(info.OwnerSid, currentSid, StringComparison.Ordinal))
+            {
+                issue = "backend PID " + expectedPid + " SID mismatch";
+                return false;
+            }
+            if (!CommandLineMatchesExactScript(info.CommandLine, expectedServerPath))
+            {
+                issue = "backend PID " + expectedPid + " commandLine does not match exact server.js";
+                return false;
+            }
+
+            DateTime procCreated;
+            if (!DateTime.TryParse(info.CreationDate, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out procCreated))
+            {
+                issue = "backend PID " + expectedPid + " has invalid CreationDate";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(spawnedStartedAt))
+            {
+                DateTime spawnDt;
+                if (DateTime.TryParse(spawnedStartedAt, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out spawnDt))
+                {
+                    if (procCreated > spawnDt.AddSeconds(5))
+                    {
+                        issue = "backend PID " + expectedPid + " CreationDate indicates PID reuse";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static bool VerifyAndCleanupOwnedBackend(
+            int serverPid,
+            string expectedNodeExe,
+            string expectedServerPath,
+            string runtimeDir,
+            string spawnedStartedAt,
+            int coordPid,
+            DateTime cleanupDeadlineUtc,
+            out string issue)
+        {
+            issue = null;
+            int rem = RemainingMs(cleanupDeadlineUtc);
+            if (rem <= 0)
+            {
+                issue = "cleanup deadline expired before verifying backend PID " + serverPid;
+                return false;
+            }
+
+            WinProcInfo initial = InspectWindowsProcess(serverPid, Math.Min(3500, rem));
+            if (initial.Status == "NOT_FOUND")
             {
                 CleanupAttemptFile(runtimeDir, coordPid);
                 return true;
             }
-            if (info.Status == "INSPECTION_FAILED")
-            {
-                issue = "backend PID " + serverPid + " inspection failed (" + (info.Error ?? "unknown") + ")";
-                return false;
-            }
-
             string currentSid = WindowsIdentity.GetCurrent().User.Value;
-            if (!string.Equals(info.OwnerSid, currentSid, StringComparison.Ordinal))
+            if (!VerifyStrictBackendIdentity(initial, serverPid, expectedNodeExe, expectedServerPath, currentSid, spawnedStartedAt, out issue))
             {
-                issue = "backend PID " + serverPid + " SID mismatch during fallback cleanup";
-                return false;
-            }
-            if (!string.IsNullOrWhiteSpace(expectedNodeExe) &&
-                !string.Equals(Path.GetFullPath(info.ExecutablePath ?? ""), Path.GetFullPath(expectedNodeExe), StringComparison.OrdinalIgnoreCase))
-            {
-                issue = "backend PID " + serverPid + " executable mismatch during fallback cleanup";
-                return false;
-            }
-            if (!string.IsNullOrWhiteSpace(expectedServerPath) &&
-                (info.CommandLine == null || info.CommandLine.IndexOf(expectedServerPath, StringComparison.OrdinalIgnoreCase) < 0))
-            {
-                issue = "backend PID " + serverPid + " commandLine mismatch during fallback cleanup";
                 return false;
             }
 
-            // Verified owned backend is still alive: attempt bounded taskkill on this exact PID, then re-verify NOT_FOUND.
+            // Two-phase re-inspection immediately before termination to reject PID reuse / identity change.
+            rem = RemainingMs(cleanupDeadlineUtc);
+            if (rem <= 0)
+            {
+                issue = "cleanup deadline expired before pre-termination re-inspection of backend PID " + serverPid;
+                return false;
+            }
+            WinProcInfo reverifyBeforeKill = InspectWindowsProcess(serverPid, Math.Min(2500, rem));
+            if (reverifyBeforeKill.Status == "NOT_FOUND")
+            {
+                CleanupAttemptFile(runtimeDir, coordPid);
+                return true;
+            }
+            string reverifyIssue;
+            if (!VerifyStrictBackendIdentity(reverifyBeforeKill, serverPid, expectedNodeExe, expectedServerPath, currentSid, spawnedStartedAt, out reverifyIssue))
+            {
+                issue = "identity changed before termination (" + reverifyIssue + ")";
+                return false;
+            }
+            if (!string.Equals(reverifyBeforeKill.CreationDate, initial.CreationDate, StringComparison.Ordinal) ||
+                !string.Equals(reverifyBeforeKill.ExecutablePath, initial.ExecutablePath, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(reverifyBeforeKill.CommandLine, initial.CommandLine, StringComparison.Ordinal) ||
+                !string.Equals(reverifyBeforeKill.OwnerSid, initial.OwnerSid, StringComparison.Ordinal))
+            {
+                issue = "backend PID " + serverPid + " identity/CreationDate changed before termination";
+                return false;
+            }
+
+            rem = RemainingMs(cleanupDeadlineUtc);
+            if (rem <= 0)
+            {
+                issue = "cleanup deadline expired before terminating backend PID " + serverPid;
+                return false;
+            }
             try
             {
                 var psi = new ProcessStartInfo
@@ -582,23 +788,36 @@ namespace GovernanceLauncher
                 };
                 using (var tk = Process.Start(psi))
                 {
-                    if (tk != null) tk.WaitForExit(4000);
+                    if (tk != null)
+                    {
+                        if (!tk.WaitForExit(Math.Min(3000, rem)))
+                        {
+                            try { tk.Kill(); } catch { }
+                        }
+                    }
                 }
             }
             catch { }
 
-            for (int i = 0; i < 6; i++)
+            while (RemainingMs(cleanupDeadlineUtc) > 0)
             {
-                WinProcInfo recheck = InspectWindowsProcess(serverPid);
-                if (recheck.Status == "NOT_FOUND")
+                int pollBudget = Math.Min(2500, Math.Max(200, RemainingMs(cleanupDeadlineUtc)));
+                WinProcInfo post = InspectWindowsProcess(serverPid, pollBudget);
+                if (post.Status == "NOT_FOUND")
                 {
                     CleanupAttemptFile(runtimeDir, coordPid);
                     return true;
                 }
-                Thread.Sleep(150);
+                if (post.Status == "INSPECTION_FAILED")
+                {
+                    issue = "post-termination inspection failed for backend PID " + serverPid + " (" + (post.Error ?? "unknown") + ")";
+                    return false;
+                }
+                if (RemainingMs(cleanupDeadlineUtc) <= 0) break;
+                Thread.Sleep(Math.Min(150, RemainingMs(cleanupDeadlineUtc)));
             }
 
-            issue = "backend PID " + serverPid + " remained alive after fallback termination";
+            issue = "backend PID " + serverPid + " remained alive or unverified before cleanup deadline";
             return false;
         }
 
@@ -613,59 +832,114 @@ namespace GovernanceLauncher
             catch { }
         }
 
-        private static WinProcInfo InspectWindowsProcess(int pid)
+        private static WinProcInfo InspectWindowsProcess(int pid, int timeoutMs)
         {
-            try
+            int boundedTimeout = Math.Max(200, Math.Min(8000, timeoutMs));
+            string testInspectScript = Environment.GetEnvironmentVariable("GOVERNANCE_TEST_INSPECT_SCRIPT");
+            string ps;
+            if (!string.IsNullOrWhiteSpace(testInspectScript) && File.Exists(testInspectScript.Trim()))
             {
-                string ps = string.Join("\n", new[]
+                ps = "& '" + testInspectScript.Trim().Replace("'", "''") + "' " + pid;
+            }
+            else
+            {
+                ps = string.Join("\n", new[]
                 {
                     "$ErrorActionPreference = 'Stop'",
                     "$p = Get-CimInstance Win32_Process -Filter \"ProcessId = " + pid + "\"",
                     "if (-not $p) { @{ status = 'NOT_FOUND' } | ConvertTo-Json -Compress; exit 0 }",
                     "$sid = $null",
                     "try { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; if ($o -and $o.Sid) { $sid = [string]$o.Sid } } catch {}",
-                    "@{ status = 'FOUND'; name = $p.Name; executablePath = $p.ExecutablePath; commandLine = $p.CommandLine; ownerSid = $sid } | ConvertTo-Json -Compress"
+                    "$created = if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString('o') } else { $null }",
+                    "@{ status = 'FOUND'; pid = [int]$p.ProcessId; name = $p.Name; executablePath = $p.ExecutablePath; commandLine = $p.CommandLine; ownerSid = $sid; creationDate = $created } | ConvertTo-Json -Compress"
                 });
-                var psi = new ProcessStartInfo
+            }
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = "-NoProfile -NonInteractive -Command \"" + ps.Replace("\"", "\\\"") + "\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+
+            Process p = null;
+            try
+            {
+                p = new Process { StartInfo = psi };
+                var outSb = new StringBuilder();
+                var errSb = new StringBuilder();
+                var outDone = new ManualResetEvent(false);
+                var errDone = new ManualResetEvent(false);
+
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
-                    FileName = "powershell.exe",
-                    Arguments = "-NoProfile -NonInteractive -Command \"" + ps.Replace("\"", "\\\"") + "\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
+                    if (e.Data == null) { try { outDone.Set(); } catch { } return; }
+                    lock (outSb) { if (outSb.Length < MaxStderrChars) outSb.AppendLine(e.Data); }
                 };
-                using (var p = Process.Start(psi))
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
-                    if (p == null) return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "powershell start failed" };
-                    string stdout = p.StandardOutput.ReadToEnd().Trim();
-                    string stderr = p.StandardError.ReadToEnd().Trim();
-                    if (!p.WaitForExit(5000) || p.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
-                    {
-                        return new WinProcInfo { Status = "INSPECTION_FAILED", Error = string.IsNullOrWhiteSpace(stderr) ? "CIM query failed" : stderr };
-                    }
-                    Dictionary<string, object> obj = StrictJsonParser.ParseSingleObject(stdout);
-                    object stObj;
-                    string st = obj.TryGetValue("status", out stObj) ? (stObj as string) : null;
-                    if (st == "NOT_FOUND") return new WinProcInfo { Status = "NOT_FOUND" };
-                    if (st != "FOUND") return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "Unexpected inspection status" };
-                    return new WinProcInfo
-                    {
-                        Status = "FOUND",
-                        Name = obj.ContainsKey("name") ? obj["name"] as string : null,
-                        ExecutablePath = obj.ContainsKey("executablePath") ? obj["executablePath"] as string : null,
-                        CommandLine = obj.ContainsKey("commandLine") ? obj["commandLine"] as string : null,
-                        OwnerSid = obj.ContainsKey("ownerSid") ? obj["ownerSid"] as string : null
-                    };
+                    if (e.Data == null) { try { errDone.Set(); } catch { } return; }
+                    lock (errSb) { if (errSb.Length < MaxStderrChars) errSb.AppendLine(e.Data); }
+                };
+
+                if (!p.Start())
+                {
+                    return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "powershell start failed" };
                 }
+                try { p.StandardInput.Close(); } catch { }
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+
+                if (!p.WaitForExit(boundedTimeout))
+                {
+                    // Kill ONLY this exact PowerShell inspection process on timeout.
+                    try { if (!p.HasExited) { p.Kill(); p.WaitForExit(500); } } catch { }
+                    return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "PowerShell process inspection timed out after " + boundedTimeout + " ms" };
+                }
+
+                outDone.WaitOne(250);
+                errDone.WaitOne(250);
+                string stdout = outSb.ToString().Trim();
+                string stderr = errSb.ToString().Trim();
+
+                if (p.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+                {
+                    return new WinProcInfo { Status = "INSPECTION_FAILED", Error = string.IsNullOrWhiteSpace(stderr) ? "CIM query failed" : stderr };
+                }
+
+                Dictionary<string, object> obj = StrictJsonParser.ParseSingleObject(stdout);
+                object stObj;
+                string st = obj.TryGetValue("status", out stObj) ? (stObj as string) : null;
+                if (st == "NOT_FOUND") return new WinProcInfo { Status = "NOT_FOUND", Pid = pid };
+                if (st != "FOUND") return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "Unexpected inspection status" };
+
+                long foundPid = (obj.ContainsKey("pid") && obj["pid"] is long) ? (long)obj["pid"] : pid;
+                return new WinProcInfo
+                {
+                    Status = "FOUND",
+                    Pid = foundPid,
+                    Name = obj.ContainsKey("name") ? obj["name"] as string : null,
+                    ExecutablePath = obj.ContainsKey("executablePath") ? obj["executablePath"] as string : null,
+                    CommandLine = obj.ContainsKey("commandLine") ? obj["commandLine"] as string : null,
+                    OwnerSid = obj.ContainsKey("ownerSid") ? obj["ownerSid"] as string : null,
+                    CreationDate = obj.ContainsKey("creationDate") ? obj["creationDate"] as string : null
+                };
             }
             catch (Exception ex)
             {
                 return new WinProcInfo { Status = "INSPECTION_FAILED", Error = ex.Message };
             }
+            finally
+            {
+                if (p != null) { try { p.Dispose(); } catch { } }
+            }
         }
 
-        private static void TryRecordSpawnedInfo(string json, int expectedPid, object handshakeLock, ref int srvPid, ref string srvPath, ref string nodeExe, ref string runtimeDir)
+        private static void TryRecordSpawnedInfo(string json, int expectedPid, object handshakeLock, ref int srvPid, ref string srvPath, ref string nodeExe, ref string runtimeDir, ref string startedAt)
         {
             if (expectedPid <= 0) return;
             try
@@ -680,6 +954,7 @@ namespace GovernanceLauncher
                     srvPath = obj.ContainsKey("serverPath") ? obj["serverPath"] as string : null;
                     nodeExe = obj.ContainsKey("nodeExecutable") ? obj["nodeExecutable"] as string : null;
                     runtimeDir = obj.ContainsKey("runtimeDir") ? obj["runtimeDir"] as string : null;
+                    startedAt = obj.ContainsKey("startedAt") ? obj["startedAt"] as string : null;
                 }
             }
             catch { }
