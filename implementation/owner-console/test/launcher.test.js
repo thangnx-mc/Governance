@@ -16,6 +16,8 @@ const {
   discoverEdgeExecutable,
   commandLineMatchesScript,
   isVerifiedServerProcess,
+  getCoordinatorCleanupBudgetMs,
+  cleanupSpawnedServerOnAbort,
   shutdownLauncherOwnedResources,
   launchOwnerConsole,
 } = require('../bin/launch-owner-console');
@@ -590,6 +592,155 @@ test('GOV-P2-3.4-C1: Actual GovernanceLauncher.exe Startup Handshake, Long-Runni
   }
 });
 
+test('GOV-P2-3.4-C1-R2: Unified Cancellation Deadline, Backend Termination Verification, and Unresponsive Coordinator Fallback', async () => {
+  const tmpRoot = makeTempDir('gov-p2-3-4-c1-r2-');
+  const appDir = path.join(tmpRoot, 'App');
+  const desktopDir = path.join(tmpRoot, 'Desktop');
+  const startMenuDir = path.join(tmpRoot, 'StartMenu');
+  const runtimeDir = path.join(tmpRoot, 'runtime');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const consolePort = await getFreePort();
+  const brokerPort = await getFreePort();
+
+  // 1. Unified deadline budget check: coordinator cleanup budget is strictly < total cancel timeout.
+  assert.equal(getCoordinatorCleanupBudgetMs({ cancelTimeoutMs: 10000 }), 7500);
+  assert.ok(getCoordinatorCleanupBudgetMs({ cancelTimeoutMs: 2000 }) < 2000);
+
+  // 2. Deliberately delayed backend termination (FOUND -> FOUND -> NOT_FOUND within budget) succeeds.
+  let pollCountDelayed = 0;
+  const fakeChild = { pid: 88881, exitCode: null, signalCode: null, kill: () => {} };
+  const attemptPath = path.join(runtimeDir, `.launcher.attempt.${process.pid}.json`);
+  fs.writeFileSync(attemptPath, JSON.stringify({ pid: process.pid, serverPid: 88881 }), 'utf8');
+  const delayedRes = await cleanupSpawnedServerOnAbort(fakeChild, runtimeDir, {
+    cancelTimeoutMs: 2000,
+    terminatePidFn: async () => true,
+    inspectProcessFn: async () => {
+      pollCountDelayed += 1;
+      return pollCountDelayed < 3
+        ? { status: 'FOUND', exists: true, pid: 88881 }
+        : { status: 'NOT_FOUND', exists: false, pid: 88881 };
+    },
+  });
+  assert.equal(delayedRes.ok, true);
+  assert.equal(delayedRes.backendVerifiedGone, true);
+  assert.equal(fs.existsSync(attemptPath), false);
+
+  // 3. Backend termination exceeding coordinator cleanup window fails closed with BACKEND_STILL_ALIVE and preserves ownership evidence.
+  fs.writeFileSync(attemptPath, JSON.stringify({ pid: process.pid, serverPid: 88882 }), 'utf8');
+  const stuckChild = { pid: 88882, exitCode: null, signalCode: null, kill: () => {} };
+  const stuckRes = await cleanupSpawnedServerOnAbort(stuckChild, runtimeDir, {
+    cancelTimeoutMs: 600,
+    terminatePidFn: async () => true,
+    inspectProcessFn: async () => ({ status: 'FOUND', exists: true, pid: 88882 }),
+  });
+  assert.equal(stuckRes.ok, false);
+  assert.equal(stuckRes.code, 'BACKEND_STILL_ALIVE');
+  assert.equal(stuckRes.backendVerifiedGone, false);
+  assert.equal(fs.existsSync(attemptPath), true);
+  fs.unlinkSync(attemptPath);
+
+  // 6. Process inspection returning INSPECTION_FAILED is treated as unverified, never NOT_FOUND.
+  fs.writeFileSync(attemptPath, JSON.stringify({ pid: process.pid, serverPid: 88883 }), 'utf8');
+  const failInspectChild = { pid: 88883, exitCode: null, signalCode: null, kill: () => {} };
+  const failInspectRes = await cleanupSpawnedServerOnAbort(failInspectChild, runtimeDir, {
+    cancelTimeoutMs: 600,
+    terminatePidFn: async () => true,
+    inspectProcessFn: async () => ({ status: 'INSPECTION_FAILED', exists: false, pid: 88883, error: 'CIM denied' }),
+  });
+  assert.equal(failInspectRes.ok, false);
+  assert.equal(failInspectRes.code, 'BACKEND_INSPECTION_FAILED');
+  assert.equal(failInspectRes.backendVerifiedGone, false);
+  assert.equal(fs.existsSync(attemptPath), true);
+  fs.unlinkSync(attemptPath);
+
+  // 4 & 5. Real GovernanceLauncher.exe with unresponsive coordinator that spawns a real server.js
+  // and ignores GOVERNANCE_LAUNCHER_CANCEL: EXE kills coordinator after cancelTimeoutMs AND
+  // independently verifies & terminates the orphaned server.js!
+  const unrelatedNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000);'], {
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  let trackedServerPid = null;
+  let trackedCoordPid = null;
+
+  try {
+    const installScript = path.resolve(__dirname, '..', 'packaging', 'install-governance.ps1');
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', installScript,
+      '-InstallDir', appDir,
+      '-DesktopDir', desktopDir,
+      '-StartMenuDir', startMenuDir,
+    ], { windowsHide: true });
+
+    const installedExe = path.join(appDir, 'GovernanceLauncher.exe');
+    const serverScriptPath = path.join(appDir, 'implementation', 'owner-console', 'src', 'server.js');
+    const spawnInfoFile = path.join(tmpRoot, 'unresponsive-spawn.json');
+    const unresponsiveScript = path.join(tmpRoot, 'unresponsive-coord.js');
+    fs.writeFileSync(unresponsiveScript, [
+      `const fs = require('node:fs');`,
+      `const { spawn } = require('node:child_process');`,
+      `const srv = spawn(process.execPath, [${JSON.stringify(serverScriptPath)}], {`,
+      `  cwd: ${JSON.stringify(path.dirname(serverScriptPath))},`,
+      `  env: { ...process.env, OWNER_CONSOLE_PORT: '${consolePort}', BROKER_PORT: '${brokerPort}' },`,
+      `  windowsHide: true,`,
+      `  stdio: ['ignore', 'pipe', 'pipe'],`,
+      `});`,
+      `fs.writeFileSync(${JSON.stringify(spawnInfoFile)}, JSON.stringify({ coordPid: process.pid, serverPid: srv.pid }), 'utf8');`,
+      `process.stdout.write('GOVERNANCE_LAUNCHER_SPAWNED ' + JSON.stringify({`,
+      `  pid: process.pid,`,
+      `  serverPid: srv.pid,`,
+      `  nodeExecutable: process.execPath,`,
+      `  serverPath: ${JSON.stringify(serverScriptPath)},`,
+      `  runtimeDir: ${JSON.stringify(runtimeDir)},`,
+      `}) + '\\n');`,
+      `// Deliberately ignore stdin cancel and hang for 60s.`,
+      `setInterval(() => {}, 60000);`,
+    ].join('\n'), 'utf8');
+
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_TEST_COORDINATOR_SCRIPT: unresponsiveScript,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS: '800',
+        GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '1000',
+      },
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 15000,
+    }));
+
+    const info = JSON.parse(fs.readFileSync(spawnInfoFile, 'utf8'));
+    trackedCoordPid = info.coordPid;
+    trackedServerPid = info.serverPid;
+
+    const coordCheck = await inspectWindowsProcess(trackedCoordPid);
+    const serverCheck = await inspectWindowsProcess(trackedServerPid);
+    assert.equal(coordCheck.status, 'NOT_FOUND', 'Unresponsive coordinator must be terminated');
+    assert.equal(serverCheck.status, 'NOT_FOUND', 'Orphaned server.js must be independently terminated by EXE fallback');
+
+    const unrelatedCheck = await inspectWindowsProcess(unrelatedNode.pid);
+    assert.equal(unrelatedCheck.status, 'FOUND', 'Unrelated Node.js process must remain alive');
+  } finally {
+    if (trackedServerPid) { try { await terminateProcessByPid(trackedServerPid); } catch {} }
+    if (trackedCoordPid) { try { await terminateProcessByPid(trackedCoordPid); } catch {} }
+    if (unrelatedNode && unrelatedNode.pid) {
+      try { await terminateProcessByPid(unrelatedNode.pid); } catch {}
+    }
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      try {
+        execFileSync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Remove-Item -Recurse -Force -LiteralPath '${tmpRoot.replace(/'/g, "''")}' -ErrorAction SilentlyContinue`,
+        ], { windowsHide: true });
+      } catch {}
+    }
+  }
+});
+
 test('GOV-P2-3.4-C1-R1: Startup Timeout Cancellation (Pre/Post Backend Spawn) & Strict Handshake Identity', async () => {
   const tmpRoot = makeTempDir('gov-p2-3-4-c1-r1-');
   const appDir = path.join(tmpRoot, 'App');
@@ -785,6 +936,155 @@ test('GOV-P2-3.4-C1-R1: Startup Timeout Cancellation (Pre/Post Backend Spawn) & 
       try { await shutdownLauncherOwnedResources(existingLaunch.ownership); } catch {}
     }
     await broker.close();
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      try {
+        execFileSync('powershell.exe', [
+          '-NoProfile', '-NonInteractive', '-Command',
+          `Remove-Item -Recurse -Force -LiteralPath '${tmpRoot.replace(/'/g, "''")}' -ErrorAction SilentlyContinue`,
+        ], { windowsHide: true });
+      } catch {}
+    }
+  }
+});
+
+test('GOV-P2-3.4-C1-R2: Unified Cancellation Deadline, Backend Termination Verification, and Unresponsive Coordinator Fallback', async () => {
+  const tmpRoot = makeTempDir('gov-p2-3-4-c1-r2-');
+  const appDir = path.join(tmpRoot, 'App');
+  const desktopDir = path.join(tmpRoot, 'Desktop');
+  const startMenuDir = path.join(tmpRoot, 'StartMenu');
+  const runtimeDir = path.join(tmpRoot, 'runtime');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const consolePort = await getFreePort();
+  const brokerPort = await getFreePort();
+
+  // 1. Unified deadline budget check: coordinator cleanup budget is strictly < total cancel timeout.
+  assert.equal(getCoordinatorCleanupBudgetMs({ cancelTimeoutMs: 10000 }), 7500);
+  assert.ok(getCoordinatorCleanupBudgetMs({ cancelTimeoutMs: 2000 }) < 2000);
+
+  // 2. Deliberately delayed backend termination (FOUND -> FOUND -> NOT_FOUND within budget) succeeds.
+  let pollCountDelayed = 0;
+  const fakeChild = { pid: 88881, exitCode: null, signalCode: null, kill: () => {} };
+  const attemptPath = path.join(runtimeDir, `.launcher.attempt.${process.pid}.json`);
+  fs.writeFileSync(attemptPath, JSON.stringify({ pid: process.pid, serverPid: 88881 }), 'utf8');
+  const delayedRes = await cleanupSpawnedServerOnAbort(fakeChild, runtimeDir, {
+    cancelTimeoutMs: 2000,
+    terminatePidFn: async () => true,
+    inspectProcessFn: async () => {
+      pollCountDelayed += 1;
+      return pollCountDelayed < 3
+        ? { status: 'FOUND', exists: true, pid: 88881 }
+        : { status: 'NOT_FOUND', exists: false, pid: 88881 };
+    },
+  });
+  assert.equal(delayedRes.ok, true);
+  assert.equal(delayedRes.backendVerifiedGone, true);
+  assert.equal(fs.existsSync(attemptPath), false);
+
+  // 3. Backend termination exceeding coordinator cleanup window fails closed with BACKEND_STILL_ALIVE and preserves ownership evidence.
+  fs.writeFileSync(attemptPath, JSON.stringify({ pid: process.pid, serverPid: 88882 }), 'utf8');
+  const stuckChild = { pid: 88882, exitCode: null, signalCode: null, kill: () => {} };
+  const stuckRes = await cleanupSpawnedServerOnAbort(stuckChild, runtimeDir, {
+    cancelTimeoutMs: 600,
+    terminatePidFn: async () => true,
+    inspectProcessFn: async () => ({ status: 'FOUND', exists: true, pid: 88882 }),
+  });
+  assert.equal(stuckRes.ok, false);
+  assert.equal(stuckRes.code, 'BACKEND_STILL_ALIVE');
+  assert.equal(stuckRes.backendVerifiedGone, false);
+  assert.equal(fs.existsSync(attemptPath), true);
+  fs.unlinkSync(attemptPath);
+
+  // 6. Process inspection returning INSPECTION_FAILED is treated as unverified, never NOT_FOUND.
+  fs.writeFileSync(attemptPath, JSON.stringify({ pid: process.pid, serverPid: 88883 }), 'utf8');
+  const failInspectChild = { pid: 88883, exitCode: null, signalCode: null, kill: () => {} };
+  const failInspectRes = await cleanupSpawnedServerOnAbort(failInspectChild, runtimeDir, {
+    cancelTimeoutMs: 600,
+    terminatePidFn: async () => true,
+    inspectProcessFn: async () => ({ status: 'INSPECTION_FAILED', exists: false, pid: 88883, error: 'CIM denied' }),
+  });
+  assert.equal(failInspectRes.ok, false);
+  assert.equal(failInspectRes.code, 'BACKEND_INSPECTION_FAILED');
+  assert.equal(failInspectRes.backendVerifiedGone, false);
+  assert.equal(fs.existsSync(attemptPath), true);
+  fs.unlinkSync(attemptPath);
+
+  // 4 & 5. Real GovernanceLauncher.exe with unresponsive coordinator that spawns a real server.js
+  // and ignores GOVERNANCE_LAUNCHER_CANCEL: EXE kills coordinator after cancelTimeoutMs AND
+  // independently verifies & terminates the orphaned server.js!
+  const unrelatedNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000);'], {
+    windowsHide: true,
+    stdio: 'ignore',
+  });
+  let trackedServerPid = null;
+  let trackedCoordPid = null;
+
+  try {
+    const installScript = path.resolve(__dirname, '..', 'packaging', 'install-governance.ps1');
+    execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', installScript,
+      '-InstallDir', appDir,
+      '-DesktopDir', desktopDir,
+      '-StartMenuDir', startMenuDir,
+    ], { windowsHide: true });
+
+    const installedExe = path.join(appDir, 'GovernanceLauncher.exe');
+    const serverScriptPath = path.join(appDir, 'implementation', 'owner-console', 'src', 'server.js');
+    const spawnInfoFile = path.join(tmpRoot, 'unresponsive-spawn.json');
+    const unresponsiveScript = path.join(tmpRoot, 'unresponsive-coord.js');
+    fs.writeFileSync(unresponsiveScript, [
+      `const fs = require('node:fs');`,
+      `const { spawn } = require('node:child_process');`,
+      `const srv = spawn(process.execPath, [${JSON.stringify(serverScriptPath)}], {`,
+      `  cwd: ${JSON.stringify(path.dirname(serverScriptPath))},`,
+      `  env: { ...process.env, OWNER_CONSOLE_PORT: '${consolePort}', BROKER_PORT: '${brokerPort}' },`,
+      `  windowsHide: true,`,
+      `  stdio: ['ignore', 'pipe', 'pipe'],`,
+      `});`,
+      `fs.writeFileSync(${JSON.stringify(spawnInfoFile)}, JSON.stringify({ coordPid: process.pid, serverPid: srv.pid }), 'utf8');`,
+      `process.stdout.write('GOVERNANCE_LAUNCHER_SPAWNED ' + JSON.stringify({`,
+      `  pid: process.pid,`,
+      `  serverPid: srv.pid,`,
+      `  nodeExecutable: process.execPath,`,
+      `  serverPath: ${JSON.stringify(serverScriptPath)},`,
+      `  runtimeDir: ${JSON.stringify(runtimeDir)},`,
+      `}) + '\\n');`,
+      `// Deliberately ignore stdin cancel and hang for 60s.`,
+      `setInterval(() => {}, 60000);`,
+    ].join('\n'), 'utf8');
+
+    assert.throws(() => execFileSync(installedExe, [], {
+      env: {
+        ...process.env,
+        GOVERNANCE_TEST_COORDINATOR_SCRIPT: unresponsiveScript,
+        GOVERNANCE_NO_ERROR_DIALOG: '1',
+        GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS: '800',
+        GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS: '1000',
+      },
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 15000,
+    }));
+
+    const info = JSON.parse(fs.readFileSync(spawnInfoFile, 'utf8'));
+    trackedCoordPid = info.coordPid;
+    trackedServerPid = info.serverPid;
+
+    const coordCheck = await inspectWindowsProcess(trackedCoordPid);
+    const serverCheck = await inspectWindowsProcess(trackedServerPid);
+    assert.equal(coordCheck.status, 'NOT_FOUND', 'Unresponsive coordinator must be terminated');
+    assert.equal(serverCheck.status, 'NOT_FOUND', 'Orphaned server.js must be independently terminated by EXE fallback');
+
+    const unrelatedCheck = await inspectWindowsProcess(unrelatedNode.pid);
+    assert.equal(unrelatedCheck.status, 'FOUND', 'Unrelated Node.js process must remain alive');
+  } finally {
+    if (trackedServerPid) { try { await terminateProcessByPid(trackedServerPid); } catch {} }
+    if (trackedCoordPid) { try { await terminateProcessByPid(trackedCoordPid); } catch {} }
+    if (unrelatedNode && unrelatedNode.pid) {
+      try { await terminateProcessByPid(unrelatedNode.pid); } catch {}
+    }
     try {
       fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     } catch {

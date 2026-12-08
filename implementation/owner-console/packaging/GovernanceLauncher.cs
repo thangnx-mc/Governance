@@ -1,13 +1,15 @@
 // Governance Transitional Windows GUI Launcher (.NET Framework 4.x WinExe).
 // Zero console window; resolves install root dynamically; verifies Node.js runtime;
-// enforces strict JSON handshake (ok===true, exact pid===proc.Id, no duplicate keys/trailing data)
-// and bounded controlled cancellation (GOVERNANCE_LAUNCHER_CANCEL) on startup timeout.
+// enforces strict JSON handshake (ok===true, exact pid===proc.Id, no duplicate keys/trailing data),
+// unified cancellation deadline, CANCEL_ACK verification, and independent fallback backend
+// identity/termination verification so an unresponsive coordinator cannot leave an orphaned backend.
 
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -114,7 +116,7 @@ namespace GovernanceLauncher
                 SkipWs();
                 if (_pos >= _src.Length) throw new FormatException("Unterminated JSON array.");
                 if (_src[_pos] == ']') { _pos++; break; }
-                if (_src[_pos] != ',') throw new FormatException("Expected ',' or ']'.");
+                if (_pos != _src.Length && _src[_pos] != ',') throw new FormatException("Expected ',' or ']'.");
                 _pos++;
             }
             return list;
@@ -209,13 +211,25 @@ namespace GovernanceLauncher
         }
     }
 
+    internal sealed class WinProcInfo
+    {
+        public string Status; // FOUND | NOT_FOUND | INSPECTION_FAILED
+        public string Name;
+        public string ExecutablePath;
+        public string CommandLine;
+        public string OwnerSid;
+        public string Error;
+    }
+
     internal static class Program
     {
         private const string AppTitle = "Governance Owner Console";
         private const string ReadyPrefix = "GOVERNANCE_LAUNCHER_READY ";
+        private const string SpawnedPrefix = "GOVERNANCE_LAUNCHER_SPAWNED ";
+        private const string CancelAckPrefix = "GOVERNANCE_LAUNCHER_CANCEL_ACK ";
         private const string CancelSignalLine = "GOVERNANCE_LAUNCHER_CANCEL";
         private const int DefaultStartupTimeoutMs = 30000;
-        private const int DefaultCancelTimeoutMs = 5000;
+        private const int DefaultCancelTimeoutMs = 10000;
         private const int MaxStderrChars = 4096;
 
         [STAThread]
@@ -268,8 +282,8 @@ namespace GovernanceLauncher
                     launcherScript = overrideScript.Trim();
                 }
 
-                int startupTimeoutMs = ReadIntEnv("GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS", DefaultStartupTimeoutMs, 100);
-                int cancelTimeoutMs = ReadIntEnv("GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS", DefaultCancelTimeoutMs, 200);
+                int startupTimeoutMs = ReadIntEnv("GOVERNANCE_LAUNCHER_STARTUP_TIMEOUT_MS", DefaultStartupTimeoutMs, 100, 120000);
+                int cancelTimeoutMs = ReadIntEnv("GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS", DefaultCancelTimeoutMs, 500, 30000);
                 return RunCoordinatorHandshake(nodeExe, launcherScript, startupTimeoutMs, cancelTimeoutMs);
             }
             catch (Exception ex)
@@ -293,9 +307,11 @@ namespace GovernanceLauncher
                 RedirectStandardError = true
             };
             psi.EnvironmentVariables["GOVERNANCE_NO_ERROR_DIALOG"] = "1";
+            psi.EnvironmentVariables["GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS"] = cancelTimeoutMs.ToString(CultureInfo.InvariantCulture);
 
             var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var doneEvent = new ManualResetEvent(false);
+            var cancelAckEvent = new ManualResetEvent(false);
             var handshakeLock = new object();
             var stderrTail = new StringBuilder();
             bool readyReceived = false;
@@ -304,19 +320,45 @@ namespace GovernanceLauncher
             int earlyExitCode = 1;
             int coordinatorPid = -1;
 
+            int spawnedServerPid = -1;
+            string spawnedServerPath = null;
+            string spawnedNodeExe = null;
+            string spawnedRuntimeDir = null;
+
+            bool cancelAckReceived = false;
+            bool cancelAckOk = false;
+            bool cancelAckBackendGone = false;
+            string cancelAckCode = null;
+            string cancelAckError = null;
+
             proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
             {
                 if (e.Data == null) return;
                 string line = e.Data.Trim();
+
+                if (line.StartsWith(SpawnedPrefix, StringComparison.Ordinal))
+                {
+                    string jsonPart = line.Substring(SpawnedPrefix.Length).Trim();
+                    TryRecordSpawnedInfo(jsonPart, coordinatorPid, handshakeLock, ref spawnedServerPid, ref spawnedServerPath, ref spawnedNodeExe, ref spawnedRuntimeDir);
+                    return;
+                }
+
+                if (line.StartsWith(CancelAckPrefix, StringComparison.Ordinal))
+                {
+                    string jsonPart = line.Substring(CancelAckPrefix.Length).Trim();
+                    TryRecordCancelAck(jsonPart, coordinatorPid, handshakeLock, ref cancelAckReceived, ref cancelAckOk, ref cancelAckBackendGone, ref cancelAckCode, ref cancelAckError, cancelAckEvent);
+                    return;
+                }
+
                 if (!line.StartsWith(ReadyPrefix, StringComparison.Ordinal)) return;
-                string jsonPart = line.Substring(ReadyPrefix.Length).Trim();
+                string readyJson = line.Substring(ReadyPrefix.Length).Trim();
 
                 lock (handshakeLock)
                 {
                     if (readyReceived || exitedEarly || timedOut) return;
                     try { if (proc.HasExited) return; } catch { return; }
 
-                    if (IsValidReadyJson(jsonPart, coordinatorPid))
+                    if (IsValidReadyJson(readyJson, coordinatorPid))
                     {
                         readyReceived = true;
                         try { doneEvent.Set(); } catch { }
@@ -344,10 +386,13 @@ namespace GovernanceLauncher
             {
                 lock (handshakeLock)
                 {
-                    if (readyReceived) return;
-                    exitedEarly = true;
-                    try { earlyExitCode = proc.ExitCode; } catch { earlyExitCode = 1; }
-                    try { doneEvent.Set(); } catch { }
+                    if (!readyReceived && !timedOut)
+                    {
+                        exitedEarly = true;
+                        try { earlyExitCode = proc.ExitCode; } catch { earlyExitCode = 1; }
+                        try { doneEvent.Set(); } catch { }
+                    }
+                    try { cancelAckEvent.Set(); } catch { }
                 }
             };
 
@@ -377,8 +422,6 @@ namespace GovernanceLauncher
 
             if (isReady)
             {
-                // Close StandardInput (EOF) without sending cancel, detach async readers, and exit 0
-                // while the coordinator and backend remain alive.
                 try { proc.StandardInput.Close(); } catch { }
                 try { proc.CancelOutputRead(); } catch { }
                 try { proc.CancelErrorRead(); } catch { }
@@ -387,10 +430,7 @@ namespace GovernanceLauncher
 
             if (timedOut)
             {
-                try { proc.CancelOutputRead(); } catch { }
-                try { proc.CancelErrorRead(); } catch { }
-
-                // Initiate controlled cancellation of the exact coordinator process we started.
+                // Initiate controlled cancellation and keep OutputDataReceived alive to receive CANCEL_ACK.
                 try
                 {
                     proc.StandardInput.WriteLine(CancelSignalLine);
@@ -399,41 +439,82 @@ namespace GovernanceLauncher
                 }
                 catch { }
 
-                bool exitedOnCancel = false;
-                try { exitedOnCancel = proc.WaitForExit(cancelTimeoutMs); } catch { exitedOnCancel = false; }
+                bool coordExited = false;
+                try { coordExited = proc.WaitForExit(cancelTimeoutMs); } catch { coordExited = false; }
+                cancelAckEvent.WaitOne(250);
 
-                if (!exitedOnCancel)
+                if (!coordExited)
                 {
-                    // Fallback: terminate ONLY this exact coordinator process PID if unresponsive.
                     try
                     {
                         if (!proc.HasExited)
                         {
                             proc.Kill();
-                            exitedOnCancel = proc.WaitForExit(2000);
+                            coordExited = proc.WaitForExit(2000);
                         }
                         else
                         {
-                            exitedOnCancel = true;
+                            coordExited = true;
                         }
                     }
                     catch
                     {
-                        exitedOnCancel = false;
+                        coordExited = false;
                     }
                 }
 
-                if (!exitedOnCancel)
+                try { proc.CancelOutputRead(); } catch { }
+                try { proc.CancelErrorRead(); } catch { }
+
+                int srvPid;
+                string srvPath;
+                string srvNodeExe;
+                string srvRuntimeDir;
+                bool ackRec;
+                bool ackOk;
+                bool ackGone;
+                string ackCode;
+                string ackErr;
+                lock (handshakeLock)
                 {
+                    srvPid = spawnedServerPid;
+                    srvPath = spawnedServerPath;
+                    srvNodeExe = spawnedNodeExe;
+                    srvRuntimeDir = spawnedRuntimeDir;
+                    ackRec = cancelAckReceived;
+                    ackOk = cancelAckOk;
+                    ackGone = cancelAckBackendGone;
+                    ackCode = cancelAckCode;
+                    ackErr = cancelAckError;
+                }
+
+                // If coordinator confirmed backend termination, we're done; otherwise independently verify/clean up backend!
+                bool backendConfirmedGone = (srvPid <= 0) || (ackRec && ackOk && ackGone);
+                string backendIssue = null;
+                if (!backendConfirmedGone && srvPid > 0)
+                {
+                    backendConfirmedGone = VerifyAndCleanupOwnedBackend(srvPid, srvNodeExe, srvPath, srvRuntimeDir, coordinatorPid, out backendIssue);
+                }
+
+                if (!coordExited || !backendConfirmedGone)
+                {
+                    var parts = new List<string>();
+                    if (!coordExited) parts.Add("coordinator PID " + coordinatorPid + " still running");
+                    if (!backendConfirmedGone)
+                    {
+                        parts.Add(backendIssue ?? (ackErr ?? ("backend PID " + srvPid + " unverified (" + (ackCode ?? "UNKNOWN") + ")")));
+                    }
                     ShowError(
-                        "Governance Launcher timed out after " + startupTimeoutMs + " ms and could not verify exit of coordinator PID " + coordinatorPid + "."
+                        "Governance Launcher timed out after " + startupTimeoutMs + " ms and failed closed during cleanup: " +
+                        string.Join("; ", parts.ToArray()) + "."
                     );
                     return 1;
                 }
 
-                ShowError(
-                    "Governance Launcher timed out after " + startupTimeoutMs + " ms waiting for startup readiness (cancelled coordinator PID " + coordinatorPid + ")."
-                );
+                string cleanedMsg = srvPid > 0
+                    ? " (cancelled coordinator PID " + coordinatorPid + " and verified backend PID " + srvPid + " exited)"
+                    : " (cancelled coordinator PID " + coordinatorPid + ")";
+                ShowError("Governance Launcher timed out after " + startupTimeoutMs + " ms waiting for startup readiness" + cleanedMsg + ".");
                 return 1;
             }
 
@@ -451,6 +532,180 @@ namespace GovernanceLauncher
             }
             ShowError(errMsg);
             return earlyExitCode != 0 ? earlyExitCode : 1;
+        }
+
+        private static bool VerifyAndCleanupOwnedBackend(int serverPid, string expectedNodeExe, string expectedServerPath, string runtimeDir, int coordPid, out string issue)
+        {
+            issue = null;
+            WinProcInfo info = InspectWindowsProcess(serverPid);
+            if (info.Status == "NOT_FOUND")
+            {
+                CleanupAttemptFile(runtimeDir, coordPid);
+                return true;
+            }
+            if (info.Status == "INSPECTION_FAILED")
+            {
+                issue = "backend PID " + serverPid + " inspection failed (" + (info.Error ?? "unknown") + ")";
+                return false;
+            }
+
+            string currentSid = WindowsIdentity.GetCurrent().User.Value;
+            if (!string.Equals(info.OwnerSid, currentSid, StringComparison.Ordinal))
+            {
+                issue = "backend PID " + serverPid + " SID mismatch during fallback cleanup";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(expectedNodeExe) &&
+                !string.Equals(Path.GetFullPath(info.ExecutablePath ?? ""), Path.GetFullPath(expectedNodeExe), StringComparison.OrdinalIgnoreCase))
+            {
+                issue = "backend PID " + serverPid + " executable mismatch during fallback cleanup";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(expectedServerPath) &&
+                (info.CommandLine == null || info.CommandLine.IndexOf(expectedServerPath, StringComparison.OrdinalIgnoreCase) < 0))
+            {
+                issue = "backend PID " + serverPid + " commandLine mismatch during fallback cleanup";
+                return false;
+            }
+
+            // Verified owned backend is still alive: attempt bounded taskkill on this exact PID, then re-verify NOT_FOUND.
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "taskkill.exe",
+                    Arguments = "/PID " + serverPid + " /T /F",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var tk = Process.Start(psi))
+                {
+                    if (tk != null) tk.WaitForExit(4000);
+                }
+            }
+            catch { }
+
+            for (int i = 0; i < 6; i++)
+            {
+                WinProcInfo recheck = InspectWindowsProcess(serverPid);
+                if (recheck.Status == "NOT_FOUND")
+                {
+                    CleanupAttemptFile(runtimeDir, coordPid);
+                    return true;
+                }
+                Thread.Sleep(150);
+            }
+
+            issue = "backend PID " + serverPid + " remained alive after fallback termination";
+            return false;
+        }
+
+        private static void CleanupAttemptFile(string runtimeDir, int coordPid)
+        {
+            if (string.IsNullOrWhiteSpace(runtimeDir) || coordPid <= 0) return;
+            try
+            {
+                string attemptPath = Path.Combine(runtimeDir, ".launcher.attempt." + coordPid + ".json");
+                if (File.Exists(attemptPath)) File.Delete(attemptPath);
+            }
+            catch { }
+        }
+
+        private static WinProcInfo InspectWindowsProcess(int pid)
+        {
+            try
+            {
+                string ps = string.Join("\n", new[]
+                {
+                    "$ErrorActionPreference = 'Stop'",
+                    "$p = Get-CimInstance Win32_Process -Filter \"ProcessId = " + pid + "\"",
+                    "if (-not $p) { @{ status = 'NOT_FOUND' } | ConvertTo-Json -Compress; exit 0 }",
+                    "$sid = $null",
+                    "try { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; if ($o -and $o.Sid) { $sid = [string]$o.Sid } } catch {}",
+                    "@{ status = 'FOUND'; name = $p.Name; executablePath = $p.ExecutablePath; commandLine = $p.CommandLine; ownerSid = $sid } | ConvertTo-Json -Compress"
+                });
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -NonInteractive -Command \"" + ps.Replace("\"", "\\\"") + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "powershell start failed" };
+                    string stdout = p.StandardOutput.ReadToEnd().Trim();
+                    string stderr = p.StandardError.ReadToEnd().Trim();
+                    if (!p.WaitForExit(5000) || p.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout))
+                    {
+                        return new WinProcInfo { Status = "INSPECTION_FAILED", Error = string.IsNullOrWhiteSpace(stderr) ? "CIM query failed" : stderr };
+                    }
+                    Dictionary<string, object> obj = StrictJsonParser.ParseSingleObject(stdout);
+                    object stObj;
+                    string st = obj.TryGetValue("status", out stObj) ? (stObj as string) : null;
+                    if (st == "NOT_FOUND") return new WinProcInfo { Status = "NOT_FOUND" };
+                    if (st != "FOUND") return new WinProcInfo { Status = "INSPECTION_FAILED", Error = "Unexpected inspection status" };
+                    return new WinProcInfo
+                    {
+                        Status = "FOUND",
+                        Name = obj.ContainsKey("name") ? obj["name"] as string : null,
+                        ExecutablePath = obj.ContainsKey("executablePath") ? obj["executablePath"] as string : null,
+                        CommandLine = obj.ContainsKey("commandLine") ? obj["commandLine"] as string : null,
+                        OwnerSid = obj.ContainsKey("ownerSid") ? obj["ownerSid"] as string : null
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                return new WinProcInfo { Status = "INSPECTION_FAILED", Error = ex.Message };
+            }
+        }
+
+        private static void TryRecordSpawnedInfo(string json, int expectedPid, object handshakeLock, ref int srvPid, ref string srvPath, ref string nodeExe, ref string runtimeDir)
+        {
+            if (expectedPid <= 0) return;
+            try
+            {
+                Dictionary<string, object> obj = StrictJsonParser.ParseSingleObject(json);
+                object pObj, sObj;
+                if (!obj.TryGetValue("pid", out pObj) || !(pObj is long) || (long)pObj != (long)expectedPid) return;
+                if (!obj.TryGetValue("serverPid", out sObj) || !(sObj is long) || (long)sObj <= 0) return;
+                lock (handshakeLock)
+                {
+                    srvPid = (int)(long)sObj;
+                    srvPath = obj.ContainsKey("serverPath") ? obj["serverPath"] as string : null;
+                    nodeExe = obj.ContainsKey("nodeExecutable") ? obj["nodeExecutable"] as string : null;
+                    runtimeDir = obj.ContainsKey("runtimeDir") ? obj["runtimeDir"] as string : null;
+                }
+            }
+            catch { }
+        }
+
+        private static void TryRecordCancelAck(string json, int expectedPid, object handshakeLock, ref bool rec, ref bool ok, ref bool gone, ref string code, ref string err, ManualResetEvent evt)
+        {
+            if (expectedPid <= 0) return;
+            try
+            {
+                Dictionary<string, object> obj = StrictJsonParser.ParseSingleObject(json);
+                object pObj, okObj, gObj;
+                if (!obj.TryGetValue("pid", out pObj) || !(pObj is long) || (long)pObj != (long)expectedPid) return;
+                if (!obj.TryGetValue("ok", out okObj) || !(okObj is bool)) return;
+                if (!obj.TryGetValue("backendVerifiedGone", out gObj) || !(gObj is bool)) return;
+                lock (handshakeLock)
+                {
+                    rec = true;
+                    ok = (bool)okObj;
+                    gone = (bool)gObj;
+                    code = obj.ContainsKey("code") ? obj["code"] as string : null;
+                    err = obj.ContainsKey("error") ? obj["error"] as string : null;
+                }
+                try { evt.Set(); } catch { }
+            }
+            catch { }
         }
 
         private static bool IsValidReadyJson(string json, int expectedPid)
@@ -478,11 +733,11 @@ namespace GovernanceLauncher
             }
         }
 
-        private static int ReadIntEnv(string name, int defaultValue, int minValue)
+        private static int ReadIntEnv(string name, int defaultValue, int minValue, int maxValue)
         {
             string raw = Environment.GetEnvironmentVariable(name);
             int parsed;
-            if (!string.IsNullOrWhiteSpace(raw) && int.TryParse(raw.Trim(), out parsed) && parsed >= minValue)
+            if (!string.IsNullOrWhiteSpace(raw) && int.TryParse(raw.Trim(), out parsed) && parsed >= minValue && parsed <= maxValue)
             {
                 return parsed;
             }

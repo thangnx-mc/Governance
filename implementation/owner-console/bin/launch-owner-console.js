@@ -22,7 +22,10 @@ const DEFAULT_EDGE_EXE = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\
 const LAUNCHER_LOCK_FILE = '.launcher.lock';
 const LAUNCHER_COORD_LOCK_FILE = '.launcher.coord.lock';
 const READY_SIGNAL_PREFIX = 'GOVERNANCE_LAUNCHER_READY ';
+const SPAWNED_SIGNAL_PREFIX = 'GOVERNANCE_LAUNCHER_SPAWNED ';
+const CANCEL_ACK_PREFIX = 'GOVERNANCE_LAUNCHER_CANCEL_ACK ';
 const CANCEL_SIGNAL_LINE = 'GOVERNANCE_LAUNCHER_CANCEL';
+const DEFAULT_CANCEL_TIMEOUT_MS = 10000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -563,25 +566,83 @@ async function shutdownLauncherOwnedResources(ownership, options = {}) {
   return { ok: true, stoppedServer: true };
 }
 
-async function cleanupSpawnedServerOnAbort(serverProc, runtimeDir) {
-  if (serverProc && serverProc.pid && serverProc.exitCode === null && serverProc.signalCode === null) {
+function getAttemptFilePath(runtimeDir, coordPid = process.pid) {
+  return path.join(runtimeDir, `.launcher.attempt.${coordPid}.json`);
+}
+
+function getCoordinatorCleanupBudgetMs(options = {}) {
+  const raw = Number.isInteger(options.cancelTimeoutMs)
+    ? options.cancelTimeoutMs
+    : Number(process.env.GOVERNANCE_LAUNCHER_CANCEL_TIMEOUT_MS || DEFAULT_CANCEL_TIMEOUT_MS);
+  const total = Number.isFinite(raw) ? Math.min(30000, Math.max(500, raw)) : DEFAULT_CANCEL_TIMEOUT_MS;
+  return Math.max(400, Math.min(total - 1000, Math.floor(total * 0.75)));
+}
+
+async function cleanupSpawnedServerOnAbort(serverProc, runtimeDir, options = {}) {
+  if (!serverProc || !serverProc.pid) {
+    return { ok: true, serverPid: null, backendVerifiedGone: true };
+  }
+  const serverPid = serverProc.pid;
+  const budgetMs = getCoordinatorCleanupBudgetMs(options);
+  const deadline = Date.now() + budgetMs;
+  const terminateFn = typeof options.terminatePidFn === 'function'
+    ? options.terminatePidFn
+    : winInspect.terminateProcessByPid;
+  const inspectFn = typeof options.inspectProcessFn === 'function'
+    ? options.inspectProcessFn
+    : winInspect.inspectWindowsProcess;
+
+  const termBudget = Math.max(400, Math.min(4000, Math.floor(budgetMs * 0.5)));
+  if (serverProc.exitCode === null && serverProc.signalCode === null) {
     try {
-      await winInspect.terminateProcessByPid(serverProc.pid);
+      await terminateFn(serverPid, { timeoutMs: termBudget });
     } catch {
       try { serverProc.kill(); } catch {}
     }
   }
-  if (runtimeDir && serverProc && serverProc.pid) {
+
+  let lastCheck = { status: 'INSPECTION_FAILED', exists: false };
+  while (true) {
+    const remaining = deadline - Date.now();
     try {
-      const lockPath = path.join(runtimeDir, LAUNCHER_LOCK_FILE);
-      if (fs.existsSync(lockPath)) {
-        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-        if (parsed && parsed.serverPid === serverProc.pid && parsed.launcherPid === process.pid) {
-          fs.unlinkSync(lockPath);
-        }
+      lastCheck = await inspectFn(serverPid, { timeoutMs: Math.max(400, Math.min(3000, remaining > 0 ? remaining : 1000)) });
+    } catch (err) {
+      lastCheck = { status: 'INSPECTION_FAILED', exists: false, error: err ? err.message : 'Inspection error' };
+    }
+    if (lastCheck && lastCheck.status === 'NOT_FOUND') {
+      if (runtimeDir) {
+        try {
+          const lockPath = path.join(runtimeDir, LAUNCHER_LOCK_FILE);
+          if (fs.existsSync(lockPath)) {
+            const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+            if (parsed && parsed.serverPid === serverPid && parsed.launcherPid === process.pid) {
+              fs.unlinkSync(lockPath);
+            }
+          }
+        } catch {}
+        try {
+          const attemptPath = getAttemptFilePath(runtimeDir, process.pid);
+          if (fs.existsSync(attemptPath)) fs.unlinkSync(attemptPath);
+        } catch {}
       }
-    } catch {}
+      return { ok: true, serverPid, backendVerifiedGone: true };
+    }
+    if (Date.now() >= deadline) break;
+    await sleep(100);
   }
+
+  const code = lastCheck && lastCheck.status === 'INSPECTION_FAILED'
+    ? 'BACKEND_INSPECTION_FAILED'
+    : 'BACKEND_STILL_ALIVE';
+  return {
+    ok: false,
+    serverPid,
+    backendVerifiedGone: false,
+    code,
+    error: lastCheck && lastCheck.status === 'INSPECTION_FAILED'
+      ? `Unable to verify termination of Owner Console PID ${serverPid}: process inspection failed.`
+      : `Owner Console PID ${serverPid} remained alive after ${budgetMs} ms cancellation cleanup budget.`,
+  };
 }
 
 function throwIfAborted(signal) {
@@ -699,6 +760,25 @@ async function launchOwnerConsole(options = {}) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    if (serverProc && serverProc.pid) {
+      const attemptMeta = {
+        pid: process.pid,
+        serverPid: serverProc.pid,
+        nodeExecutable: nodeCheck.nodeExecutable,
+        serverPath: installCheck.serverPath,
+        runtimeDir,
+        startedAt: new Date().toISOString(),
+      };
+      try {
+        fs.writeFileSync(getAttemptFilePath(runtimeDir, process.pid), JSON.stringify(attemptMeta, null, 2) + '\n', 'utf8');
+      } catch {}
+      if (typeof options.onServerSpawned === 'function') {
+        options.onServerSpawned(attemptMeta);
+      } else if (require.main === module) {
+        process.stdout.write(`${SPAWNED_SIGNAL_PREFIX}${JSON.stringify(attemptMeta)}\n`);
+      }
+    }
+
     let info;
     try {
       info = await new Promise((resolve, reject) => {
@@ -748,7 +828,8 @@ async function launchOwnerConsole(options = {}) {
         });
       });
     } catch (waitErr) {
-      await cleanupSpawnedServerOnAbort(serverProc, runtimeDir);
+      const cleanupRes = await cleanupSpawnedServerOnAbort(serverProc, runtimeDir, options);
+      waitErr.cleanupResult = cleanupRes;
       throw waitErr;
     }
 
@@ -775,6 +856,10 @@ async function launchOwnerConsole(options = {}) {
         startedAt: new Date().toISOString(),
       };
       fs.writeFileSync(path.join(runtimeDir, LAUNCHER_LOCK_FILE), JSON.stringify(lockMeta, null, 2) + '\n', 'utf8');
+      try {
+        const attemptPath = getAttemptFilePath(runtimeDir, process.pid);
+        if (fs.existsSync(attemptPath)) fs.unlinkSync(attemptPath);
+      } catch {}
 
       return {
         ok: true,
@@ -799,7 +884,8 @@ async function launchOwnerConsole(options = {}) {
       };
     } catch (err) {
       // Clean up only the serverProc just spawned by this failed/cancelled startup attempt.
-      await cleanupSpawnedServerOnAbort(serverProc, runtimeDir);
+      const cleanupRes = await cleanupSpawnedServerOnAbort(serverProc, runtimeDir, options);
+      err.cleanupResult = cleanupRes;
       throw err;
     }
   } finally {
@@ -872,6 +958,20 @@ if (require.main === module) {
       }
     })
     .catch((err) => {
+      if (err && err.code === 'LAUNCHER_CANCELLED') {
+        const cr = err.cleanupResult || { ok: true, serverPid: null, backendVerifiedGone: true };
+        const ack = {
+          ok: Boolean(cr.ok),
+          pid: process.pid,
+          serverPid: cr.serverPid ?? null,
+          backendVerifiedGone: Boolean(cr.backendVerifiedGone),
+          code: cr.code || 'CANCELLED',
+          error: cr.error || null,
+        };
+        process.stdout.write(`${CANCEL_ACK_PREFIX}${JSON.stringify(ack)}\n`);
+        process.exit(cr.ok ? 124 : 125);
+        return;
+      }
       const msg = redactString(err && err.message ? err.message : 'Launcher failed.');
       process.stderr.write(`Launcher failed: ${msg}\n`);
       if (process.env.GOVERNANCE_NO_ERROR_DIALOG !== '1') {
@@ -885,7 +985,11 @@ module.exports = {
   LAUNCHER_LOCK_FILE,
   LAUNCHER_COORD_LOCK_FILE,
   READY_SIGNAL_PREFIX,
+  SPAWNED_SIGNAL_PREFIX,
+  CANCEL_ACK_PREFIX,
   CANCEL_SIGNAL_LINE,
+  getCoordinatorCleanupBudgetMs,
+  cleanupSpawnedServerOnAbort,
   validateInstallation,
   checkNodeDependency,
   discoverEdgeExecutable,

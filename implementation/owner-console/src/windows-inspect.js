@@ -92,7 +92,10 @@ async function inspectWindowsProcess(pid, options = {}) {
     '@{ exists = $true; pid = [int]$p.ProcessId; name = $p.Name; executablePath = $p.ExecutablePath; commandLine = $p.CommandLine; ownerSid = $sid; creationDate = $created } | ConvertTo-Json -Compress',
   ].join('\n');
 
-  const queryFn = typeof options.runPowershellFn === 'function' ? options.runPowershellFn : runPowershellJson;
+  const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 8000;
+  const queryFn = typeof options.runPowershellFn === 'function'
+    ? options.runPowershellFn
+    : (script) => runPowershellJson(script, timeoutMs);
   try {
     const info = await queryFn(ps);
     if (!info || typeof info.exists !== 'boolean') {
@@ -191,7 +194,7 @@ async function inspectTcpListenerPid(port, host = '127.0.0.1') {
   }
 }
 
-async function terminateProcessByPid(pid) {
+async function terminateProcessByPid(pid, options = {}) {
   const numericPid = Number(pid);
   if (!Number.isInteger(numericPid) || numericPid <= 0) {
     throw new Error('Invalid PID for termination.');
@@ -200,10 +203,13 @@ async function terminateProcessByPid(pid) {
     process.kill(numericPid, 'SIGKILL');
     return true;
   }
+  const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
+    ? Math.min(8000, Math.max(500, options.timeoutMs))
+    : 4000;
   await execFileAsync('taskkill.exe', ['/PID', String(numericPid), '/T', '/F'], {
     encoding: 'utf8',
     windowsHide: true,
-    timeout: 8000,
+    timeout: timeoutMs,
   });
   return true;
 }
