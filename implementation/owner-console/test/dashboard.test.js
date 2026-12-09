@@ -935,3 +935,99 @@ test('GOV-P2-4.4-WIN: Real coordinator + server.js Quit Governance exits backend
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or Extension monitoring is paused', async () => {
+  let mode = 'both_ready';
+  const fetchHandler = async (url) => {
+    const jsonRes = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => obj,
+    });
+    if (url === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_c1' });
+    if (url === '/api/overview') {
+      return jsonRes(200, {
+        checkedAt: '2026-12-09T17:00:00Z',
+        brokerTarget: 'http://127.0.0.1:5761',
+        brokerLayers: { processAlive: 'REACHABLE_LISTENER', serviceResponding: true, protocolHandshake: true, requestSucceeded: true },
+        warnings: [],
+        missingInterfaces: [],
+      });
+    }
+    if (url === '/api/edge/native-messaging/status') {
+      return jsonRes(200, { status: 'REGISTERED_VALID', registryStatus: 'REGISTERED', manifestExists: true, launcherExists: true, extensionIdConsistent: true });
+    }
+    if (url.startsWith('/api/events')) return jsonRes(200, { ok: true, events: [] });
+    if (url === '/api/connections') return jsonRes(200, { connections: [] });
+    if (url === '/api/lifecycle/components') {
+      const mcpPaused = mode === 'mcp_paused' || mode === 'both_paused';
+      const extPaused = mode === 'ext_paused' || mode === 'both_paused';
+      return jsonRes(200, {
+        checkedAt: '2026-12-09T17:00:00Z',
+        manualStopFlags: { broker: false, mcp: mcpPaused, extension: extPaused },
+        autostartInFlight: false,
+        components: {
+          broker: { state: 'RUNNING_SUPERVISED', ownership: 'SUPERVISED', healthVerified: true, pid: 1111, port: 5761 },
+          mcp: {
+            state: mcpPaused ? 'STOPPED' : 'READY',
+            ownership: 'EXTERNAL_CLIENT_MANAGED',
+            monitoringPaused: mcpPaused,
+            externalClientConnected: null,
+          },
+          extension: {
+            state: extPaused ? 'STOPPED' : 'READY',
+            ownership: 'BROWSER_MANAGED',
+            monitoringPaused: extPaused,
+            extensionConnected: null,
+          },
+        },
+      });
+    }
+    return jsonRes(404, { error: 'Not found' });
+  };
+
+  const ui = createUiHarness(fetchHandler);
+  await flushMicrotasks(40);
+
+  // 1. Both probes READY -> overall READY and external Antigravity/Extension remain UNKNOWN.
+  const overallReady = ui.getElementById('dashboard-overall-card').textContent;
+  assert.ok(overallReady.includes('READY'));
+  assert.ok(overallReady.includes('UNKNOWN'));
+  assert.ok(ui.getElementById('dash-card-antigravity').textContent.includes('UNKNOWN'));
+
+  // 2. MCP monitoring paused -> overall NOT READY, mentions MCP Bridge & paused monitoring.
+  mode = 'mcp_paused';
+  await ui.getElementById('refresh-btn').click();
+  await flushMicrotasks(30);
+  const overallMcpPaused = ui.getElementById('dashboard-overall-card').textContent;
+  assert.equal(overallMcpPaused.includes('Overall Governance StatusREADY'), false);
+  assert.ok(overallMcpPaused.includes('PAUSED_IN_SESSION'));
+  assert.ok(overallMcpPaused.includes('MCP Bridge'));
+  assert.ok(overallMcpPaused.includes('UNKNOWN'));
+
+  // 3. Extension monitoring paused -> overall NOT READY, mentions Extension Bridge & paused monitoring.
+  mode = 'ext_paused';
+  await ui.getElementById('refresh-btn').click();
+  await flushMicrotasks(30);
+  const overallExtPaused = ui.getElementById('dashboard-overall-card').textContent;
+  assert.equal(overallExtPaused.includes('Overall Governance StatusREADY'), false);
+  assert.ok(overallExtPaused.includes('PAUSED_IN_SESSION'));
+  assert.ok(overallExtPaused.includes('Extension Bridge'));
+  assert.ok(overallExtPaused.includes('UNKNOWN'));
+
+  // 4. Both monitoring paused -> overall NOT READY, mentions both bridges.
+  mode = 'both_paused';
+  await ui.getElementById('refresh-btn').click();
+  await flushMicrotasks(30);
+  const overallBothPaused = ui.getElementById('dashboard-overall-card').textContent;
+  assert.equal(overallBothPaused.includes('Overall Governance StatusREADY'), false);
+  assert.ok(overallBothPaused.includes('PAUSED_IN_SESSION'));
+  assert.ok(overallBothPaused.includes('MCP Bridge and Extension Bridge'));
+  assert.ok(overallBothPaused.includes('UNKNOWN'));
+
+  // 5. Connections page preserves UNKNOWN for external Antigravity Desktop and Edge Extension.
+  await ui.clickNav('connections');
+  await flushMicrotasks(30);
+  assert.ok(ui.getElementById('conn-card-antigravity').textContent.includes('UNKNOWN'));
+  assert.ok(ui.getElementById('conn-card-edge-extension').textContent.includes('UNKNOWN'));
+});

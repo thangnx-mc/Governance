@@ -63,3 +63,19 @@
 ## 7. Known Limitations
 
 - UI tests execute real `public/app.js` and `public/index.html` inside a deterministic Node `vm` DOM/fetch harness; visual layout rendering inside live Microsoft Edge App Mode on the Owner's Desktop requires manual visual inspection after launching the `Governance.lnk` shortcut.
+
+## 8. Corrective Fix (`GOV-P2-4.5-C1` — Paused Monitoring Overall Status)
+
+- **Finding:** `computeOverallStatus()` in `implementation/owner-console/public/app.js` previously treated `monitoringPaused === true` as equivalent to `READY` for MCP Bridge and Extension Bridge, causing Overall Governance Status to display `READY` even when bridge readiness monitoring was paused and current readiness was unverified.
+- **Correction ([app.js](file:///C:/PROJECT/Governance/implementation/owner-console/public/app.js)):**
+  - `computeOverallStatus()` now reports `READY` only when Broker is running (`RUNNING_SUPERVISED` or `ATTACHED_EXTERNAL`), neither MCP nor Extension monitoring is paused (`!mcpPaused && !extPaused`), and both `mcp.state === 'READY'` and `extension.state === 'READY'`.
+  - When Broker is running and one or both bridges have monitoring paused (`monitoringPaused` or `manualStopFlags`), it returns `PAUSED_IN_SESSION` (or `DEGRADED` if the non-paused bridge is not `READY`) with an explicit explanation that readiness monitoring is paused and external Antigravity Desktop / Edge Extension attachment remain `UNKNOWN`.
+- **Regression Coverage ([dashboard.test.js](file:///C:/PROJECT/Governance/implementation/owner-console/test/dashboard.test.js)):**
+  - Added `GOV-P2-4.5-C1` verifying: (1) both probes `READY` -> overall `READY`; (2) MCP monitoring paused -> overall `PAUSED_IN_SESSION` (not `READY`); (3) Extension monitoring paused -> overall `PAUSED_IN_SESSION` (not `READY`); (4) both monitoring paused -> overall `PAUSED_IN_SESSION` (not `READY`); and (5) external Antigravity Desktop and Edge Extension attachment remain `UNKNOWN` on Dashboard and Connections.
+- **Sequential Windows Verification Results:**
+  - `implementation/owner-console/test/dashboard.test.js`: 4/4 pass (exit 0)
+  - `implementation/owner-console/test/owner-console.test.js`: 7/7 pass (exit 0)
+  - `implementation/owner-console/test/autostart.test.js`: 3/3 pass (exit 0)
+  - `implementation/owner-console/test/probes.test.js`: 9/9 pass (exit 0)
+  - `implementation/owner-console/test/lifecycle.test.js`: 5/5 pass (exit 0)
+  - `implementation/owner-console/test/launcher.test.js`: 11/11 pass (exit 0)

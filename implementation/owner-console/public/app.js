@@ -306,13 +306,36 @@
       };
     }
     if (bState === 'RUNNING_SUPERVISED' || bState === 'ATTACHED_EXTERNAL') {
-      if ((mState === 'READY' || (mcpComp && mcpComp.monitoringPaused)) &&
-        (eState === 'READY' || (extComp && extComp.monitoringPaused))) {
+      const manualStop = (componentsData && componentsData.manualStopFlags) || {};
+      const mcpPaused = Boolean((mcpComp && mcpComp.monitoringPaused) || manualStop.mcp);
+      const extPaused = Boolean((extComp && extComp.monitoringPaused) || manualStop.extension);
+      if (!mcpPaused && !extPaused && mState === 'READY' && eState === 'READY') {
         return {
           badge: 'READY',
           summary: 'Governance Broker is running and local readiness probes are healthy. External Desktop and Edge runtime attachment remain UNKNOWN until independently observed.',
           targetView: 'operations',
           actionLabel: 'Open Operations',
+        };
+      }
+      if (mcpPaused || extPaused) {
+        const pausedNames = [
+          mcpPaused ? 'MCP Bridge' : null,
+          extPaused ? 'Extension Bridge' : null,
+        ].filter(Boolean).join(' and ');
+        const otherUnhealthy = (!mcpPaused && mState !== 'READY') || (!extPaused && eState !== 'READY');
+        if (otherUnhealthy) {
+          return {
+            badge: 'DEGRADED',
+            summary: `Broker is running, monitoring is paused for ${pausedNames}, and the remaining bridge readiness check requires attention. External Desktop and Edge runtime attachment remain UNKNOWN.`,
+            targetView: 'connections',
+            actionLabel: 'Inspect Connections',
+          };
+        }
+        return {
+          badge: 'PAUSED_IN_SESSION',
+          summary: `Broker is running, but readiness monitoring is paused for ${pausedNames}; current bridge readiness is unverified. External Desktop and Edge runtime attachment remain UNKNOWN.`,
+          targetView: 'connections',
+          actionLabel: 'Inspect Connections',
         };
       }
       return {
