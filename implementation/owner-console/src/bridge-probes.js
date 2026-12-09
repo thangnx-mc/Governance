@@ -121,6 +121,17 @@ function verifyProbeProcessIdentity(proc, identityRecord) {
     }
   }
 
+  const initMs = typeof identityRecord.initialCreationDate === 'string' && identityRecord.initialCreationDate.trim()
+    ? Date.parse(identityRecord.initialCreationDate)
+    : NaN;
+  if (!Number.isFinite(initMs)) {
+    return {
+      ok: false,
+      code: 'PROCESS_IDENTITY_UNVERIFIED',
+      reason: 'Original process creation timestamp anchor is missing or invalid; refusing termination.',
+    };
+  }
+
   const creationMs = typeof proc.creationDate === 'string' ? Date.parse(proc.creationDate) : NaN;
   if (!Number.isFinite(creationMs)) {
     return {
@@ -130,15 +141,12 @@ function verifyProbeProcessIdentity(proc, identityRecord) {
     };
   }
 
-  if (identityRecord.initialCreationDate) {
-    const initMs = Date.parse(identityRecord.initialCreationDate);
-    if (!Number.isFinite(initMs) || Math.abs(creationMs - initMs) > INITIAL_CREATION_ROUNDING_TOLERANCE_MS) {
-      return {
-        ok: false,
-        code: 'PROCESS_IDENTITY_MISMATCH',
-        reason: 'Probe creationDate changed between spawn and cleanup (possible PID reuse).',
-      };
-    }
+  if (Math.abs(creationMs - initMs) > INITIAL_CREATION_ROUNDING_TOLERANCE_MS) {
+    return {
+      ok: false,
+      code: 'PROCESS_IDENTITY_MISMATCH',
+      reason: 'Probe creationDate does not match original process instance anchor (possible PID reuse).',
+    };
   }
 
   const toleranceMs = Number.isInteger(identityRecord.creationToleranceMs)
@@ -163,6 +171,17 @@ async function defaultHandleVerifyAndTerminateWindows(identityRecord, cleanupTim
   const numericPid = Number(identityRecord && identityRecord.pid);
   if (!Number.isInteger(numericPid) || numericPid <= 0) {
     return { ok: false, status: 'HANDLE_OPEN_FAILED', code: 'PROCESS_HANDLE_OPEN_FAILED', error: 'Invalid PID.' };
+  }
+  const initAnchorMs = typeof (identityRecord && identityRecord.initialCreationDate) === 'string' && identityRecord.initialCreationDate.trim()
+    ? Date.parse(identityRecord.initialCreationDate)
+    : NaN;
+  if (!Number.isFinite(initAnchorMs)) {
+    return {
+      ok: false,
+      status: 'IDENTITY_UNVERIFIED',
+      code: 'PROCESS_IDENTITY_UNVERIFIED',
+      error: 'Original process creation timestamp anchor is missing or invalid; refusing termination.',
+    };
   }
   if (process.platform !== 'win32') {
     return { ok: false, status: 'HANDLE_OPEN_FAILED', code: 'PROCESS_HANDLE_OPEN_FAILED', error: 'Non-Windows host.' };
@@ -221,10 +240,9 @@ async function defaultHandleVerifyAndTerminateWindows(identityRecord, cleanupTim
     '      DateTime ctUtc = DateTime.FromFileTimeUtc(ct);',
     '      long ctMs = new DateTimeOffset(ctUtc).ToUnixTimeMilliseconds();',
     '      if (Math.Abs(ctMs - spawnedAtMs) > tolMs) return "IDENTITY_MISMATCH|Creation time outside spawn window";',
-    '      if (!string.IsNullOrEmpty(initCtIso)) {',
-    '        DateTimeOffset initDto;',
-    '        if (!DateTimeOffset.TryParse(initCtIso, out initDto) || Math.Abs(ctMs - initDto.ToUnixTimeMilliseconds()) > 5) return "IDENTITY_MISMATCH|Creation time changed";',
-    '      }',
+    '      DateTimeOffset initDto;',
+    '      if (string.IsNullOrEmpty(initCtIso) || !DateTimeOffset.TryParse(initCtIso, out initDto)) return "IDENTITY_UNVERIFIED|Original process creation timestamp anchor is missing or invalid";',
+    '      if (Math.Abs(ctMs - initDto.ToUnixTimeMilliseconds()) > 5) return "IDENTITY_MISMATCH|Creation time does not match original process instance anchor";',
     '      if (!string.IsNullOrEmpty(expSid)) {',
     '        string actualSid = "";',
     '        IntPtr hTok;',
@@ -299,6 +317,9 @@ async function defaultHandleVerifyAndTerminateWindows(identityRecord, cleanupTim
     const [status, detail = ''] = String(out || '').split('|');
     if (status === 'TERMINATED_VERIFIED' || status === 'NOT_FOUND') {
       return { ok: true, status };
+    }
+    if (status === 'IDENTITY_UNVERIFIED') {
+      return { ok: false, status: 'IDENTITY_UNVERIFIED', code: 'PROCESS_IDENTITY_UNVERIFIED', error: detail || 'Original process instance anchor unavailable.' };
     }
     if (status === 'IDENTITY_MISMATCH') {
       return { ok: false, status: 'IDENTITY_MISMATCH', code: 'PROCESS_IDENTITY_MISMATCH', error: detail || 'Handle-bound identity mismatch.' };
@@ -537,7 +558,9 @@ function createBridgeProbes(options = {}) {
     try {
       const proc = await inspectProcessFn(identityRecord.pid);
       if (proc && proc.status === 'FOUND' && proc.exists === true && typeof proc.creationDate === 'string' && proc.creationDate) {
-        const verified = verifyProbeProcessIdentity(proc, identityRecord);
+        // Verify exe/script/SID/spawn-window before recording the original process instance anchor.
+        const probeRec = { ...identityRecord, initialCreationDate: proc.creationDate };
+        const verified = verifyProbeProcessIdentity(proc, probeRec);
         if (verified.ok) {
           identityRecord.initialCreationDate = proc.creationDate;
         }

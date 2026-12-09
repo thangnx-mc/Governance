@@ -619,3 +619,165 @@ test('GOV-P2-4.3-C1-R1: Handle-bound verification, PID-reuse TOCTOU prevention, 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-4.3-C1-R2: Mandatory original process creationDate anchor prevents same-script PID-reuse termination', async () => {
+  const EventEmitter = require('node:events');
+  const scriptPath = path.resolve(__dirname, '..', '..', 'broker', 'src', 'broker-mcp.js');
+  const nowMs = Date.now();
+  const anchorIso = new Date(nowMs).toISOString();
+  const validProc = {
+    status: 'FOUND',
+    exists: true,
+    pid: 61234,
+    executablePath: process.execPath,
+    commandLine: `"${process.execPath}" "${scriptPath}"`,
+    ownerSid: 'S-1-5-21-1000-2000-3000-1001',
+    creationDate: anchorIso,
+  };
+
+  function makeFakeChild() {
+    const child = new EventEmitter();
+    child.pid = 61234;
+    child.exitCode = null;
+    child.signalCode = null;
+    child.stdout = null;
+    child.stderr = null;
+    return child;
+  }
+
+  // 1, 2 & 3. Missing or invalid initialCreationDate refuses termination even if exe, script, SID, and ±10s window match
+  for (const badAnchor of [null, '', 'not-a-valid-date']) {
+    let termCalls = 0;
+    let closed = false;
+    const replacementWithinWindow = {
+      ...validProc,
+      creationDate: new Date(nowMs + 500).toISOString(),
+    };
+    const res = await cleanupProbeChild(
+      makeFakeChild(),
+      {
+        pid: 61234,
+        expectedExecutablePath: process.execPath,
+        expectedScriptPath: scriptPath,
+        expectedOwnerSid: 'S-1-5-21-1000-2000-3000-1001',
+        spawnedAtMs: nowMs,
+        initialCreationDate: badAnchor,
+      },
+      {
+        openProcessHandleFn: async () => ({
+          status: 'OPENED',
+          async queryIdentity() { return replacementWithinWindow; },
+          async terminateAndWait() { termCalls += 1; return { ok: true }; },
+          async close() { closed = true; },
+        }),
+      }
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'PROCESS_IDENTITY_UNVERIFIED');
+    assert.equal(termCalls, 0);
+    assert.equal(closed, true);
+  }
+
+  // 4 & 5. Exact original anchor permits handle-bound termination and closes handle
+  let okTermCalls = 0;
+  let okClosed = false;
+  const okRes = await cleanupProbeChild(
+    makeFakeChild(),
+    {
+      pid: 61234,
+      expectedExecutablePath: process.execPath,
+      expectedScriptPath: scriptPath,
+      expectedOwnerSid: 'S-1-5-21-1000-2000-3000-1001',
+      spawnedAtMs: nowMs,
+      initialCreationDate: anchorIso,
+    },
+    {
+      openProcessHandleFn: async () => ({
+        status: 'OPENED',
+        async queryIdentity() { return validProc; },
+        async terminateAndWait() { okTermCalls += 1; return { ok: true, status: 'TERMINATED_VERIFIED' }; },
+        async close() { okClosed = true; },
+      }),
+    }
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.status, 'TERMINATED_VERIFIED');
+  assert.equal(okTermCalls, 1);
+  assert.equal(okClosed, true);
+
+  // 5b. Production defaultHandleVerifyAndTerminateWindows refuses missing initialCreationDate on a real live process
+  const tmpRoot = makeTempDir('gov-p2-4-3-c1-r2-');
+  let liveProc = null;
+  try {
+    const hangScript = path.join(tmpRoot, 'hang.js');
+    fs.writeFileSync(hangScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+    liveProc = spawn(process.execPath, [hangScript], { stdio: 'ignore', windowsHide: true });
+    const winRes = await cleanupProbeChild(liveProc, {
+      pid: liveProc.pid,
+      expectedExecutablePath: process.execPath,
+      expectedScriptPath: hangScript,
+      expectedOwnerSid: null,
+      spawnedAtMs: Date.now(),
+      initialCreationDate: null,
+    });
+    assert.equal(winRes.ok, false);
+    assert.equal(winRes.code, 'PROCESS_IDENTITY_UNVERIFIED');
+    assert.equal((await inspectWindowsProcess(liveProc.pid)).status, 'FOUND');
+    await terminateProcessByPid(liveProc.pid);
+    assert.equal((await inspectWindowsProcess(liveProc.pid)).status, 'NOT_FOUND');
+    liveProc = null;
+
+    // 6. Both MCP and Extension Host probes fail closed with PROCESS_IDENTITY_UNVERIFIED when initial anchor fails
+    let mcpPid = null;
+    let hostPid = null;
+    const mcpProbes = createBridgeProbes({
+      mcpEntryScript: hangScript,
+      probeTimeoutMs: 150,
+      loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
+      inspectProcessFn: async () => ({ status: 'INSPECTION_FAILED', exists: false }),
+      spawnFn: (exe, args, opts) => {
+        const ch = spawn(exe, args, opts);
+        mcpPid = ch.pid;
+        return ch;
+      },
+    });
+    const mcpOut = await mcpProbes.probeMcpBridge({
+      brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } },
+    });
+    assert.equal(mcpOut.ok, false);
+    assert.equal(mcpOut.cleanup.code, 'PROCESS_IDENTITY_UNVERIFIED');
+    if (mcpPid) {
+      assert.equal((await inspectWindowsProcess(mcpPid)).status, 'FOUND');
+      await terminateProcessByPid(mcpPid);
+      assert.equal((await inspectWindowsProcess(mcpPid)).status, 'NOT_FOUND');
+    }
+
+    const hostProbes = createBridgeProbes({
+      hostEntryScript: hangScript,
+      probeTimeoutMs: 150,
+      inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+      inspectProcessFn: async () => ({ status: 'INSPECTION_FAILED', exists: false }),
+      spawnFn: (exe, args, opts) => {
+        const ch = spawn(exe, args, opts);
+        hostPid = ch.pid;
+        return ch;
+      },
+    });
+    const hostOut = await hostProbes.probeExtensionBridge({
+      brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } },
+    });
+    assert.equal(hostOut.ok, false);
+    assert.equal(hostOut.cleanup.code, 'PROCESS_IDENTITY_UNVERIFIED');
+    if (hostPid) {
+      assert.equal((await inspectWindowsProcess(hostPid)).status, 'FOUND');
+      await terminateProcessByPid(hostPid);
+      assert.equal((await inspectWindowsProcess(hostPid)).status, 'NOT_FOUND');
+    }
+  } finally {
+    if (liveProc && liveProc.pid) {
+      try { await terminateProcessByPid(liveProc.pid); } catch {}
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

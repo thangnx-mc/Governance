@@ -61,7 +61,7 @@
 ## 4. Requirements-to-Evidence Matrix & Test Results
 
 - `node --test --test-concurrency=1 C:\PROJECT\Governance\implementation\owner-console\test\probes.test.js C:\PROJECT\Governance\implementation\owner-console\test\autostart.test.js C:\PROJECT\Governance\implementation\owner-console\test\owner-console.test.js C:\PROJECT\Governance\implementation\owner-console\test\launcher.test.js`
-  - **Result:** Exit `0` — **25/25 PASS** (`0` fail, `0` skipped, including `GOV-P2-4.3-C1` and `GOV-P2-4.3-WIN`).
+  - **Result:** Exit `0` — **26/26 PASS** (`0` fail, `0` skipped, including `GOV-P2-4.3-C1-R1`, `GOV-P2-4.3-C1-R2`, and `GOV-P2-4.3-WIN`).
 - `node --test --test-concurrency=1 C:\PROJECT\Governance\implementation\owner-console\test\lifecycle.test.js C:\PROJECT\Governance\implementation\edge-host\test\host.test.js C:\PROJECT\Governance\implementation\edge-extension\test\extension.test.js C:\PROJECT\Governance\implementation\broker\test\ef51.test.js C:\PROJECT\Governance\implementation\broker\test\phase1.test.js`
   - **Result:** `13/13 PASS` (`0` fail, `0` skipped, `31/31` P1/EF assertions; unchanged files).
 
@@ -86,13 +86,14 @@
 - **Original Finding:** `cleanupProbeChild()` in `implementation/owner-console/src/bridge-probes.js` previously invoked `terminateProcessByPid(child.pid)` without independently verifying live process identity at `child.pid`, creating a PID-reuse risk and using `/T` process-tree termination.
 - **Process Identity Verification Contract (`verifyProbeProcessIdentity`):**
   - Immediately after spawning either `broker-mcp.js` or `host.js`, `bridge-probes.js` records `{ pid, expectedExecutablePath, expectedScriptPath, expectedOwnerSid, spawnedAtMs, initialCreationDate }`.
-  - Before any OS-level termination, `cleanupProbeChild()` skips termination if `child.exitCode !== null || child.signalCode !== null` (`EXITED_NATURALLY`), and otherwise calls `inspectProcessFn(pid)` and enforces exact `pid`, canonical `executablePath`, `commandLine` script match, `ownerSid`, and `creationDate` (exact `initialCreationDate` match + `±10s` spawn-window bound).
-  - Uses single-PID termination (`taskkill.exe /PID <pid> /F`, no `/T` tree kill), drains `stdout`/`stderr` with bounded timeout (`drainChildStreams`), and awaits confirmed child exit or `NOT_FOUND` (`waitForConfirmedExit`).
+  - Before any OS-level termination, `cleanupProbeChild()` skips termination if `child.exitCode !== null || child.signalCode !== null` (`EXITED_NATURALLY`), and otherwise delegates to handle-bound verification and termination (see Sections 7 & 8), draining `stdout`/`stderr` with a bounded timeout (`drainChildStreams`).
 - **Explicit Cleanup Failure Semantics:**
-  - `PROCESS_INSPECTION_FAILED` (`status: 'UNVERIFIED'`): `inspectProcessFn` returned `INSPECTION_FAILED` or threw -> no PID-only termination.
-  - `PROCESS_IDENTITY_MISMATCH` / `PROCESS_IDENTITY_UNVERIFIED` (`status: 'IDENTITY_MISMATCH'`): executable, script, SID, or creation time mismatched/missing -> no termination.
-  - `PROBE_TERMINATE_FAILED` (`status: 'TERMINATE_FAILED'`): termination call failed.
-  - `PROBE_CLEANUP_TIMEOUT` (`status: 'CLEANUP_TIMEOUT'`): child failed to exit within `cleanupTimeoutMs` after termination.
+  - `PROCESS_HANDLE_OPEN_FAILED` (`status: 'HANDLE_OPEN_FAILED'`): `OpenProcess` could not open a handle (non-87 error) -> no PID-only fallback.
+  - `PROCESS_INSPECTION_FAILED` (`status: 'UNVERIFIED'`): handle query failed -> no PID-only termination.
+  - `PROCESS_IDENTITY_UNVERIFIED` (`status: 'IDENTITY_UNVERIFIED'`): original `initialCreationDate` anchor or live `creationDate` missing/invalid -> fail closed, no termination.
+  - `PROCESS_IDENTITY_MISMATCH` (`status: 'IDENTITY_MISMATCH'`): PID, executable, script, SID, or creation time mismatched -> no termination.
+  - `PROBE_TERMINATE_FAILED` (`status: 'TERMINATE_FAILED'`): `TerminateProcess(hProc, 1)` failed.
+  - `PROBE_CLEANUP_TIMEOUT` (`status: 'CLEANUP_TIMEOUT'`): `WaitForSingleObject(hProc, cleanupTimeoutMs)` timed out.
   - When a probe otherwise succeeded but cleanup failed closed, `bridge-probes.js` returns `ok: false` with the cleanup error code.
 - **Regression Tests (`GOV-P2-4.3-C1-R1` in `probes.test.js`):**
   - Verified exact-identity cleanup (`TERMINATED_VERIFIED`, `termCalls === 1`), mismatched executable (`termCalls === 0`), mismatched creation time (`termCalls === 0`), `INSPECTION_FAILED` (`termCalls === 0`), natural pre-cleanup exit (`EXITED_NATURALLY`, `termCalls === 0`), cleanup timeout (`PROBE_CLEANUP_TIMEOUT`), and timeout-path identity-mismatch refusal (`termCalls === 0`).
@@ -112,3 +113,20 @@
   - `GOV-P2-4.3-C1-R1` in `probes.test.js` covers all 10 handle-bound/TOCTOU cases (`openProcessHandleFn` exact match + handle `close()`, PID reuse between initial inspection and handle query, exe/cmd/SID/creation-time mismatches, handle open/query failures, `PROBE_CLEANUP_TIMEOUT`, natural exit, and both MCP + Host probe timeout paths).
   - Real Windows timeout cleanup (`hang-mcp.js` and `hang-host.js` in `GOV-P2-4.3`) exercised `defaultHandleVerifyAndTerminateWindows` end-to-end and verified `NOT_FOUND`.
 - **Remaining Limitations:** Handle-bound Windows cleanup spawns `powershell.exe` with `Add-Type` P/Invoke only when a probe fails to exit naturally (normal probes exit naturally on `stdin.end()`).
+
+---
+
+## 8. GOV-P2-4.3-C1-R2 Corrective Summary (Baseline `a03cff642e3f034b234d3fd2754c723c47393d32`)
+
+- **Finding:** `captureInitialIdentity()` could fail silently and leave `identityRecord.initialCreationDate === null`, allowing `defaultHandleVerifyAndTerminateWindows()` and `verifyProbeProcessIdentity()` to fall back to the `±10s` spawn window alone.
+- **Final Process-Instance Identity Contract:**
+  - `initialCreationDate` is now a **mandatory** original process instance anchor in both `verifyProbeProcessIdentity()` and `defaultHandleVerifyAndTerminateWindows()`.
+  - `captureInitialIdentity()` verifies `pid`, `executablePath`, `commandLine`, `ownerSid`, and `±10s` spawn window before recording `identityRecord.initialCreationDate`.
+  - If `initialCreationDate` is missing, null, empty, or unparseable, cleanup fails closed immediately with `PROCESS_IDENTITY_UNVERIFIED` and never calls `TerminateProcess` or any PID-only fallback.
+  - When present, the retained-handle `GetProcessTimes` creation timestamp must match `initialCreationDate` within `±5ms` rounding tolerance as well as the `±10s` spawn window.
+- **Regression Coverage & Windows Evidence (`GOV-P2-4.3-C1-R2` in `probes.test.js`):**
+  - Verified missing (`null`, `''`) and invalid (`'not-a-valid-date'`) anchors refuse termination (`PROCESS_IDENTITY_UNVERIFIED`, `termCalls === 0`, handle closed) even when exe, script, SID, and `±10s` window match.
+  - Verified exact original anchor permits handle-bound termination (`TERMINATED_VERIFIED`, `termCalls === 1`, handle closed).
+  - Verified `defaultHandleVerifyAndTerminateWindows()` refuses `initialCreationDate: null` against a real live Node process (`PROCESS_IDENTITY_UNVERIFIED`, process remains `FOUND` until explicit test cleanup).
+  - Verified both MCP and Extension Host probes fail closed with `PROCESS_IDENTITY_UNVERIFIED` when initial anchor capture fails.
+- **Remaining Limitations:** Because Node.js `child_process.spawn` does not return a retained Win32 process handle directly, `captureInitialIdentity()` queries the initial anchor immediately after `spawn()`; if that initial query fails or the process exits before it completes, termination is intentionally refused fail-closed (`PROCESS_IDENTITY_UNVERIFIED`).
