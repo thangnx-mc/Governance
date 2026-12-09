@@ -94,5 +94,21 @@
   - `PROBE_TERMINATE_FAILED` (`status: 'TERMINATE_FAILED'`): termination call failed.
   - `PROBE_CLEANUP_TIMEOUT` (`status: 'CLEANUP_TIMEOUT'`): child failed to exit within `cleanupTimeoutMs` after termination.
   - When a probe otherwise succeeded but cleanup failed closed, `bridge-probes.js` returns `ok: false` with the cleanup error code.
-- **Regression Tests (`GOV-P2-4.3-C1` in `probes.test.js`):**
+- **Regression Tests (`GOV-P2-4.3-C1-R1` in `probes.test.js`):**
   - Verified exact-identity cleanup (`TERMINATED_VERIFIED`, `termCalls === 1`), mismatched executable (`termCalls === 0`), mismatched creation time (`termCalls === 0`), `INSPECTION_FAILED` (`termCalls === 0`), natural pre-cleanup exit (`EXITED_NATURALLY`, `termCalls === 0`), cleanup timeout (`PROBE_CLEANUP_TIMEOUT`), and timeout-path identity-mismatch refusal (`termCalls === 0`).
+
+---
+
+## 7. GOV-P2-4.3-C1-R1 Corrective Summary (Baseline `750a7ba43a1a6d4aaef5e402f896a73e55125737`)
+
+- **Remaining TOCTOU Finding:** In `C1`, `cleanupProbeChild()` inspected process identity via `inspectProcessFn(pid)` and then spawned `taskkill.exe /PID <pid> /F`. A PID exit + reassignment between inspection and `taskkill.exe` could still target a reused PID.
+- **Process-Handle Verification & Termination Contract (`defaultHandleVerifyAndTerminateWindows` & `openProcessHandleFn`):**
+  1. Opens ONE Win32 process handle via `OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, false, pid)` (`0x00101001`) and retains `hProc` until `CloseHandle(hProc)` in `finally`.
+  2. Queries ALL identity fields **through that retained `hProc` handle** (zero separate PID lookup): `GetProcessId(hProc)`, `QueryFullProcessImageNameW(hProc)`, `OpenProcessToken(hProc)` + `GetTokenInformation(TokenUser)`, `GetProcessTimes(hProc)`, and `NtQueryInformationProcess(hProc, ProcessCommandLineInformation = 60)`.
+  3. Verifies PID, canonical executable path, script command line, owner SID, and creation time (`±5ms` initial rounding + `±10s` spawn window) before calling `TerminateProcess(hProc, 1)`.
+  4. Terminates through that same `hProc` handle, waits for exit via `WaitForSingleObject(hProc, cleanupTimeoutMs)`, and closes `hProc` in `finally`.
+  5. Fail-closed: handle-open failure (`PROCESS_HANDLE_OPEN_FAILED`), handle-query failure (`PROCESS_INSPECTION_FAILED`), or mismatch (`PROCESS_IDENTITY_MISMATCH`) never falls back to `taskkill /PID`, `taskkill /T`, or PID-only `child.kill()`.
+- **Regression Coverage & Runtime Evidence:**
+  - `GOV-P2-4.3-C1-R1` in `probes.test.js` covers all 10 handle-bound/TOCTOU cases (`openProcessHandleFn` exact match + handle `close()`, PID reuse between initial inspection and handle query, exe/cmd/SID/creation-time mismatches, handle open/query failures, `PROBE_CLEANUP_TIMEOUT`, natural exit, and both MCP + Host probe timeout paths).
+  - Real Windows timeout cleanup (`hang-mcp.js` and `hang-host.js` in `GOV-P2-4.3`) exercised `defaultHandleVerifyAndTerminateWindows` end-to-end and verified `NOT_FOUND`.
+- **Remaining Limitations:** Handle-bound Windows cleanup spawns `powershell.exe` with `Add-Type` P/Invoke only when a probe fails to exit naturally (normal probes exit naturally on `stdin.end()`).

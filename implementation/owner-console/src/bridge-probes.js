@@ -3,10 +3,9 @@
 // Never persists processes, never exposes secrets, never terminates unverified/mismatched PIDs,
 // and never claims external Antigravity/Edge attachment.
 
-const { execFile, spawn } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
-const { promisify } = require('node:util');
 
 const {
   getDefaultCredentialDir,
@@ -19,12 +18,11 @@ const { encodeMessage, createFrameDecoder } = require('../../extension-host/src/
 const { redactString } = require('./sanitize');
 const winInspect = require('./windows-inspect');
 
-const execFileAsync = promisify(execFile);
-
 const DEFAULT_PROBE_TIMEOUT_MS = 5000;
 const DEFAULT_CLEANUP_TIMEOUT_MS = 2500;
 const DEFAULT_MAX_CAPTURE_BYTES = 64 * 1024;
 const DEFAULT_CREATION_TOLERANCE_MS = 10000;
+const INITIAL_CREATION_ROUNDING_TOLERANCE_MS = 5;
 const ALLOWED_CHILD_ENV_KEYS = ['SystemRoot', 'ComSpec', 'PATH', 'Path'];
 
 function buildBaseChildEnv(brokerPort) {
@@ -132,12 +130,15 @@ function verifyProbeProcessIdentity(proc, identityRecord) {
     };
   }
 
-  if (identityRecord.initialCreationDate && proc.creationDate !== identityRecord.initialCreationDate) {
-    return {
-      ok: false,
-      code: 'PROCESS_IDENTITY_MISMATCH',
-      reason: 'Probe creationDate changed between spawn and cleanup (possible PID reuse).',
-    };
+  if (identityRecord.initialCreationDate) {
+    const initMs = Date.parse(identityRecord.initialCreationDate);
+    if (!Number.isFinite(initMs) || Math.abs(creationMs - initMs) > INITIAL_CREATION_ROUNDING_TOLERANCE_MS) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: 'Probe creationDate changed between spawn and cleanup (possible PID reuse).',
+      };
+    }
   }
 
   const toleranceMs = Number.isInteger(identityRecord.creationToleranceMs)
@@ -154,30 +155,177 @@ function verifyProbeProcessIdentity(proc, identityRecord) {
   return { ok: true };
 }
 
-async function defaultTerminateSingleProbePid(pid, timeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS) {
-  const numericPid = Number(pid);
+// Handle-bound Windows verification + termination + wait:
+// Opens ONE OS process handle (OpenProcess), queries PID/exe/cmd/SID/CreationTime THROUGH that handle,
+// verifies identity, calls TerminateProcess(hProc, 1), waits via WaitForSingleObject(hProc, timeoutMs),
+// and closes hProc in finally — zero PID lookup between verification and termination.
+async function defaultHandleVerifyAndTerminateWindows(identityRecord, cleanupTimeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS) {
+  const numericPid = Number(identityRecord && identityRecord.pid);
   if (!Number.isInteger(numericPid) || numericPid <= 0) {
-    throw new Error('Invalid PID for probe termination.');
+    return { ok: false, status: 'HANDLE_OPEN_FAILED', code: 'PROCESS_HANDLE_OPEN_FAILED', error: 'Invalid PID.' };
   }
   if (process.platform !== 'win32') {
-    process.kill(numericPid, 'SIGKILL');
-    return true;
+    return { ok: false, status: 'HANDLE_OPEN_FAILED', code: 'PROCESS_HANDLE_OPEN_FAILED', error: 'Non-Windows host.' };
   }
-  const boundedTimeout = Math.min(8000, Math.max(500, timeoutMs));
+
+  const boundedTimeout = Math.min(8000, Math.max(200, cleanupTimeoutMs));
+  const payload = {
+    pid: numericPid,
+    expectedExe: canonicalizePath(identityRecord.expectedExecutablePath),
+    expectedScript: canonicalizePath(identityRecord.expectedScriptPath),
+    expectedScriptResolved: path.resolve(identityRecord.expectedScriptPath || '').toLowerCase(),
+    expectedSid: identityRecord.expectedOwnerSid || '',
+    spawnedAtMs: Number(identityRecord.spawnedAtMs) || 0,
+    initialCreationDate: identityRecord.initialCreationDate || '',
+    creationToleranceMs: Number.isInteger(identityRecord.creationToleranceMs)
+      ? identityRecord.creationToleranceMs
+      : DEFAULT_CREATION_TOLERANCE_MS,
+    cleanupTimeoutMs: boundedTimeout,
+  };
+
+  const psScript = [
+    '$ErrorActionPreference = "Stop"',
+    '$cfg = [Console]::In.ReadLine() | ConvertFrom-Json',
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'using System.Security.Principal;',
+    'using System.Text;',
+    'public class GovHandleTerminator {',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern int GetProcessId(IntPtr h);',
+    '  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool QueryFullProcessImageNameW(IntPtr h, int flags, StringBuilder exe, ref int size);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetProcessTimes(IntPtr h, out long ct, out long et, out long kt, out long ut);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool TerminateProcess(IntPtr h, uint exitCode);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern uint WaitForSingleObject(IntPtr h, uint ms);',
+    '  [DllImport("advapi32.dll", SetLastError=true)] public static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr tok);',
+    '  [DllImport("advapi32.dll", SetLastError=true)] public static extern bool GetTokenInformation(IntPtr tok, int cls, IntPtr buf, int len, out int ret);',
+    '  [DllImport("ntdll.dll")] public static extern int NtQueryInformationProcess(IntPtr h, int cls, IntPtr buf, int len, out int ret);',
+    '  public static string Run(int pid, string expExe, string expScript, string expScriptRes, string expSid, long spawnedAtMs, string initCtIso, int tolMs, int timeoutMs) {',
+    '    IntPtr h = OpenProcess(0x00101001, false, pid);',
+    '    if (h == IntPtr.Zero) {',
+    '      int err = Marshal.GetLastWin32Error();',
+    '      if (err == 87) return "NOT_FOUND|";',
+    '      return "HANDLE_OPEN_FAILED|" + err;',
+    '    }',
+    '    try {',
+    '      int actualPid = GetProcessId(h);',
+    '      if (actualPid != pid) return "IDENTITY_MISMATCH|PID mismatch";',
+    '      var sb = new StringBuilder(2048); int sz = sb.Capacity;',
+    '      if (!QueryFullProcessImageNameW(h, 0, sb, ref sz)) return "INSPECTION_FAILED|QueryFullProcessImageNameW failed";',
+    '      string actualExe = sb.ToString().ToLowerInvariant();',
+    '      if (string.IsNullOrEmpty(actualExe) || actualExe != expExe) return "IDENTITY_MISMATCH|Executable mismatch";',
+    '      long ct, et, kt, ut;',
+    '      if (!GetProcessTimes(h, out ct, out et, out kt, out ut)) return "INSPECTION_FAILED|GetProcessTimes failed";',
+    '      DateTime ctUtc = DateTime.FromFileTimeUtc(ct);',
+    '      long ctMs = new DateTimeOffset(ctUtc).ToUnixTimeMilliseconds();',
+    '      if (Math.Abs(ctMs - spawnedAtMs) > tolMs) return "IDENTITY_MISMATCH|Creation time outside spawn window";',
+    '      if (!string.IsNullOrEmpty(initCtIso)) {',
+    '        DateTimeOffset initDto;',
+    '        if (!DateTimeOffset.TryParse(initCtIso, out initDto) || Math.Abs(ctMs - initDto.ToUnixTimeMilliseconds()) > 5) return "IDENTITY_MISMATCH|Creation time changed";',
+    '      }',
+    '      if (!string.IsNullOrEmpty(expSid)) {',
+    '        string actualSid = "";',
+    '        IntPtr hTok;',
+    '        if (!OpenProcessToken(h, 0x0008, out hTok)) return "INSPECTION_FAILED|OpenProcessToken failed";',
+    '        try {',
+    '          int tLen = 0; GetTokenInformation(hTok, 1, IntPtr.Zero, 0, out tLen);',
+    '          if (tLen <= 0) return "INSPECTION_FAILED|GetTokenInformation size failed";',
+    '          IntPtr tBuf = Marshal.AllocHGlobal(tLen);',
+    '          try {',
+    '            if (!GetTokenInformation(hTok, 1, tBuf, tLen, out tLen)) return "INSPECTION_FAILED|GetTokenInformation failed";',
+    '            actualSid = new SecurityIdentifier(Marshal.ReadIntPtr(tBuf, 0)).Value;',
+    '          } finally { Marshal.FreeHGlobal(tBuf); }',
+    '        } finally { CloseHandle(hTok); }',
+    '        if (actualSid != expSid) return "IDENTITY_MISMATCH|Owner SID mismatch";',
+    '      }',
+    '      int ret = 0; NtQueryInformationProcess(h, 60, IntPtr.Zero, 0, out ret);',
+    '      if (ret <= 0) return "INSPECTION_FAILED|NtQueryInformationProcess size failed";',
+    '      IntPtr cBuf = Marshal.AllocHGlobal(ret);',
+    '      string cmd = "";',
+    '      try {',
+    '        if (NtQueryInformationProcess(h, 60, cBuf, ret, out ret) != 0) return "INSPECTION_FAILED|NtQueryInformationProcess failed";',
+    '        ushort ulen = (ushort)Marshal.ReadInt16(cBuf, 0);',
+    '        IntPtr uptr = Marshal.ReadIntPtr(cBuf, IntPtr.Size);',
+    '        cmd = (ulen > 0 && uptr != IntPtr.Zero) ? Marshal.PtrToStringUni(uptr, ulen / 2).ToLowerInvariant() : "";',
+    '      } finally { Marshal.FreeHGlobal(cBuf); }',
+    '      if (string.IsNullOrEmpty(cmd) || (!cmd.Contains(expScript) && !cmd.Contains(expScriptRes))) return "IDENTITY_MISMATCH|CommandLine mismatch";',
+    '      uint preWait = WaitForSingleObject(h, 0);',
+    '      if (preWait == 0) return "NOT_FOUND|";',
+    '      if (!TerminateProcess(h, 1)) {',
+    '        uint afterFailWait = WaitForSingleObject(h, 0);',
+    '        if (afterFailWait == 0) return "NOT_FOUND|";',
+    '        return "TERMINATE_FAILED|" + Marshal.GetLastWin32Error();',
+    '      }',
+    '      uint w = WaitForSingleObject(h, (uint)timeoutMs);',
+    '      if (w == 0) return "TERMINATED_VERIFIED|";',
+    '      if (w == 258) return "CLEANUP_TIMEOUT|";',
+    '      return "CLEANUP_TIMEOUT|WaitForSingleObject=" + w;',
+    '    } finally { CloseHandle(h); }',
+    '  }',
+    '}',
+    '"@',
+    '$res = [GovHandleTerminator]::Run([int]$cfg.pid, [string]$cfg.expectedExe, [string]$cfg.expectedScript, [string]$cfg.expectedScriptResolved, [string]$cfg.expectedSid, [long]$cfg.spawnedAtMs, [string]$cfg.initialCreationDate, [int]$cfg.creationToleranceMs, [int]$cfg.cleanupTimeoutMs)',
+    'Write-Output $res',
+  ].join('\n');
+
   try {
-    // Terminate ONLY the exact probe PID (no /T arbitrary process tree kill).
-    await execFileAsync('taskkill.exe', ['/PID', String(numericPid), '/F'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: boundedTimeout,
+    const out = await new Promise((resolve, reject) => {
+      const ps = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        try { ps.kill('SIGKILL'); } catch {}
+        reject(new Error('Handle-bound probe cleanup PowerShell helper timed out.'));
+      }, boundedTimeout + 6000);
+      ps.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+      ps.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      ps.on('error', (err) => { clearTimeout(timer); reject(err); });
+      ps.on('exit', (code) => {
+        clearTimeout(timer);
+        if (code !== 0 && !stdout.trim()) {
+          reject(new Error(stderr.trim() || `PowerShell exited with code ${code}`));
+        } else {
+          resolve(stdout.trim());
+        }
+      });
+      ps.stdin.end(JSON.stringify(payload) + '\n');
     });
-  } catch (err) {
-    const check = await winInspect.inspectWindowsProcess(numericPid);
-    if (check.status !== 'NOT_FOUND') {
-      throw err;
+
+    const [status, detail = ''] = String(out || '').split('|');
+    if (status === 'TERMINATED_VERIFIED' || status === 'NOT_FOUND') {
+      return { ok: true, status };
     }
+    if (status === 'IDENTITY_MISMATCH') {
+      return { ok: false, status: 'IDENTITY_MISMATCH', code: 'PROCESS_IDENTITY_MISMATCH', error: detail || 'Handle-bound identity mismatch.' };
+    }
+    if (status === 'HANDLE_OPEN_FAILED') {
+      return { ok: false, status: 'HANDLE_OPEN_FAILED', code: 'PROCESS_HANDLE_OPEN_FAILED', error: `OpenProcess failed (${detail}).` };
+    }
+    if (status === 'TERMINATE_FAILED') {
+      return { ok: false, status: 'TERMINATE_FAILED', code: 'PROBE_TERMINATE_FAILED', error: `TerminateProcess failed (${detail}).` };
+    }
+    if (status === 'CLEANUP_TIMEOUT') {
+      return { ok: false, status: 'CLEANUP_TIMEOUT', code: 'PROBE_CLEANUP_TIMEOUT', error: `Process did not signal exit within ${boundedTimeout} ms.` };
+    }
+    return {
+      ok: false,
+      status: 'UNVERIFIED',
+      code: 'PROCESS_INSPECTION_FAILED',
+      error: redactString(detail || out || 'Handle-bound process verification failed.'),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'UNVERIFIED',
+      code: 'PROCESS_INSPECTION_FAILED',
+      error: redactString((err && err.message) || 'Handle-bound cleanup helper failed.'),
+    };
   }
-  return true;
 }
 
 async function drainChildStreams(child, maxWaitMs = 250) {
@@ -207,8 +355,8 @@ async function drainChildStreams(child, maxWaitMs = 250) {
   }
 }
 
-async function waitForNaturalExit(child, waitMs = 150) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return true;
+function waitForNaturalExit(child, waitMs = 150) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
   return new Promise((resolve) => {
     const t = setTimeout(() => {
       child.removeListener('exit', onExit);
@@ -222,57 +370,7 @@ async function waitForNaturalExit(child, waitMs = 150) {
   });
 }
 
-async function waitForConfirmedExit(child, pid, inspectProcessFn, timeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs;
-
-  if (child && (child.exitCode !== null || child.signalCode !== null)) {
-    return { ok: true };
-  }
-
-  let exitFired = false;
-  const onExit = () => { exitFired = true; };
-  if (child && typeof child.once === 'function') {
-    child.once('exit', onExit);
-  }
-
-  try {
-    while (Date.now() < deadline) {
-      if (exitFired || (child && (child.exitCode !== null || child.signalCode !== null))) {
-        return { ok: true };
-      }
-      const check = await inspectProcessFn(pid);
-      if (check && check.status === 'NOT_FOUND') {
-        return { ok: true };
-      }
-      await new Promise((r) => setTimeout(r, 60));
-    }
-
-    if (exitFired || (child && (child.exitCode !== null || child.signalCode !== null))) {
-      return { ok: true };
-    }
-    const finalCheck = await inspectProcessFn(pid);
-    if (finalCheck && finalCheck.status === 'NOT_FOUND') {
-      return { ok: true };
-    }
-    return {
-      ok: false,
-      code: 'PROBE_CLEANUP_TIMEOUT',
-      error: `Probe PID ${pid} did not exit within ${timeoutMs} ms cleanup deadline.`,
-    };
-  } finally {
-    if (child && typeof child.removeListener === 'function') {
-      child.removeListener('exit', onExit);
-    }
-  }
-}
-
 async function cleanupProbeChild(child, identityRecord, deps = {}) {
-  const inspectProcessFn = typeof deps.inspectProcessFn === 'function'
-    ? deps.inspectProcessFn
-    : winInspect.inspectWindowsProcess;
-  const terminatePidFn = typeof deps.terminatePidFn === 'function'
-    ? deps.terminatePidFn
-    : defaultTerminateSingleProbePid;
   const cleanupTimeoutMs = Number.isInteger(deps.cleanupTimeoutMs) && deps.cleanupTimeoutMs > 0
     ? deps.cleanupTimeoutMs
     : DEFAULT_CLEANUP_TIMEOUT_MS;
@@ -282,76 +380,99 @@ async function cleanupProbeChild(child, identityRecord, deps = {}) {
     return { ok: true, status: 'NO_PID' };
   }
 
-  // If ChildProcess handle already reported exit, never call OS-level PID termination (prevents PID reuse targeting).
+  // If ChildProcess handle already reported exit, never call OS-level termination (prevents PID reuse targeting).
   if (child.exitCode !== null || child.signalCode !== null) {
     await drainChildStreams(child, 150);
     return { ok: true, status: 'EXITED_NATURALLY' };
   }
 
-  // Independently inspect live process identity before any OS-level termination.
-  let proc;
-  try {
-    proc = await inspectProcessFn(identityRecord.pid);
-  } catch (err) {
-    await drainChildStreams(child, 100);
-    return {
-      ok: false,
-      status: 'UNVERIFIED',
-      code: 'PROCESS_INSPECTION_FAILED',
-      error: redactString((err && err.message) || 'Probe process inspection threw unexpectedly.'),
-    };
+  // When an explicit handle-opener is injected (for deterministic TOCTOU/handle tests),
+  // bind open -> query -> verify -> terminate -> wait -> close to that single handle object.
+  if (typeof deps.openProcessHandleFn === 'function') {
+    let handle;
+    try {
+      handle = await deps.openProcessHandleFn(identityRecord.pid);
+    } catch (err) {
+      await drainChildStreams(child, 100);
+      return {
+        ok: false,
+        status: 'HANDLE_OPEN_FAILED',
+        code: 'PROCESS_HANDLE_OPEN_FAILED',
+        error: redactString((err && err.message) || 'Failed to open process handle.'),
+      };
+    }
+
+    if (!handle || handle.status === 'NOT_FOUND') {
+      await drainChildStreams(child, 150);
+      return { ok: true, status: 'NOT_FOUND' };
+    }
+    if (handle.status !== 'OPENED') {
+      await drainChildStreams(child, 100);
+      return {
+        ok: false,
+        status: 'HANDLE_OPEN_FAILED',
+        code: 'PROCESS_HANDLE_OPEN_FAILED',
+        error: redactString(handle.error || 'Failed to open process handle.'),
+      };
+    }
+
+    try {
+      let proc;
+      try {
+        proc = await handle.queryIdentity();
+      } catch (err) {
+        await drainChildStreams(child, 100);
+        return {
+          ok: false,
+          status: 'UNVERIFIED',
+          code: 'PROCESS_INSPECTION_FAILED',
+          error: redactString((err && err.message) || 'Handle identity query failed.'),
+        };
+      }
+
+      if (!proc || proc.status !== 'FOUND') {
+        await drainChildStreams(child, 100);
+        return {
+          ok: false,
+          status: 'UNVERIFIED',
+          code: 'PROCESS_INSPECTION_FAILED',
+          error: redactString((proc && proc.error) || 'Handle identity query did not confirm process.'),
+        };
+      }
+
+      const verified = verifyProbeProcessIdentity(proc, identityRecord);
+      if (!verified.ok) {
+        await drainChildStreams(child, 100);
+        return {
+          ok: false,
+          status: 'IDENTITY_MISMATCH',
+          code: verified.code,
+          error: verified.reason,
+        };
+      }
+
+      const termRes = await handle.terminateAndWait(cleanupTimeoutMs);
+      await drainChildStreams(child, 200);
+      if (!termRes || termRes.ok !== true) {
+        return {
+          ok: false,
+          status: (termRes && termRes.status) || 'CLEANUP_TIMEOUT',
+          code: (termRes && termRes.code) || 'PROBE_CLEANUP_TIMEOUT',
+          error: redactString((termRes && termRes.error) || `Process handle did not signal exit within ${cleanupTimeoutMs} ms.`),
+        };
+      }
+      return { ok: true, status: termRes.status || 'TERMINATED_VERIFIED' };
+    } finally {
+      try {
+        if (typeof handle.close === 'function') await handle.close();
+      } catch {}
+    }
   }
 
-  if (proc && proc.status === 'NOT_FOUND') {
-    await drainChildStreams(child, 150);
-    return { ok: true, status: 'NOT_FOUND' };
-  }
-
-  if (!proc || proc.status !== 'FOUND') {
-    await drainChildStreams(child, 100);
-    return {
-      ok: false,
-      status: 'UNVERIFIED',
-      code: 'PROCESS_INSPECTION_FAILED',
-      error: redactString((proc && proc.error) || 'Probe process inspection failed; refusing PID-only termination.'),
-    };
-  }
-
-  const verified = verifyProbeProcessIdentity(proc, identityRecord);
-  if (!verified.ok) {
-    await drainChildStreams(child, 100);
-    return {
-      ok: false,
-      status: 'IDENTITY_MISMATCH',
-      code: verified.code,
-      error: verified.reason,
-    };
-  }
-
-  try {
-    await terminatePidFn(identityRecord.pid, cleanupTimeoutMs);
-  } catch (err) {
-    await drainChildStreams(child, 100);
-    return {
-      ok: false,
-      status: 'TERMINATE_FAILED',
-      code: 'PROBE_TERMINATE_FAILED',
-      error: redactString((err && err.message) || `Failed to terminate verified probe PID ${identityRecord.pid}.`),
-    };
-  }
-
-  const exitWait = await waitForConfirmedExit(child, identityRecord.pid, inspectProcessFn, cleanupTimeoutMs);
+  // Production Windows path: single atomic Win32 OpenProcess -> query through handle -> verify -> TerminateProcess(h) -> WaitForSingleObject(h) -> CloseHandle(h).
+  const res = await defaultHandleVerifyAndTerminateWindows(identityRecord, cleanupTimeoutMs);
   await drainChildStreams(child, 200);
-  if (!exitWait.ok) {
-    return {
-      ok: false,
-      status: 'CLEANUP_TIMEOUT',
-      code: exitWait.code,
-      error: exitWait.error,
-    };
-  }
-
-  return { ok: true, status: 'TERMINATED_VERIFIED' };
+  return res;
 }
 
 function createBridgeProbes(options = {}) {
@@ -395,9 +516,9 @@ function createBridgeProbes(options = {}) {
   const getCurrentUserSidFn = typeof options.getCurrentUserSidFn === 'function'
     ? options.getCurrentUserSidFn
     : winInspect.getCurrentUserSid;
-  const terminatePidFn = typeof options.terminatePidFn === 'function'
-    ? options.terminatePidFn
-    : defaultTerminateSingleProbePid;
+  const openProcessHandleFn = typeof options.openProcessHandleFn === 'function'
+    ? options.openProcessHandleFn
+    : null;
 
   let cachedOwnerSid = null;
   async function resolveOwnerSid() {
@@ -620,8 +741,7 @@ function createBridgeProbes(options = {}) {
       await waitForNaturalExit(child, 200);
     }
     const cleanup = await cleanupProbeChild(child, identityRecord, {
-      inspectProcessFn,
-      terminatePidFn,
+      openProcessHandleFn,
       cleanupTimeoutMs,
     });
     if (!cleanup.ok) {
@@ -765,8 +885,7 @@ function createBridgeProbes(options = {}) {
       await waitForNaturalExit(child, 200);
     }
     const cleanup = await cleanupProbeChild(child, identityRecord, {
-      inspectProcessFn,
-      terminatePidFn,
+      openProcessHandleFn,
       cleanupTimeoutMs,
     });
     if (!cleanup.ok) {
