@@ -1,0 +1,55 @@
+# GOV-P2-4.1 — Launcher-Mediated One-Click Owner Authentication
+
+**Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`  
+**Baseline:** `e07ececd3f846ae9b5a583761a7b0b16b0348e6f`  
+**Scope:** Authentication & Launcher-mediated session establishment only (no Auto-start All, no MCP/Extension lifecycle controls, no `Quit Governance`).
+
+---
+
+## 1. Summary of Changes
+
+### 1.1 Protected Named Pipe Unlock Arming (`implementation/owner-console/src/auth.js`)
+- Added `DEFAULT_LAUNCH_ARM_TTL_MS = 15 * 1000` (15 seconds, configurable via `options.launchArmTtlMs`).
+- Added `armLaunchUnlock()` (rate-limited via `maxPipeIssuances`) and `consumeLaunchArm()` (rate-limited via `rateLimitMax`, atomic single-use clearing `activeLaunchArm = null` prior to expiry check and session creation).
+- Added strict pipe command validation `handlePipeCommand(rawLine)` supporting `{ action: "arm_launch_unlock" }` and `{ action: "issue_bootstrap" }`, rejecting malformed JSON (`INVALID_PIPE_COMMAND`) and unknown actions (`UNKNOWN_PIPE_ACTION`) without arming unlock.
+- Updated `startWindowsHardenedPipe()` (`PipeOptions.Asynchronous` with overlapped `ReadAsync` 80ms command peek) and the legacy/test Node pipe server so both `arm_launch_unlock` commands and legacy `readBootstrapFromPipe()` clients work over the same `CurrentUser` + `S-1-5-18` ACL-hardened Named Pipe.
+
+### 1.2 Launcher Exchange Endpoint (`implementation/owner-console/src/server.js`)
+- Added `POST /api/auth/launcher-exchange` with strict enforcement:
+  - `POST` method only (`405` otherwise).
+  - Query string rejection (`400`).
+  - `Host` and `Origin` validation (`403`).
+  - `Sec-Fetch-Site: same-origin` validation (`403` when missing or mismatched).
+  - `application/json` body validation via `readJsonBody(req)` (`415`/`400`).
+  - Atomic single-use arm consumption via `auth.consumeLaunchArm()`, issuing `HttpOnly; SameSite=Strict; Path=/` `gov_session` cookie + in-response `csrfToken` (`200`), or `401` when missing/expired/replayed, or `429` when rate-limited.
+- Preserved `POST /api/auth/bootstrap` intact as manual recovery fallback.
+
+### 1.3 Browser Auto-Exchange (`implementation/owner-console/public/app.js`)
+- Updated `initSession()` so when `GET /api/session` returns `401`, it immediately calls `POST /api/auth/launcher-exchange` (`credentials: 'same-origin'`, `content-type: application/json`, `{}`) without displaying a red error banner.
+- Stores `csrfToken` in memory only (no `localStorage`/`sessionStorage`), activates the authenticated Dashboard UI, and refreshes the active view on `200`.
+- Silently keeps `#auth-panel` visible for manual `#bootstrap-form` recovery fallback if `POST /api/auth/launcher-exchange` returns non-200.
+
+### 1.4 Launcher Coordinator (`implementation/owner-console/bin/launch-owner-console.js`)
+- Added `armLaunchUnlockOnPipe(pipePath, timeoutMs)` to send `{"action":"arm_launch_unlock"}\n` over the Named Pipe.
+- Updated `launchOwnerConsole()` normal startup (`manualBootstrapDialog !== true`) to arm unlock via `armLaunchUnlockOnPipe(info.pipePath)` before opening Edge App Mode (`openBrowser`), without launching the WinForms bootstrap dialog.
+- When `existing.active` and `!focused`, re-arms launch unlock on `existing.lock.pipePath` before opening a new Edge App Mode window.
+- Retained `manualBootstrapDialog: true` fallback path and preserved Owner Console backend/coordinator lifetime after Edge App Mode closes.
+
+### 1.5 Future `Quit Governance` Integration Point
+- Closing Edge App Mode leaves the Owner Console backend (`server.js`) and coordinator (`launch-owner-console.js`) alive and does not stop Broker or background components.
+- The future `Quit Governance` operation will integrate via an explicit authenticated Owner action (e.g. `POST /api/console/quit` -> `shutdownLauncherOwnedResources`) that terminates Owner Console + UI without calling `supervisor.stopBrokerProcess()`.
+
+---
+
+## 2. Verification Results
+
+All 7 repository regression suites passed on Windows (`0` failures, `0` skipped):
+- `implementation/owner-console/test/owner-console.test.js` + `implementation/owner-console/test/launcher.test.js`: **15/15 PASS** (including compiled `GovernanceLauncher.exe` handshake + `POST /api/auth/launcher-exchange` + replay `401` + Named Pipe command validation + concurrency/TTL/security boundary checks + manual bootstrap fallback).
+- `implementation/owner-console/test/lifecycle.test.js`: **PASS**
+- `implementation/edge-host/test/host.test.js`: **PASS**
+- `implementation/edge-extension/test/extension.test.js`: **PASS**
+- `implementation/broker/test/ef51.test.js`: **PASS**
+- `implementation/broker/test/phase1.test.js`: **PASS** (31/31 P1 & EF assertions PASS).
+
+### Production Safety Verification
+- `%LOCALAPPDATA%\Governance\credentials\pet-token.dpapi.json` untouched (`556` bytes, `12/8/2026 2:51:28 PM`).

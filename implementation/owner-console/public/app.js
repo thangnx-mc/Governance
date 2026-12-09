@@ -605,6 +605,23 @@
         await refreshActiveView();
         return;
       }
+      if (sess.status === 401) {
+        const exch = await fetch('/api/auth/launcher-exchange', {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        });
+        if (exch.ok) {
+          const exchData = await exch.json();
+          csrfToken = exchData.csrfToken || null;
+          setAuthenticatedUi(true);
+          setBanner(null, false);
+          await refreshActiveView();
+          return;
+        }
+      }
     } catch {}
     setAuthenticatedUi(false);
   }

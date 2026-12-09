@@ -588,7 +588,45 @@ function createOwnerConsoleServer(options = {}) {
         return;
       }
 
-      // Sole unauthenticated session-establishment exception under /api/*.
+      // Unauthenticated session-establishment endpoints under /api/*.
+      if (p === '/api/auth/launcher-exchange') {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' });
+          return;
+        }
+        if (url.search) {
+          sendJson(res, 400, { error: 'Launcher exchange credentials must not be passed in URL query strings.' });
+          return;
+        }
+        const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
+        if (secFetchSite !== 'same-origin') {
+          sendJson(res, 403, { error: 'Forbidden fetch site.' });
+          return;
+        }
+        try {
+          await readJsonBody(req);
+        } catch (bodyErr) {
+          sendJson(res, bodyErr.statusCode || 400, { error: bodyErr.message || 'Invalid request body.' });
+          return;
+        }
+        const exchange = auth.consumeLaunchArm();
+        if (!exchange.ok) {
+          sendJson(res, exchange.statusCode, { error: exchange.error });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            csrfToken: exchange.session.csrfToken,
+            expiresAt: exchange.session.expiresAt,
+          },
+          { 'set-cookie': exchange.session.setCookieHeader }
+        );
+        return;
+      }
+
       if (p === '/api/auth/bootstrap') {
         if (req.method !== 'POST') {
           sendJson(res, 405, { error: 'Method not allowed.' });

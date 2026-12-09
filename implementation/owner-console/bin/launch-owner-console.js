@@ -246,6 +246,49 @@ function readBootstrapFromPipe(pipePath, timeoutMs = 5000) {
   });
 }
 
+function armLaunchUnlockOnPipe(pipePath, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection(pipePath);
+    let raw = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch {}
+      reject(new Error('Timed out arming launch unlock on Named Pipe.'));
+    }, timeoutMs);
+    sock.setEncoding('utf8');
+    sock.on('connect', () => {
+      sock.write(`${JSON.stringify({ action: 'arm_launch_unlock' })}\n`);
+    });
+    sock.on('data', (c) => {
+      raw += c;
+      if (raw.includes('\n')) sock.end();
+    });
+    sock.on('end', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        const parsed = JSON.parse(raw.trim());
+        if (!parsed || parsed.ok !== true || parsed.armed !== true) {
+          reject(new Error(parsed?.error || 'Named Pipe refused to arm launch unlock.'));
+          return;
+        }
+        resolve(parsed);
+      } catch {
+        reject(new Error('Invalid JSON received from Named Pipe while arming launch unlock.'));
+      }
+    });
+    sock.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
 function defaultOpenEdgeApp(url, edgeExe = DEFAULT_EDGE_EXE) {
   if (!edgeExe || !fs.existsSync(edgeExe)) {
     throw new Error('Microsoft Edge Stable (msedge.exe) is unavailable.');
@@ -702,6 +745,8 @@ async function launchOwnerConsole(options = {}) {
         }
       : defaultShowNativeDialog);
   const readPipeFn = typeof options.readBootstrapFromPipe === 'function' ? options.readBootstrapFromPipe : readBootstrapFromPipe;
+  const armPipeFn = typeof options.armLaunchUnlockOnPipe === 'function' ? options.armLaunchUnlockOnPipe : armLaunchUnlockOnPipe;
+  const manualBootstrapDialog = options.manualBootstrapDialog === true;
   const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
 
   const coordLockPath = await acquireLauncherCoordLock(runtimeDir, options.coordTimeoutMs);
@@ -717,6 +762,9 @@ async function launchOwnerConsole(options = {}) {
       const focused = await focusWindow(existing.lock.browserPid);
       let browserLaunch = null;
       if (!focused) {
+        if (existing.lock.pipePath && !manualBootstrapDialog) {
+          try { await armPipeFn(existing.lock.pipePath); } catch {}
+        }
         browserLaunch = await openBrowser(existing.lock.url, edgeCheck.edgeExecutable);
         try {
           const updated = { ...existing.lock, browserPid: browserLaunch?.pid || existing.lock.browserPid };
@@ -835,11 +883,22 @@ async function launchOwnerConsole(options = {}) {
 
     try {
       throwIfAborted(signal);
-      const { code, expiresAt } = await readPipeFn(info.pipePath);
-      throwIfAborted(signal);
-      const browserLaunch = await openBrowser(info.url, edgeCheck.edgeExecutable);
-      throwIfAborted(signal);
-      const dialogProc = await showDialog(code, info.url);
+      let expiresAt = null;
+      let browserLaunch = null;
+      let dialogProc = null;
+      if (manualBootstrapDialog) {
+        const boot = await readPipeFn(info.pipePath);
+        expiresAt = boot.expiresAt;
+        throwIfAborted(signal);
+        browserLaunch = await openBrowser(info.url, edgeCheck.edgeExecutable);
+        throwIfAborted(signal);
+        dialogProc = await showDialog(boot.code, info.url);
+      } else {
+        const armed = await armPipeFn(info.pipePath);
+        expiresAt = armed.expiresAt;
+        throwIfAborted(signal);
+        browserLaunch = await openBrowser(info.url, edgeCheck.edgeExecutable);
+      }
       throwIfAborted(signal);
 
       const lockMeta = {
@@ -994,6 +1053,7 @@ module.exports = {
   checkNodeDependency,
   discoverEdgeExecutable,
   readBootstrapFromPipe,
+  armLaunchUnlockOnPipe,
   defaultOpenEdgeApp,
   defaultFocusWindow,
   defaultShowNativeDialog,

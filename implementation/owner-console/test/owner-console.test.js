@@ -10,7 +10,41 @@ const { spawn } = require('node:child_process');
 const { startBroker } = require('../../broker/src/broker');
 const { createOwnerConsoleServer } = require('../src/server');
 const { inspectWindowsPipeSddl, createAuthManager } = require('../src/auth');
-const { launchOwnerConsole } = require('../bin/launch-owner-console');
+const { launchOwnerConsole, armLaunchUnlockOnPipe } = require('../bin/launch-owner-console');
+const { inspectWindowsProcess, terminateProcessByPid } = require('../src/windows-inspect');
+
+const trackedTestServerProcs = new Set();
+
+function registerTestServerProc(proc) {
+  if (proc && Number.isInteger(proc.pid) && proc.pid > 0) {
+    trackedTestServerProcs.add(proc.pid);
+    proc.once('exit', () => {
+      trackedTestServerProcs.delete(proc.pid);
+    });
+  }
+  return proc;
+}
+
+async function cleanupTestServerProc(proc) {
+  if (!proc || !Number.isInteger(proc.pid) || proc.pid <= 0) return;
+  const pid = proc.pid;
+  try {
+    if (proc.exitCode === null) {
+      await terminateProcessByPid(pid);
+    }
+  } catch {}
+  trackedTestServerProcs.delete(pid);
+  if (process.platform === 'win32') {
+    const check = await inspectWindowsProcess(pid);
+    assert.equal(check.status, 'NOT_FOUND', `Spawned test server PID ${pid} must be NOT_FOUND after cleanup`);
+  }
+}
+
+process.on('exit', () => {
+  for (const pid of trackedTestServerProcs) {
+    try { process.kill(pid, 'SIGKILL'); } catch {}
+  }
+});
 
 function httpRequest(port, method, reqPath, headers = {}, bodyObj = undefined) {
   return new Promise((resolve, reject) => {
@@ -632,32 +666,31 @@ test('GOV-P2-3.1: Named Pipe bootstrap, session auth, CSRF, origin, replay, expi
 
   // 11. Verify server.js startup stdout/stderr never logs bootstrap secrets
   const serverPath = path.resolve(__dirname, '..', 'src', 'server.js');
-  const child = spawn(process.execPath, [serverPath], {
+  const child = registerTestServerProc(spawn(process.execPath, [serverPath], {
     env: { ...process.env, OWNER_CONSOLE_PORT: '0', BROKER_PORT: String(deadPort) },
     stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  }));
   let out = '';
   let err = '';
-  await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('server.js startup timeout')), 5000);
-    child.stdout.on('data', (d) => {
-      out += d.toString('utf8');
-      if (out.includes('Owner Console listening on')) {
-        clearTimeout(t);
-        resolve();
-      }
-    });
-    child.stderr.on('data', (d) => { err += d.toString('utf8'); });
-    child.on('exit', (code) => {
-      clearTimeout(t);
-      reject(new Error(`server.js exited early (${code}): ${err}`));
-    });
-  });
   try {
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('server.js startup timeout')), 5000);
+      child.stdout.on('data', (d) => {
+        out += d.toString('utf8');
+        if (out.includes('Owner Console listening on')) {
+          clearTimeout(t);
+          resolve();
+        }
+      });
+      child.stderr.on('data', (d) => { err += d.toString('utf8'); });
+      child.on('exit', (code) => {
+        clearTimeout(t);
+        reject(new Error(`server.js exited early (${code}): ${err}`));
+      });
+    });
     assert.doesNotMatch(out + err, /gov_session=|csrfToken|"code"\s*:|code=/i);
   } finally {
-    child.kill();
-    await new Promise((r) => child.once('exit', r));
+    await cleanupTestServerProc(child);
   }
 });
 
@@ -768,16 +801,20 @@ test('GOV-P2-3.1-C1: Named Pipe ACL, bounded issuance, strict Content-Type, and 
     await info.close();
   }
 
-  // 3. C1-01: Launcher flow (clean URL, code only via pipe -> dialog -> POST /api/auth/bootstrap)
+  // 3. C1-01: Manual bootstrap recovery fallback flow (clean URL, code only via pipe -> dialog -> POST /api/auth/bootstrap)
   const launchPort = await getFreePort();
+  const launchRuntimeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-p2-3-1-c1-'));
   let openedUrl = null;
   let dialogCode = null;
   const launched = await launchOwnerConsole({
     port: launchPort,
     brokerPort: deadPort,
+    runtimeDir: launchRuntimeDir,
+    manualBootstrapDialog: true,
     openBrowser: (u) => { openedUrl = u; return { mode: 'test-hook', url: u }; },
     showDialog: (c) => { dialogCode = c; return null; },
   });
+  registerTestServerProc(launched && launched.serverProc);
   try {
     assert.equal(openedUrl, `http://127.0.0.1:${launchPort}`);
     assert.equal(openedUrl.includes('?'), false);
@@ -794,7 +831,265 @@ test('GOV-P2-3.1-C1: Named Pipe ACL, bounded issuance, strict Content-Type, and 
     assert.equal(ex.statusCode, 200);
     assert.ok(ex.json.csrfToken);
   } finally {
-    launched.serverProc.kill();
-    await new Promise((r) => launched.serverProc.once('exit', r));
+    await cleanupTestServerProc(launched && launched.serverProc);
+    fs.rmSync(launchRuntimeDir, { recursive: true, force: true });
+  }
+});
+
+test('GOV-P2-4.1: Launcher-mediated one-click unlock, single-use/TTL/concurrency/security, manual fallback, and browser auto-exchange', async () => {
+  const deadPort = await getFreePort();
+  const consolePort = await getFreePort();
+  const auth = createAuthManager({ launchArmTtlMs: 250, rateLimitMax: 20 });
+  const srv = createOwnerConsoleServer({
+    port: consolePort,
+    brokerPort: deadPort,
+    authManager: auth,
+    brokerClient: {
+      async getHealth() { return { ok: true, statusCode: 200, latencyMs: 1, data: { ok: true, paused: false, count: 0 } }; },
+      async getTasks() { return { ok: true, statusCode: 200, latencyMs: 1, data: { tasks: [] } }; },
+      async getSubscriptions() { return { ok: true, statusCode: 200, latencyMs: 1, data: { subscriptions: [] } }; },
+      async getEvents() { return { ok: true, statusCode: 200, latencyMs: 1, data: { events: [], latestSeq: 0, oldestSeq: 0 } }; },
+      async postPause() { return { ok: true, statusCode: 200, latencyMs: 1, data: { paused: true } }; },
+      async postResume() { return { ok: true, statusCode: 200, latencyMs: 1, data: { paused: false } }; },
+    },
+  });
+  const info = await srv.start();
+  try {
+    // 1. Missing arm -> 401
+    const missingRes = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/launcher-exchange',
+      { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' },
+      {}
+    );
+    assert.equal(missingRes.statusCode, 401);
+
+    // 2. Invalid pipe commands must fail closed and NOT arm unlock
+    const sendRawPipe = (msg) => new Promise((resolve, reject) => {
+      const sock = net.createConnection(info.bootstrapPipePath);
+      let raw = '';
+      sock.setEncoding('utf8');
+      sock.on('connect', () => sock.write(msg));
+      sock.on('data', (c) => { raw += c; if (raw.includes('\n')) sock.end(); });
+      sock.on('end', () => resolve(JSON.parse(raw.trim())));
+      sock.on('error', reject);
+    });
+    const badJson = await sendRawPipe('not-json\n');
+    assert.equal(badJson.ok, false);
+    assert.equal(badJson.error, 'INVALID_PIPE_COMMAND');
+    const badAction = await sendRawPipe(JSON.stringify({ action: 'evil_unlock' }) + '\n');
+    assert.equal(badAction.ok, false);
+    assert.equal(badAction.error, 'UNKNOWN_PIPE_ACTION');
+
+    // 3. Arm via real Named Pipe -> security boundary rejections must NOT consume arm
+    const armed = await armLaunchUnlockOnPipe(info.bootstrapPipePath);
+    assert.equal(armed.ok, true);
+    assert.equal(armed.armed, true);
+    assert.ok(Number.isInteger(armed.expiresAt));
+
+    const getRes = await httpRequest(
+      consolePort,
+      'GET',
+      '/api/auth/launcher-exchange',
+      { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' }
+    );
+    assert.equal(getRes.statusCode, 405);
+
+    const queryRes = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/launcher-exchange?token=abc',
+      { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' },
+      {}
+    );
+    assert.equal(queryRes.statusCode, 400);
+
+    const noFetchSite = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/launcher-exchange',
+      { origin: `http://127.0.0.1:${consolePort}` },
+      {}
+    );
+    assert.equal(noFetchSite.statusCode, 403);
+
+    const crossSite = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/launcher-exchange',
+      { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'cross-site' },
+      {}
+    );
+    assert.equal(crossSite.statusCode, 403);
+
+    const badOrigin = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/launcher-exchange',
+      { origin: 'https://evil.example', 'sec-fetch-site': 'same-origin' },
+      {}
+    );
+    assert.equal(badOrigin.statusCode, 403);
+
+    const badContentType = await new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: consolePort,
+        path: '/api/auth/launcher-exchange',
+        method: 'POST',
+        headers: {
+          host: `127.0.0.1:${consolePort}`,
+          origin: `http://127.0.0.1:${consolePort}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'text/plain',
+          'content-length': '2',
+        },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      req.write('{}');
+      req.end();
+    });
+    assert.equal(badContentType, 415);
+
+    // 4. Concurrent exchange race -> strictly ONE 200 and ONE 401
+    const [ex1, ex2] = await Promise.all([
+      httpRequest(consolePort, 'POST', '/api/auth/launcher-exchange', { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' }, {}),
+      httpRequest(consolePort, 'POST', '/api/auth/launcher-exchange', { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' }, {}),
+    ]);
+    const codes = [ex1.statusCode, ex2.statusCode].sort((a, b) => a - b);
+    assert.deepEqual(codes, [200, 401]);
+    const winner = ex1.statusCode === 200 ? ex1 : ex2;
+    const setCookie = Array.isArray(winner.headers['set-cookie']) ? winner.headers['set-cookie'][0] : winner.headers['set-cookie'];
+    assert.ok(setCookie && setCookie.startsWith('gov_session=') && setCookie.includes('HttpOnly') && setCookie.includes('SameSite=Strict'));
+    const cookie = setCookie.split(';')[0];
+
+    // 5. Issued session + CSRF token work for authenticated GET & POST
+    const sessRes = await httpRequest(consolePort, 'GET', '/api/session', { cookie });
+    assert.equal(sessRes.statusCode, 200);
+    assert.equal(sessRes.json.authenticated, true);
+    const diagRes = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/diagnostics/run',
+      { cookie, origin: `http://127.0.0.1:${consolePort}`, 'x-governance-csrf': winner.json.csrfToken },
+      {}
+    );
+    assert.equal(diagRes.statusCode, 200);
+
+    // 6. Expiry enforcement
+    await armLaunchUnlockOnPipe(info.bootstrapPipePath);
+    await new Promise((r) => setTimeout(r, 320));
+    const expiredRes = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/launcher-exchange',
+      { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' },
+      {}
+    );
+    assert.equal(expiredRes.statusCode, 401);
+
+    // 7. Manual bootstrap recovery fallback still works when launch arm expired/absent
+    const bootPipe = await readBootstrapFromPipe(info.bootstrapPipePath);
+    assert.equal(bootPipe.ok, true);
+    const bootExch = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/bootstrap',
+      { origin: `http://127.0.0.1:${consolePort}` },
+      { code: bootPipe.code }
+    );
+    assert.equal(bootExch.statusCode, 200);
+    assert.ok(bootExch.json.csrfToken);
+
+    // 8. Browser app.js automatically invokes POST /api/auth/launcher-exchange on 401 without localStorage/sessionStorage
+    const appJs = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
+    assert.ok(appJs.includes('/api/auth/launcher-exchange'));
+    assert.equal(appJs.includes('localStorage'), false);
+    assert.equal(appJs.includes('sessionStorage'), false);
+  } finally {
+    await info.close();
+  }
+});
+
+test('GOV-P2-4.1-CLEANUP: Spawned test server.js processes are terminated and verified NOT_FOUND on assertion failure or early test-process exit', async () => {
+  const deadPort = await getFreePort();
+  const serverPath = path.resolve(__dirname, '..', 'src', 'server.js');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cleanup-reg-'));
+  const unrelatedProc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+
+  try {
+    // 1. Assertion failure inside test try/finally terminates spawned server.js and verifies NOT_FOUND
+    const srvFail = registerTestServerProc(spawn(process.execPath, [serverPath], {
+      env: { ...process.env, OWNER_CONSOLE_PORT: '0', BROKER_PORT: String(deadPort) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }));
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('server.js startup timeout')), 5000);
+      let out = '';
+      srvFail.stdout.on('data', (d) => {
+        out += d.toString('utf8');
+        if (out.includes('Owner Console listening on')) {
+          clearTimeout(t);
+          resolve();
+        }
+      });
+      srvFail.on('exit', (code) => { clearTimeout(t); reject(new Error(`early exit ${code}`)); });
+    });
+
+    await assert.rejects(async () => {
+      try {
+        assert.fail('Simulated assertion failure after server spawn');
+      } finally {
+        await cleanupTestServerProc(srvFail);
+      }
+    }, /Simulated assertion failure/);
+
+    const afterFailCheck = await inspectWindowsProcess(srvFail.pid);
+    assert.equal(afterFailCheck.status, 'NOT_FOUND');
+
+    // 2. Early test-process exit (process.exit(1)) still terminates tracked server.js via exit hook
+    const pidFile = path.join(tmpDir, 'spawned-pid.txt');
+    const runnerScript = path.join(tmpDir, 'early-exit-runner.js');
+    fs.writeFileSync(runnerScript, [
+      `const fs = require('node:fs');`,
+      `const { spawn } = require('node:child_process');`,
+      `const tracked = new Set();`,
+      `process.on('exit', () => { for (const pid of tracked) { try { process.kill(pid, 'SIGKILL'); } catch {} } });`,
+      `const child = spawn(process.execPath, [${JSON.stringify(serverPath)}], {`,
+      `  env: { ...process.env, OWNER_CONSOLE_PORT: '0', BROKER_PORT: ${JSON.stringify(String(deadPort))} },`,
+      `  stdio: ['ignore', 'pipe', 'pipe'],`,
+      `});`,
+      `tracked.add(child.pid);`,
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid), 'utf8');`,
+      `let out = '';`,
+      `child.stdout.on('data', (d) => {`,
+      `  out += d.toString('utf8');`,
+      `  if (out.includes('Owner Console listening on')) process.exit(1);`,
+      `});`,
+    ].join('\n'), 'utf8');
+
+    await new Promise((resolve) => {
+      const runner = spawn(process.execPath, [runnerScript], { stdio: 'ignore', windowsHide: true });
+      runner.once('exit', () => resolve());
+    });
+    const earlyPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(Number.isInteger(earlyPid) && earlyPid > 0);
+    await new Promise((r) => setTimeout(r, 200));
+    const earlyCheck = await inspectWindowsProcess(earlyPid);
+    assert.equal(earlyCheck.status, 'NOT_FOUND', 'Tracked server.js must be NOT_FOUND after early test-process exit');
+
+    // 3. Verify unrelated process was NOT terminated by test cleanup
+    const unrelatedCheck = await inspectWindowsProcess(unrelatedProc.pid);
+    assert.equal(unrelatedCheck.status, 'FOUND', 'Unrelated process must remain running untouched by test cleanup');
+  } finally {
+    try { await terminateProcessByPid(unrelatedProc.pid); } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

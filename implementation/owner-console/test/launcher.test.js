@@ -184,10 +184,9 @@ test('GOV-P2-3.4: Single-Instance Launch, Concurrent Double-Click, Focus Existin
     assert.equal(secondLaunchRes.ownership.serverOwnedByLauncher, false);
     assert.equal(secondLaunchRes.ownership.serverPid, firstLaunchRes.ownership.serverPid);
 
-    // 21-22. Clean URL with zero secrets
+    // 21-22. Clean URL with zero secrets, and no bootstrap dialog on normal startup (GOV-P2-4.1)
     assert.equal(launchedUrl, `http://127.0.0.1:${consolePort}`);
-    assert.equal(launchedUrl.includes(dialogCode), false);
-    assert.ok(typeof dialogCode === 'string' && dialogCode.length >= 16);
+    assert.equal(dialogCode, null);
 
     // 2 & 3. Third launch when Owner Console & window already exist focuses existing without duplicate backend
     const r3 = await launchOwnerConsole({
@@ -497,7 +496,7 @@ test('GOV-P2-3.4-C1: Actual GovernanceLauncher.exe Startup Handshake, Long-Runni
     assert.equal(srvProc.status, 'FOUND');
     assert.equal(srvProc.exists, true);
 
-    // Verify instrumented Edge App Mode launch (clean URL) and Bootstrap dialog launch.
+    // Verify instrumented Edge App Mode launch (clean URL) and NO WinForms Bootstrap dialog on normal startup (GOV-P2-4.1).
     const events = fs.readFileSync(instrumentPath, 'utf8')
       .trim()
       .split(/\r?\n/)
@@ -505,13 +504,69 @@ test('GOV-P2-3.4-C1: Actual GovernanceLauncher.exe Startup Handshake, Long-Runni
     const edgeEvt = events.find((e) => e.event === 'edge_launch_attempted');
     const dialogEvt = events.find((e) => e.event === 'dialog_launched');
     assert.ok(edgeEvt && edgeEvt.url === `http://127.0.0.1:${consolePort}`);
-    assert.ok(dialogEvt && dialogEvt.url === `http://127.0.0.1:${consolePort}`);
+    assert.equal(dialogEvt, undefined);
 
     // Verify Owner Console HTTP responds & unauthenticated API remains 401.
     const rootPage = await httpGet(consolePort, '/');
     assert.equal(rootPage.statusCode, 200);
     const unauthApi = await httpGet(consolePort, '/api/broker/status');
     assert.equal(unauthApi.statusCode, 401);
+
+    // GOV-P2-4.1: Compiled GovernanceLauncher.exe armed one-time unlock -> POST /api/auth/launcher-exchange succeeds once.
+    const exchRes = await new Promise((resolve, reject) => {
+      const payload = '{}';
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: consolePort,
+        path: '/api/auth/launcher-exchange',
+        method: 'POST',
+        headers: {
+          host: `127.0.0.1:${consolePort}`,
+          origin: `http://127.0.0.1:${consolePort}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(payload)),
+        },
+      }, (res) => {
+        let body = '';
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => resolve({ statusCode: res.statusCode, headers: res.headers, body: JSON.parse(body || '{}') }));
+      });
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+    assert.equal(exchRes.statusCode, 200);
+    assert.equal(exchRes.body.ok, true);
+    assert.ok(typeof exchRes.body.csrfToken === 'string' && exchRes.body.csrfToken.length >= 16);
+    const setCookie = Array.isArray(exchRes.headers['set-cookie']) ? exchRes.headers['set-cookie'][0] : exchRes.headers['set-cookie'];
+    assert.ok(typeof setCookie === 'string' && setCookie.startsWith('gov_session=') && setCookie.includes('HttpOnly') && setCookie.includes('SameSite=Strict'));
+
+    // Replay of launcher-exchange must fail closed with 401.
+    const replayRes = await new Promise((resolve, reject) => {
+      const payload = '{}';
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: consolePort,
+        path: '/api/auth/launcher-exchange',
+        method: 'POST',
+        headers: {
+          host: `127.0.0.1:${consolePort}`,
+          origin: `http://127.0.0.1:${consolePort}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(payload)),
+        },
+      }, (res) => {
+        let body = '';
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => resolve({ statusCode: res.statusCode, body: JSON.parse(body || '{}') }));
+      });
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+    assert.equal(replayRes.statusCode, 401);
 
     // Verify Broker is still running and untouched.
     const brokerHealth = await new Promise((resolve, reject) => {

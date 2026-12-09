@@ -13,6 +13,7 @@ const path = require('node:path');
 const SESSION_COOKIE_NAME = 'gov_session';
 const DEFAULT_SESSION_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_BOOTSTRAP_TTL_MS = 60 * 1000;
+const DEFAULT_LAUNCH_ARM_TTL_MS = 15 * 1000;
 const DEFAULT_MAX_BOOTSTRAP_ATTEMPTS = 3;
 const DEFAULT_RATE_LIMIT_MAX = 10;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -106,6 +107,9 @@ function createAuthManager(options = {}) {
   const bootstrapTtlMs = Number.isInteger(options.bootstrapTtlMs) && options.bootstrapTtlMs > 0
     ? options.bootstrapTtlMs
     : DEFAULT_BOOTSTRAP_TTL_MS;
+  const launchArmTtlMs = Number.isInteger(options.launchArmTtlMs) && options.launchArmTtlMs > 0
+    ? options.launchArmTtlMs
+    : DEFAULT_LAUNCH_ARM_TTL_MS;
   const maxBootstrapAttempts = Number.isInteger(options.maxBootstrapAttempts) && options.maxBootstrapAttempts > 0
     ? options.maxBootstrapAttempts
     : DEFAULT_MAX_BOOTSTRAP_ATTEMPTS;
@@ -130,6 +134,7 @@ function createAuthManager(options = {}) {
 
   const sessions = new Map();
   let activeBootstrap = null;
+  let activeLaunchArm = null;
   let rateWindowStart = nowFn();
   let rateWindowCount = 0;
   let pipeIssueWindowStart = nowFn();
@@ -173,6 +178,56 @@ function createAuthManager(options = {}) {
       attemptsRemaining: maxBootstrapAttempts,
     };
     return { ok: true, code, expiresAt };
+  }
+
+  function armLaunchUnlock() {
+    const now = nowFn();
+    if (now - pipeIssueWindowStart >= rateLimitWindowMs) {
+      pipeIssueWindowStart = now;
+      pipeIssueCount = 0;
+    }
+    if (pipeIssueCount >= maxPipeIssuances) {
+      return { ok: false, error: 'LAUNCH_ARM_RATE_LIMITED' };
+    }
+    pipeIssueCount += 1;
+
+    const expiresAt = now + launchArmTtlMs;
+    activeLaunchArm = { expiresAt };
+    return { ok: true, armed: true, expiresAt };
+  }
+
+  function consumeLaunchArm() {
+    if (!checkBootstrapRateLimit()) {
+      return { ok: false, statusCode: 429, error: 'Too many authentication attempts. Try again later.' };
+    }
+    const now = nowFn();
+    const arm = activeLaunchArm;
+    // Atomic single-use consumption: clear before checking expiry or creating a session.
+    activeLaunchArm = null;
+    if (!arm || now >= arm.expiresAt) {
+      return { ok: false, statusCode: 401, error: 'Launcher unlock window is missing or expired.' };
+    }
+    const session = createSession();
+    return { ok: true, statusCode: 200, session };
+  }
+
+  function handlePipeCommand(rawLine) {
+    let parsed;
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch {
+      return { ok: false, error: 'INVALID_PIPE_COMMAND' };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, error: 'INVALID_PIPE_COMMAND' };
+    }
+    if (parsed.action === 'arm_launch_unlock') {
+      return armLaunchUnlock();
+    }
+    if (parsed.action === 'issue_bootstrap') {
+      return issueBootstrapCode();
+    }
+    return { ok: false, error: 'UNKNOWN_PIPE_ACTION' };
   }
 
   function createSession() {
@@ -289,20 +344,32 @@ function createAuthManager(options = {}) {
       '$sysSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")',
       '$psSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($userSid, [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))',
       '$psSec.AddAccessRule((New-Object System.IO.Pipes.PipeAccessRule($sysSid, [System.IO.Pipes.PipeAccessRights]::FullControl, [System.Security.AccessControl.AccessControlType]::Allow)))',
-      '$srv = New-Object System.IO.Pipes.NamedPipeServerStream($pipeShort, [System.IO.Pipes.PipeDirection]::InOut, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::None, 4096, 4096, $psSec)',
+      '$srv = New-Object System.IO.Pipes.NamedPipeServerStream($pipeShort, [System.IO.Pipes.PipeDirection]::InOut, 1, [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]::Asynchronous, 4096, 4096, $psSec)',
       '[Console]::Out.WriteLine("PIPE_READY")',
       '[Console]::Out.Flush()',
       'try {',
       '  while ($true) {',
       '    $srv.WaitForConnection()',
-      '    [Console]::Out.WriteLine("PIPE_CLIENT")',
+      '    $buf = New-Object byte[] 4096',
+      '    $rt = $srv.ReadAsync($buf, 0, $buf.Length)',
+      '    if ($rt.Wait(80) -and $rt.Result -gt 0) {',
+      '      $rawCmd = [System.Text.Encoding]::UTF8.GetString($buf, 0, $rt.Result)',
+      '      $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($rawCmd))',
+      '      [Console]::Out.WriteLine("PIPE_CMD:" + $b64)',
+      '    } else {',
+      '      [Console]::Out.WriteLine("PIPE_CLIENT")',
+      '    }',
       '    [Console]::Out.Flush()',
       '    $resp = [Console]::In.ReadLine()',
       '    if ($null -eq $resp) { break }',
       '    $bytes = [System.Text.Encoding]::UTF8.GetBytes($resp + "`n")',
       '    $srv.Write($bytes, 0, $bytes.Length)',
       '    $srv.Flush()',
-      '    try { while ($srv.ReadByte() -ne -1) {} } catch {}',
+      '    if ($rt.IsCompleted) {',
+      '      try { while ($srv.ReadByte() -ne -1) {} } catch {}',
+      '    } else {',
+      '      try { $null = $rt.Wait(500) } catch {}',
+      '    }',
       '    $srv.Disconnect()',
       '  }',
       '} finally { $srv.Dispose() }',
@@ -335,6 +402,12 @@ function createAuthManager(options = {}) {
             ready = true;
             clearTimeout(timer);
             resolve(bootstrapPipePath);
+          } else if (line.startsWith('PIPE_CMD:')) {
+            const rawCmd = Buffer.from(line.slice('PIPE_CMD:'.length), 'base64').toString('utf8').trim();
+            const handled = handlePipeCommand(rawCmd);
+            try {
+              child.stdin.write(JSON.stringify(handled) + '\n');
+            } catch {}
           } else if (line === 'PIPE_CLIENT') {
             const issued = issueBootstrapCode();
             try {
@@ -365,12 +438,37 @@ function createAuthManager(options = {}) {
       try { fs.unlinkSync(bootstrapPipePath); } catch {}
     }
     pipeServer = net.createServer((socket) => {
-      try {
-        const issued = issueBootstrapCode();
-        socket.end(JSON.stringify(issued) + '\n');
-      } catch {
-        try { socket.destroy(); } catch {}
+      let handled = false;
+      let buf = '';
+      const timer = setTimeout(() => {
+        if (handled) return;
+        handled = true;
+        socket.removeListener('data', onData);
+        try {
+          const issued = issueBootstrapCode();
+          socket.end(JSON.stringify(issued) + '\n');
+        } catch {
+          try { socket.destroy(); } catch {}
+        }
+      }, 80);
+      function onData(chunk) {
+        if (handled) return;
+        buf += chunk.toString('utf8');
+        const nlIdx = buf.indexOf('\n');
+        if (nlIdx === -1 && buf.length < 4096) return;
+        handled = true;
+        clearTimeout(timer);
+        socket.removeListener('data', onData);
+        try {
+          const line = (nlIdx !== -1 ? buf.slice(0, nlIdx) : buf).trim();
+          const resp = handlePipeCommand(line);
+          socket.end(JSON.stringify(resp) + '\n');
+        } catch {
+          try { socket.destroy(); } catch {}
+        }
       }
+      socket.on('data', onData);
+      socket.on('error', () => { clearTimeout(timer); });
     });
     return new Promise((resolve, reject) => {
       pipeServer.once('error', reject);
@@ -404,6 +502,8 @@ function createAuthManager(options = {}) {
   return {
     bootstrapPipePath,
     issueBootstrapCode,
+    armLaunchUnlock,
+    consumeLaunchArm,
     exchangeBootstrapCode,
     verifySessionCookie,
     verifyCsrfToken,
@@ -418,6 +518,7 @@ module.exports = {
   SESSION_COOKIE_NAME,
   DEFAULT_SESSION_TTL_MS,
   DEFAULT_BOOTSTRAP_TTL_MS,
+  DEFAULT_LAUNCH_ARM_TTL_MS,
   DEFAULT_MAX_BOOTSTRAP_ATTEMPTS,
   inspectWindowsPipeSddl,
   createAuthManager,
