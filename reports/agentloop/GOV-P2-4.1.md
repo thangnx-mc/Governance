@@ -12,7 +12,7 @@
 - Added `DEFAULT_LAUNCH_ARM_TTL_MS = 15 * 1000` (15 seconds, configurable via `options.launchArmTtlMs`).
 - Added `armLaunchUnlock()` (rate-limited via `maxPipeIssuances`) and `consumeLaunchArm()` (rate-limited via `rateLimitMax`, atomic single-use clearing `activeLaunchArm = null` prior to expiry check and session creation).
 - Added strict pipe command validation `handlePipeCommand(rawLine)` supporting `{ action: "arm_launch_unlock" }` and `{ action: "issue_bootstrap" }`, rejecting malformed JSON (`INVALID_PIPE_COMMAND`) and unknown actions (`UNKNOWN_PIPE_ACTION`) without arming unlock.
-- Updated `startWindowsHardenedPipe()` (`PipeOptions.Asynchronous` with overlapped `ReadAsync` 80ms command peek) and the legacy/test Node pipe server so both `arm_launch_unlock` commands and legacy `readBootstrapFromPipe()` clients work over the same `CurrentUser` + `S-1-5-18` ACL-hardened Named Pipe.
+- Updated `startWindowsHardenedPipe()` (`PipeOptions.Asynchronous` with overlapped `ReadAsync` bounded command-wait window `DEFAULT_PIPE_COMMAND_WAIT_MS = 750` ms, configurable/clamped `100..2500` ms) and the legacy/test Node pipe server so both `arm_launch_unlock` commands and legacy `readBootstrapFromPipe()` clients work over the same `CurrentUser` + `S-1-5-18` ACL-hardened Named Pipe.
 
 ### 1.2 Launcher Exchange Endpoint (`implementation/owner-console/src/server.js`)
 - Added `POST /api/auth/launcher-exchange` with strict enforcement:
@@ -44,7 +44,7 @@
 ## 2. Verification Results
 
 All 7 repository regression suites passed on Windows (`0` failures, `0` skipped):
-- `implementation/owner-console/test/owner-console.test.js` + `implementation/owner-console/test/launcher.test.js`: **17/17 PASS** (`--test-concurrency=1`, including compiled `GovernanceLauncher.exe` handshake + `POST /api/auth/launcher-exchange`, delayed `250ms` Named Pipe command recognition, `arm_launch_unlock` failure -> `readBootstrapFromPipe` fallback, existing-instance re-launch fallback, post-launch `POST /api/auth/request-bootstrap-dialog` recovery, fail-closed dual failure cleanup `NOT_FOUND`, and `GOV-P2-4.1-CLEANUP`).
+- `implementation/owner-console/test/owner-console.test.js` + `implementation/owner-console/test/launcher.test.js`: **18/18 PASS** (`--test-concurrency=1`, including compiled `GovernanceLauncher.exe` handshake + `POST /api/auth/launcher-exchange`, delayed `250ms` Named Pipe command recognition, `arm_launch_unlock` failure -> `readBootstrapFromPipe` fallback, existing-instance re-launch fallback, post-launch `POST /api/auth/request-bootstrap-dialog` recovery, `GOV-P2-4.1-C1-R1` early request before `openBrowser()` returns, fail-closed dual failure cleanup `NOT_FOUND`, and `GOV-P2-4.1-CLEANUP`).
 - `implementation/owner-console/test/lifecycle.test.js`: **PASS**
 - `implementation/edge-host/test/host.test.js`: **PASS**
 - `implementation/edge-extension/test/extension.test.js`: **PASS**
@@ -65,4 +65,13 @@ All 7 repository regression suites passed on Windows (`0` failures, `0` skipped)
    - If `armLaunchUnlockOnPipe()` fails on `launched_new` or `existing.active && !focused`, the launcher falls back to `readBootstrapFromPipe()`, opens Edge App Mode, and launches `showDialog(boot.code, url)` without killing a usable backend. If both fail on `launched_new`, it fails closed and cleans up (`NOT_FOUND`).
    - Added `POST /api/auth/request-bootstrap-dialog` (exact `Host`, `Origin`, `Sec-Fetch-Site: same-origin`, `application/json`, `2000ms` rate limit, zero secrets in HTTP response) wired to `#request-bootstrap-btn` in `#auth-panel` and `serverProc.stdout` in `launch-owner-console.js` so post-launch exchange failures still let the Owner obtain a local Bootstrap code dialog.
 2. **Named Pipe Command Reliability (`auth.js`):**
-   - Replaced the `80ms` command-peek heuristic with `DEFAULT_PIPE_COMMAND_WAIT_MS = 750` (clamped `100..2500` ms) in `startWindowsHardenedPipe()` and `startBootstrapPipe()`, preserving `CurrentUser` + `S-1-5-18` ACL, strict `handlePipeCommand()` validation, and legacy `readBootstrapFromPipe()` compatibility.
+   - Replaced the earlier `80ms` command-peek heuristic with `DEFAULT_PIPE_COMMAND_WAIT_MS = 750` ms (clamped `100..2500` ms) in `startWindowsHardenedPipe()` and `startBootstrapPipe()`, preserving `CurrentUser` + `S-1-5-18` ACL, strict `handlePipeCommand()` validation, and legacy `readBootstrapFromPipe()` compatibility.
+
+---
+
+## 4. GOV-P2-4.1-C1-R1 Corrective Summary (Baseline `41a65ffa72468bc6a9fa60b7d90b0ffb985b2336`)
+
+1. **Pre-Edge `serverProc.stdout` Listener Registration (`launch-owner-console.js`):**
+   - Registered the `GOVERNANCE_REQUEST_BOOTSTRAP_DIALOG` `serverProc.stdout` listener immediately after backend readiness (`info` resolved) and before `armLaunchUnlockOnPipe()`, `readBootstrapFromPipe()`, or `openBrowser()` is invoked, retaining the `dialogRequestInFlight` single-flight guard and delivering codes exclusively over the Named Pipe.
+2. **Race Regression Test (`launcher.test.js`):**
+   - Added `GOV-P2-4.1-C1-R1`, issuing `POST /api/auth/request-bootstrap-dialog` inside `openBrowser()` before `openBrowser()` returns and verifying `readBootstrapFromPipe()` and `showDialog()` execute once, `/api/auth/bootstrap` succeeds with the issued code, no duplicate dialog launches, and unrelated processes remain `FOUND`.

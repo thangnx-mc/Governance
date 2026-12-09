@@ -897,6 +897,26 @@ async function launchOwnerConsole(options = {}) {
       throw waitErr;
     }
 
+    let postLaunchOutBuf = '';
+    let dialogRequestInFlight = false;
+    if (serverProc && serverProc.stdout && typeof serverProc.stdout.on === 'function') {
+      serverProc.stdout.on('data', (chunk) => {
+        postLaunchOutBuf += chunk.toString('utf8');
+        const lines = postLaunchOutBuf.split(/\r?\n/);
+        postLaunchOutBuf = lines.pop() || '';
+        for (const line of lines) {
+          if (line.trim() === 'GOVERNANCE_REQUEST_BOOTSTRAP_DIALOG' && !dialogRequestInFlight) {
+            dialogRequestInFlight = true;
+            Promise.resolve()
+              .then(() => readPipeFn(info.pipePath))
+              .then((boot) => showDialog(boot.code, info.url))
+              .catch(() => {})
+              .finally(() => { dialogRequestInFlight = false; });
+          }
+        }
+      });
+    }
+
     try {
       throwIfAborted(signal);
       let expiresAt = null;
@@ -932,26 +952,6 @@ async function launchOwnerConsole(options = {}) {
         }
       }
       throwIfAborted(signal);
-
-      let postLaunchOutBuf = '';
-      let dialogRequestInFlight = false;
-      if (serverProc && serverProc.stdout && typeof serverProc.stdout.on === 'function') {
-        serverProc.stdout.on('data', (chunk) => {
-          postLaunchOutBuf += chunk.toString('utf8');
-          const lines = postLaunchOutBuf.split(/\r?\n/);
-          postLaunchOutBuf = lines.pop() || '';
-          for (const line of lines) {
-            if (line.trim() === 'GOVERNANCE_REQUEST_BOOTSTRAP_DIALOG' && !dialogRequestInFlight) {
-              dialogRequestInFlight = true;
-              Promise.resolve()
-                .then(() => readPipeFn(info.pipePath))
-                .then((boot) => showDialog(boot.code, info.url))
-                .catch(() => {})
-                .finally(() => { dialogRequestInFlight = false; });
-            }
-          }
-        });
-      }
 
       const lockMeta = {
         lockVersion: 1,

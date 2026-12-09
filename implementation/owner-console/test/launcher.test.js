@@ -19,6 +19,7 @@ const {
   getCoordinatorCleanupBudgetMs,
   cleanupSpawnedServerOnAbort,
   shutdownLauncherOwnedResources,
+  readBootstrapFromPipe,
   launchOwnerConsole,
 } = require('../bin/launch-owner-console');
 
@@ -1714,6 +1715,98 @@ test('GOV-P2-4.1-C1: Operational Manual Bootstrap Fallback, Existing-Instance Fa
     }
     if (res3 && res3.ownership && res3.ownership.serverPid) {
       try { await terminateProcessByPid(res3.ownership.serverPid); } catch {}
+    }
+    if (unrelatedNode && unrelatedNode.pid) {
+      try { await terminateProcessByPid(unrelatedNode.pid); } catch {}
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('GOV-P2-4.1-C1-R1: Early post-launch bootstrap dialog request before openBrowser() returns is captured without race', async () => {
+  const tmpRoot = makeTempDir('gov-p2-4-1-c1-r1-');
+  const runtimeDir = path.join(tmpRoot, 'rt');
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const deadBrokerPort = await getFreePort();
+  const port = await getFreePort();
+  const unrelatedNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+
+  const postJson = (reqPath, bodyObj = {}) => new Promise((resolve, reject) => {
+    const payload = JSON.stringify(bodyObj);
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: reqPath,
+      method: 'POST',
+      headers: {
+        host: `127.0.0.1:${port}`,
+        origin: `http://127.0.0.1:${port}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(payload)),
+      },
+    }, (res) => {
+      let raw = '';
+      res.on('data', (c) => { raw += c; });
+      res.on('end', () => resolve({ statusCode: res.statusCode, body: JSON.parse(raw || '{}') }));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+
+  let launchRes = null;
+  let pipeReadCalls = 0;
+  let showDialogCalls = 0;
+  let capturedCode = null;
+  let raceRequestStatus = null;
+
+  try {
+    launchRes = await launchOwnerConsole({
+      port,
+      brokerPort: deadBrokerPort,
+      runtimeDir,
+      edgeExecutable: process.execPath,
+      readBootstrapFromPipe: async (pipePath) => {
+        pipeReadCalls += 1;
+        return readBootstrapFromPipe(pipePath);
+      },
+      openBrowser: async (url) => {
+        // Issue POST /api/auth/request-bootstrap-dialog BEFORE openBrowser() returns!
+        const r = await postJson('/api/auth/request-bootstrap-dialog', {});
+        raceRequestStatus = r.statusCode;
+        // Wait inside openBrowser for the 750ms Named Pipe legacy read + showDialog callback.
+        for (let i = 0; i < 30 && showDialogCalls === 0; i += 1) {
+          await new Promise((res) => setTimeout(res, 100));
+        }
+        return { mode: 'edge-app', pid: 77790, url };
+      },
+      showDialog: async (code) => {
+        showDialogCalls += 1;
+        capturedCode = code;
+        return { pid: 77791 };
+      },
+    });
+
+    assert.equal(raceRequestStatus, 200);
+    assert.equal(pipeReadCalls, 1);
+    assert.equal(showDialogCalls, 1);
+    assert.ok(typeof capturedCode === 'string' && capturedCode.length >= 16);
+
+    const authRes = await postJson('/api/auth/bootstrap', { code: capturedCode });
+    assert.equal(authRes.statusCode, 200);
+    assert.ok(authRes.body.csrfToken);
+
+    // Give event loop a brief moment to verify no duplicate dialog is launched.
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(showDialogCalls, 1);
+    assert.equal((await inspectWindowsProcess(unrelatedNode.pid)).status, 'FOUND');
+  } finally {
+    if (launchRes && launchRes.ownership && launchRes.ownership.serverPid) {
+      try { await terminateProcessByPid(launchRes.ownership.serverPid); } catch {}
     }
     if (unrelatedNode && unrelatedNode.pid) {
       try { await terminateProcessByPid(unrelatedNode.pid); } catch {}
