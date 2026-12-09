@@ -294,6 +294,7 @@ test('GOV-P2-4.7-P2: verifyRestrictiveAclsBatch verifies multiple DPAPI credenti
     const own = await provisionRoleCredential('owner', { dir: credDir });
     const wrk = await provisionRoleCredential('worker', { dir: credDir });
     const pet = await provisionRoleCredential('pet', { dir: credDir });
+    const ext = await provisionRoleCredential('extension', { dir: credDir });
     const missingPath = path.join(credDir, 'missing.dpapi.json');
 
     const res = await verifyRestrictiveAclsBatch([own.filePath, wrk.filePath, pet.filePath, missingPath]);
@@ -317,6 +318,7 @@ test('GOV-P2-4.7-P2: Supervisor caches credentials (batched + 30s TTL), status (
     await provisionRoleCredential('owner', { dir: credDir });
     await provisionRoleCredential('worker', { dir: credDir });
     await provisionRoleCredential('pet', { dir: credDir });
+    await provisionRoleCredential('extension', { dir: credDir });
 
     let nowMs = 1000000;
     let batchCalls = 0;

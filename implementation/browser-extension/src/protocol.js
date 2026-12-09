@@ -27,7 +27,19 @@ export const BROKER_HEALTH_STATES = Object.freeze({
   UNKNOWN: 'UNKNOWN',
 });
 
-const SENSITIVE_VALUE_RE = /(whsec_[A-Za-z0-9+/=_-]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+)/gi;
+export const EXTENSION_INTEGRATION_STATES = Object.freeze({
+  ENABLED: 'ENABLED',
+  DISABLED: 'DISABLED',
+  UNKNOWN: 'UNKNOWN',
+});
+
+export const PET_FEATURE_STATES = Object.freeze({
+  ENABLED: 'ENABLED',
+  DISABLED: 'DISABLED',
+  UNKNOWN: 'UNKNOWN',
+});
+
+const SENSITIVE_VALUE_RE = /(whsec_[A-Za-z0-9+/=_-]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+|(?:own|wrk|pet|ext)_[A-Za-z0-9_-]{16,})/gi;
 
 export class ProtocolValidationError extends Error {
   constructor(code, message) {
@@ -194,6 +206,12 @@ export function validateIncomingResponse(msg, expectedOp = null) {
     if (op === 'health') {
       if (typeof msg.data.ok !== 'boolean' || typeof msg.data.paused !== 'boolean' || !Number.isInteger(msg.data.count)) {
         throw new ProtocolValidationError('INVALID_RESPONSE', 'Invalid health response shape.');
+      }
+      if (msg.data.petEnabled !== undefined && typeof msg.data.petEnabled !== 'boolean') {
+        throw new ProtocolValidationError('INVALID_RESPONSE', 'Invalid health response petEnabled flag.');
+      }
+      if (msg.data.browserExtensionEnabled !== undefined && typeof msg.data.browserExtensionEnabled !== 'boolean') {
+        throw new ProtocolValidationError('INVALID_RESPONSE', 'Invalid health response browserExtensionEnabled flag.');
       }
     } else if (op === 'tasks.list') {
       if (typeof msg.data.paused !== 'boolean' || !Number.isInteger(msg.data.count) || !Array.isArray(msg.data.tasks)) {

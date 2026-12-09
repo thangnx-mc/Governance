@@ -6,6 +6,8 @@ import {
   NATIVE_HOST_NAME,
   CONNECTION_STATES,
   BROKER_HEALTH_STATES,
+  EXTENSION_INTEGRATION_STATES,
+  PET_FEATURE_STATES,
   ProtocolValidationError,
   redactSensitiveText,
   validateOutgoingRequest,
@@ -31,9 +33,12 @@ export function createBridgeController(options = {}) {
   let status = {
     hostConnection: CONNECTION_STATES.DISCONNECTED,
     brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+    extensionIntegration: EXTENSION_INTEGRATION_STATES.UNKNOWN,
+    petFeature: PET_FEATURE_STATES.UNKNOWN,
     brokerPaused: null,
     taskCount: null,
     lastError: null,
+    lastErrorCode: null,
     lastUpdatedAt: null,
   };
 
@@ -60,9 +65,12 @@ export function createBridgeController(options = {}) {
       ...status,
       hostConnection: runtimeErr ? CONNECTION_STATES.ERROR : CONNECTION_STATES.DISCONNECTED,
       brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+      extensionIntegration: EXTENSION_INTEGRATION_STATES.UNKNOWN,
+      petFeature: PET_FEATURE_STATES.UNKNOWN,
       brokerPaused: null,
       taskCount: null,
       lastError: runtimeErr ? redactSensitiveText(runtimeErr) : status.lastError,
+      lastErrorCode: runtimeErr ? 'HOST_DISCONNECTED' : status.lastErrorCode,
       lastUpdatedAt: new Date().toISOString(),
     };
     rejectAllPending('HOST_DISCONNECTED', runtimeErr || 'Native Messaging Host disconnected.');
@@ -101,23 +109,54 @@ export function createBridgeController(options = {}) {
 
     if (entry.op === 'health') {
       if (validated.ok && validated.data.ok === true) {
+        const extState = validated.data.browserExtensionEnabled === false
+          ? EXTENSION_INTEGRATION_STATES.DISABLED
+          : EXTENSION_INTEGRATION_STATES.ENABLED;
+        const petState = validated.data.petEnabled === true
+          ? PET_FEATURE_STATES.ENABLED
+          : (validated.data.petEnabled === false ? PET_FEATURE_STATES.DISABLED : PET_FEATURE_STATES.UNKNOWN);
         status = {
           ...status,
           hostConnection: CONNECTION_STATES.CONNECTED,
           brokerHealth: BROKER_HEALTH_STATES.HEALTHY,
+          extensionIntegration: extState,
+          petFeature: petState,
           brokerPaused: validated.data.paused,
           taskCount: validated.data.count,
           lastError: null,
+          lastErrorCode: null,
           lastUpdatedAt: new Date().toISOString(),
         };
       } else if (validated.ok) {
+        const extState = validated.data.browserExtensionEnabled === false
+          ? EXTENSION_INTEGRATION_STATES.DISABLED
+          : EXTENSION_INTEGRATION_STATES.ENABLED;
+        const petState = validated.data.petEnabled === true
+          ? PET_FEATURE_STATES.ENABLED
+          : (validated.data.petEnabled === false ? PET_FEATURE_STATES.DISABLED : PET_FEATURE_STATES.UNKNOWN);
         status = {
           ...status,
           hostConnection: CONNECTION_STATES.CONNECTED,
           brokerHealth: BROKER_HEALTH_STATES.UNHEALTHY,
+          extensionIntegration: extState,
+          petFeature: petState,
           brokerPaused: validated.data.paused,
           taskCount: validated.data.count,
-          lastError: 'Broker reported unhealthy status.',
+          lastError: 'Governance service reported an unhealthy state.',
+          lastErrorCode: 'BROKER_UNHEALTHY',
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      } else if (validated.error.code === 'EXTENSION_DISABLED') {
+        status = {
+          ...status,
+          hostConnection: CONNECTION_STATES.CONNECTED,
+          brokerHealth: BROKER_HEALTH_STATES.HEALTHY,
+          extensionIntegration: EXTENSION_INTEGRATION_STATES.DISABLED,
+          petFeature: PET_FEATURE_STATES.UNKNOWN,
+          brokerPaused: null,
+          taskCount: null,
+          lastError: validated.error.message,
+          lastErrorCode: 'EXTENSION_DISABLED',
           lastUpdatedAt: new Date().toISOString(),
         };
       } else {
@@ -125,14 +164,22 @@ export function createBridgeController(options = {}) {
           ...status,
           hostConnection: CONNECTION_STATES.CONNECTED,
           brokerHealth: BROKER_HEALTH_STATES.ERROR,
+          extensionIntegration: EXTENSION_INTEGRATION_STATES.UNKNOWN,
+          petFeature: PET_FEATURE_STATES.UNKNOWN,
           lastError: validated.error.message,
+          lastErrorCode: validated.error.code,
           lastUpdatedAt: new Date().toISOString(),
         };
       }
     } else if (!validated.ok) {
       status = {
         ...status,
+        ...(validated.error.code === 'EXTENSION_DISABLED' ? {
+          extensionIntegration: EXTENSION_INTEGRATION_STATES.DISABLED,
+          petFeature: PET_FEATURE_STATES.UNKNOWN,
+        } : {}),
         lastError: validated.error.message,
+        lastErrorCode: validated.error.code,
         lastUpdatedAt: new Date().toISOString(),
       };
     }
@@ -151,7 +198,10 @@ export function createBridgeController(options = {}) {
         ...status,
         hostConnection: CONNECTION_STATES.ERROR,
         brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+        extensionIntegration: EXTENSION_INTEGRATION_STATES.UNKNOWN,
+        petFeature: PET_FEATURE_STATES.UNKNOWN,
         lastError: msg,
+        lastErrorCode: 'HOST_UNAVAILABLE',
         lastUpdatedAt: new Date().toISOString(),
       };
       throw new ProtocolValidationError('HOST_UNAVAILABLE', msg);
@@ -161,7 +211,10 @@ export function createBridgeController(options = {}) {
         ...status,
         hostConnection: CONNECTION_STATES.ERROR,
         brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+        extensionIntegration: EXTENSION_INTEGRATION_STATES.UNKNOWN,
+        petFeature: PET_FEATURE_STATES.UNKNOWN,
         lastError: 'Native Messaging connectNative returned invalid port.',
+        lastErrorCode: 'HOST_UNAVAILABLE',
         lastUpdatedAt: new Date().toISOString(),
       };
       throw new ProtocolValidationError('HOST_UNAVAILABLE', 'Native Messaging connectNative returned invalid port.');
@@ -227,6 +280,8 @@ export function createBridgeController(options = {}) {
       ...status,
       hostConnection: CONNECTION_STATES.DISCONNECTED,
       brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+      extensionIntegration: EXTENSION_INTEGRATION_STATES.UNKNOWN,
+      petFeature: PET_FEATURE_STATES.UNKNOWN,
       brokerPaused: null,
       taskCount: null,
       lastUpdatedAt: new Date().toISOString(),

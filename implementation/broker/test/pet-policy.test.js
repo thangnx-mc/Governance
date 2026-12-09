@@ -186,3 +186,90 @@ test('GOV-P2-4.6: Store persistence failure preserves previous PET policy and co
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-4.7-C2: Independent PET and Extension policies (4-combo matrix), cross-role isolation, and persistence', async () => {
+  const stateDir = makeTempDir('gov-dual-policy-');
+  const EXT_TOKEN = 'ext_test_policy_token_0123456789abcdef';
+  let broker = await startBroker({
+    port: await getFreePort(),
+    stateDir,
+    token: WORKER_TOKEN,
+    ownerToken: OWNER_TOKEN,
+    petToken: PET_TOKEN,
+    extensionToken: EXT_TOKEN,
+  });
+
+  try {
+    // Seed a task
+    const created = await brokerRequest(broker.port, 'POST', '/tasks', OWNER_TOKEN, {
+      idempotencyKey: 'idem-dual-1',
+      requestId: 'req-dual-1',
+      summary: 'Dual policy isolation task',
+    });
+    assert.equal(created.statusCode, 201);
+
+    // Non-owners cannot read or mutate /policy/extension
+    assert.equal((await brokerRequest(broker.port, 'GET', '/policy/extension', WORKER_TOKEN)).statusCode, 403);
+    assert.equal((await brokerRequest(broker.port, 'GET', '/policy/extension', PET_TOKEN)).statusCode, 403);
+    assert.equal((await brokerRequest(broker.port, 'GET', '/policy/extension', EXT_TOKEN)).statusCode, 403);
+    assert.equal((await brokerRequest(broker.port, 'POST', '/policy/extension', EXT_TOKEN, { enabled: false })).statusCode, 403);
+
+    // Extension role cannot access PET consumer endpoints even when both are enabled
+    assert.equal((await brokerRequest(broker.port, 'POST', '/consumers/pet/ack', EXT_TOKEN, { ackSeq: 1, expectedPrevSeq: 0 })).statusCode, 403);
+    assert.equal((await brokerRequest(broker.port, 'POST', '/consumers/pet/resync', EXT_TOKEN, { snapshotSeq: 1 })).statusCode, 403);
+
+    // Combo 1: PET ON, EXT ON -> both succeed; /health exposes accurate flags
+    const h1Ext = await brokerRequest(broker.port, 'GET', '/health', EXT_TOKEN);
+    assert.equal(h1Ext.statusCode, 200);
+    assert.equal(h1Ext.json.petEnabled, true);
+    assert.equal(h1Ext.json.browserExtensionEnabled, true);
+    assert.equal((await brokerRequest(broker.port, 'GET', '/health', PET_TOKEN)).statusCode, 200);
+
+    // Combo 2: PET OFF, EXT ON -> PET returns 403 PET_DISABLED; EXT still succeeds and sees petEnabled=false
+    await brokerRequest(broker.port, 'POST', '/policy/pet', OWNER_TOKEN, { enabled: false });
+    const p2 = await brokerRequest(broker.port, 'GET', '/health', PET_TOKEN);
+    assert.equal(p2.statusCode, 403);
+    assert.equal(p2.json.code, 'PET_DISABLED');
+    const e2 = await brokerRequest(broker.port, 'GET', '/health', EXT_TOKEN);
+    assert.equal(e2.statusCode, 200);
+    assert.equal(e2.json.petEnabled, false);
+    assert.equal(e2.json.browserExtensionEnabled, true);
+
+    // Combo 3: PET ON, EXT OFF -> PET succeeds; EXT returns 403 EXTENSION_DISABLED
+    await brokerRequest(broker.port, 'POST', '/policy/pet', OWNER_TOKEN, { enabled: true });
+    await brokerRequest(broker.port, 'POST', '/policy/extension', OWNER_TOKEN, { enabled: false });
+    const p3 = await brokerRequest(broker.port, 'GET', '/health', PET_TOKEN);
+    assert.equal(p3.statusCode, 200);
+    assert.equal(p3.json.petEnabled, true);
+    assert.equal(p3.json.browserExtensionEnabled, false);
+    const e3 = await brokerRequest(broker.port, 'GET', '/health', EXT_TOKEN);
+    assert.equal(e3.statusCode, 403);
+    assert.equal(e3.json.code, 'EXTENSION_DISABLED');
+    assert.equal((await brokerRequest(broker.port, 'GET', '/tasks', EXT_TOKEN)).json.code, 'EXTENSION_DISABLED');
+    assert.equal((await brokerRequest(broker.port, 'GET', '/events', EXT_TOKEN)).json.code, 'EXTENSION_DISABLED');
+
+    // Combo 4: PET OFF, EXT OFF -> both fail with their own specific codes; Owner & Worker unaffected
+    await brokerRequest(broker.port, 'POST', '/policy/pet', OWNER_TOKEN, { enabled: false });
+    assert.equal((await brokerRequest(broker.port, 'GET', '/health', PET_TOKEN)).json.code, 'PET_DISABLED');
+    assert.equal((await brokerRequest(broker.port, 'GET', '/health', EXT_TOKEN)).json.code, 'EXTENSION_DISABLED');
+    assert.equal((await brokerRequest(broker.port, 'GET', '/health', OWNER_TOKEN)).statusCode, 200);
+    assert.equal((await brokerRequest(broker.port, 'GET', '/health', WORKER_TOKEN)).statusCode, 200);
+
+    // Persistence across Broker restart
+    await broker.close();
+    broker = await startBroker({
+      port: await getFreePort(),
+      stateDir,
+      token: WORKER_TOKEN,
+      ownerToken: OWNER_TOKEN,
+      petToken: PET_TOKEN,
+      extensionToken: EXT_TOKEN,
+    });
+    assert.equal((await brokerRequest(broker.port, 'GET', '/policy/pet', OWNER_TOKEN)).json.petEnabled, false);
+    assert.equal((await brokerRequest(broker.port, 'GET', '/policy/extension', OWNER_TOKEN)).json.browserExtensionEnabled, false);
+    assert.equal((await brokerRequest(broker.port, 'GET', '/health', EXT_TOKEN)).json.code, 'EXTENSION_DISABLED');
+  } finally {
+    if (broker) await broker.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

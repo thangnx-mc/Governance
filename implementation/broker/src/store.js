@@ -738,6 +738,9 @@ function createStore(stateDir, options = {}) {
         petEnabled: true,
         updatedAt: null,
         updatedBy: null,
+        browserExtensionEnabled: true,
+        extensionUpdatedAt: null,
+        extensionUpdatedBy: null,
       };
       return;
     }
@@ -749,7 +752,10 @@ function createStore(stateDir, options = {}) {
       raw.schemaVersion !== 1 ||
       typeof raw.petEnabled !== 'boolean' ||
       (raw.updatedAt !== null && typeof raw.updatedAt !== 'string') ||
-      (raw.updatedBy !== null && typeof raw.updatedBy !== 'string')
+      (raw.updatedBy !== null && typeof raw.updatedBy !== 'string') ||
+      (raw.browserExtensionEnabled !== undefined && typeof raw.browserExtensionEnabled !== 'boolean') ||
+      (raw.extensionUpdatedAt !== undefined && raw.extensionUpdatedAt !== null && typeof raw.extensionUpdatedAt !== 'string') ||
+      (raw.extensionUpdatedBy !== undefined && raw.extensionUpdatedBy !== null && typeof raw.extensionUpdatedBy !== 'string')
     ) {
       throw new Error('Corrupt policy.json: invalid policy structure.');
     }
@@ -758,6 +764,9 @@ function createStore(stateDir, options = {}) {
       petEnabled: raw.petEnabled,
       updatedAt: raw.updatedAt,
       updatedBy: raw.updatedBy,
+      browserExtensionEnabled: raw.browserExtensionEnabled !== undefined ? raw.browserExtensionEnabled : true,
+      extensionUpdatedAt: raw.extensionUpdatedAt !== undefined ? raw.extensionUpdatedAt : null,
+      extensionUpdatedBy: raw.extensionUpdatedBy !== undefined ? raw.extensionUpdatedBy : null,
     };
   }
 
@@ -1460,6 +1469,7 @@ function createStore(stateDir, options = {}) {
     const actor = typeof updatedBy === 'string' && updatedBy.trim() ? updatedBy.trim() : 'owner';
     const nowIso = new Date().toISOString();
     const nextPolicy = {
+      ...policyState,
       schemaVersion: 1,
       petEnabled: enabled,
       updatedAt: nowIso,
@@ -1481,6 +1491,58 @@ function createStore(stateDir, options = {}) {
       commitEnvelope(nextState);
     } catch {}
     return getPetPolicy();
+  }
+
+  function getExtensionPolicy() {
+    return {
+      browserExtensionEnabled: policyState.browserExtensionEnabled === true,
+      updatedAt: policyState.extensionUpdatedAt ?? null,
+      updatedBy: policyState.extensionUpdatedBy ?? null,
+    };
+  }
+
+  function isExtensionEnabled() {
+    return policyState.browserExtensionEnabled === true;
+  }
+
+  function setExtensionPolicy(enabled, updatedBy = 'owner') {
+    if (typeof enabled !== 'boolean') {
+      throw new StoreError(400, 'enabled must be a boolean.');
+    }
+    const actor = typeof updatedBy === 'string' && updatedBy.trim() ? updatedBy.trim() : 'owner';
+    const nowIso = new Date().toISOString();
+    const nextPolicy = {
+      ...policyState,
+      schemaVersion: 1,
+      browserExtensionEnabled: enabled,
+      extensionUpdatedAt: nowIso,
+      extensionUpdatedBy: actor,
+    };
+    persistPolicy(nextPolicy);
+    policyState = nextPolicy;
+    writeLog('extension_policy_set', `enabled=${enabled} by=${actor}`);
+    try {
+      const nextState = appendEvent(currentSnapshot(), {
+        eventKind: 'non_task',
+        eventType: enabled ? 'extension.policy_enabled' : 'extension.policy_disabled',
+        objectId: 'extension',
+        timestamp: nowIso,
+        attentionAction: 'none',
+        severity: enabled ? 'info' : 'warn',
+        payload: { browserExtensionEnabled: enabled, updatedBy: actor },
+      });
+      commitEnvelope(nextState);
+    } catch {}
+    return getExtensionPolicy();
+  }
+
+  function getFeaturePolicies() {
+    return {
+      petEnabled: policyState.petEnabled === true,
+      browserExtensionEnabled: policyState.browserExtensionEnabled === true,
+      petUpdatedAt: policyState.updatedAt ?? null,
+      extensionUpdatedAt: policyState.extensionUpdatedAt ?? null,
+    };
   }
 
   function setPaused(value) {
@@ -2593,6 +2655,10 @@ function createStore(stateDir, options = {}) {
     getPetPolicy,
     isPetEnabled,
     setPetPolicy,
+    getExtensionPolicy,
+    isExtensionEnabled,
+    setExtensionPolicy,
+    getFeaturePolicies,
     getState,
     getEventFoundationSnapshot,
     registerConsumer,

@@ -120,7 +120,7 @@ function createOwnerConsoleServer(options = {}) {
     brokerEntryScript: options.brokerEntryScript,
     brokerCwd: options.brokerCwd,
     stateDir: options.stateDir,
-    credentialDir: options.credentialDir,
+    credentialDir: options.credentialDir || process.env.BROKER_CREDENTIAL_DIR,
     nodeExecutable: options.nodeExecutable,
     startTimeoutMs: options.startTimeoutMs,
     shutdownTimeoutMs: options.shutdownTimeoutMs,
@@ -182,7 +182,7 @@ function createOwnerConsoleServer(options = {}) {
     ? options.bridgeProbes
     : createBridgeProbes({
         brokerPort: options.brokerPort,
-        credentialDir: options.credentialDir,
+        credentialDir: options.credentialDir || process.env.BROKER_CREDENTIAL_DIR,
         nodeExecutable: options.nodeExecutable,
         inspectEdgeNativeMessagingFn: inspectEdgeNmFn,
         ...(options.probeOptions || {}),
@@ -1060,6 +1060,50 @@ function createOwnerConsoleServer(options = {}) {
             ? await coordinator.setPetEnabled(targetEnabled)
             : { ok: false, statusCode: 501, code: 'PET_POLICY_UNSUPPORTED', error: 'PET policy control unsupported.' };
           sendJson(res, petRes.statusCode || (petRes.ok ? 200 : 409), petRes);
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/browser-extensions/status') {
+          const [comp, creds, edgeNm] = await Promise.all([
+            coordinator.getComponentsStatus({ forceRefresh }),
+            supervisor.getCredentialsStatus({ forceRefresh }),
+            getEdgeNativeMessagingStatus({ forceRefresh }),
+          ]);
+          const policy = typeof coordinator.getExtensionPolicySnapshot === 'function'
+            ? coordinator.getExtensionPolicySnapshot()
+            : {
+                browserExtensionEnabled: comp.components?.extension?.browserExtensionEnabled ?? null,
+                updatedAt: comp.components?.extension?.extensionPolicyUpdatedAt ?? null,
+                authoritative: Boolean(comp.components?.extension?.extensionPolicyAuthoritative),
+                error: comp.components?.extension?.extensionPolicyError ?? null,
+              };
+          sendJson(res, 200, {
+            ok: true,
+            checkedAt: comp.checkedAt,
+            policy,
+            credential: creds?.roles?.extension || null,
+            nativeMessaging: edgeNm,
+            extension: comp.components?.extension || null,
+            extensionConnected: null,
+          });
+          return;
+        }
+        if (req.method === 'POST' && (p === '/api/browser-extensions/enable' || p === '/api/browser-extensions/disable')) {
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          if (body.confirm !== true) {
+            sendJson(res, 400, { error: 'Explicit confirm=true is required to change Browser Extension policy.' });
+            return;
+          }
+          const targetEnabled = p === '/api/browser-extensions/enable';
+          const extRes = typeof coordinator.setExtensionEnabled === 'function'
+            ? await coordinator.setExtensionEnabled(targetEnabled)
+            : { ok: false, statusCode: 501, code: 'EXTENSION_POLICY_UNSUPPORTED', error: 'Browser Extension policy control unsupported.' };
+          sendJson(res, extRes.statusCode || (extRes.ok ? 200 : 409), extRes);
           return;
         }
         if (req.method === 'GET' && p === '/api/extension/status') {

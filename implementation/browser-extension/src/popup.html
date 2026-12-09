@@ -2,54 +2,66 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Governance Broker Status</title>
+  <title>Governance</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <main class="container">
+  <main class="shell">
     <header class="header">
-      <h1>Governance Bridge</h1>
-      <span class="badge">Read-Only (MV3)</span>
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">G</div>
+        <div class="brand-copy">
+          <h1>Governance</h1>
+          <p class="subtitle">Browser Companion</p>
+        </div>
+      </div>
+      <span id="overall-pill" class="pill pill-muted">Checking...</span>
     </header>
 
-    <section class="status-grid" aria-label="Connection Status">
-      <div class="row">
-        <span class="label">Host Transport:</span>
-        <strong id="host-state">UNKNOWN</strong>
+    <section class="card status-card" aria-label="Governance Status">
+      <div class="status-row">
+        <span class="row-label">Governance</span>
+        <span id="governance-state" class="row-value">Checking</span>
       </div>
-      <div class="row">
-        <span class="label">Broker Health:</span>
-        <strong id="broker-state">UNKNOWN</strong>
+      <div class="status-row">
+        <span class="row-label">Browser Connection</span>
+        <span id="connection-state" class="row-value">Disconnected</span>
       </div>
-      <div class="row">
-        <span class="label">Queue Paused:</span>
-        <strong id="paused-state">UNKNOWN</strong>
+      <div class="status-row">
+        <span class="row-label">Browser Extension</span>
+        <span id="extension-state" class="row-value">Unknown</span>
       </div>
-      <div class="row">
-        <span class="label">Task Count:</span>
-        <strong id="task-count">-</strong>
-      </div>
-      <div class="row error-row">
-        <span class="label">Last Error:</span>
-        <span id="last-error">None</span>
+      <div class="status-row">
+        <span class="row-label">PET</span>
+        <span id="pet-state" class="row-value">Unknown</span>
       </div>
     </section>
 
-    <section class="actions">
-      <button id="btn-health" type="button">Check Health</button>
-      <button id="btn-tasks" type="button">Refresh Tasks</button>
-      <button id="btn-events" type="button">Refresh Events</button>
+    <section id="notice-banner" class="notice-banner hidden" aria-live="polite">
+      <strong id="notice-title" class="notice-title"></strong>
+      <p id="notice-body" class="notice-body"></p>
     </section>
 
-    <section class="panel">
-      <h2>Tasks</h2>
-      <ul id="tasks-list" class="list"></ul>
+    <section class="actions" aria-label="Extension Actions">
+      <button id="btn-refresh" class="btn btn-primary" type="button">Refresh</button>
+      <button id="btn-activity" class="btn btn-secondary" type="button">Load Activity</button>
     </section>
 
-    <section class="panel">
-      <h2>Recent Events</h2>
-      <ul id="events-list" class="list"></ul>
+    <section class="card activity-card" aria-label="Activity">
+      <div class="activity-header">
+        <div class="tabs" role="tablist">
+          <button id="tab-tasks" class="tab-btn active" type="button" role="tab" aria-selected="true">Tasks (<span id="task-count">0</span>)</button>
+          <button id="tab-events" class="tab-btn" type="button" role="tab" aria-selected="false">Recent Activity</button>
+        </div>
+      </div>
+
+      <ul id="tasks-list" class="item-list"></ul>
+      <ul id="events-list" class="item-list hidden"></ul>
     </section>
+
+    <footer class="footer">
+      <span id="last-updated" class="footer-note">Read-only view</span>
+    </footer>
   </main>
   <script type="module" src="popup.js"></script>
 </body>

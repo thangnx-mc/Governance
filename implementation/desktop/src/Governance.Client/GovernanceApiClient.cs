@@ -15,6 +15,11 @@ public interface IGovernanceApiClient : IDisposable
     Task<EdgeNativeMessagingResponse> GetEdgeNativeMessagingStatusAsync(bool forceRefresh = false, CancellationToken ct = default);
     Task<ConnectionsResponse> GetConnectionsAsync(CancellationToken ct = default);
     Task<PetStatusResponse> GetPetStatusAsync(bool forceRefresh = false, CancellationToken ct = default);
+    Task<ActionResultResponse> EnablePetAsync(CancellationToken ct = default);
+    Task<ActionResultResponse> DisablePetAsync(CancellationToken ct = default);
+    Task<BrowserExtensionsStatusResponse> GetBrowserExtensionsStatusAsync(bool forceRefresh = false, CancellationToken ct = default);
+    Task<ActionResultResponse> EnableBrowserExtensionsAsync(CancellationToken ct = default);
+    Task<ActionResultResponse> DisableBrowserExtensionsAsync(CancellationToken ct = default);
     Task<TasksResponse> GetTasksAsync(CancellationToken ct = default);
     Task<EventsResponse> GetEventsAsync(long sinceSeq = 0, int limit = 100, CancellationToken ct = default);
     Task<CompanionSummaryResponse> GetCompanionSummaryAsync(CancellationToken ct = default);
@@ -69,6 +74,21 @@ public sealed class GovernanceApiClient : IGovernanceApiClient
 
     public Task<PetStatusResponse> GetPetStatusAsync(bool forceRefresh = false, CancellationToken ct = default) =>
         SendAsync<PetStatusResponse>(HttpMethod.Get, $"/api/pet/status{Suffix(forceRefresh)}", null, ct);
+
+    public Task<ActionResultResponse> EnablePetAsync(CancellationToken ct = default) =>
+        SendAsync<ActionResultResponse>(HttpMethod.Post, "/api/pet/enable", new { confirm = true }, ct);
+
+    public Task<ActionResultResponse> DisablePetAsync(CancellationToken ct = default) =>
+        SendAsync<ActionResultResponse>(HttpMethod.Post, "/api/pet/disable", new { confirm = true }, ct);
+
+    public Task<BrowserExtensionsStatusResponse> GetBrowserExtensionsStatusAsync(bool forceRefresh = false, CancellationToken ct = default) =>
+        SendAsync<BrowserExtensionsStatusResponse>(HttpMethod.Get, $"/api/browser-extensions/status{Suffix(forceRefresh)}", null, ct);
+
+    public Task<ActionResultResponse> EnableBrowserExtensionsAsync(CancellationToken ct = default) =>
+        SendAsync<ActionResultResponse>(HttpMethod.Post, "/api/browser-extensions/enable", new { confirm = true }, ct);
+
+    public Task<ActionResultResponse> DisableBrowserExtensionsAsync(CancellationToken ct = default) =>
+        SendAsync<ActionResultResponse>(HttpMethod.Post, "/api/browser-extensions/disable", new { confirm = true }, ct);
 
     public Task<TasksResponse> GetTasksAsync(CancellationToken ct = default) =>
         SendAsync<TasksResponse>(HttpMethod.Get, "/api/tasks", null, ct);

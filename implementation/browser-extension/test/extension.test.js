@@ -72,8 +72,26 @@ function createMockDocument() {
     };
     return el;
   };
-  for (const id of ['host-state', 'broker-state', 'paused-state', 'task-count', 'last-error', 'tasks-list', 'events-list']) {
-    elements.set(id, makeEl(id.endsWith('-list') ? 'ul' : 'span'));
+  for (const id of [
+    'overall-pill',
+    'governance-state',
+    'connection-state',
+    'extension-state',
+    'pet-state',
+    'notice-banner',
+    'notice-title',
+    'notice-body',
+    'btn-refresh',
+    'btn-activity',
+    'tab-tasks',
+    'tab-events',
+    'task-count',
+    'tasks-list',
+    'events-list',
+    'last-updated',
+  ]) {
+    const tag = id.endsWith('-list') ? 'ul' : (id.startsWith('btn-') || id.startsWith('tab-') ? 'button' : 'span');
+    elements.set(id, makeEl(tag));
   }
   return {
     getElementById(id) { return elements.get(id) || null; },
@@ -331,32 +349,59 @@ describe('AC-02 & AC-07: Native Messaging lifecycle, truthful UI state, and send
 });
 
 describe('AC-06 & AC-08 & AC-10: Credential hygiene & safe DOM text rendering', () => {
-  test('AC-08: popup renders untrusted strings strictly via textContent (no HTML/script execution)', () => {
+  test('AC-08: popup renders consumer status, independent PET/Extension states, and untrusted strings strictly via textContent', () => {
     const doc = createMockDocument();
     renderStatus(doc, {
       hostConnection: 'CONNECTED',
-      brokerHealth: 'ERROR',
+      brokerHealth: 'HEALTHY',
+      extensionIntegration: 'ENABLED',
+      petFeature: 'DISABLED',
       brokerPaused: false,
-      taskCount: 1,
+      taskCount: 2,
+      lastUpdatedAt: '2026-12-10T04:00:00Z',
+    });
+    assert.equal(doc.getElementById('overall-pill').textContent, 'Ready');
+    assert.equal(doc.getElementById('governance-state').textContent, 'Available');
+    assert.equal(doc.getElementById('connection-state').textContent, 'Connected');
+    assert.equal(doc.getElementById('extension-state').textContent, 'Enabled');
+    assert.equal(doc.getElementById('pet-state').textContent, 'Disabled');
+    assert.equal(doc.getElementById('task-count').textContent, '2');
+
+    // Extension disabled by Owner must show Disabled in Desktop and NOT claim PET is enabled.
+    renderStatus(doc, {
+      hostConnection: 'CONNECTED',
+      brokerHealth: 'HEALTHY',
+      extensionIntegration: 'DISABLED',
+      petFeature: 'UNKNOWN',
+      lastErrorCode: 'EXTENSION_DISABLED',
+      lastError: 'Browser Extension integration is disabled by Owner policy.',
+    });
+    assert.equal(doc.getElementById('overall-pill').textContent, 'Disabled');
+    assert.equal(doc.getElementById('extension-state').textContent, 'Disabled in Desktop');
+    assert.equal(doc.getElementById('pet-state').textContent, 'Unknown');
+
+    // Error redaction & XSS-safe textContent rendering
+    renderStatus(doc, {
+      hostConnection: 'ERROR',
+      brokerHealth: 'ERROR',
       lastError: 'Bearer tok_secret_ui_test <script>alert(1)</script>',
     });
-    assert.equal(doc.getElementById('host-state').textContent, 'CONNECTED');
-    assert.equal(doc.getElementById('broker-state').textContent, 'ERROR');
-    assert.equal(doc.getElementById('last-error').textContent.includes('tok_secret_ui_test'), false);
-    assert.equal(doc.getElementById('last-error').textContent, '[REDACTED] <script>alert(1)</script>');
+    assert.equal(doc.getElementById('overall-pill').textContent, 'Offline');
+    assert.equal(doc.getElementById('notice-body').textContent.includes('tok_secret_ui_test'), false);
+    assert.equal(doc.getElementById('notice-body').textContent, '[REDACTED] <script>alert(1)</script>');
 
     renderTasks(doc, [{ id: 'tsk-1', state: 'QUEUED', summary: '<img src=x onerror=alert(1)>' }]);
-    assert.equal(doc.getElementById('tasks-list').children[0].textContent, 'tsk-1 [QUEUED] — <img src=x onerror=alert(1)>');
+    assert.equal(doc.getElementById('tasks-list').children[0].textContent, '<img src=x onerror=alert(1)> — In Progress');
 
     renderEvents(doc, [{ seq: 5, eventType: 'task.created', taskId: 'tsk-1' }]);
-    assert.equal(doc.getElementById('events-list').children[0].textContent, '#5 task.created (tsk-1)');
+    assert.equal(doc.getElementById('events-list').children[0].textContent, 'Task created (tsk-1)');
   });
 
   test('AC-06: extension source contains no tokens, chrome.storage usage, innerHTML, or direct Broker HTTP calls', () => {
     for (const rel of ['manifest.json', 'src/protocol.js', 'src/background.js', 'src/popup.js', 'src/popup.html']) {
       const content = fs.readFileSync(path.join(EXT_ROOT, rel), 'utf8');
       assert.equal(/chrome\.storage|localStorage|sessionStorage|innerHTML|insertAdjacentHTML|127\.0\.0\.1|fetch\(|XMLHttpRequest|WebSocket/.test(content), false, `Forbidden pattern found in ${rel}`);
-      assert.equal(/\btok_[owp]_|\bwhsec_[A-Za-z0-9]|\bsk-[A-Za-z0-9]/.test(content), false, `Hardcoded secret pattern found in ${rel}`);
+      assert.equal(/\btok_[owp]_|\b(own|wrk|pet|ext)_[A-Za-z0-9_-]{16,}|\bwhsec_[A-Za-z0-9]|\bsk-[A-Za-z0-9]/.test(content), false, `Hardcoded secret pattern found in ${rel}`);
     }
   });
 });

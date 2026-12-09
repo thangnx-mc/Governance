@@ -1,9 +1,11 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Data;
 using System.Windows.Input;
 using Governance.Client;
 using Governance.Console.Dialogs;
+using Governance.Console.Services;
 using Governance.Console.ViewModels;
 
 namespace Governance.Console;
@@ -53,6 +55,8 @@ public partial class MainWindow : Window, IConfirmationService, IClipboardServic
     private readonly ConsoleViewModel _vm;
     private ConsoleActivationChannel? _activationChannel;
     private bool _closingForQuit;
+    private bool _logoutInProgress;
+    private bool _logoutCompleted;
 
     public MainWindow(string? runtimeDir = null)
     {
@@ -63,12 +67,14 @@ public partial class MainWindow : Window, IConfirmationService, IClipboardServic
             this,
             this,
             dark => ((App)Application.Current).ApplyTheme(dark),
-            () => { _closingForQuit = true; });
+            () => { _closingForQuit = true; },
+            new WpfUiDispatcher(Dispatcher),
+            new ConsolePreferencesStore());
         DataContext = _vm;
 
         InitializeComponent();
         Loaded += OnLoadedAsync;
-        Closing += OnClosingAsync;
+        Closing += OnClosing;
     }
 
     private async void OnLoadedAsync(object sender, RoutedEventArgs e)
@@ -114,16 +120,41 @@ public partial class MainWindow : Window, IConfirmationService, IClipboardServic
         await _vm.RefreshCurrentViewAsync(forceRefresh: false);
     }
 
-    private async void OnClosingAsync(object? sender, System.ComponentModel.CancelEventArgs e)
+    private void OnClosing(object? sender, CancelEventArgs e)
     {
-        _activationChannel?.Dispose();
-        if (!_closingForQuit && _authClient.IsAuthenticated)
+        if (!_closingForQuit && !_logoutCompleted && _authClient.IsAuthenticated)
         {
-            // Closing Owner Console window revokes ONLY this Console's session; Host, BFF, Companion, and Broker stay alive.
-            await _authClient.LogoutAsync();
+            e.Cancel = true;
+            if (!_logoutInProgress)
+            {
+                _logoutInProgress = true;
+                _ = LogoutAndCloseAsync();
+            }
+            return;
         }
+
+        _activationChannel?.Dispose();
         _apiClient.Dispose();
         _authClient.Dispose();
+    }
+
+    private async Task LogoutAndCloseAsync()
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await _authClient.LogoutAsync(cts.Token);
+        }
+        catch
+        {
+            // Best-effort bounded logout; local session will still expire on close.
+        }
+        finally
+        {
+            _logoutCompleted = true;
+            _logoutInProgress = false;
+            Close();
+        }
     }
 
     public Task<bool> ConfirmAsync(string title, string body, string meta, string confirmLabel = "Confirm", bool danger = false)
@@ -134,15 +165,17 @@ public partial class MainWindow : Window, IConfirmationService, IClipboardServic
 
     public void SetText(string text) => Clipboard.SetText(text ?? string.Empty);
 
-    private void OnNavOverviewClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.Overview);
-    private void OnNavServicesClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.Services);
+    private void OnNavHomeClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.Home);
+    private void OnNavPetClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.Pet);
+    private void OnNavBrowserExtensionsClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.BrowserExtensions);
     private void OnNavActivityClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.Activity);
-    private void OnNavSecurityClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.Security);
+    private void OnNavSettingsClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.Settings);
     private void OnNavDiagnosticsClick(object sender, RoutedEventArgs e) => _ = _vm.SwitchViewAsync(ConsoleViewSection.Diagnostics);
     private void OnTasksTabClick(object sender, RoutedEventArgs e) => _vm.ActiveActivityTab = 0;
     private void OnEventsTabClick(object sender, RoutedEventArgs e) => _vm.ActiveActivityTab = 1;
     private void OnToggleThemeClick(object sender, RoutedEventArgs e) => _vm.ToggleTheme();
     private void OnCopyTelemetryClick(object sender, RoutedEventArgs e) => _vm.CopyTelemetry();
+    private void OnDismissToastClick(object sender, RoutedEventArgs e) => _vm.DismissToast();
 
     private async void OnManualUnlockClick(object sender, RoutedEventArgs e)
     {

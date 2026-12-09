@@ -1,4 +1,4 @@
-// Constrained Chromium Native Messaging Host for Governance Broker (read-only pet surface).
+// Constrained Chromium Native Messaging Host for Governance Broker (read-only extension surface).
 // All protocol frames go to stdout; diagnostics go strictly to stderr.
 
 const {
@@ -8,7 +8,7 @@ const {
   encodeMessage,
   createFrameDecoder,
 } = require('./framing');
-const { createDpapiCredentialProvider } = require('./credential-provider');
+const { createExtensionDpapiCredentialProvider } = require('./credential-provider');
 const { BrokerClientError, createBrokerClient, redactText } = require('./broker-client');
 
 const ALLOWED_TOP_KEYS = new Set(['id', 'op', 'params']);
@@ -102,7 +102,7 @@ function createHostHandler(options = {}) {
     port: options.port,
     timeoutMs: options.timeoutMs,
     maxResponseBytes: options.maxResponseBytes,
-    credentialProvider: options.credentialProvider || createDpapiCredentialProvider(),
+    credentialProvider: options.credentialProvider || createExtensionDpapiCredentialProvider(),
   });
 
   async function handleMessage(msg) {

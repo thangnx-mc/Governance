@@ -107,8 +107,8 @@ function createBrokerSupervisor(options = {}) {
   );
   const lockPath = path.join(stateDir, LOCK_FILENAME);
   const recoveryLockPath = path.join(stateDir, RECOVERY_LOCK_FILENAME);
-  const credentialDir = options.credentialDir
-    ? path.resolve(options.credentialDir)
+  const credentialDir = (options.credentialDir || process.env.BROKER_CREDENTIAL_DIR || '').trim()
+    ? path.resolve((options.credentialDir || process.env.BROKER_CREDENTIAL_DIR).trim())
     : getDefaultCredentialDir();
   const nodeExecutable = path.resolve(options.nodeExecutable || process.execPath);
   const startTimeoutMs = Number.isInteger(options.startTimeoutMs) ? options.startTimeoutMs : 10000;
@@ -235,7 +235,7 @@ function createBrokerSupervisor(options = {}) {
   }
 
   async function computeCredentialsFingerprint() {
-    const roles = ['owner', 'worker', 'pet'];
+    const roles = ['owner', 'worker', 'pet', 'extension'];
     const parts = await Promise.all(roles.map(async (role) => {
       const filePath = getRoleCredentialPath(role, credentialDir);
       try {
@@ -264,7 +264,7 @@ function createBrokerSupervisor(options = {}) {
     }
 
     const run = async () => {
-      const roles = ['owner', 'worker', 'pet'];
+      const roles = ['owner', 'worker', 'pet', 'extension'];
       const inspected = await Promise.all(roles.map(async (role) => {
         const filePath = getRoleCredentialPath(role, credentialDir);
         const info = await inspectRoleCredential(role, { filePath });
@@ -343,7 +343,7 @@ function createBrokerSupervisor(options = {}) {
   }
 
   async function loadAndValidateAllCredentials() {
-    const roles = ['owner', 'worker', 'pet'];
+    const roles = ['owner', 'worker', 'pet', 'extension'];
     const loaded = {};
     for (const role of roles) {
       const filePath = getRoleCredentialPath(role, credentialDir);
@@ -856,6 +856,7 @@ function createBrokerSupervisor(options = {}) {
     env.BROKER_API_TOKEN = creds.worker;
     env.BROKER_OWNER_TOKEN = creds.owner;
     env.BROKER_PET_TOKEN = creds.pet;
+    env.BROKER_EXTENSION_TOKEN = creds.extension;
     return env;
   }
 

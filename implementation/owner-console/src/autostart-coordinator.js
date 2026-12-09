@@ -28,10 +28,19 @@ function createAutostartCoordinator(options = {}) {
   let mcpProbeInFlight = null;
   let extensionProbeInFlight = null;
   let petPolicyInFlight = Promise.resolve();
+  let extensionPolicyInFlight = Promise.resolve();
   let lastAutostartResult = null;
 
   const petPolicy = {
     petEnabled: null,
+    updatedAt: null,
+    updatedBy: null,
+    authoritative: false,
+    error: null,
+  };
+
+  const extensionPolicy = {
+    browserExtensionEnabled: null,
     updatedAt: null,
     updatedBy: null,
     authoritative: false,
@@ -142,7 +151,11 @@ function createAutostartCoordinator(options = {}) {
       petPolicyUpdatedAt: petPolicy.updatedAt,
       petPolicyAuthoritative: petPolicy.authoritative,
       petPolicyError: petPolicy.error,
-      note: 'Probe verifies Edge HKCU Native Messaging + host.js + pet DPAPI + Broker health only; Edge Extension lifecycle is browser-managed.',
+      browserExtensionEnabled: extensionPolicy.browserExtensionEnabled,
+      extensionPolicyUpdatedAt: extensionPolicy.updatedAt,
+      extensionPolicyAuthoritative: extensionPolicy.authoritative,
+      extensionPolicyError: extensionPolicy.error,
+      note: 'Probe verifies Edge HKCU Native Messaging + host.js + extension DPAPI + Broker health only; Edge Extension lifecycle is browser-managed.',
       capabilities: {
         canStart: true,
         canStop: !manualStopFlags.extension,
@@ -153,6 +166,10 @@ function createAutostartCoordinator(options = {}) {
 
   function getPetPolicySnapshot() {
     return { ...petPolicy };
+  }
+
+  function getExtensionPolicySnapshot() {
+    return { ...extensionPolicy };
   }
 
   async function refreshPetPolicy(brokerStatus) {
@@ -181,6 +198,34 @@ function createAutostartCoordinator(options = {}) {
       petPolicy.error = redactString((err && err.message) || 'Failed to read PET policy from Broker.');
     }
     return getPetPolicySnapshot();
+  }
+
+  async function refreshExtensionPolicy(brokerStatus) {
+    if (!brokerClient || typeof brokerClient.getExtensionPolicy !== 'function' || !isBrokerHealthyStatus(brokerStatus)) {
+      extensionPolicy.browserExtensionEnabled = null;
+      extensionPolicy.authoritative = false;
+      extensionPolicy.error = isBrokerHealthyStatus(brokerStatus) ? null : 'Broker is not running and healthy.';
+      return getExtensionPolicySnapshot();
+    }
+    try {
+      const res = await brokerClient.getExtensionPolicy();
+      if (res && res.ok && res.data && typeof res.data.browserExtensionEnabled === 'boolean') {
+        extensionPolicy.browserExtensionEnabled = res.data.browserExtensionEnabled;
+        extensionPolicy.updatedAt = res.data.updatedAt || null;
+        extensionPolicy.updatedBy = res.data.updatedBy || null;
+        extensionPolicy.authoritative = true;
+        extensionPolicy.error = null;
+      } else {
+        extensionPolicy.browserExtensionEnabled = null;
+        extensionPolicy.authoritative = false;
+        extensionPolicy.error = redactString((res && res.error) || 'Failed to read Browser Extension policy from Broker.');
+      }
+    } catch (err) {
+      extensionPolicy.browserExtensionEnabled = null;
+      extensionPolicy.authoritative = false;
+      extensionPolicy.error = redactString((err && err.message) || 'Failed to read Browser Extension policy from Broker.');
+    }
+    return getExtensionPolicySnapshot();
   }
 
   function setPetEnabled(enabled) {
@@ -219,9 +264,6 @@ function createAutostartCoordinator(options = {}) {
       petPolicy.authoritative = true;
       petPolicy.error = null;
 
-      if (bridgeProbes && typeof bridgeProbes.probeExtensionBridge === 'function' && !manualStopFlags.extension) {
-        await probeExtension({ clearPause: false });
-      }
       return {
         ok: true,
         statusCode: 200,
@@ -231,6 +273,57 @@ function createAutostartCoordinator(options = {}) {
     };
     const next = petPolicyInFlight.then(run, run);
     petPolicyInFlight = next.catch(() => {});
+    return next;
+  }
+
+  function setExtensionEnabled(enabled) {
+    const run = async () => {
+      if (typeof enabled !== 'boolean') {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INVALID_INPUT',
+          error: 'enabled must be a boolean.',
+          policy: getExtensionPolicySnapshot(),
+        };
+      }
+      if (!brokerClient || typeof brokerClient.setExtensionPolicy !== 'function') {
+        return {
+          ok: false,
+          statusCode: 501,
+          code: 'EXTENSION_POLICY_UNSUPPORTED',
+          error: 'Broker client does not support Browser Extension policy updates.',
+          policy: getExtensionPolicySnapshot(),
+        };
+      }
+      const res = await brokerClient.setExtensionPolicy(enabled);
+      if (!res || !res.ok || !res.data || typeof res.data.browserExtensionEnabled !== 'boolean') {
+        return {
+          ok: false,
+          statusCode: (res && res.statusCode) || 502,
+          code: (res && res.data && res.data.code) || (res && res.errorCode) || 'EXTENSION_POLICY_UPDATE_FAILED',
+          error: redactString((res && res.error) || 'Failed to persist Browser Extension policy on Broker.'),
+          policy: getExtensionPolicySnapshot(),
+        };
+      }
+      extensionPolicy.browserExtensionEnabled = res.data.browserExtensionEnabled;
+      extensionPolicy.updatedAt = res.data.updatedAt || null;
+      extensionPolicy.updatedBy = res.data.updatedBy || null;
+      extensionPolicy.authoritative = true;
+      extensionPolicy.error = null;
+
+      if (bridgeProbes && typeof bridgeProbes.probeExtensionBridge === 'function' && !manualStopFlags.extension) {
+        await probeExtension({ clearPause: false });
+      }
+      return {
+        ok: true,
+        statusCode: 200,
+        policy: getExtensionPolicySnapshot(),
+        component: formatExtensionComponent(),
+      };
+    };
+    const next = extensionPolicyInFlight.then(run, run);
+    extensionPolicyInFlight = next.catch(() => {});
     return next;
   }
 
@@ -251,13 +344,17 @@ function createAutostartCoordinator(options = {}) {
       };
     }
 
-    await refreshPetPolicy(brokerStatus);
+    await Promise.all([refreshPetPolicy(brokerStatus), refreshExtensionPolicy(brokerStatus)]);
 
     return {
       checkedAt: new Date().toISOString(),
       manualStopFlags: getManualStopFlags(),
       autostartInFlight: Boolean(autostartInFlight),
       lastAutostart: lastAutostartResult,
+      policies: {
+        pet: getPetPolicySnapshot(),
+        extension: getExtensionPolicySnapshot(),
+      },
       components: {
         broker: formatBrokerComponent(brokerStatus),
         mcp: formatMcpComponent(),
@@ -291,7 +388,7 @@ function createAutostartCoordinator(options = {}) {
     } catch (err) {
       brokerStatus = { state: LIFECYCLE_STATES.ERROR, health: null, lastError: { message: err.message } };
     }
-    await refreshPetPolicy(brokerStatus);
+    await Promise.all([refreshPetPolicy(brokerStatus), refreshExtensionPolicy(brokerStatus)]);
 
     let res;
     try {
@@ -378,7 +475,7 @@ function createAutostartCoordinator(options = {}) {
     } catch (err) {
       brokerStatus = { state: LIFECYCLE_STATES.ERROR, health: null, lastError: { message: err.message } };
     }
-    await refreshPetPolicy(brokerStatus);
+    await Promise.all([refreshPetPolicy(brokerStatus), refreshExtensionPolicy(brokerStatus)]);
 
     let res;
     try {
@@ -620,7 +717,7 @@ function createAutostartCoordinator(options = {}) {
   }
 
   async function waitForIdle() {
-    for (const p of [autostartInFlight, mcpProbeInFlight, extensionProbeInFlight, petPolicyInFlight]) {
+    for (const p of [autostartInFlight, mcpProbeInFlight, extensionProbeInFlight, petPolicyInFlight, extensionPolicyInFlight]) {
       if (p) {
         try { await p; } catch {}
       }
@@ -630,7 +727,9 @@ function createAutostartCoordinator(options = {}) {
   return {
     getManualStopFlags,
     getPetPolicySnapshot,
+    getExtensionPolicySnapshot,
     setPetEnabled,
+    setExtensionEnabled,
     getComponentsStatus,
     runAutostart,
     runBrokerAction,

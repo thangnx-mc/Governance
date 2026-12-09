@@ -43,7 +43,7 @@ internal static class TestHelpers
     public static async Task ProvisionTestCredentialsAsync(string repoRoot, string credDir)
     {
         var manageScript = Path.Combine(repoRoot, "implementation", "extension-host", "bin", "manage-credential.js");
-        foreach (var role in new[] { "owner", "worker", "pet" })
+        foreach (var role in new[] { "owner", "worker", "pet", "extension" })
         {
             var psi = new ProcessStartInfo
             {

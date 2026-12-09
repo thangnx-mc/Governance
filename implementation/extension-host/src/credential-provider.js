@@ -49,6 +49,10 @@ function createDpapiCredentialProvider(options = {}) {
   return createRoleDpapiCredentialProvider('pet', options);
 }
 
+function createExtensionDpapiCredentialProvider(options = {}) {
+  return createRoleDpapiCredentialProvider('extension', options);
+}
+
 function createEnvCredentialProvider(options = {}) {
   const envVar = typeof options.envVar === 'string' && options.envVar.trim()
     ? options.envVar.trim()
@@ -80,6 +84,7 @@ module.exports = {
   CredentialProviderError,
   createRoleDpapiCredentialProvider,
   createDpapiCredentialProvider,
+  createExtensionDpapiCredentialProvider,
   createEnvCredentialProvider,
   createStaticTestCredentialProvider,
 };

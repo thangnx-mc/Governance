@@ -4,15 +4,17 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows.Input;
 using Governance.Client;
+using Governance.Console.Services;
 
 namespace Governance.Console.ViewModels;
 
 public enum ConsoleViewSection
 {
-    Overview,
-    Services,
+    Home,
+    Pet,
+    BrowserExtensions,
     Activity,
-    Security,
+    Settings,
     Diagnostics
 }
 
@@ -29,6 +31,21 @@ public interface IClipboardService
 public sealed record OverallVerdict(string Label, string Tone, string Detail);
 
 public sealed record CommandPaletteItem(string Id, string Label, string Hint, Func<Task> Run);
+
+public sealed record ConsoleStateSnapshot(
+    OverviewResponse? Overview,
+    ComponentsResponse? Components,
+    BrokerStatusResponse? BrokerStatus,
+    EdgeNativeMessagingResponse? EdgeStatus,
+    CredentialsStatusResponse? CredsStatus,
+    ConnectionsResponse? Connections,
+    PetStatusResponse? PetStatus,
+    BrowserExtensionsStatusResponse? BrowserExtensionsStatus,
+    TasksResponse? Tasks,
+    EventsResponse? Events,
+    OverallVerdict Verdict,
+    string EnginePillText,
+    string LastPollText);
 
 public sealed class AsyncRelayCommand : ICommand
 {
@@ -52,25 +69,28 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     private readonly IGovernanceApiClient _api;
     private readonly IConfirmationService _confirm;
     private readonly IClipboardService _clipboard;
+    private readonly IUiDispatcher _dispatcher;
+    private readonly IConsolePreferencesStore _prefsStore;
     private readonly Action<bool>? _onThemeChanged;
     private readonly Action? _onQuitCompleted;
 
-    private ConsoleViewSection _activeView = ConsoleViewSection.Overview;
+    private ConsoleViewSection _activeView = ConsoleViewSection.Home;
     private bool _isDarkTheme = true;
     private bool _isAuthenticated;
     private bool _hasQuit;
     private bool _isTelemetryExpanded;
-    private int _activeActivityTab; // 0 = Tasks, 1 = Events
+    private int _activeActivityTab; // 0 = Tasks, 1 = Recent Activity
     private int _refreshSeq;
+    private CancellationTokenSource? _toastCts;
 
-    private string _viewTitle = "Overview";
-    private string _viewSubtitle = "System health, active integrations, and required Owner actions";
+    private string _viewTitle = "Home";
+    private string _viewSubtitle = "Governance status, active features, and recent activity";
     private string _brokerTarget = "127.0.0.1:5761";
-    private string _lastPollText = "Not yet polled";
+    private string _lastPollText = "Checking status...";
     private string _bannerMessage = string.Empty;
     private bool _bannerIsError;
     private string _toastMessage = string.Empty;
-    private string _enginePillText = "Engine: Checking...";
+    private string _enginePillText = "Governance: Checking...";
     private string _quitMessage = string.Empty;
     private string _authFallbackMessage = string.Empty;
     private string _taskStateFilter = "ALL";
@@ -80,6 +100,8 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     private bool _brokerBusy;
     private bool _mcpBusy;
     private bool _extensionBusy;
+    private bool _petToggleBusy;
+    private bool _extensionToggleBusy;
     private bool _autostartBusy;
     private bool _diagnosticsBusy;
     private bool _quitBusy;
@@ -91,10 +113,11 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     private CredentialsStatusResponse? _credsStatus;
     private ConnectionsResponse? _connections;
     private PetStatusResponse? _petStatus;
+    private BrowserExtensionsStatusResponse? _browserExtensionsStatus;
     private TasksResponse? _tasks;
     private EventsResponse? _events;
     private DiagnosticsRunResponse? _diagnosticsRun;
-    private OverallVerdict _overallVerdict = new("UNKNOWN", "unk", "Broker status unavailable.");
+    private OverallVerdict _overallVerdict = new("Checking...", "muted", "Checking Governance availability.");
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -108,8 +131,26 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     public ConsoleViewSection ActiveView
     {
         get => _activeView;
-        private set => SetField(ref _activeView, value);
+        private set
+        {
+            if (SetField(ref _activeView, value))
+            {
+                OnPropertyChanged(nameof(IsHomeView));
+                OnPropertyChanged(nameof(IsPetView));
+                OnPropertyChanged(nameof(IsBrowserExtensionsView));
+                OnPropertyChanged(nameof(IsActivityView));
+                OnPropertyChanged(nameof(IsSettingsView));
+                OnPropertyChanged(nameof(IsDiagnosticsView));
+            }
+        }
     }
+
+    public bool IsHomeView => ActiveView == ConsoleViewSection.Home;
+    public bool IsPetView => ActiveView == ConsoleViewSection.Pet;
+    public bool IsBrowserExtensionsView => ActiveView == ConsoleViewSection.BrowserExtensions;
+    public bool IsActivityView => ActiveView == ConsoleViewSection.Activity;
+    public bool IsSettingsView => ActiveView == ConsoleViewSection.Settings;
+    public bool IsDiagnosticsView => ActiveView == ConsoleViewSection.Diagnostics;
 
     public bool IsDarkTheme
     {
@@ -119,11 +160,13 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
             if (SetField(ref _isDarkTheme, value))
             {
                 OnPropertyChanged(nameof(ThemeToggleLabel));
+                OnPropertyChanged(nameof(ThemeDisplayLabel));
             }
         }
     }
 
     public string ThemeToggleLabel => IsDarkTheme ? "Light Mode" : "Dark Mode";
+    public string ThemeDisplayLabel => IsDarkTheme ? "Dark" : "Light";
     public bool IsAuthenticated { get => _isAuthenticated; private set => SetField(ref _isAuthenticated, value); }
     public bool HasQuit { get => _hasQuit; private set => SetField(ref _hasQuit, value); }
     public bool IsTelemetryExpanded { get => _isTelemetryExpanded; set => SetField(ref _isTelemetryExpanded, value); }
@@ -154,23 +197,15 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     public string EnginePillText { get => _enginePillText; private set => SetField(ref _enginePillText, value); }
     public string QuitMessage { get => _quitMessage; private set => SetField(ref _quitMessage, value); }
     public string AuthFallbackMessage { get => _authFallbackMessage; private set => SetField(ref _authFallbackMessage, value); }
+    public string TaskStateFilter { get => _taskStateFilter; set { if (SetField(ref _taskStateFilter, value)) ApplyActivityFilters(); } }
+    public string EventSearch { get => _eventSearch; set { if (SetField(ref _eventSearch, value)) ApplyActivityFilters(); } }
     public string TelemetryJson { get => _telemetryJson; private set => SetField(ref _telemetryJson, value); }
-
-    public string TaskStateFilter
-    {
-        get => _taskStateFilter;
-        set { if (SetField(ref _taskStateFilter, value)) ApplyActivityFilters(); }
-    }
-
-    public string EventSearch
-    {
-        get => _eventSearch;
-        set { if (SetField(ref _eventSearch, value)) ApplyActivityFilters(); }
-    }
 
     public bool BrokerBusy { get => _brokerBusy; private set { if (SetField(ref _brokerBusy, value)) NotifyCanExecute(); } }
     public bool McpBusy { get => _mcpBusy; private set { if (SetField(ref _mcpBusy, value)) NotifyCanExecute(); } }
     public bool ExtensionBusy { get => _extensionBusy; private set { if (SetField(ref _extensionBusy, value)) NotifyCanExecute(); } }
+    public bool PetToggleBusy { get => _petToggleBusy; private set { if (SetField(ref _petToggleBusy, value)) NotifyCanExecute(); } }
+    public bool ExtensionToggleBusy { get => _extensionToggleBusy; private set { if (SetField(ref _extensionToggleBusy, value)) NotifyCanExecute(); } }
     public bool AutostartBusy { get => _autostartBusy; private set { if (SetField(ref _autostartBusy, value)) NotifyCanExecute(); } }
     public bool DiagnosticsBusy { get => _diagnosticsBusy; private set { if (SetField(ref _diagnosticsBusy, value)) NotifyCanExecute(); } }
     public bool QuitBusy { get => _quitBusy; private set { if (SetField(ref _quitBusy, value)) NotifyCanExecute(); } }
@@ -181,8 +216,75 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     public BrokerStatusResponse? BrokerStatus => _brokerStatus;
     public EdgeNativeMessagingResponse? EdgeStatus => _edgeStatus;
     public PetStatusResponse? PetStatus => _petStatus;
+    public BrowserExtensionsStatusResponse? BrowserExtensionsStatus => _browserExtensionsStatus;
 
-    // Derived view properties for clean XAML binding
+    // Consumer-friendly derived properties (zero raw infrastructure jargon on ordinary screens)
+    public bool IsPetEnabled =>
+        _petStatus?.Policy?.PetEnabled
+        ?? _components?.Policies?.Pet?.PetEnabled
+        ?? _components?.Components?.Extension?.PetEnabled
+        ?? false;
+
+    public bool IsPetPolicyKnown =>
+        (_petStatus?.Policy?.Authoritative == true && _petStatus.Policy.PetEnabled.HasValue)
+        || (_components?.Policies?.Pet?.Authoritative == true && _components.Policies.Pet.PetEnabled.HasValue)
+        || (_components?.Components?.Extension?.PetPolicyAuthoritative == true && _components.Components.Extension.PetEnabled.HasValue);
+
+    public string PetConsumerStatusLabel => !IsPetPolicyKnown
+        ? "Unavailable"
+        : (IsPetEnabled ? "Enabled" : "Disabled");
+
+    public string PetConsumerSummary => !IsPetPolicyKnown
+        ? "Start Governance to view or change PET status."
+        : (IsPetEnabled
+            ? "PET is enabled and ready for authorized read-only companion requests."
+            : "PET is turned off. Existing credentials and settings remain safely preserved.");
+
+    public bool IsBrowserExtensionsEnabled =>
+        _browserExtensionsStatus?.Policy?.BrowserExtensionEnabled
+        ?? _components?.Policies?.Extension?.BrowserExtensionEnabled
+        ?? _components?.Components?.Extension?.BrowserExtensionEnabled
+        ?? false;
+
+    public bool IsBrowserExtensionsPolicyKnown =>
+        (_browserExtensionsStatus?.Policy?.Authoritative == true && _browserExtensionsStatus.Policy.BrowserExtensionEnabled.HasValue)
+        || (_components?.Policies?.Extension?.Authoritative == true && _components.Policies.Extension.BrowserExtensionEnabled.HasValue)
+        || (_components?.Components?.Extension?.ExtensionPolicyAuthoritative == true && _components.Components.Extension.BrowserExtensionEnabled.HasValue);
+
+    public string BrowserExtensionsConsumerStatusLabel => !IsBrowserExtensionsPolicyKnown
+        ? "Unavailable"
+        : (IsBrowserExtensionsEnabled ? "Enabled" : "Disabled");
+
+    public string EdgeIntegrationStatusLabel
+    {
+        get
+        {
+            if (_edgeStatus is null) return "Checking...";
+            if (_edgeStatus.Status != "VERIFIED_OK") return "Setup Needed";
+            if (!IsBrowserExtensionsPolicyKnown) return "Installed (Offline)";
+            if (!IsBrowserExtensionsEnabled) return "Disabled";
+            return _components?.Components?.Extension?.State == "READY" ? "Ready" : "Installed";
+        }
+    }
+
+    public string EdgeIntegrationDetailLabel => _edgeStatus?.Status == "VERIFIED_OK"
+        ? (IsBrowserExtensionsEnabled
+            ? "Microsoft Edge extension bridge is configured and ready when the browser is open."
+            : "Microsoft Edge integration is installed, but currently turned off.")
+        : "Microsoft Edge extension integration needs attention. Open Advanced Diagnostics for details.";
+
+    public string GovernanceServiceConsumerLabel => _components?.Components?.Broker is { } b
+        ? (b.HealthVerified && b.State is "RUNNING_SUPERVISED" or "ATTACHED_EXTERNAL"
+            ? "Running"
+            : b.State == "STOPPED" ? "Stopped" : "Needs Attention")
+        : "Unavailable";
+
+    public string ActivitySummaryLabel =>
+        $"{_tasks?.Tasks.Count(t => t.State is "RUNNING" or "QUEUED" or "AWAITING_APPROVAL") ?? 0} active tasks · {_events?.Events.Count ?? 0} recent updates";
+
+    public bool ShowStartGovernanceOverview => !AutostartBusy && (_components?.Components?.Broker?.State is "STOPPED" or null);
+
+    // Advanced Diagnostics technical properties (kept strictly in Advanced Diagnostics view)
     public string BrokerRowSummary => _components?.Components?.Broker is { } b
         ? $"Ownership: {b.Ownership}{(b.Pid.HasValue ? $" · PID {b.Pid}" : "")}{(_overview?.BrokerHealth is { } h ? $" · {h.LatencyMs} ms" : "")}"
         : "Status unavailable";
@@ -199,15 +301,8 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         ? $"{err.Code}: {err.Message}"
         : string.Empty;
 
-    public string PetPolicyLabel => _components?.Components?.Extension?.PetEnabled switch
-    {
-        true => "ENABLED",
-        false => "DISABLED_BY_OWNER",
-        _ => "UNKNOWN"
-    };
-    public string PetRowSummary => _components?.Components?.Extension is { } ext
-        ? $"Policy: {(ext.PetEnabled == true ? "Enabled" : (ext.PetEnabled == false ? "Disabled by Owner" : "Unknown"))} · Edge NM: {_edgeStatus?.Status ?? "UNKNOWN"} · Extension Attachment: UNKNOWN"
-        : "Status unavailable";
+    public string PetPolicyLabel => !IsPetPolicyKnown ? "UNKNOWN" : (IsPetEnabled ? "ENABLED" : "DISABLED_BY_OWNER");
+    public string ExtensionPolicyLabel => !IsBrowserExtensionsPolicyKnown ? "UNKNOWN" : (IsBrowserExtensionsEnabled ? "ENABLED" : "DISABLED_BY_OWNER");
     public string ExtensionStateLabel => _components?.Components?.Extension?.State ?? "UNKNOWN";
     public string ExtensionHostProbeLabel => _components?.Components?.Extension?.MonitoringPaused == true
         ? "PAUSED_IN_SESSION"
@@ -232,11 +327,13 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     public bool CanRecoverStaleLock => !BrokerBusy && BrokerStateLabel == "STALE_LOCK_DETECTED";
     public bool CanPauseMcp => !McpBusy && !(_components?.Components?.Mcp?.MonitoringPaused ?? false);
     public bool CanPauseExtension => !ExtensionBusy && !(_components?.Components?.Extension?.MonitoringPaused ?? false);
-    public bool ShowStartGovernanceOverview => !AutostartBusy && BrokerStateLabel == "STOPPED";
-    public string ActivitySummaryLabel => $"Active queue tasks: {(_tasks?.Tasks.Count(t => t.State is "RUNNING" or "QUEUED" or "AWAITING_APPROVAL") ?? 0)} · Recent events: {(_events?.Events.Count ?? 0)}";
+    public bool CanTogglePet => !PetToggleBusy && IsAuthenticated && IsPetPolicyKnown;
+    public bool CanToggleBrowserExtensions => !ExtensionToggleBusy && IsAuthenticated && IsBrowserExtensionsPolicyKnown;
 
     public AsyncRelayCommand RefreshForceCommand { get; }
     public AsyncRelayCommand AutostartCommand { get; }
+    public AsyncRelayCommand TogglePetCommand { get; }
+    public AsyncRelayCommand ToggleBrowserExtensionsCommand { get; }
     public AsyncRelayCommand StartBrokerCommand { get; }
     public AsyncRelayCommand StopBrokerCommand { get; }
     public AsyncRelayCommand RestartBrokerCommand { get; }
@@ -254,16 +351,25 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         IConfirmationService confirm,
         IClipboardService clipboard,
         Action<bool>? onThemeChanged = null,
-        Action? onQuitCompleted = null)
+        Action? onQuitCompleted = null,
+        IUiDispatcher? dispatcher = null,
+        IConsolePreferencesStore? prefsStore = null)
     {
         _api = api ?? throw new ArgumentNullException(nameof(api));
         _confirm = confirm ?? throw new ArgumentNullException(nameof(confirm));
         _clipboard = clipboard ?? throw new ArgumentNullException(nameof(clipboard));
+        _dispatcher = dispatcher ?? new InlineUiDispatcher();
+        _prefsStore = prefsStore ?? new ConsolePreferencesStore();
         _onThemeChanged = onThemeChanged;
         _onQuitCompleted = onQuitCompleted;
 
+        var prefs = _prefsStore.Load();
+        _isDarkTheme = prefs.IsDarkTheme;
+
         RefreshForceCommand = new AsyncRelayCommand(() => RefreshCurrentViewAsync(forceRefresh: true));
         AutostartCommand = new AsyncRelayCommand(RunAutostartAsync, () => !AutostartBusy);
+        TogglePetCommand = new AsyncRelayCommand(TogglePetAsync, () => CanTogglePet);
+        ToggleBrowserExtensionsCommand = new AsyncRelayCommand(ToggleBrowserExtensionsAsync, () => CanToggleBrowserExtensions);
         StartBrokerCommand = new AsyncRelayCommand(StartBrokerAsync, () => CanStartBroker);
         StopBrokerCommand = new AsyncRelayCommand(StopBrokerAsync, () => CanStopBroker);
         RestartBrokerCommand = new AsyncRelayCommand(RestartBrokerAsync, () => CanRestartBroker);
@@ -277,64 +383,70 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         QuitGovernanceCommand = new AsyncRelayCommand(QuitGovernanceAsync, () => !QuitBusy);
     }
 
-    public static OverallVerdict ComputeOverallStatus(ComponentsResponse? componentsData, EdgeNativeMessagingResponse? edgeStatus)
+    public static OverallVerdict ComputeOverallStatus(
+        ComponentsResponse? componentsData,
+        EdgeNativeMessagingResponse? edgeStatus,
+        OverviewResponse? overviewData = null)
     {
         var broker = componentsData?.Components?.Broker;
         var mcp = componentsData?.Components?.Mcp;
         var ext = componentsData?.Components?.Extension;
         var flags = componentsData?.ManualStopFlags;
 
-        if (broker is null) return new OverallVerdict("UNKNOWN", "unk", "Broker status unavailable.");
+        if (broker is null)
+        {
+            return new OverallVerdict("Unavailable", "err", "Governance status is currently unavailable.");
+        }
+
+        var healthMismatch = overviewData is not null && overviewData.BrokerHealth is null;
         if (broker.State is "RUNNING_SUPERVISED" or "ATTACHED_EXTERNAL")
         {
+            if (!broker.HealthVerified || healthMismatch)
+            {
+                return new OverallVerdict(
+                    "Attention Needed",
+                    "warn",
+                    "Governance is running, but service health could not be verified.");
+            }
+
             var mcpPaused = (flags?.Mcp ?? false) || (mcp?.MonitoringPaused ?? false);
             var extPaused = (flags?.Extension ?? false) || (ext?.MonitoringPaused ?? false);
             var mcpReady = mcp is not null && mcp.State == "READY" && !mcpPaused;
-            var extDisabled = ext is not null && (ext.State == "DISABLED_BY_OWNER" || ext.PetEnabled == false);
+            var extDisabled = ext is not null && (ext.State == "DISABLED_BY_OWNER" || ext.BrowserExtensionEnabled == false);
             var extReady = ext is not null && ext.State == "READY" && !extPaused && !extDisabled;
 
-            if (mcpReady && extReady && (edgeStatus is null || edgeStatus.Status == "VERIFIED_OK"))
+            if (mcpReady && (extReady || extDisabled) && (edgeStatus is null || edgeStatus.Status == "VERIFIED_OK"))
             {
-                return new OverallVerdict(
-                    "READY",
-                    "ok",
-                    "Broker, MCP Bridge, and PET Extension Host are healthy. External Antigravity Desktop and Edge Extension remain UNKNOWN.");
+                return extDisabled
+                    ? new OverallVerdict("Ready", "ok", "Governance is running. Browser Extensions are turned off.")
+                    : new OverallVerdict("Ready", "ok", "Governance and active integrations are ready.");
             }
-            if (extDisabled)
-            {
-                return new OverallVerdict(
-                    "DEGRADED",
-                    "warn",
-                    "Broker is running, but PET access is DISABLED_BY_OWNER. External Antigravity Desktop and Edge Extension remain UNKNOWN.");
-            }
+
             if (mcpPaused || extPaused)
             {
-                var pausedNames = new List<string>();
-                if (mcpPaused) pausedNames.Add("MCP Bridge");
-                if (extPaused) pausedNames.Add("Extension Bridge");
-                var otherDegraded = (!mcpPaused && !mcpReady) || (!extPaused && !extReady);
                 return new OverallVerdict(
-                    otherDegraded ? "DEGRADED" : "PAUSED_IN_SESSION",
+                    "Paused",
                     "warn",
-                    $"Broker is running; {string.Join(" and ", pausedNames)} readiness monitoring is paused for this session. External Antigravity Desktop and Edge Extension remain UNKNOWN.");
+                    "Governance is running, with background health checks paused for this session.");
             }
-            if (flags?.Broker == true)
-            {
-                return new OverallVerdict("PAUSED_IN_SESSION", "warn", "Broker manually stopped in current session.");
-            }
-            return new OverallVerdict("DEGRADED", "warn", "Broker is running; review Services & Integrations or Diagnostics for integration status.");
+
+            return new OverallVerdict(
+                "Attention Needed",
+                "warn",
+                "Governance is running, but one or more integrations need attention.");
         }
+
         if (broker.State == "STOPPED")
         {
-            return new OverallVerdict(
-                flags?.Broker == true ? "PAUSED_IN_SESSION" : "STOPPED",
-                "warn",
-                flags?.Broker == true ? "Broker manually stopped in this session." : "Governance Broker is stopped.");
+            return flags?.Broker == true
+                ? new OverallVerdict("Paused", "warn", "Governance was stopped for this session.")
+                : new OverallVerdict("Stopped", "warn", "Governance is currently stopped. Click Start Governance to begin.");
         }
+
         return new OverallVerdict(
-            broker.State ?? "ERROR",
+            "Attention Needed",
             "err",
-            broker.RecoveryGuidance ?? broker.LastError?.Message ?? "Broker requires attention.");
+            broker.RecoveryGuidance ?? broker.LastError?.Message ?? "Governance requires attention.");
     }
 
     public Task SwitchViewAsync(ConsoleViewSection section, bool triggerBackgroundRefresh = true)
@@ -343,14 +455,14 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         ActiveView = section;
         (ViewTitle, ViewSubtitle) = section switch
         {
-            ConsoleViewSection.Overview => ("Overview", "System health, active integrations, and required Owner actions"),
-            ConsoleViewSection.Services => ("Services & Integrations", "Lifecycle controls for Broker, PET Extension Bridge, and MCP Bridge"),
-            ConsoleViewSection.Activity => ("Activity", "Live task queue and audited Event Foundation timeline"),
-            ConsoleViewSection.Security => ("Security & Credentials", "Windows DPAPI role credentials, NTFS ACL health, and session boundaries"),
-            ConsoleViewSection.Diagnostics => ("Diagnostics & Recovery", "Connectivity layers, Native Messaging inspection, and recovery tools"),
-            _ => ("Overview", string.Empty)
+            ConsoleViewSection.Home => ("Home", "Governance status, active features, and recent activity"),
+            ConsoleViewSection.Pet => ("PET", "Manage companion access and view current status"),
+            ConsoleViewSection.BrowserExtensions => ("Browser Extensions", "Manage browser integration and supported browsers"),
+            ConsoleViewSection.Activity => ("Activity", "Tasks and recent Governance updates"),
+            ConsoleViewSection.Settings => ("Settings", "Appearance and application preferences"),
+            ConsoleViewSection.Diagnostics => ("Advanced Diagnostics", "Technical controls, process inspection, and recovery tools"),
+            _ => ("Home", string.Empty)
         };
-        // Synchronous UI state refresh from cached ViewModel data happens immediately above.
         return triggerBackgroundRefresh ? RefreshCurrentViewAsync(forceRefresh: false) : Task.CompletedTask;
     }
 
@@ -363,7 +475,7 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
             var ovTask = _api.GetOverviewAsync(forceRefresh);
             var compTask = _api.GetComponentsStatusAsync(forceRefresh);
             var edgeTask = _api.GetEdgeNativeMessagingStatusAsync(forceRefresh);
-            await Task.WhenAll(ovTask, compTask, edgeTask).ConfigureAwait(false);
+            await Task.WhenAll(ovTask, compTask, edgeTask);
             if (seq != _refreshSeq) return;
 
             var overview = ovTask.Result;
@@ -371,82 +483,132 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
             var edge = edgeTask.Result;
 
             CredentialsStatusResponse? creds = _credsStatus;
-            try { creds = await _api.GetCredentialsStatusAsync(forceRefresh).ConfigureAwait(false); } catch { }
+            try { creds = await _api.GetCredentialsStatusAsync(forceRefresh); } catch { }
+
+            PetStatusResponse? petStatus = _petStatus;
+            BrowserExtensionsStatusResponse? extStatus = _browserExtensionsStatus;
+            try { petStatus = await _api.GetPetStatusAsync(forceRefresh); } catch { }
+            try { extStatus = await _api.GetBrowserExtensionsStatusAsync(forceRefresh); } catch { }
+
+            TasksResponse? tasks = _tasks;
+            EventsResponse? events = _events;
+            BrokerStatusResponse? brokerStatus = _brokerStatus;
+            ConnectionsResponse? connections = _connections;
+
+            if (ActiveView is ConsoleViewSection.Home or ConsoleViewSection.Activity)
+            {
+                try { tasks = await _api.GetTasksAsync(); } catch { }
+                try { events = await _api.GetEventsAsync(0, ActiveView == ConsoleViewSection.Home ? 25 : 100); } catch { }
+            }
+            if (ActiveView == ConsoleViewSection.Diagnostics)
+            {
+                try { brokerStatus = await _api.GetBrokerStatusAsync(forceRefresh); } catch { }
+                try { connections = await _api.GetConnectionsAsync(); } catch { }
+            }
+
             if (seq != _refreshSeq) return;
 
-            IsAuthenticated = true;
-            _overview = overview;
-            _components = components;
-            _edgeStatus = edge;
-            _credsStatus = creds;
-            BannerMessage = string.Empty;
-            BannerIsError = false;
-            BrokerTarget = overview.BrokerTarget ?? "127.0.0.1:5761";
-            LastPollText = $"Updated {DateTime.Now:HH:mm:ss}";
-            UpdateDerivedOverviewAndTelemetry();
+            var verdict = ComputeOverallStatus(components, edge, overview);
+            var b = components.Components?.Broker;
+            var pill = b is null
+                ? "Governance: Unavailable"
+                : b.HealthVerified && b.State is "RUNNING_SUPERVISED" or "ATTACHED_EXTERNAL"
+                    ? "Governance: Running"
+                    : b.State == "STOPPED" ? "Governance: Stopped" : "Governance: Needs Attention";
 
-            if (ActiveView == ConsoleViewSection.Overview)
-            {
-                try { _tasks = await _api.GetTasksAsync().ConfigureAwait(false); } catch { }
-                try { _events = await _api.GetEventsAsync(0, 25).ConfigureAwait(false); } catch { }
-                if (seq != _refreshSeq) return;
-                ApplyActivityFilters();
-            }
-            else if (ActiveView == ConsoleViewSection.Services)
-            {
-                var bTask = _api.GetBrokerStatusAsync(forceRefresh);
-                var cTask = _api.GetConnectionsAsync();
-                var pTask = _api.GetPetStatusAsync(forceRefresh);
-                await Task.WhenAll(bTask, cTask, pTask).ConfigureAwait(false);
-                if (seq != _refreshSeq) return;
-                _brokerStatus = bTask.Result;
-                _connections = cTask.Result;
-                _petStatus = pTask.Result;
-                UpdateWebhooks();
-            }
-            else if (ActiveView == ConsoleViewSection.Activity)
-            {
-                var tTask = _api.GetTasksAsync();
-                var eTask = _api.GetEventsAsync(0, 100);
-                await Task.WhenAll(tTask, eTask).ConfigureAwait(false);
-                if (seq != _refreshSeq) return;
-                _tasks = tTask.Result;
-                _events = eTask.Result;
-                ApplyActivityFilters();
-            }
-            else if (ActiveView == ConsoleViewSection.Security)
-            {
-                UpdateCredentialRoles();
-            }
-            else if (ActiveView == ConsoleViewSection.Diagnostics)
-            {
-                _brokerStatus = await _api.GetBrokerStatusAsync(forceRefresh).ConfigureAwait(false);
-            }
+            var snapshot = new ConsoleStateSnapshot(
+                overview,
+                components,
+                brokerStatus,
+                edge,
+                creds,
+                connections,
+                petStatus,
+                extStatus,
+                tasks,
+                events,
+                verdict,
+                pill,
+                $"Updated {DateTime.Now:HH:mm:ss}");
 
-            NotifyAllDerived();
+            await _dispatcher.InvokeAsync(() => CommitSnapshot(snapshot));
         }
         catch (GovernanceApiException ex) when (ex.StatusCode == 401)
         {
-            IsAuthenticated = false;
-            AuthFallbackMessage = "Owner session locked. Enter a single-use Named Pipe bootstrap code to unlock.";
+            await _dispatcher.InvokeAsync(() =>
+            {
+                IsAuthenticated = false;
+                AuthFallbackMessage = "Your Governance session is locked. Enter a bootstrap code to unlock.";
+            });
         }
         catch (Exception ex)
         {
-            BannerMessage = ex.Message;
-            BannerIsError = true;
+            await _dispatcher.InvokeAsync(() =>
+            {
+                BannerMessage = ex.Message;
+                BannerIsError = true;
+            });
         }
+    }
+
+    private void CommitSnapshot(ConsoleStateSnapshot s)
+    {
+        IsAuthenticated = true;
+        _overview = s.Overview;
+        _components = s.Components;
+        _brokerStatus = s.BrokerStatus;
+        _edgeStatus = s.EdgeStatus;
+        _credsStatus = s.CredsStatus;
+        _connections = s.Connections;
+        _petStatus = s.PetStatus;
+        _browserExtensionsStatus = s.BrowserExtensionsStatus;
+        _tasks = s.Tasks;
+        _events = s.Events;
+
+        BannerMessage = string.Empty;
+        BannerIsError = false;
+        BrokerTarget = s.Overview?.BrokerTarget ?? "127.0.0.1:5761";
+        LastPollText = s.LastPollText;
+        OverallVerdict = s.Verdict;
+        EnginePillText = s.EnginePillText;
+
+        Warnings.Clear();
+        if (s.Overview?.Warnings is not null)
+        {
+            foreach (var w in s.Overview.Warnings) Warnings.Add(w);
+        }
+        if (s.EdgeStatus is not null && !string.IsNullOrWhiteSpace(s.EdgeStatus.Status) && s.EdgeStatus.Status != "VERIFIED_OK")
+        {
+            Warnings.Add($"Microsoft Edge integration needs attention ({s.EdgeStatus.Status}).");
+        }
+        if (s.Components?.Components?.Broker?.LastError?.Message is { Length: > 0 } errMsg)
+        {
+            Warnings.Add(errMsg);
+        }
+
+        TelemetryJson = JsonSerializer.Serialize(new
+        {
+            mcp = s.Components?.Components?.Mcp,
+            extension = s.Components?.Components?.Extension,
+            missingInterfaces = s.Overview?.MissingInterfaces ?? new List<string>()
+        }, new JsonSerializerOptions { WriteIndented = true });
+
+        ApplyActivityFilters();
+        UpdateCredentialRoles();
+        UpdateWebhooks();
+        NotifyAllDerived();
     }
 
     public async Task<bool> UnlockWithBootstrapCodeAsync(string code)
     {
         try
         {
-            var ok = await _api.TryManualBootstrapAsync(code).ConfigureAwait(false);
+            var ok = await _api.TryManualBootstrapAsync(code);
             if (ok)
             {
                 IsAuthenticated = true;
                 AuthFallbackMessage = string.Empty;
-                await RefreshCurrentViewAsync(forceRefresh: true).ConfigureAwait(false);
+                await RefreshCurrentViewAsync(forceRefresh: true);
             }
             return ok;
         }
@@ -460,46 +622,132 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     public void CopyTelemetry()
     {
         _clipboard.SetText(TelemetryJson);
-        ToastMessage = "Bridge telemetry copied to clipboard.";
+        ShowToast("Diagnostics telemetry copied to clipboard.");
     }
 
     public void ToggleTheme()
     {
         IsDarkTheme = !IsDarkTheme;
+        _prefsStore.Save(new ConsolePreferences(IsDarkTheme));
         _onThemeChanged?.Invoke(IsDarkTheme);
+    }
+
+    public void DismissToast() => ToastMessage = string.Empty;
+
+    private void ShowToast(string message)
+    {
+        _toastCts?.Cancel();
+        _toastCts?.Dispose();
+        _toastCts = new CancellationTokenSource();
+        var token = _toastCts.Token;
+        ToastMessage = message;
+        _ = AutoClearToastAsync(token);
+    }
+
+    private async Task AutoClearToastAsync(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(4000, token);
+            if (!token.IsCancellationRequested)
+            {
+                await _dispatcher.InvokeAsync(() => ToastMessage = string.Empty);
+            }
+        }
+        catch (OperationCanceledException) { }
     }
 
     public IReadOnlyList<CommandPaletteItem> GetCommandPaletteItems() =>
     [
-        new("nav-overview", "Go to Overview", "View", () => SwitchViewAsync(ConsoleViewSection.Overview)),
-        new("nav-services", "Go to Services & Integrations", "View", () => SwitchViewAsync(ConsoleViewSection.Services)),
-        new("nav-activity", "Go to Activity (Tasks & Events)", "View", () => SwitchViewAsync(ConsoleViewSection.Activity)),
-        new("nav-security", "Go to Security & Credentials", "View", () => SwitchViewAsync(ConsoleViewSection.Security)),
-        new("nav-diagnostics", "Go to Diagnostics & Recovery", "View", () => SwitchViewAsync(ConsoleViewSection.Diagnostics)),
-        new("act-refresh", "Refresh All Status", "Action", () => RefreshCurrentViewAsync(forceRefresh: true)),
-        new("act-autostart", "Run Auto-start All", "Lifecycle", RunAutostartAsync),
-        new("act-probe-mcp", "Probe MCP Bridge", "Probe", ProbeMcpAsync),
-        new("act-probe-ext", "Probe Extension Host (PET)", "Probe", ProbeExtensionAsync),
-        new("act-diag", "Run Full Diagnostics", "Diagnostics", RunDiagnosticsAsync),
-        new("act-theme", IsDarkTheme ? "Switch to Light Theme" : "Switch to Dark Theme", "Appearance", () => { ToggleTheme(); return Task.CompletedTask; }),
-        new("act-quit", "Quit Governance Owner Console", "Session", QuitGovernanceAsync),
+        new("nav-home", "Go to Home", "Section", () => SwitchViewAsync(ConsoleViewSection.Home)),
+        new("nav-pet", "Go to PET", "Section", () => SwitchViewAsync(ConsoleViewSection.Pet)),
+        new("nav-ext", "Go to Browser Extensions", "Section", () => SwitchViewAsync(ConsoleViewSection.BrowserExtensions)),
+        new("nav-activity", "Go to Activity", "Section", () => SwitchViewAsync(ConsoleViewSection.Activity)),
+        new("nav-settings", "Go to Settings", "Section", () => SwitchViewAsync(ConsoleViewSection.Settings)),
+        new("nav-diagnostics", "Go to Advanced Diagnostics", "Diagnostics", () => SwitchViewAsync(ConsoleViewSection.Diagnostics)),
+        new("act-refresh", "Refresh Status", "Action", () => RefreshCurrentViewAsync(forceRefresh: true)),
+        new("act-autostart", "Start Governance", "Action", RunAutostartAsync),
+        new("act-theme", IsDarkTheme ? "Switch to Light Mode" : "Switch to Dark Mode", "Appearance", () => { ToggleTheme(); return Task.CompletedTask; }),
+        new("act-quit", "Quit Governance", "App", QuitGovernanceAsync),
     ];
+
+    private async Task TogglePetAsync()
+    {
+        if (PetToggleBusy || !IsPetPolicyKnown) return;
+        var targetEnable = !IsPetEnabled;
+        var confirmed = await _confirm.ConfirmAsync(
+            targetEnable ? "Turn on PET?" : "Turn off PET?",
+            targetEnable
+                ? "PET will be allowed to read Governance status and tasks."
+                : "PET access will be turned off immediately. Your PET credentials and Browser Extensions are not affected.",
+            "You can change this anytime from the PET page.",
+            targetEnable ? "Turn On" : "Turn Off",
+            danger: !targetEnable);
+        if (!confirmed)
+        {
+            OnPropertyChanged(nameof(IsPetEnabled));
+            return;
+        }
+        PetToggleBusy = true;
+        try
+        {
+            await ExecuteActionAsync(
+                () => targetEnable ? _api.EnablePetAsync() : _api.DisablePetAsync(),
+                targetEnable ? "PET turned on." : "PET turned off.");
+        }
+        finally
+        {
+            PetToggleBusy = false;
+            OnPropertyChanged(nameof(IsPetEnabled));
+        }
+    }
+
+    private async Task ToggleBrowserExtensionsAsync()
+    {
+        if (ExtensionToggleBusy || !IsBrowserExtensionsPolicyKnown) return;
+        var targetEnable = !IsBrowserExtensionsEnabled;
+        var confirmed = await _confirm.ConfirmAsync(
+            targetEnable ? "Turn on Browser Extensions?" : "Turn off Browser Extensions?",
+            targetEnable
+                ? "Authorized browser extensions will be able to read Governance status and activity."
+                : "Browser extension integration will be turned off immediately. PET and Governance Desktop are not affected.",
+            "You can change this anytime from Browser Extensions.",
+            targetEnable ? "Turn On" : "Turn Off",
+            danger: !targetEnable);
+        if (!confirmed)
+        {
+            OnPropertyChanged(nameof(IsBrowserExtensionsEnabled));
+            return;
+        }
+        ExtensionToggleBusy = true;
+        try
+        {
+            await ExecuteActionAsync(
+                () => targetEnable ? _api.EnableBrowserExtensionsAsync() : _api.DisableBrowserExtensionsAsync(),
+                targetEnable ? "Browser Extensions turned on." : "Browser Extensions turned off.");
+        }
+        finally
+        {
+            ExtensionToggleBusy = false;
+            OnPropertyChanged(nameof(IsBrowserExtensionsEnabled));
+        }
+    }
 
     private async Task RunAutostartAsync()
     {
         if (AutostartBusy) return;
         AutostartBusy = true;
-        try { await ExecuteActionAsync(() => _api.RunAutostartAsync(), "Auto-start All completed.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.RunAutostartAsync(), "Governance started."); }
         finally { AutostartBusy = false; }
     }
 
     private async Task StartBrokerAsync()
     {
         if (BrokerBusy) return;
-        if (!await _confirm.ConfirmAsync("Start Governance Broker", "Start the supervised Governance Broker process on 127.0.0.1:5761 using the Owner DPAPI credential.", "Reversible: Yes. Clears session manual-stop flag.", "Start Broker").ConfigureAwait(false))
+        if (!await _confirm.ConfirmAsync("Start Governance Broker", "Start the supervised Governance Broker process on 127.0.0.1:5761 using the Owner DPAPI credential.", "Reversible: Yes. Clears session manual-stop flag.", "Start Broker"))
             return;
         BrokerBusy = true;
-        try { await ExecuteActionAsync(() => _api.StartBrokerAsync(), "Broker started.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.StartBrokerAsync(), "Broker started."); }
         finally { BrokerBusy = false; }
     }
 
@@ -512,20 +760,20 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
             isExternal ? "This Broker was started externally. Stopping it disconnects all active clients." : "Stopping Governance Broker disconnects all clients and sets the session manual-stop flag.",
             "Reversible: Yes (Start Broker remains available).",
             isExternal ? "Stop External Broker" : "Stop Broker",
-            danger: true).ConfigureAwait(false))
+            danger: true))
             return;
         BrokerBusy = true;
-        try { await ExecuteActionAsync(() => _api.StopBrokerAsync(isExternal), "Broker stopped.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.StopBrokerAsync(isExternal), "Broker stopped."); }
         finally { BrokerBusy = false; }
     }
 
     private async Task RestartBrokerAsync()
     {
         if (BrokerBusy) return;
-        if (!await _confirm.ConfirmAsync("Restart Governance Broker?", "Gracefully stop and relaunch the supervised Broker process. Persisted tasks, events, and PET policy remain intact.", "Brief interruption while Broker restarts.", "Restart Broker").ConfigureAwait(false))
+        if (!await _confirm.ConfirmAsync("Restart Governance Broker?", "Gracefully stop and relaunch the supervised Broker process. Persisted tasks, events, and policies remain intact.", "Brief interruption while Broker restarts.", "Restart Broker"))
             return;
         BrokerBusy = true;
-        try { await ExecuteActionAsync(() => _api.RestartBrokerAsync(), "Broker restarted.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.RestartBrokerAsync(), "Broker restarted."); }
         finally { BrokerBusy = false; }
     }
 
@@ -533,17 +781,17 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     {
         if (BrokerBusy) return;
         BrokerBusy = true;
-        try { await ExecuteActionAsync(() => _api.AdoptExternalBrokerAsync(), "External Broker verified.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.AdoptExternalBrokerAsync(), "External Broker verified."); }
         finally { BrokerBusy = false; }
     }
 
     private async Task RecoverStaleLockAsync()
     {
         if (BrokerBusy) return;
-        if (!await _confirm.ConfirmAsync("Recover Stale Broker Lock?", "Verify the recorded lock PID no longer exists and archive the stale .broker.lock file.", "Fails closed if a live process is still detected.", "Recover Stale Lock", danger: true).ConfigureAwait(false))
+        if (!await _confirm.ConfirmAsync("Recover Stale Broker Lock?", "Verify the recorded lock PID no longer exists and archive the stale .broker.lock file.", "Fails closed if a live process is still detected.", "Recover Stale Lock", danger: true))
             return;
         BrokerBusy = true;
-        try { await ExecuteActionAsync(() => _api.RecoverStaleLockAsync(), "Stale lock recovered.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.RecoverStaleLockAsync(), "Stale lock recovered."); }
         finally { BrokerBusy = false; }
     }
 
@@ -551,17 +799,17 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     {
         if (McpBusy) return;
         McpBusy = true;
-        try { await ExecuteActionAsync(() => _api.ProbeMcpAsync(), "MCP Bridge probe completed.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.ProbeMcpAsync(), "MCP Bridge probe completed."); }
         finally { McpBusy = false; }
     }
 
     private async Task PauseMcpAsync()
     {
         if (McpBusy) return;
-        if (!await _confirm.ConfirmAsync("Pause MCP Monitoring?", "Pauses MCP readiness probes in this session only. Does NOT affect Antigravity Desktop.", "Reversible: Click Probe MCP to resume.", "Pause Monitoring").ConfigureAwait(false))
+        if (!await _confirm.ConfirmAsync("Pause MCP Monitoring?", "Pauses MCP readiness probes in this session only. Does NOT affect Antigravity Desktop.", "Reversible: Click Probe MCP to resume.", "Pause Monitoring"))
             return;
         McpBusy = true;
-        try { await ExecuteActionAsync(() => _api.PauseMcpMonitoringAsync(), "MCP monitoring paused.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.PauseMcpMonitoringAsync(), "MCP monitoring paused."); }
         finally { McpBusy = false; }
     }
 
@@ -569,17 +817,17 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     {
         if (ExtensionBusy) return;
         ExtensionBusy = true;
-        try { await ExecuteActionAsync(() => _api.ProbeExtensionAsync(), "Extension Host probe completed.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.ProbeExtensionAsync(), "Extension Host probe completed."); }
         finally { ExtensionBusy = false; }
     }
 
     private async Task PauseExtensionAsync()
     {
         if (ExtensionBusy) return;
-        if (!await _confirm.ConfirmAsync("Pause Extension Monitoring?", "Pauses periodic Host readiness probes in this session only. Does NOT disable PET on Broker or stop Edge Extension.", "Reversible: Click Probe Host to resume.", "Pause Monitoring").ConfigureAwait(false))
+        if (!await _confirm.ConfirmAsync("Pause Extension Monitoring?", "Pauses periodic Host readiness probes in this session only. Does NOT change Browser Extension policy.", "Reversible: Click Probe Host to resume.", "Pause Monitoring"))
             return;
         ExtensionBusy = true;
-        try { await ExecuteActionAsync(() => _api.PauseExtensionMonitoringAsync(), "Extension monitoring paused.").ConfigureAwait(false); }
+        try { await ExecuteActionAsync(() => _api.PauseExtensionMonitoringAsync(), "Extension monitoring paused."); }
         finally { ExtensionBusy = false; }
     }
 
@@ -589,16 +837,23 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         DiagnosticsBusy = true;
         try
         {
-            _diagnosticsRun = await _api.RunDiagnosticsAsync().ConfigureAwait(false);
-            DiagnosticChecks.Clear();
-            foreach (var chk in _diagnosticsRun.Checks) DiagnosticChecks.Add(chk);
-            ToastMessage = "Diagnostics run completed.";
-            await RefreshCurrentViewAsync(forceRefresh: true).ConfigureAwait(false);
+            var run = await _api.RunDiagnosticsAsync();
+            await _dispatcher.InvokeAsync(() =>
+            {
+                _diagnosticsRun = run;
+                DiagnosticChecks.Clear();
+                foreach (var chk in run.Checks) DiagnosticChecks.Add(chk);
+            });
+            ShowToast("Diagnostics run completed.");
+            await RefreshCurrentViewAsync(forceRefresh: true);
         }
         catch (Exception ex)
         {
-            BannerMessage = ex.Message;
-            BannerIsError = true;
+            await _dispatcher.InvokeAsync(() =>
+            {
+                BannerMessage = ex.Message;
+                BannerIsError = true;
+            });
         }
         finally { DiagnosticsBusy = false; }
     }
@@ -606,14 +861,14 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     private async Task QuitGovernanceAsync()
     {
         if (HasQuit || QuitBusy) return;
-        if (!await _confirm.ConfirmAsync("Quit Governance Owner Console?", "Shuts down the Owner Console, Desktop Host, and Companion. Governance Broker (if running) continues running independently.", "Reversible: Relaunch Governance from the Desktop or Start Menu shortcut.", "Quit Governance", danger: true).ConfigureAwait(false))
+        if (!await _confirm.ConfirmAsync("Quit Governance Desktop?", "Closes Governance Desktop. Background Governance services continue running until explicitly stopped.", "You can reopen Governance anytime from the Desktop or Start Menu.", "Quit Governance", danger: true))
             return;
         QuitBusy = true;
         try
         {
-            var res = await _api.QuitGovernanceAsync().ConfigureAwait(false);
+            var res = await _api.QuitGovernanceAsync();
             HasQuit = true;
-            QuitMessage = res.Message ?? "Owner Console shut down cleanly. Governance Broker remains running.";
+            QuitMessage = res.Message ?? "Governance Desktop closed cleanly.";
             _onQuitCompleted?.Invoke();
         }
         catch (Exception ex)
@@ -628,60 +883,34 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     {
         try
         {
-            var res = await action().ConfigureAwait(false);
-            if (!res.Ok)
+            var res = await action();
+            await _dispatcher.InvokeAsync(() =>
             {
-                BannerMessage = res.Error ?? "Operation failed.";
-                BannerIsError = true;
-            }
-            else
-            {
-                BannerMessage = string.Empty;
-                BannerIsError = false;
-                ToastMessage = successMsg;
-            }
+                if (!res.Ok)
+                {
+                    BannerMessage = res.Error ?? "Operation failed.";
+                    BannerIsError = true;
+                }
+                else
+                {
+                    BannerMessage = string.Empty;
+                    BannerIsError = false;
+                    ShowToast(successMsg);
+                }
+            });
         }
         catch (Exception ex)
         {
-            BannerMessage = ex.Message;
-            BannerIsError = true;
+            await _dispatcher.InvokeAsync(() =>
+            {
+                BannerMessage = ex.Message;
+                BannerIsError = true;
+            });
         }
         finally
         {
-            if (!HasQuit) await RefreshCurrentViewAsync(forceRefresh: true).ConfigureAwait(false);
+            if (!HasQuit) await RefreshCurrentViewAsync(forceRefresh: true);
         }
-    }
-
-    private void UpdateDerivedOverviewAndTelemetry()
-    {
-        OverallVerdict = ComputeOverallStatus(_components, _edgeStatus);
-        var b = _components?.Components?.Broker;
-        EnginePillText = b is null
-            ? "Engine: Checking..."
-            : b.HealthVerified && b.State is "RUNNING_SUPERVISED" or "ATTACHED_EXTERNAL"
-                ? $"Broker Running ({b.Pid?.ToString() ?? "OK"})"
-                : b.State == "STOPPED" ? "Broker Stopped" : $"Broker: {b.State}";
-
-        Warnings.Clear();
-        if (_overview?.Warnings is not null)
-        {
-            foreach (var w in _overview.Warnings) Warnings.Add(w);
-        }
-        if (_edgeStatus is not null && !string.IsNullOrWhiteSpace(_edgeStatus.Status) && _edgeStatus.Status != "VERIFIED_OK")
-        {
-            Warnings.Add($"Edge Native Messaging requires attention ({_edgeStatus.Status}).");
-        }
-        if (b?.LastError?.Message is { Length: > 0 } errMsg)
-        {
-            Warnings.Add($"Broker error: {errMsg}");
-        }
-
-        TelemetryJson = JsonSerializer.Serialize(new
-        {
-            mcp = _components?.Components?.Mcp,
-            extension = _components?.Components?.Extension,
-            missingInterfaces = _overview?.MissingInterfaces ?? new List<string>()
-        }, new JsonSerializerOptions { WriteIndented = true });
     }
 
     private void ApplyActivityFilters()
@@ -717,7 +946,7 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     {
         CredentialRoles.Clear();
         if (_credsStatus?.Roles is null) return;
-        foreach (var role in new[] { "owner", "worker", "pet" })
+        foreach (var role in new[] { "owner", "worker", "pet", "extension" })
         {
             if (_credsStatus.Roles.TryGetValue(role, out var info)) CredentialRoles.Add(info);
         }
@@ -741,6 +970,17 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(BrokerStatus));
         OnPropertyChanged(nameof(EdgeStatus));
         OnPropertyChanged(nameof(PetStatus));
+        OnPropertyChanged(nameof(BrowserExtensionsStatus));
+        OnPropertyChanged(nameof(IsPetEnabled));
+        OnPropertyChanged(nameof(IsPetPolicyKnown));
+        OnPropertyChanged(nameof(PetConsumerStatusLabel));
+        OnPropertyChanged(nameof(PetConsumerSummary));
+        OnPropertyChanged(nameof(IsBrowserExtensionsEnabled));
+        OnPropertyChanged(nameof(IsBrowserExtensionsPolicyKnown));
+        OnPropertyChanged(nameof(BrowserExtensionsConsumerStatusLabel));
+        OnPropertyChanged(nameof(EdgeIntegrationStatusLabel));
+        OnPropertyChanged(nameof(EdgeIntegrationDetailLabel));
+        OnPropertyChanged(nameof(GovernanceServiceConsumerLabel));
         OnPropertyChanged(nameof(BrokerRowSummary));
         OnPropertyChanged(nameof(BrokerStateLabel));
         OnPropertyChanged(nameof(BrokerOwnershipLabel));
@@ -749,7 +989,7 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(BrokerLastOpLabel));
         OnPropertyChanged(nameof(BrokerLastErrorLabel));
         OnPropertyChanged(nameof(PetPolicyLabel));
-        OnPropertyChanged(nameof(PetRowSummary));
+        OnPropertyChanged(nameof(ExtensionPolicyLabel));
         OnPropertyChanged(nameof(ExtensionStateLabel));
         OnPropertyChanged(nameof(ExtensionHostProbeLabel));
         OnPropertyChanged(nameof(ExtensionAttachmentLabel));
@@ -772,8 +1012,12 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(CanRecoverStaleLock));
         OnPropertyChanged(nameof(CanPauseMcp));
         OnPropertyChanged(nameof(CanPauseExtension));
+        OnPropertyChanged(nameof(CanTogglePet));
+        OnPropertyChanged(nameof(CanToggleBrowserExtensions));
         OnPropertyChanged(nameof(ShowStartGovernanceOverview));
         AutostartCommand.RaiseCanExecuteChanged();
+        TogglePetCommand.RaiseCanExecuteChanged();
+        ToggleBrowserExtensionsCommand.RaiseCanExecuteChanged();
         StartBrokerCommand.RaiseCanExecuteChanged();
         StopBrokerCommand.RaiseCanExecuteChanged();
         RestartBrokerCommand.RaiseCanExecuteChanged();

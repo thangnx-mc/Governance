@@ -1149,8 +1149,9 @@ function createBridgeProbes(options = {}) {
   const brokerPort = Number.isInteger(options.brokerPort)
     ? options.brokerPort
     : Number(process.env.BROKER_PORT || 5761);
-  const credentialDir = options.credentialDir
-    ? path.resolve(options.credentialDir)
+  const rawCredDir = (options.credentialDir || process.env.BROKER_CREDENTIAL_DIR || '').trim();
+  const credentialDir = rawCredDir
+    ? path.resolve(rawCredDir)
     : getDefaultCredentialDir();
   const nodeExecutable = path.resolve(options.nodeExecutable || process.execPath);
   const mcpEntryScript = path.resolve(
@@ -1559,6 +1560,22 @@ function createBridgeProbes(options = {}) {
               return;
             }
             if (msg.ok !== true || !msg.data || msg.data.ok !== true) {
+              if (msg.error && msg.error.code === 'EXTENSION_DISABLED') {
+                clearTimeout(timer);
+                finish(resolve, {
+                  ok: false,
+                  state: 'DISABLED_BY_OWNER',
+                  code: 'EXTENSION_DISABLED',
+                  error: redactString(msg.error.message || 'Browser Extension integration is disabled by Owner policy.'),
+                  details: {
+                    op: 'health',
+                    brokerOk: true,
+                    browserExtensionEnabled: false,
+                  },
+                });
+                try { child.stdin.end(); } catch {}
+                return;
+              }
               if (msg.error && msg.error.code === 'PET_DISABLED') {
                 clearTimeout(timer);
                 finish(resolve, {
@@ -1591,6 +1608,10 @@ function createBridgeProbes(options = {}) {
                 op: 'health',
                 brokerOk: msg.data.ok === true,
                 paused: Boolean(msg.data.paused),
+                ...(typeof msg.data.petEnabled === 'boolean' ? { petEnabled: msg.data.petEnabled } : {}),
+                ...(typeof msg.data.browserExtensionEnabled === 'boolean'
+                  ? { browserExtensionEnabled: msg.data.browserExtensionEnabled }
+                  : {}),
               },
             });
             try { child.stdin.end(); } catch {}
@@ -1721,21 +1742,21 @@ function createBridgeProbes(options = {}) {
       };
     }
 
-    const cred = typeof options.loadPetTokenFn === 'function'
-      ? await options.loadPetTokenFn()
-      : await loadValidatedRoleToken('pet');
+    const cred = typeof options.loadExtensionTokenFn === 'function'
+      ? await options.loadExtensionTokenFn()
+      : await loadValidatedRoleToken('extension');
     if (!cred || !cred.ok) {
       return {
         ok: false,
         state: 'ERROR',
         code: (cred && cred.code) || 'CREDENTIAL_ERROR',
-        error: redactString((cred && cred.error) || 'Pet DPAPI credential unavailable.'),
+        error: redactString((cred && cred.error) || 'Extension DPAPI credential unavailable.'),
         details: null,
       };
     }
 
     if (typeof options.runHostProbeFn === 'function') {
-      return options.runHostProbeFn({ brokerPort, petToken: cred.token, brokerStatus, nm });
+      return options.runHostProbeFn({ brokerPort, extensionToken: cred.token, brokerStatus, nm });
     }
     return runDefaultHostStdioProbe();
   }

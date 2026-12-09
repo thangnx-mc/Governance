@@ -161,7 +161,7 @@ test('GOV-P2-4.3: MCP & Extension probe failure modes, timeout/early-exit cleanu
     const pBadHost = createBridgeProbes({
       hostEntryScript: malformedHostScript,
       inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
-      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
     });
     const rBadHost = await pBadHost.probeExtensionBridge({ brokerStatus: healthyBroker });
     assert.equal(rBadHost.ok, false);
@@ -173,7 +173,7 @@ test('GOV-P2-4.3: MCP & Extension probe failure modes, timeout/early-exit cleanu
       hostEntryScript: hangHostScript,
       probeTimeoutMs: 250,
       inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
-      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
     });
     const rHangHost = await pHangHost.probeExtensionBridge({ brokerStatus: healthyBroker });
     assert.equal(rHangHost.ok, false);
@@ -186,7 +186,7 @@ test('GOV-P2-4.3: MCP & Extension probe failure modes, timeout/early-exit cleanu
     const pEarlyHost = createBridgeProbes({
       hostEntryScript: earlyHostScript,
       inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
-      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
     });
     const rEarlyHost = await pEarlyHost.probeExtensionBridge({ brokerStatus: healthyBroker });
     assert.equal(rEarlyHost.ok, false);
@@ -302,6 +302,7 @@ test('GOV-P2-4.3-WIN: Real Windows DPAPI + real broker.js + real broker-mcp.js +
   const ownCred = await provisionRoleCredential('owner', { dir: credDir });
   const wrkCred = await provisionRoleCredential('worker', { dir: credDir });
   const petCred = await provisionRoleCredential('pet', { dir: credDir });
+  await provisionRoleCredential('extension', { dir: credDir });
   const ownerToken = await readAndDecryptRoleFile('owner', ownCred.filePath);
   const workerToken = await readAndDecryptRoleFile('worker', wrkCred.filePath);
   const petToken = await readAndDecryptRoleFile('pet', petCred.filePath);
@@ -580,7 +581,7 @@ test('GOV-P2-4.3-C1-R1: Handle-bound verification, PID-reuse TOCTOU prevention, 
       hostEntryScript: hangScript,
       probeTimeoutMs: 150,
       inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
-      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+      loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
       getCurrentUserSidFn: async () => 'S-1-5-21-1000-2000-3000-1001',
       spawnFn: (exe, args, opts) => {
         const ch = spawn(exe, args, opts);
@@ -756,7 +757,7 @@ test('GOV-P2-4.3-C1-R2: Mandatory original process creationDate anchor prevents 
       hostEntryScript: hangScript,
       probeTimeoutMs: 150,
       inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
-      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+      loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
       inspectProcessFn: async () => ({ status: 'INSPECTION_FAILED', exists: false }),
       spawnFn: (exe, args, opts) => {
         const ch = spawn(exe, args, opts);
@@ -822,7 +823,7 @@ test('GOV-P2-4.3-C1-R3: Spawn-bound Win32 CreateProcessW anchor prevents PID-reu
         hostEntryScript: hangScript,
         probeTimeoutMs: 100,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
-        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
         inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         inspectProcessFn: async () => {
           postSpawnLookupCalled += 1;
@@ -848,7 +849,7 @@ test('GOV-P2-4.3-C1-R3: Spawn-bound Win32 CreateProcessW anchor prevents PID-reu
         hostEntryScript: hangScript,
         probeTimeoutMs: 100,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
-        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
         inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: async () => ({
           ok: false,
@@ -875,7 +876,7 @@ test('GOV-P2-4.3-C1-R3: Spawn-bound Win32 CreateProcessW anchor prevents PID-reu
         probeTimeoutMs: 150,
         cleanupTimeoutMs: 3000,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
-        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
         inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: async (exe, args, opts) => {
           const res = await spawnWithWin32Anchor(exe, args, opts);
@@ -1050,7 +1051,7 @@ test('GOV-P2-4.3-C1-R4: Fail-safe Win32 spawn helper ownership, authenticated an
         hostEntryScript: hangScript,
         probeTimeoutMs: 5000,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
-        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
         inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
           ...opts,
@@ -1249,7 +1250,7 @@ test('GOV-P2-4.3-C1-R5: Atomic two-phase resume handoff, exact control validatio
         hostEntryScript: hangScript,
         probeTimeoutMs: 5000,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
-        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
         inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
           ...opts,
@@ -1338,7 +1339,7 @@ test('GOV-P2-4.3-C1-R6: Recoverable ownership transfer when OWNERSHIP_COMMITTED 
         probeTimeoutMs: 5000,
         cleanupTimeoutMs: 4000,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
-        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
         inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
           ...opts,
@@ -1476,7 +1477,7 @@ test('GOV-P2-4.5-C2: probeExtensionBridge aligns with real inspectEdgeNativeMess
     });
     const probesOk = createBridgeProbes({
       inspectEdgeNativeMessagingFn: realNmInspector,
-      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
       runHostProbeFn: async () => {
         hostProbeCalled += 1;
         return { ok: true, state: 'READY', code: null, error: null, details: { op: 'health', brokerOk: true } };
@@ -1518,7 +1519,7 @@ test('GOV-P2-4.5-C2: probeExtensionBridge aligns with real inspectEdgeNativeMess
 
     const hostFailProbes = createBridgeProbes({
       inspectEdgeNativeMessagingFn: realNmInspector,
-      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
       runHostProbeFn: async () => ({ ok: false, state: 'ERROR', code: 'HOST_HEALTH_FAILED', error: 'Simulated Host failure' }),
     });
     const hostFailRes = await hostFailProbes.probeExtensionBridge({ brokerStatus: healthyBroker });
@@ -1581,7 +1582,7 @@ test('GOV-P2-4.5-C2: probeExtensionBridge aligns with real inspectEdgeNativeMess
       let called = false;
       const pFail = createBridgeProbes({
         inspectEdgeNativeMessagingFn: () => inspectEdgeNativeMessaging({ readRegistryFn: sc.regFn }),
-        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+        loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
         runHostProbeFn: async () => {
           called = true;
           return { ok: true, state: 'READY' };
@@ -1598,7 +1599,7 @@ test('GOV-P2-4.5-C2: probeExtensionBridge aligns with real inspectEdgeNativeMess
     let staleCalled = false;
     const pStale = createBridgeProbes({
       inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
-      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      loadExtensionTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
       runHostProbeFn: async () => {
         staleCalled = true;
         return { ok: true, state: 'READY' };
@@ -1614,7 +1615,7 @@ test('GOV-P2-4.5-C2: probeExtensionBridge aligns with real inspectEdgeNativeMess
   }
 });
 
-test('GOV-P2-4.6: Real Broker PET policy Option A integrates with host.js probe and Owner Console /api/pet/* routes', async () => {
+test('GOV-P2-4.6 & GOV-P2-4.7-C2: Real Broker independent PET and Browser Extension policies integrate with host.js probe and /api/pet/* + /api/browser-extensions/*', async () => {
   const { startBroker } = require('../../broker/src/broker');
   const tmpRoot = makeTempDir('gov-p2-46-pet-oc-');
   const credDir = path.join(tmpRoot, 'Governance', 'credentials');
@@ -1627,10 +1628,13 @@ test('GOV-P2-4.6: Real Broker PET policy Option A integrates with host.js probe 
     await provisionRoleCredential('owner', { dir: credDir });
     await provisionRoleCredential('worker', { dir: credDir });
     await provisionRoleCredential('pet', { dir: credDir });
+    await provisionRoleCredential('extension', { dir: credDir });
     const ownerTok = await readAndDecryptRoleFile('owner', path.join(credDir, 'owner-token.dpapi.json'));
     const workerTok = await readAndDecryptRoleFile('worker', path.join(credDir, 'worker-token.dpapi.json'));
     const petTok = await readAndDecryptRoleFile('pet', path.join(credDir, 'pet-token.dpapi.json'));
+    const extTok = await readAndDecryptRoleFile('extension', path.join(credDir, 'extension-token.dpapi.json'));
     const petFileBefore = fs.readFileSync(path.join(credDir, 'pet-token.dpapi.json'), 'utf8');
+    const extFileBefore = fs.readFileSync(path.join(credDir, 'extension-token.dpapi.json'), 'utf8');
 
     const brokerPort = await getFreePort();
     broker = await startBroker({
@@ -1639,6 +1643,7 @@ test('GOV-P2-4.6: Real Broker PET policy Option A integrates with host.js probe 
       token: workerTok,
       ownerToken: ownerTok,
       petToken: petTok,
+      extensionToken: extTok,
     });
 
     const ocPort = await getFreePort();
@@ -1676,6 +1681,7 @@ test('GOV-P2-4.6: Real Broker PET policy Option A integrates with host.js probe 
               owner: { role: 'owner', status: 'PROVISIONED', ok: true, aclOk: true },
               worker: { role: 'worker', status: 'PROVISIONED', ok: true, aclOk: true },
               pet: { role: 'pet', status: 'PROVISIONED', ok: true, aclOk: true },
+              extension: { role: 'extension', status: 'PROVISIONED', ok: true, aclOk: true },
             },
           };
         },
@@ -1710,33 +1716,50 @@ test('GOV-P2-4.6: Real Broker PET policy Option A integrates with host.js probe 
     const cookie = (ex.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
     const csrf = ex.json.csrfToken;
 
-    // 1. Unauthenticated / missing CSRF / missing confirm=true rejected fail-closed.
+    // 1. Unauthenticated / missing CSRF / missing confirm=true rejected fail-closed for both PET & Browser Extensions.
     assert.equal((await httpRequest(ocInfo.port, 'GET', '/api/pet/status')).statusCode, 401);
+    assert.equal((await httpRequest(ocInfo.port, 'GET', '/api/browser-extensions/status')).statusCode, 401);
     assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/pet/disable', { origin, cookie }, { confirm: true })).statusCode, 403);
+    assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/browser-extensions/disable', { origin, cookie }, { confirm: true })).statusCode, 403);
     assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/pet/disable', { origin, cookie, 'x-governance-csrf': csrf }, {})).statusCode, 400);
+    assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/browser-extensions/disable', { origin, cookie, 'x-governance-csrf': csrf }, {})).statusCode, 400);
 
-    // 2. Initial state: PET enabled & real host.js probe READY.
+    // 2. Initial state: both PET and Browser Extensions enabled.
     const st1 = await httpRequest(ocInfo.port, 'GET', '/api/pet/status', { cookie });
     assert.equal(st1.statusCode, 200);
     assert.equal(st1.json.policy.petEnabled, true);
     assert.equal(st1.json.policy.authoritative, true);
-    assert.equal(st1.json.extensionConnected, null);
+    const extSt1 = await httpRequest(ocInfo.port, 'GET', '/api/browser-extensions/status', { cookie });
+    assert.equal(extSt1.statusCode, 200);
+    assert.equal(extSt1.json.policy.browserExtensionEnabled, true);
+    assert.equal(extSt1.json.policy.authoritative, true);
 
-    // 3. Disable PET -> Broker persists false, real host.js probe reports DISABLED_BY_OWNER, pet-token.dpapi.json untouched.
-    const dis = await httpRequest(ocInfo.port, 'POST', '/api/pet/disable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
-    assert.equal(dis.statusCode, 200);
-    assert.equal(dis.json.ok, true);
-    assert.equal(dis.json.policy.petEnabled, false);
-    assert.equal(dis.json.component.state, 'DISABLED_BY_OWNER');
-    assert.equal(dis.json.component.extensionConnected, null);
+    // 3. Disable PET -> PET policy is false, Extension policy remains true & Extension probe stays unaffected.
+    const disPet = await httpRequest(ocInfo.port, 'POST', '/api/pet/disable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
+    assert.equal(disPet.statusCode, 200);
+    assert.equal(disPet.json.ok, true);
+    assert.equal(disPet.json.policy.petEnabled, false);
+    const extStillEnabled = await httpRequest(ocInfo.port, 'GET', '/api/browser-extensions/status', { cookie });
+    assert.equal(extStillEnabled.json.policy.browserExtensionEnabled, true);
+
+    // 4. Disable Browser Extensions -> real host.js probe reports DISABLED_BY_OWNER, both DPAPI files untouched.
+    const disExt = await httpRequest(ocInfo.port, 'POST', '/api/browser-extensions/disable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
+    assert.equal(disExt.statusCode, 200);
+    assert.equal(disExt.json.ok, true);
+    assert.equal(disExt.json.policy.browserExtensionEnabled, false);
+    assert.equal(disExt.json.component.state, 'DISABLED_BY_OWNER');
+    assert.equal(disExt.json.component.extensionConnected, null);
     assert.equal(fs.readFileSync(path.join(credDir, 'pet-token.dpapi.json'), 'utf8'), petFileBefore);
+    assert.equal(fs.readFileSync(path.join(credDir, 'extension-token.dpapi.json'), 'utf8'), extFileBefore);
 
-    // 4. Enable PET -> Broker persists true, real host.js probe recovers to READY.
-    const en = await httpRequest(ocInfo.port, 'POST', '/api/pet/enable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
-    assert.equal(en.statusCode, 200);
-    assert.equal(en.json.ok, true);
-    assert.equal(en.json.policy.petEnabled, true);
-    assert.equal(en.json.component.state, 'READY');
+    // 5. Re-enable Browser Extensions & PET -> both recover cleanly.
+    const enExt = await httpRequest(ocInfo.port, 'POST', '/api/browser-extensions/enable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
+    assert.equal(enExt.statusCode, 200);
+    assert.equal(enExt.json.policy.browserExtensionEnabled, true);
+    assert.equal(enExt.json.component.state, 'READY');
+    const enPet = await httpRequest(ocInfo.port, 'POST', '/api/pet/enable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
+    assert.equal(enPet.statusCode, 200);
+    assert.equal(enPet.json.policy.petEnabled, true);
   } finally {
     if (ocInfo) await ocInfo.close();
     if (broker) await broker.close();

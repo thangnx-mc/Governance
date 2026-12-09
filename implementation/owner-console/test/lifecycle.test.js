@@ -92,7 +92,7 @@ async function bootstrapSession(port, pipePath) {
 }
 
 async function provisionAllReal(credDir) {
-  const roles = ['owner', 'worker', 'pet'];
+  const roles = ['owner', 'worker', 'pet', 'extension'];
   const tokens = {};
   for (const role of roles) {
     const res = await provisionRoleCredential(role, { dir: credDir });
@@ -112,6 +112,7 @@ test('GOV-P2-3.3: Real Windows DPAPI + Supervised Start, Concurrent Start Preven
   await provisionRoleCredential('owner', { dir: credDir });
   await provisionRoleCredential('worker', { dir: credDir });
   await provisionRoleCredential('pet', { dir: credDir });
+  await provisionRoleCredential('extension', { dir: credDir });
 
   // Ensure Owner Console parent process does not leak tokens into its own process.env.
   delete process.env.BROKER_OWNER_TOKEN;
@@ -372,6 +373,7 @@ test('GOV-P2-3.3: Adoption Rejections, Port Conflict, Stale Lock & PID Reuse, Cr
   // 35. Pairwise collision blocks Start (via injected unprotectFn returning identical tokens).
   fs.unlinkSync(path.join(credDir, 'pet-token.dpapi.json'));
   await provisionRoleCredential('pet', { dir: credDir });
+  await provisionRoleCredential('extension', { dir: credDir });
   const dupToken = 'own_' + 'a'.repeat(43);
   const supDup = createBrokerSupervisor({
     brokerPort: port0,

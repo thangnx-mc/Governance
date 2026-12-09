@@ -1,5 +1,5 @@
 // Windows DPAPI (CurrentUser) encryption, decryption, NTFS ACL hardening, and multi-role credential lifecycle.
-// Supports independent owner, worker, and pet credentials under %LOCALAPPDATA%\Governance\credentials\.
+// Supports independent owner, worker, pet, and extension credentials under %LOCALAPPDATA%\Governance\credentials\.
 // Note: DPAPI CurrentUser protects against plaintext disk/Registry/env exposure and other Windows users,
 // but is NOT an isolation boundary against malicious processes running under the same Windows user.
 
@@ -40,6 +40,13 @@ const ROLE_CONFIGS = Object.freeze({
     tokenPrefix: 'pet_',
     keyIdPrefix: 'pet',
   }),
+  extension: Object.freeze({
+    role: 'extension',
+    fileName: 'extension-token.dpapi.json',
+    entropyTag: 'Governance.Broker.ExtensionToken.v1',
+    tokenPrefix: 'ext_',
+    keyIdPrefix: 'ext',
+  }),
 });
 
 const DPAPI_ENTROPY_TAG = ROLE_CONFIGS.pet.entropyTag;
@@ -78,6 +85,10 @@ function getDefaultPetCredentialPath() {
   return getRoleCredentialPath('pet');
 }
 
+function getDefaultExtensionCredentialPath() {
+  return getRoleCredentialPath('extension');
+}
+
 function validateRoleTokenFormat(role, token) {
   const cfg = resolveRoleConfig(role);
   if (typeof token !== 'string') {
@@ -108,24 +119,24 @@ function tokensEqualConstantTime(tokenA, tokenB) {
 }
 
 function assertPairwiseDistinctTokens(roleTokens) {
+  const roles = Object.keys(ROLE_CONFIGS);
   const present = {};
-  for (const role of Object.keys(ROLE_CONFIGS)) {
+  for (const role of roles) {
     if (roleTokens[role] !== undefined && roleTokens[role] !== null) {
       present[role] = validateRoleTokenFormat(role, roleTokens[role]);
     }
   }
-  const pairs = [
-    ['owner', 'worker'],
-    ['owner', 'pet'],
-    ['worker', 'pet'],
-  ];
-  for (const [r1, r2] of pairs) {
-    if (present[r1] !== undefined && present[r2] !== undefined) {
-      if (tokensEqualConstantTime(present[r1], present[r2])) {
-        throw new CredentialProviderError(
-          'CREDENTIAL_COLLISION',
-          `Role credentials must be pairwise distinct (${r1} collides with ${r2}).`
-        );
+  for (let i = 0; i < roles.length; i += 1) {
+    for (let j = i + 1; j < roles.length; j += 1) {
+      const r1 = roles[i];
+      const r2 = roles[j];
+      if (present[r1] !== undefined && present[r2] !== undefined) {
+        if (tokensEqualConstantTime(present[r1], present[r2])) {
+          throw new CredentialProviderError(
+            'CREDENTIAL_COLLISION',
+            `Role credentials must be pairwise distinct (${r1} collides with ${r2}).`
+          );
+        }
       }
     }
   }
@@ -488,7 +499,8 @@ async function acquireStoreLock(dirPath, meta, timeoutMs = DEFAULT_STORE_LOCK_TI
       } catch {}
       return { handle, lockPath };
     } catch (err) {
-      if (!err || err.code !== 'EEXIST') {
+      // On Windows NTFS, opening a lockfile in DeletePending state with 'wx' returns EPERM.
+      if (!err || (err.code !== 'EEXIST' && err.code !== 'EPERM')) {
         throw err;
       }
       if (Date.now() >= deadline) {
@@ -677,6 +689,7 @@ module.exports = {
   getDefaultPetCredentialDir,
   getRoleCredentialPath,
   getDefaultPetCredentialPath,
+  getDefaultExtensionCredentialPath,
   validateRoleTokenFormat,
   tokensEqualConstantTime,
   assertPairwiseDistinctTokens,

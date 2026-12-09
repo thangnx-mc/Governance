@@ -147,6 +147,8 @@ function startBroker(options = {}) {
   const ownerToken = typeof options.ownerToken === 'string' ? options.ownerToken.trim() : (process.env.BROKER_OWNER_TOKEN || '').trim();
   const petRaw = options.petToken !== undefined ? options.petToken : process.env.BROKER_PET_TOKEN;
   const petToken = typeof petRaw === 'string' ? petRaw.trim() : '';
+  const extensionRaw = options.extensionToken !== undefined ? options.extensionToken : process.env.BROKER_EXTENSION_TOKEN;
+  const extensionToken = typeof extensionRaw === 'string' ? extensionRaw.trim() : '';
   const terminationVerifier = typeof options.terminationVerifier === 'function' ? options.terminationVerifier : null;
 
   if (!token) {
@@ -158,11 +160,22 @@ function startBroker(options = {}) {
   if (petRaw !== undefined && !petToken) {
     throw new Error('BROKER_PET_TOKEN cannot be empty when configured.');
   }
+  if (extensionRaw !== undefined && !extensionToken) {
+    throw new Error('BROKER_EXTENSION_TOKEN cannot be empty when configured.');
+  }
   if (timingSafeEqual(ownerToken, token)) {
     throw new Error('BROKER_OWNER_TOKEN must be distinct from BROKER_API_TOKEN.');
   }
   if (petToken && (timingSafeEqual(petToken, token) || timingSafeEqual(petToken, ownerToken))) {
     throw new Error('BROKER_PET_TOKEN must be distinct from BROKER_API_TOKEN and BROKER_OWNER_TOKEN.');
+  }
+  if (
+    extensionToken &&
+    (timingSafeEqual(extensionToken, token) ||
+      timingSafeEqual(extensionToken, ownerToken) ||
+      (petToken && timingSafeEqual(extensionToken, petToken)))
+  ) {
+    throw new Error('BROKER_EXTENSION_TOKEN must be distinct from all other role tokens.');
   }
 
   const lock = acquireStateLock(stateDir, options);
@@ -181,7 +194,7 @@ function startBroker(options = {}) {
     return host === `127.0.0.1:${port}` || host === `localhost:${port}`;
   }
 
-  // Returns 'owner' | 'worker' | 'pet' | null.
+  // Returns 'owner' | 'worker' | 'pet' | 'extension' | null.
   function authenticateRole(req) {
     const header = req.headers?.authorization;
     const match = typeof header === 'string' ? /^Bearer\s+(.+)$/i.exec(header) : null;
@@ -190,6 +203,7 @@ function startBroker(options = {}) {
     if (timingSafeEqual(presented, ownerToken)) return 'owner';
     if (timingSafeEqual(presented, token)) return 'worker';
     if (petToken && timingSafeEqual(presented, petToken)) return 'pet';
+    if (extensionToken && timingSafeEqual(presented, extensionToken)) return 'extension';
     return null;
   }
 
@@ -251,6 +265,11 @@ function startBroker(options = {}) {
       return;
     }
 
+    if (role === 'extension' && !store.isExtensionEnabled()) {
+      sendJson(res, 403, { error: 'Browser Extension integration is disabled by Owner policy.', code: 'EXTENSION_DISABLED' });
+      return;
+    }
+
     function requireRoles(...allowedRoles) {
       if (!allowedRoles.includes(role)) {
         throw new StoreError(403, 'Forbidden for role.');
@@ -262,9 +281,15 @@ function startBroker(options = {}) {
 
     try {
       if (req.method === 'GET' && p === '/health') {
-        requireRoles('owner', 'worker', 'pet');
+        requireRoles('owner', 'worker', 'pet', 'extension');
         const s = store.getState();
-        sendJson(res, 200, { ok: true, paused: s.paused, count: s.count });
+        sendJson(res, 200, {
+          ok: true,
+          paused: s.paused,
+          count: s.count,
+          petEnabled: store.isPetEnabled(),
+          browserExtensionEnabled: store.isExtensionEnabled(),
+        });
         return;
       }
 
@@ -283,13 +308,13 @@ function startBroker(options = {}) {
       }
 
       if (req.method === 'GET' && p === '/tasks') {
-        requireRoles('owner', 'worker', 'pet');
+        requireRoles('owner', 'worker', 'pet', 'extension');
         sendJson(res, 200, store.getState());
         return;
       }
 
       if (req.method === 'GET' && p === '/events') {
-        requireRoles('owner', 'worker', 'pet');
+        requireRoles('owner', 'worker', 'pet', 'extension');
         const rawSince = url.searchParams.get('sinceSeq');
         const rawLimit = url.searchParams.get('limit');
         const sinceSeq = rawSince === null ? 0 : (/^\d+$/.test(rawSince) ? Number(rawSince) : -1);
@@ -301,6 +326,12 @@ function startBroker(options = {}) {
       if (req.method === 'GET' && p === '/policy/pet') {
         requireRoles('owner');
         sendJson(res, 200, { ok: true, ...store.getPetPolicy() });
+        return;
+      }
+
+      if (req.method === 'GET' && p === '/policy/extension') {
+        requireRoles('owner');
+        sendJson(res, 200, { ok: true, ...store.getExtensionPolicy() });
         return;
       }
 
@@ -318,7 +349,7 @@ function startBroker(options = {}) {
       }
 
       if (req.method === 'GET' && /^\/tasks\/[^/]+$/.test(p)) {
-        requireRoles('owner', 'worker', 'pet');
+        requireRoles('owner', 'worker', 'pet', 'extension');
         const id = decodePathParam(p.slice('/tasks/'.length));
         sendJson(res, 200, { task: store.getState(id) });
         return;
@@ -437,6 +468,16 @@ function startBroker(options = {}) {
           throw new StoreError(400, 'enabled must be a boolean.');
         }
         const policy = store.setPetPolicy(body.enabled, 'owner');
+        sendJson(res, 200, { ok: true, ...policy });
+        return;
+      }
+
+      if (req.method === 'POST' && p === '/policy/extension') {
+        requireRoles('owner');
+        if (typeof body.enabled !== 'boolean') {
+          throw new StoreError(400, 'enabled must be a boolean.');
+        }
+        const policy = store.setExtensionPolicy(body.enabled, 'owner');
         sendJson(res, 200, { ok: true, ...policy });
         return;
       }

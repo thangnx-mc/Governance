@@ -11,6 +11,7 @@
   <SolidColorBrush x:Key="TextMutedBrush" Color="#475569" />
   <SolidColorBrush x:Key="AccentBrush" Color="#2563EB" />
   <SolidColorBrush x:Key="AccentSoftBrush" Color="#1A2563EB" />
+  <SolidColorBrush x:Key="SwitchOffBrush" Color="#CBD5E1" />
   <SolidColorBrush x:Key="OkFgBrush" Color="#047857" />
   <SolidColorBrush x:Key="OkBgBrush" Color="#ECFDF5" />
   <SolidColorBrush x:Key="WarnFgBrush" Color="#B45309" />

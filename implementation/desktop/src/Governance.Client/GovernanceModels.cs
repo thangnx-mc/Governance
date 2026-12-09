@@ -50,7 +50,14 @@ public sealed class ComponentsResponse
     [JsonPropertyName("checkedAt")] public string? CheckedAt { get; set; }
     [JsonPropertyName("manualStopFlags")] public ManualStopFlagsInfo? ManualStopFlags { get; set; }
     [JsonPropertyName("autostartInFlight")] public bool AutostartInFlight { get; set; }
+    [JsonPropertyName("policies")] public PoliciesMap? Policies { get; set; }
     [JsonPropertyName("components")] public ComponentsMap? Components { get; set; }
+}
+
+public sealed class PoliciesMap
+{
+    [JsonPropertyName("pet")] public PetPolicyInfo? Pet { get; set; }
+    [JsonPropertyName("extension")] public ExtensionPolicyInfo? Extension { get; set; }
 }
 
 public sealed class ManualStopFlagsInfo
@@ -135,6 +142,9 @@ public sealed class ExtensionComponentInfo
     [JsonPropertyName("petEnabled")] public bool? PetEnabled { get; set; }
     [JsonPropertyName("petPolicyAuthoritative")] public bool PetPolicyAuthoritative { get; set; }
     [JsonPropertyName("petPolicyUpdatedAt")] public string? PetPolicyUpdatedAt { get; set; }
+    [JsonPropertyName("browserExtensionEnabled")] public bool? BrowserExtensionEnabled { get; set; }
+    [JsonPropertyName("extensionPolicyAuthoritative")] public bool ExtensionPolicyAuthoritative { get; set; }
+    [JsonPropertyName("extensionPolicyUpdatedAt")] public string? ExtensionPolicyUpdatedAt { get; set; }
     [JsonPropertyName("lastProbedAt")] public string? LastProbedAt { get; set; }
     [JsonPropertyName("lastError")] public LastErrorInfo? LastError { get; set; }
 }
@@ -211,6 +221,26 @@ public sealed class PetStatusResponse
     [JsonPropertyName("ok")] public bool Ok { get; set; }
     [JsonPropertyName("checkedAt")] public string? CheckedAt { get; set; }
     [JsonPropertyName("policy")] public PetPolicyInfo? Policy { get; set; }
+    [JsonPropertyName("credential")] public CredentialRoleInfo? Credential { get; set; }
+    [JsonPropertyName("extensionConnected")] public bool? ExtensionConnected { get; set; }
+}
+
+public sealed class ExtensionPolicyInfo
+{
+    [JsonPropertyName("browserExtensionEnabled")] public bool? BrowserExtensionEnabled { get; set; }
+    [JsonPropertyName("updatedAt")] public string? UpdatedAt { get; set; }
+    [JsonPropertyName("authoritative")] public bool Authoritative { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+public sealed class BrowserExtensionsStatusResponse
+{
+    [JsonPropertyName("ok")] public bool Ok { get; set; }
+    [JsonPropertyName("checkedAt")] public string? CheckedAt { get; set; }
+    [JsonPropertyName("policy")] public ExtensionPolicyInfo? Policy { get; set; }
+    [JsonPropertyName("credential")] public CredentialRoleInfo? Credential { get; set; }
+    [JsonPropertyName("nativeMessaging")] public EdgeNativeMessagingResponse? NativeMessaging { get; set; }
+    [JsonPropertyName("extension")] public ExtensionComponentInfo? Extension { get; set; }
     [JsonPropertyName("extensionConnected")] public bool? ExtensionConnected { get; set; }
 }
 

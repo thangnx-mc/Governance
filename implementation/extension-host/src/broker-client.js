@@ -8,7 +8,7 @@ const { CredentialProviderError } = require('./credential-provider');
 
 const DEFAULT_TIMEOUT_MS = 2500;
 const DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024;
-const SENSITIVE_VALUE_RE = /(whsec_[A-Za-z0-9+/=_-]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+|pet_[A-Za-z0-9_-]{16,})/gi;
+const SENSITIVE_VALUE_RE = /(whsec_[A-Za-z0-9+/=_-]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+|(?:own|wrk|pet|ext)_[A-Za-z0-9_-]{16,})/gi;
 
 function redactText(value) {
   if (typeof value !== 'string') return '';
@@ -41,9 +41,11 @@ function createBrokerClient(options = {}) {
     : DEFAULT_MAX_RESPONSE_BYTES;
   const credentialProvider = options.credentialProvider;
 
+  const roleLabel = credentialProvider && credentialProvider.role === 'extension' ? 'Extension' : 'PET';
+
   async function resolveToken() {
     if (!credentialProvider || typeof credentialProvider.getToken !== 'function') {
-      throw new BrokerClientError('CREDENTIAL_NOT_PROVISIONED', null, 'PET credential is not provisioned.');
+      throw new BrokerClientError('CREDENTIAL_NOT_PROVISIONED', null, `${roleLabel} credential is not provisioned.`);
     }
     let token;
     try {
@@ -52,10 +54,10 @@ function createBrokerClient(options = {}) {
       if (err instanceof CredentialProviderError || err?.code === 'CREDENTIAL_NOT_PROVISIONED' || err?.code === 'CREDENTIAL_CORRUPT') {
         throw new BrokerClientError(err.code, null, err.message);
       }
-      throw new BrokerClientError('CREDENTIAL_CORRUPT', null, 'Failed to resolve PET credential.');
+      throw new BrokerClientError('CREDENTIAL_CORRUPT', null, `Failed to resolve ${roleLabel} credential.`);
     }
     if (typeof token !== 'string' || !token.trim()) {
-      throw new BrokerClientError('CREDENTIAL_NOT_PROVISIONED', null, 'PET credential is not provisioned.');
+      throw new BrokerClientError('CREDENTIAL_NOT_PROVISIONED', null, `${roleLabel} credential is not provisioned.`);
     }
     return token.trim();
   }
@@ -140,7 +142,9 @@ function createBrokerClient(options = {}) {
             const code = res.statusCode === 401
               ? 'UNAUTHORIZED'
               : (res.statusCode === 403
-                ? (parsed.code === 'PET_DISABLED' ? 'PET_DISABLED' : 'FORBIDDEN')
+                ? (parsed.code === 'EXTENSION_DISABLED'
+                  ? 'EXTENSION_DISABLED'
+                  : (parsed.code === 'PET_DISABLED' ? 'PET_DISABLED' : 'FORBIDDEN'))
                 : (res.statusCode === 404 ? 'NOT_FOUND' : 'BROKER_HTTP_ERROR'));
             done(reject, new BrokerClientError(code, res.statusCode, errMsg));
           });

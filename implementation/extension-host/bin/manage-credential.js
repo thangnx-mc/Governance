@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Role-aware CLI helper for Governance DPAPI credential lifecycle:
-//   node manage-credential.js <owner|worker|pet> <provision|rotate|revoke|status> [--dir <dir>] [--file <path>]
+//   node manage-credential.js <owner|worker|pet|extension> <provision|rotate|revoke|status> [--dir <dir>] [--file <path>]
 // Never prints secret token or ciphertext values; outputs only safe status JSON.
 
 const {
@@ -42,7 +42,7 @@ async function main() {
   } else if (cmd === 'status') {
     res = await inspectRoleCredential(role, opts);
   } else {
-    process.stderr.write('Usage: node manage-credential.js <owner|worker|pet> <provision|rotate|revoke|status> [--dir <dir>] [--file <path>]\n');
+    process.stderr.write('Usage: node manage-credential.js <owner|worker|pet|extension> <provision|rotate|revoke|status> [--dir <dir>] [--file <path>]\n');
     process.exit(2);
     return;
   }

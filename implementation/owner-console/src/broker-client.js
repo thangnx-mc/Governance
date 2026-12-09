@@ -135,6 +135,8 @@ function createBrokerClient(options = {}) {
     getSubscriptions: (overrideToken) => requestBroker('GET', '/subscriptions', overrideToken),
     getPetPolicy: (overrideToken) => requestBroker('GET', '/policy/pet', overrideToken),
     setPetPolicy: (enabled, overrideToken) => requestBroker('POST', '/policy/pet', overrideToken, { enabled: Boolean(enabled) }),
+    getExtensionPolicy: (overrideToken) => requestBroker('GET', '/policy/extension', overrideToken),
+    setExtensionPolicy: (enabled, overrideToken) => requestBroker('POST', '/policy/extension', overrideToken, { enabled: Boolean(enabled) }),
     postShutdown: (overrideToken) => requestBroker('POST', '/shutdown', overrideToken, {}),
   };
 }

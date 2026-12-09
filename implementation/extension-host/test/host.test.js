@@ -684,7 +684,18 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
     const petToken1 = await createDpapiCredentialProvider({ filePath: credFile }).getToken();
     assert.equal(cliProvOut.includes(petToken1), false, 'CLI output must never print token');
 
-    // Start isolated Broker via start-broker-with-pet.js (only Broker receives DPAPI PET token)
+    // Provision extension credential for host.js default Path A behavior (never reusing pet-token.dpapi.json)
+    const roleCliPath = path.resolve(__dirname, '..', 'bin', 'manage-credential.js');
+    const extCredFile = path.join(path.dirname(credFile), 'extension-token.dpapi.json');
+    await new Promise((resolve, reject) => {
+      const c = spawn(process.execPath, [roleCliPath, 'extension', 'provision', '--file', extCredFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let err = '';
+      c.stderr.on('data', (d) => { err += d; });
+      c.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`Extension CLI failed ${code}: ${err}`))));
+    });
+    const extToken1 = await createRoleDpapiCredentialProvider('extension', { filePath: extCredFile }).getToken();
+
+    // Start isolated Broker with petToken1 and extToken1
     const srv = require('node:net').createServer();
     let bPort;
     await new Promise((resolve) => srv.listen(0, '127.0.0.1', () => {
@@ -694,37 +705,17 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
     const bStateDir = path.join(tempRoot, 'broker-dpapi-state');
     const workerTok = `tok_w_${crypto.randomBytes(12).toString('hex')}`;
     const ownerTok = `tok_o_${crypto.randomBytes(12).toString('hex')}`;
-
-    const startScript = path.resolve(__dirname, '..', '..', 'broker', 'bin', 'start-broker-with-pet.js');
-    const brokerProc = spawn(process.execPath, [startScript, '--pet-file', credFile], {
-      env: {
-        ...process.env,
-        BROKER_PORT: String(bPort),
-        BROKER_STATE_DIR: bStateDir,
-        BROKER_API_TOKEN: workerTok,
-        BROKER_OWNER_TOKEN: ownerTok,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    await new Promise((resolve, reject) => {
-      let errBuf = '';
-      const t = setTimeout(() => reject(new Error(`Broker startup timeout: ${errBuf}`)), 8000);
-      brokerProc.stderr.on('data', (d) => {
-        errBuf += d.toString('utf8');
-        if (errBuf.includes('Broker listening')) {
-          clearTimeout(t);
-          resolve();
-        }
-      });
-      brokerProc.on('exit', (code) => {
-        clearTimeout(t);
-        reject(new Error(`Broker exited early (${code}): ${errBuf}`));
-      });
+    const dpapiBroker = await startBroker({
+      port: bPort,
+      stateDir: bStateDir,
+      token: workerTok,
+      ownerToken: ownerTok,
+      petToken: petToken1,
+      extensionToken: extToken1,
     });
 
     try {
-      // 7 & 8: Normal Host child process (NO BROKER_PET_TOKEN in env) authenticates via DPAPI
+      // 7 & 8: Normal Host child process (NO tokens in env) authenticates via extension DPAPI
       const hostChild = spawn(process.execPath, [path.join(__dirname, '..', 'src', 'host.js')], {
         env: {
           ...process.env,
@@ -744,29 +735,31 @@ describe('GOV-P2-2.5-IMPL Windows DPAPI PET credential provisioning & lifecycle'
       assert.equal(frames[0].value.ok, true);
       assert.equal(frames[0].value.data.ok, true);
       assert.equal(Buffer.concat(hostErr).toString('utf8').includes(petToken1), false);
+      assert.equal(Buffer.concat(hostErr).toString('utf8').includes(extToken1), false);
 
-      // 12: PET token cannot access owner/worker-only endpoints
-      const postTaskStatus = await new Promise((resolve, reject) => {
-        const req = http.request({
-          hostname: '127.0.0.1',
-          port: bPort,
-          path: '/tasks',
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${petToken1}`,
-            'Content-Type': 'application/json',
-          },
-        }, (res) => {
-          res.resume();
-          res.on('end', () => resolve(res.statusCode));
+      // 12: Extension and PET tokens cannot access owner/worker-only endpoints
+      for (const tok of [petToken1, extToken1]) {
+        const postTaskStatus = await new Promise((resolve, reject) => {
+          const req = http.request({
+            hostname: '127.0.0.1',
+            port: bPort,
+            path: '/tasks',
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${tok}`,
+              'Content-Type': 'application/json',
+            },
+          }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          });
+          req.on('error', reject);
+          req.end(JSON.stringify({ idempotencyKey: 'role-forbidden' }));
         });
-        req.on('error', reject);
-        req.end(JSON.stringify({ idempotencyKey: 'pet-forbidden' }));
-      });
-      assert.equal(postTaskStatus, 403);
+        assert.equal(postTaskStatus, 403);
+      }
     } finally {
-      brokerProc.kill();
-      await new Promise((resolve) => brokerProc.once('exit', resolve));
+      await dpapiBroker.close();
     }
 
     // 9: Rotation: Host caches old token -> Broker switches to new token -> 401 triggers 1 reload -> 200 OK
@@ -1348,6 +1341,44 @@ test('GOV-P2-4.6: host.js propagates PET_DISABLED (403) across health, tasks.lis
       const res = await handleMessage({ id: op, op });
       assert.equal(res.ok, false);
       assert.equal(res.error.code, 'PET_DISABLED');
+    assert.equal(res.error.statusCode, 403);
+    }
+  } finally {
+    await broker.close();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('GOV-P2-4.7-C2: host.js propagates EXTENSION_DISABLED (403) across health, tasks.list, and events.list', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-host-ext-disabled-'));
+  const { startBroker } = require('../../broker/src/broker');
+  const netMod = require('node:net');
+  const port = await new Promise((resolve, reject) => {
+    const srv = netMod.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close((e) => (e ? reject(e) : resolve(p)));
+    });
+    srv.on('error', reject);
+  });
+  const broker = await startBroker({
+    port,
+    stateDir,
+    token: 'wrk_host_ext_token_0123456789abcdef',
+    ownerToken: 'own_host_ext_token_0123456789abcdef',
+    petToken: 'pet_host_ext_token_0123456789abcdef',
+    extensionToken: 'ext_host_ext_token_0123456789abcdef',
+  });
+  try {
+    broker.store.setExtensionPolicy(false, 'owner');
+    const { handleMessage } = createHostHandler({
+      port: broker.port,
+      credentialProvider: { role: 'extension', getToken: async () => 'ext_host_ext_token_0123456789abcdef' },
+    });
+    for (const op of ['health', 'tasks.list', 'events.list']) {
+      const res = await handleMessage({ id: op, op });
+      assert.equal(res.ok, false);
+      assert.equal(res.error.code, 'EXTENSION_DISABLED');
       assert.equal(res.error.statusCode, 403);
     }
   } finally {

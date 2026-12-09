@@ -411,6 +411,7 @@ test('GOV-P2-4.2-WIN: Real Windows DPAPI Auto-start All, External Broker Reuse, 
   const ownCred = await provisionRoleCredential('owner', { dir: credDir });
   const wrkCred = await provisionRoleCredential('worker', { dir: credDir });
   const petCred = await provisionRoleCredential('pet', { dir: credDir });
+  await provisionRoleCredential('extension', { dir: credDir });
   const ownerToken = await readAndDecryptRoleFile('owner', ownCred.filePath);
   const workerToken = await readAndDecryptRoleFile('worker', wrkCred.filePath);
   const petToken = await readAndDecryptRoleFile('pet', petCred.filePath);

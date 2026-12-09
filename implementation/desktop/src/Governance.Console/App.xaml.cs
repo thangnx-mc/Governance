@@ -1,4 +1,5 @@
 using System.Windows;
+using Governance.Console.Services;
 
 namespace Governance.Console;
 
@@ -7,6 +8,9 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        var prefs = new ConsolePreferencesStore().Load();
+        ApplyTheme(prefs.IsDarkTheme);
+
         string? runtimeDir = null;
         for (var i = 0; i < e.Args.Length; i++)
         {

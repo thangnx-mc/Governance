@@ -1,66 +1,265 @@
-// Minimal read-only popup script for Governance Browser Extension.
-// Renders all untrusted Broker/Host data strictly via textContent (never raw HTML injection).
+// Consumer-oriented read-only popup script for Governance Browser Extension.
+// Renders all untrusted Governance data strictly via textContent (never raw HTML injection).
 
-import { redactSensitiveText } from './protocol.js';
+import {
+  CONNECTION_STATES,
+  BROKER_HEALTH_STATES,
+  EXTENSION_INTEGRATION_STATES,
+  PET_FEATURE_STATES,
+  redactSensitiveText,
+} from './protocol.js';
+
+function mapStateLabel(summaryState) {
+  if (summaryState === 'RUNNING' || summaryState === 'QUEUED') return 'In Progress';
+  if (summaryState === 'AWAITING_APPROVAL') return 'Needs Approval';
+  if (summaryState === 'COMPLETED') return 'Completed';
+  if (summaryState === 'FAILED') return 'Failed';
+  if (summaryState === 'CANCELLED') return 'Cancelled';
+  if (summaryState === 'INTERRUPTED') return 'Paused';
+  return String(summaryState || 'Unknown');
+}
+
+function mapEventLabel(eventType) {
+  const raw = String(eventType || '');
+  if (raw === 'pet.policy_enabled') return 'PET enabled';
+  if (raw === 'pet.policy_disabled') return 'PET disabled';
+  if (raw === 'extension.policy_enabled') return 'Browser Extension enabled';
+  if (raw === 'extension.policy_disabled') return 'Browser Extension disabled';
+  if (raw === 'broker.paused') return 'Governance paused';
+  if (raw === 'broker.resumed') return 'Governance resumed';
+  if (raw === 'task.created') return 'Task created';
+  if (raw === 'task.approved') return 'Task approved';
+  if (raw === 'task.completed') return 'Task completed';
+  if (raw === 'task.failed') return 'Task failed';
+  return raw || 'Activity update';
+}
+
+export function derivePopupViewModel(status) {
+  const s = status || {};
+  const hostConn = s.hostConnection || CONNECTION_STATES.DISCONNECTED;
+  const brokerHealth = s.brokerHealth || BROKER_HEALTH_STATES.UNKNOWN;
+  const extIntegration = s.extensionIntegration || EXTENSION_INTEGRATION_STATES.UNKNOWN;
+  const petFeature = s.petFeature || PET_FEATURE_STATES.UNKNOWN;
+  const errCode = s.lastErrorCode || '';
+  const errMsg = s.lastError ? redactSensitiveText(String(s.lastError)) : '';
+
+  let overall = { label: 'Checking...', tone: 'muted' };
+  let governance = { label: 'Checking', tone: 'muted' };
+  let connection = { label: 'Disconnected', tone: 'muted' };
+  let extension = { label: 'Unknown', tone: 'muted' };
+  let pet = { label: 'Unknown', tone: 'muted' };
+  let notice = null;
+
+  if (hostConn === CONNECTION_STATES.CONNECTED) {
+    connection = { label: 'Connected', tone: 'ok' };
+  } else if (hostConn === CONNECTION_STATES.ERROR) {
+    connection = { label: 'Unavailable', tone: 'err' };
+  } else {
+    connection = { label: 'Disconnected', tone: 'muted' };
+  }
+
+  if (extIntegration === EXTENSION_INTEGRATION_STATES.DISABLED || errCode === 'EXTENSION_DISABLED') {
+    extension = { label: 'Disabled in Desktop', tone: 'warn' };
+  } else if (extIntegration === EXTENSION_INTEGRATION_STATES.ENABLED && hostConn === CONNECTION_STATES.CONNECTED) {
+    extension = { label: 'Enabled', tone: 'ok' };
+  } else {
+    extension = { label: 'Unknown', tone: 'muted' };
+  }
+
+  if (petFeature === PET_FEATURE_STATES.ENABLED && hostConn === CONNECTION_STATES.CONNECTED && brokerHealth === BROKER_HEALTH_STATES.HEALTHY) {
+    pet = { label: 'Enabled', tone: 'ok' };
+  } else if (petFeature === PET_FEATURE_STATES.DISABLED) {
+    pet = { label: 'Disabled', tone: 'warn' };
+  } else {
+    pet = { label: 'Unknown', tone: 'muted' };
+  }
+
+  if (hostConn === CONNECTION_STATES.CONNECTED && brokerHealth === BROKER_HEALTH_STATES.HEALTHY) {
+    if (extIntegration === EXTENSION_INTEGRATION_STATES.DISABLED || errCode === 'EXTENSION_DISABLED') {
+      overall = { label: 'Disabled', tone: 'warn' };
+      governance = { label: 'Available', tone: 'ok' };
+      notice = {
+        tone: 'warn',
+        title: 'Browser Extension is disabled',
+        body: 'Turn on Browser Extensions in Governance Desktop to resume browser integration.',
+      };
+    } else if (s.brokerPaused === true) {
+      overall = { label: 'Paused', tone: 'warn' };
+      governance = { label: 'Paused', tone: 'warn' };
+      notice = {
+        tone: 'warn',
+        title: 'Governance is paused',
+        body: 'Resume Governance in Governance Desktop when you are ready for new activity.',
+      };
+    } else {
+      overall = { label: 'Ready', tone: 'ok' };
+      governance = { label: 'Available', tone: 'ok' };
+    }
+  } else if (hostConn === CONNECTION_STATES.ERROR || brokerHealth === BROKER_HEALTH_STATES.ERROR || brokerHealth === BROKER_HEALTH_STATES.UNHEALTHY) {
+    overall = { label: 'Offline', tone: 'err' };
+    governance = { label: 'Unavailable', tone: 'err' };
+    notice = {
+      tone: 'err',
+      title: 'Governance is unavailable',
+      body: errMsg || 'Open Governance Desktop to start Governance, then click Refresh.',
+    };
+  } else {
+    overall = { label: 'Offline', tone: 'muted' };
+    governance = { label: 'Unavailable', tone: 'muted' };
+    notice = {
+      tone: 'warn',
+      title: 'Not connected to Governance',
+      body: 'Make sure Governance Desktop is running, then click Refresh.',
+    };
+  }
+
+  if (!notice && errMsg) {
+    notice = {
+      tone: 'err',
+      title: 'Connection notice',
+      body: errMsg,
+    };
+  }
+
+  return {
+    overall,
+    governance,
+    connection,
+    extension,
+    pet,
+    taskCount: Number.isInteger(s.taskCount) ? s.taskCount : 0,
+    notice,
+    canLoadActivity: overall.label === 'Ready' || overall.label === 'Paused',
+    lastUpdatedText: s.lastUpdatedAt ? 'Read-only status updated' : 'Read-only view',
+  };
+}
+
+function setClassSafe(el, className) {
+  if (!el) return;
+  if (el.className !== undefined || typeof el.setAttribute !== 'function') {
+    el.className = className;
+  } else {
+    el.setAttribute('class', className);
+  }
+}
 
 export function renderStatus(doc, status) {
-  const s = status || {};
-  doc.getElementById('host-state').textContent = String(s.hostConnection || 'UNKNOWN');
-  doc.getElementById('broker-state').textContent = String(s.brokerHealth || 'UNKNOWN');
-  doc.getElementById('paused-state').textContent = typeof s.brokerPaused === 'boolean'
-    ? String(s.brokerPaused)
-    : 'UNKNOWN';
-  doc.getElementById('task-count').textContent = Number.isInteger(s.taskCount)
-    ? String(s.taskCount)
-    : '-';
-  doc.getElementById('last-error').textContent = s.lastError
-    ? redactSensitiveText(String(s.lastError))
-    : 'None';
+  const vm = derivePopupViewModel(status);
+
+  const pill = doc.getElementById('overall-pill');
+  if (pill) {
+    pill.textContent = vm.overall.label;
+    setClassSafe(pill, `pill pill-${vm.overall.tone}`);
+  }
+
+  const setRow = (id, item) => {
+    const el = doc.getElementById(id);
+    if (!el) return;
+    el.textContent = item.label;
+    setClassSafe(el, `row-value tone-${item.tone}`);
+  };
+
+  setRow('governance-state', vm.governance);
+  setRow('connection-state', vm.connection);
+  setRow('extension-state', vm.extension);
+  setRow('pet-state', vm.pet);
+
+  const taskCountEl = doc.getElementById('task-count');
+  if (taskCountEl) {
+    taskCountEl.textContent = String(vm.taskCount);
+  }
+
+  const banner = doc.getElementById('notice-banner');
+  const noticeTitle = doc.getElementById('notice-title');
+  const noticeBody = doc.getElementById('notice-body');
+  if (banner && noticeTitle && noticeBody) {
+    if (vm.notice) {
+      noticeTitle.textContent = vm.notice.title;
+      noticeBody.textContent = vm.notice.body;
+      setClassSafe(banner, `notice-banner tone-${vm.notice.tone}`);
+    } else {
+      noticeTitle.textContent = '';
+      noticeBody.textContent = '';
+      setClassSafe(banner, 'notice-banner hidden');
+    }
+  }
+
+  const activityBtn = doc.getElementById('btn-activity');
+  if (activityBtn && 'disabled' in activityBtn) {
+    activityBtn.disabled = !vm.canLoadActivity;
+  }
+
+  const footerNote = doc.getElementById('last-updated');
+  if (footerNote) {
+    footerNote.textContent = vm.lastUpdatedText;
+  }
+
+  return vm;
 }
 
 export function renderTasks(doc, tasks) {
   const listEl = doc.getElementById('tasks-list');
+  if (!listEl) return;
   while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
 
   if (!Array.isArray(tasks) || tasks.length === 0) {
     const empty = doc.createElement('li');
-    empty.textContent = 'No tasks.';
+    setClassSafe(empty, 'empty-item');
+    empty.textContent = 'No active or recent tasks.';
     listEl.appendChild(empty);
     return;
   }
 
-  for (const t of tasks.slice(0, 50)) {
+  for (const t of tasks.slice(0, 25)) {
     const li = doc.createElement('li');
-    const id = t && typeof t.id === 'string' ? t.id : 'unknown';
-    const state = t && typeof t.state === 'string' ? t.state : 'UNKNOWN';
-    const summary = t && typeof t.summary === 'string' ? redactSensitiveText(t.summary) : '';
-    li.textContent = `${id} [${state}]${summary ? ` — ${summary}` : ''}`;
+    const summary = t && typeof t.summary === 'string' && t.summary.trim()
+      ? redactSensitiveText(t.summary.trim())
+      : (t && typeof t.id === 'string' ? t.id : 'Task');
+    const state = mapStateLabel(t && typeof t.state === 'string' ? t.state : 'Unknown');
+    li.textContent = `${summary} — ${state}`;
     listEl.appendChild(li);
   }
 }
 
 export function renderEvents(doc, events) {
   const listEl = doc.getElementById('events-list');
+  if (!listEl) return;
   while (listEl.firstChild) listEl.removeChild(listEl.firstChild);
 
   if (!Array.isArray(events) || events.length === 0) {
     const empty = doc.createElement('li');
-    empty.textContent = 'No events.';
+    setClassSafe(empty, 'empty-item');
+    empty.textContent = 'No recent activity recorded.';
     listEl.appendChild(empty);
     return;
   }
 
   for (const e of events.slice(-20).reverse()) {
     const li = doc.createElement('li');
-    const seq = e && Number.isInteger(e.seq) ? e.seq : '?';
-    const type = e && typeof e.eventType === 'string' ? e.eventType : 'unknown';
-    const taskId = e && typeof e.taskId === 'string' ? ` (${e.taskId})` : '';
-    li.textContent = `#${seq} ${type}${taskId}`;
+    const label = mapEventLabel(e && typeof e.eventType === 'string' ? e.eventType : '');
+    const taskId = e && typeof e.taskId === 'string' && e.taskId ? ` (${e.taskId})` : '';
+    li.textContent = `${label}${taskId}`;
     listEl.appendChild(li);
   }
 }
 
 export function initPopup(doc = globalThis.document, sendMessage = (msg) => globalThis.chrome.runtime.sendMessage(msg)) {
+  let activeTab = 'tasks';
+
+  function switchTab(tab) {
+    activeTab = tab;
+    const tasksTab = doc.getElementById('tab-tasks');
+    const eventsTab = doc.getElementById('tab-events');
+    const tasksList = doc.getElementById('tasks-list');
+    const eventsList = doc.getElementById('events-list');
+    if (tasksTab && eventsTab && tasksList && eventsList) {
+      setClassSafe(tasksTab, tab === 'tasks' ? 'tab-btn active' : 'tab-btn');
+      setClassSafe(eventsTab, tab === 'events' ? 'tab-btn active' : 'tab-btn');
+      setClassSafe(tasksList, tab === 'tasks' ? 'item-list' : 'item-list hidden');
+      setClassSafe(eventsList, tab === 'events' ? 'item-list' : 'item-list hidden');
+    }
+  }
+
   async function runQuery(op, params = {}) {
     try {
       const res = await sendMessage({ type: 'governance.query', op, params });
@@ -69,23 +268,61 @@ export function initPopup(doc = globalThis.document, sendMessage = (msg) => glob
         renderTasks(doc, res.data?.tasks);
       } else if (res?.ok && op === 'events.list') {
         renderEvents(doc, res.data?.events);
-      } else if (!res?.ok && res?.error?.message) {
-        doc.getElementById('last-error').textContent = redactSensitiveText(res.error.message);
+      } else if (!res?.ok && !res?.status) {
+        renderStatus(doc, {
+          hostConnection: CONNECTION_STATES.ERROR,
+          brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+          lastError: res?.error?.message || 'Unable to reach Governance.',
+          lastErrorCode: res?.error?.code || 'BRIDGE_ERROR',
+        });
       }
     } catch (err) {
-      doc.getElementById('last-error').textContent = redactSensitiveText(err?.message || 'Communication failed.');
+      renderStatus(doc, {
+        hostConnection: CONNECTION_STATES.ERROR,
+        brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+        lastError: err?.message || 'Communication failed.',
+        lastErrorCode: 'BRIDGE_ERROR',
+      });
     }
   }
 
-  doc.getElementById('btn-health').addEventListener('click', () => runQuery('health'));
-  doc.getElementById('btn-tasks').addEventListener('click', () => runQuery('tasks.list'));
-  doc.getElementById('btn-events').addEventListener('click', () => runQuery('events.list', { limit: 20 }));
+  async function refreshAll() {
+    const healthRes = await sendMessage({ type: 'governance.query', op: 'health', params: {} }).catch((err) => ({
+      ok: false,
+      error: { code: 'BRIDGE_ERROR', message: err?.message || 'Communication failed.' },
+    }));
+    if (healthRes?.status) {
+      renderStatus(doc, healthRes.status);
+    } else if (!healthRes?.ok) {
+      renderStatus(doc, {
+        hostConnection: CONNECTION_STATES.ERROR,
+        brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
+        lastError: healthRes?.error?.message || 'Unable to reach Governance.',
+        lastErrorCode: healthRes?.error?.code || 'BRIDGE_ERROR',
+      });
+    }
+    if (healthRes?.ok) {
+      await runQuery(activeTab === 'tasks' ? 'tasks.list' : 'events.list', activeTab === 'events' ? { limit: 20 } : {});
+    }
+  }
 
+  doc.getElementById('btn-refresh')?.addEventListener('click', () => { void refreshAll(); });
+  doc.getElementById('btn-activity')?.addEventListener('click', () => {
+    void runQuery(activeTab === 'tasks' ? 'tasks.list' : 'events.list', activeTab === 'events' ? { limit: 20 } : {});
+  });
+  doc.getElementById('tab-tasks')?.addEventListener('click', () => switchTab('tasks'));
+  doc.getElementById('tab-events')?.addEventListener('click', () => switchTab('events'));
+
+  renderTasks(doc, []);
+  renderEvents(doc, []);
   sendMessage({ type: 'governance.getStatus' })
-    .then((res) => { if (res?.status) renderStatus(doc, res.status); })
+    .then((res) => {
+      if (res?.status) renderStatus(doc, res.status);
+      return refreshAll();
+    })
     .catch(() => {});
 
-  return { runQuery };
+  return { runQuery, refreshAll, switchTab };
 }
 
 if (typeof globalThis.document !== 'undefined' && typeof globalThis.chrome !== 'undefined') {

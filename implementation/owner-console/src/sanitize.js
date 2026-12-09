@@ -1,8 +1,8 @@
 // Strict sanitization helpers for Owner Console read-only responses.
 // Ensures no tokens, secrets, cookies, or sensitive payload fields reach the UI.
 
-const SENSITIVE_KEY_RE = /^(secret|token|ownerToken|apiToken|petToken|authorization|cookie|cookies|password|privateKey|webhookSignature|x-antigravity-csrf-token)$/i;
-const SENSITIVE_VALUE_RE = /(whsec_[A-Za-z0-9+/=_-]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+|(?:own|wrk|pet)_[A-Za-z0-9_-]{20,})/gi;
+const SENSITIVE_KEY_RE = /^(secret|token|ownerToken|apiToken|petToken|extensionToken|authorization|cookie|cookies|password|privateKey|webhookSignature|x-antigravity-csrf-token)$/i;
+const SENSITIVE_VALUE_RE = /(whsec_[A-Za-z0-9+/=_-]+|Bearer\s+[A-Za-z0-9._-]+|sk-[A-Za-z0-9_-]+|(?:own|wrk|pet|ext)_[A-Za-z0-9_-]{20,})/gi;
 
 function redactString(value) {
   if (typeof value !== 'string') return value;

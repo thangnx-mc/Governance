@@ -3,14 +3,15 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:Governance.Console"
         xmlns:vm="clr-namespace:Governance.Console.ViewModels"
-        Title="Governance — Owner Control"
-        Width="1260"
-        Height="840"
-        MinWidth="980"
-        MinHeight="640"
+        Title="Governance"
+        Width="1180"
+        Height="780"
+        MinWidth="940"
+        MinHeight="620"
         WindowStartupLocation="CenterScreen"
         Background="{DynamicResource BgCanvasBrush}"
         Foreground="{DynamicResource TextPrimaryBrush}"
+        FontFamily="Segoe UI"
         KeyDown="OnWindowKeyDown">
   <Window.Resources>
     <BooleanToVisibilityConverter x:Key="BoolToVis" />
@@ -22,8 +23,8 @@
       <Setter Property="Background" Value="{DynamicResource BgSurfaceBrush}" />
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushMain}" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="8" />
-      <Setter Property="Padding" Value="16" />
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="Padding" Value="18" />
       <Setter Property="Margin" Value="0,0,0,14" />
     </Style>
 
@@ -31,21 +32,41 @@
       <Setter Property="Background" Value="{DynamicResource BgElevatedBrush}" />
       <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushMain}" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="CornerRadius" Value="6" />
-      <Setter Property="Padding" Value="12" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Padding" Value="14" />
     </Style>
 
     <Style x:Key="NavButtonStyle" TargetType="Button">
       <Setter Property="Background" Value="Transparent" />
       <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
       <Setter Property="BorderBrush" Value="Transparent" />
-      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="BorderThickness" Value="0" />
       <Setter Property="HorizontalContentAlignment" Value="Left" />
       <Setter Property="Padding" Value="12,9" />
       <Setter Property="Margin" Value="0,0,0,4" />
       <Setter Property="FontSize" Value="13" />
       <Setter Property="FontWeight" Value="Medium" />
       <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" />
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgElevatedBrush}" />
+                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+              </Trigger>
+              <Trigger Property="Tag" Value="Active">
+                <Setter TargetName="Bd" Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+                <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
 
     <Style x:Key="ActionBtnStyle" TargetType="Button">
@@ -53,10 +74,27 @@
       <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
       <Setter Property="BorderBrush" Value="{DynamicResource BorderStrongBrush}" />
       <Setter Property="BorderThickness" Value="1" />
-      <Setter Property="Padding" Value="12,6" />
-      <Setter Property="FontSize" Value="12" />
+      <Setter Property="Padding" Value="13,7" />
+      <Setter Property="FontSize" Value="12.5" />
       <Setter Property="FontWeight" Value="SemiBold" />
       <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center" />
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.9" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.45" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
 
     <Style x:Key="PrimaryBtnStyle" TargetType="Button" BasedOn="{StaticResource ActionBtnStyle}">
@@ -70,40 +108,177 @@
       <Setter Property="BorderBrush" Value="{DynamicResource ErrFgBrush}" />
       <Setter Property="Foreground" Value="{DynamicResource ErrFgBrush}" />
     </Style>
+
+    <Style x:Key="ToggleSwitchStyle" TargetType="CheckBox">
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="VerticalAlignment" Value="Center" />
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <Grid Width="44" Height="24">
+              <Border x:Name="Track" Background="{DynamicResource SwitchOffBrush}" CornerRadius="12" />
+              <Ellipse x:Name="Thumb" Width="18" Height="18" Fill="White" HorizontalAlignment="Left" Margin="3,0,0,0" VerticalAlignment="Center" />
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="Track" Property="Background" Value="#10B981" />
+                <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right" />
+                <Setter TargetName="Thumb" Property="Margin" Value="0,0,3,0" />
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Track" Property="Opacity" Value="0.45" />
+                <Setter TargetName="Thumb" Property="Opacity" Value="0.7" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="TextBox">
+      <Setter Property="Background" Value="{DynamicResource BgInputBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderStrongBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Padding" Value="8,6" />
+      <Setter Property="CaretBrush" Value="{DynamicResource TextPrimaryBrush}" />
+    </Style>
+
+    <Style TargetType="PasswordBox">
+      <Setter Property="Background" Value="{DynamicResource BgInputBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderStrongBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Padding" Value="8,6" />
+    </Style>
+
+    <Style TargetType="ComboBox">
+      <Setter Property="Background" Value="{DynamicResource BgInputBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderStrongBrush}" />
+      <Setter Property="Padding" Value="8,5" />
+    </Style>
+
+    <Style TargetType="DataGrid">
+      <Setter Property="Background" Value="{DynamicResource BgSurfaceBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushMain}" />
+      <Setter Property="RowBackground" Value="{DynamicResource BgSurfaceBrush}" />
+      <Setter Property="AlternatingRowBackground" Value="{DynamicResource BgElevatedBrush}" />
+      <Setter Property="HorizontalGridLinesBrush" Value="{DynamicResource BorderBrushMain}" />
+      <Setter Property="VerticalGridLinesBrush" Value="Transparent" />
+      <Setter Property="ColumnHeaderStyle">
+        <Setter.Value>
+          <Style TargetType="DataGridColumnHeader">
+            <Setter Property="Background" Value="{DynamicResource BgElevatedBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushMain}" />
+            <Setter Property="BorderThickness" Value="0,0,0,1" />
+            <Setter Property="Padding" Value="10,7" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="FontSize" Value="12" />
+          </Style>
+        </Setter.Value>
+      </Setter>
+    </Style>
   </Window.Resources>
 
   <Grid>
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="244" />
+      <ColumnDefinition Width="236" />
       <ColumnDefinition Width="*" />
     </Grid.ColumnDefinitions>
 
     <!-- Sidebar -->
-    <Border Grid.Column="0" Background="{DynamicResource BgSidebarBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,1,0" Padding="14,16">
+    <Border Grid.Column="0" Background="{DynamicResource BgSidebarBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,1,0" Padding="14,18">
       <DockPanel LastChildFill="True">
-        <StackPanel DockPanel.Dock="Top" Margin="4,0,4,16">
-          <TextBlock Text="Governance" FontSize="17" FontWeight="Bold" />
-          <TextBlock Text="Owner Control Plane · Native WPF" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2,0,0" />
-          <Separator Background="{DynamicResource BorderBrushMain}" Margin="0,12,0,0" />
+        <StackPanel DockPanel.Dock="Top" Margin="6,0,6,18">
+          <StackPanel Orientation="Horizontal">
+            <Border Width="28" Height="28" CornerRadius="7" Background="{DynamicResource AccentBrush}" Margin="0,0,10,0">
+              <TextBlock Text="G" Foreground="White" FontWeight="Bold" FontSize="15" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            </Border>
+            <StackPanel VerticalAlignment="Center">
+              <TextBlock Text="Governance" FontSize="16" FontWeight="Bold" />
+              <TextBlock Text="Desktop App" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
+            </StackPanel>
+          </StackPanel>
         </StackPanel>
 
         <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
-          <Border Background="{DynamicResource BgSurfaceBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,8">
+          <Separator Background="{DynamicResource BorderBrushMain}" Margin="0,0,0,10" />
+          <Button Content="Advanced Diagnostics" Click="OnNavDiagnosticsClick">
+            <Button.Style>
+              <Style TargetType="Button" BasedOn="{StaticResource NavButtonStyle}">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding IsDiagnosticsView}" Value="True">
+                    <Setter Property="Tag" Value="Active" />
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Button.Style>
+          </Button>
+          <Border Background="{DynamicResource BgSurfaceBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,6,0,8">
             <TextBlock Text="{Binding EnginePillText}" FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
           </Border>
-          <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-            <Button Content="{Binding ThemeToggleLabel}" Style="{StaticResource ActionBtnStyle}" Click="OnToggleThemeClick" Margin="0,0,6,0" />
-            <Button Content="Quit Governance" Style="{StaticResource DangerBtnStyle}" Command="{Binding QuitGovernanceCommand}" />
-          </StackPanel>
-          <TextBlock Text="127.0.0.1 · Broker-Central · .NET 10" FontFamily="Consolas" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
+          <Button Content="Quit Governance" Style="{StaticResource DangerBtnStyle}" Command="{Binding QuitGovernanceCommand}" />
         </StackPanel>
 
         <StackPanel>
-          <Button Content="Overview" Style="{StaticResource NavButtonStyle}" Click="OnNavOverviewClick" />
-          <Button Content="Services &amp; Integrations" Style="{StaticResource NavButtonStyle}" Click="OnNavServicesClick" />
-          <Button Content="Activity" Style="{StaticResource NavButtonStyle}" Click="OnNavActivityClick" />
-          <Button Content="Security &amp; Credentials" Style="{StaticResource NavButtonStyle}" Click="OnNavSecurityClick" />
-          <Button Content="Diagnostics &amp; Recovery" Style="{StaticResource NavButtonStyle}" Click="OnNavDiagnosticsClick" />
+          <Button Content="Home" Click="OnNavHomeClick">
+            <Button.Style>
+              <Style TargetType="Button" BasedOn="{StaticResource NavButtonStyle}">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding IsHomeView}" Value="True">
+                    <Setter Property="Tag" Value="Active" />
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Button.Style>
+          </Button>
+          <Button Content="PET" Click="OnNavPetClick">
+            <Button.Style>
+              <Style TargetType="Button" BasedOn="{StaticResource NavButtonStyle}">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding IsPetView}" Value="True">
+                    <Setter Property="Tag" Value="Active" />
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Button.Style>
+          </Button>
+          <Button Content="Browser Extensions" Click="OnNavBrowserExtensionsClick">
+            <Button.Style>
+              <Style TargetType="Button" BasedOn="{StaticResource NavButtonStyle}">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding IsBrowserExtensionsView}" Value="True">
+                    <Setter Property="Tag" Value="Active" />
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Button.Style>
+          </Button>
+          <Button Content="Activity" Click="OnNavActivityClick">
+            <Button.Style>
+              <Style TargetType="Button" BasedOn="{StaticResource NavButtonStyle}">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding IsActivityView}" Value="True">
+                    <Setter Property="Tag" Value="Active" />
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Button.Style>
+          </Button>
+          <Button Content="Settings" Click="OnNavSettingsClick">
+            <Button.Style>
+              <Style TargetType="Button" BasedOn="{StaticResource NavButtonStyle}">
+                <Style.Triggers>
+                  <DataTrigger Binding="{Binding IsSettingsView}" Value="True">
+                    <Setter Property="Tag" Value="Active" />
+                  </DataTrigger>
+                </Style.Triggers>
+              </Style>
+            </Button.Style>
+          </Button>
         </StackPanel>
       </DockPanel>
     </Border>
@@ -116,143 +291,122 @@
         <RowDefinition Height="*" />
       </Grid.RowDefinitions>
 
-      <!-- Topbar -->
+      <!-- Header -->
       <Border Grid.Row="0" Background="{DynamicResource BgSidebarBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1" Padding="24,14">
-        <DockPanel>
-          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-            <Border Background="{DynamicResource BgElevatedBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1" CornerRadius="12" Padding="10,4" Margin="0,0,8,0">
-              <TextBlock Text="{Binding BrokerTarget}" FontFamily="Consolas" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
-            </Border>
-            <TextBlock Text="{Binding LastPollText}" FontFamily="Consolas" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-            <Button Content="Commands (Ctrl+K)" Style="{StaticResource ActionBtnStyle}" Click="OnOpenCommandPaletteClick" Margin="0,0,8,0" />
-            <Button Content="Refresh" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding RefreshForceCommand}" />
+        <DockPanel LastChildFill="False">
+          <StackPanel DockPanel.Dock="Left">
+            <TextBlock Text="{Binding ViewTitle}" FontSize="18" FontWeight="Bold" />
+            <TextBlock Text="{Binding ViewSubtitle}" FontSize="12.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2,0,0" />
           </StackPanel>
-          <StackPanel>
-            <TextBlock Text="{Binding ViewTitle}" FontSize="18" FontWeight="SemiBold" />
-            <TextBlock Text="{Binding ViewSubtitle}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+            <TextBlock Text="{Binding LastPollText}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" VerticalAlignment="Center" Margin="0,0,12,0" />
+            <Button Content="Quick Actions (Ctrl+K)" Style="{StaticResource ActionBtnStyle}" Click="OnOpenCommandPaletteClick" Margin="0,0,8,0" />
+            <Button Content="Refresh" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding RefreshForceCommand}" />
           </StackPanel>
         </DockPanel>
       </Border>
 
-      <!-- Global Banner / Toast -->
-      <StackPanel Grid.Row="1" Margin="24,10,24,0">
-        <Border Visibility="{Binding BannerMessage, Converter={StaticResource NonEmptyToVis}}" Background="{DynamicResource WarnBgBrush}" BorderBrush="{DynamicResource WarnFgBrush}" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,6">
-          <TextBlock Text="{Binding BannerMessage}" Foreground="{DynamicResource WarnFgBrush}" TextWrapping="Wrap" />
+      <!-- Feedback Banner / Toast -->
+      <StackPanel Grid.Row="1" Margin="24,12,24,0">
+        <Border Visibility="{Binding BannerMessage, Converter={StaticResource NonEmptyToVis}}" Background="{DynamicResource ErrBgBrush}" BorderBrush="{DynamicResource ErrFgBrush}" BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,8">
+          <TextBlock Text="{Binding BannerMessage}" Foreground="{DynamicResource ErrFgBrush}" TextWrapping="Wrap" FontSize="12.5" />
         </Border>
-        <Border Visibility="{Binding ToastMessage, Converter={StaticResource NonEmptyToVis}}" Background="{DynamicResource OkBgBrush}" BorderBrush="{DynamicResource OkFgBrush}" BorderThickness="1" CornerRadius="6" Padding="12,8">
-          <TextBlock Text="{Binding ToastMessage}" Foreground="{DynamicResource OkFgBrush}" />
+        <Border Visibility="{Binding ToastMessage, Converter={StaticResource NonEmptyToVis}}" Background="{DynamicResource OkBgBrush}" BorderBrush="{DynamicResource OkFgBrush}" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,4">
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Content="Dismiss" Style="{StaticResource ActionBtnStyle}" Padding="8,3" Click="OnDismissToastClick" />
+            <TextBlock Text="{Binding ToastMessage}" Foreground="{DynamicResource OkFgBrush}" FontWeight="SemiBold" VerticalAlignment="Center" FontSize="12.5" />
+          </DockPanel>
         </Border>
       </StackPanel>
 
-      <!-- Content Area -->
-      <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="24,14,24,28">
-        <StackPanel MaxWidth="1120">
-
-          <!-- Quit Screen -->
+      <!-- Content -->
+      <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="24,16,24,24">
+        <StackPanel>
+          <!-- Quit Overlay -->
           <Border Style="{StaticResource CardStyle}" Visibility="{Binding HasQuit, Converter={StaticResource BoolToVis}}">
             <StackPanel>
-              <TextBlock Text="Governance Owner Console Exited" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
-              <TextBlock Text="{Binding QuitMessage}" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+              <TextBlock Text="Governance Desktop Closed" FontSize="18" FontWeight="Bold" />
+              <TextBlock Text="{Binding QuitMessage}" Foreground="{DynamicResource TextMutedBrush}" Margin="0,6,0,0" TextWrapping="Wrap" />
             </StackPanel>
           </Border>
 
-          <!-- Manual Bootstrap Fallback Panel -->
+          <!-- Manual Unlock Card -->
           <Border Style="{StaticResource CardStyle}" Visibility="{Binding IsAuthenticated, Converter={StaticResource InvBoolToVis}}">
             <StackPanel>
-              <TextBlock Text="Owner Session Locked" FontSize="16" FontWeight="SemiBold" Margin="0,0,0,6" />
-              <TextBlock Text="Normal startup unlocks automatically via the CurrentUser Named Pipe. For manual recovery, enter a single-use Named Pipe bootstrap code." Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" Margin="0,0,0,10" />
+              <TextBlock Text="Unlock Governance" FontSize="16" FontWeight="Bold" />
+              <TextBlock Text="Automatic sign-in was unavailable. Enter the bootstrap code from the Governance dialog to unlock." Foreground="{DynamicResource TextMutedBrush}" Margin="0,4,0,12" TextWrapping="Wrap" />
               <StackPanel Orientation="Horizontal">
-                <PasswordBox x:Name="BootstrapCodeBox" Width="260" Padding="8,6" Margin="0,0,8,0" />
-                <Button Content="Unlock Session" Style="{StaticResource PrimaryBtnStyle}" Click="OnManualUnlockClick" />
+                <PasswordBox x:Name="BootstrapCodeBox" Width="280" Margin="0,0,8,0" />
+                <Button Content="Unlock" Style="{StaticResource PrimaryBtnStyle}" Click="OnManualUnlockClick" />
               </StackPanel>
-              <TextBlock Text="{Binding AuthFallbackMessage}" Foreground="{DynamicResource WarnFgBrush}" Margin="0,8,0,0" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding AuthFallbackMessage}" Foreground="{DynamicResource ErrFgBrush}" Margin="0,8,0,0" Visibility="{Binding AuthFallbackMessage, Converter={StaticResource NonEmptyToVis}}" />
             </StackPanel>
           </Border>
 
-          <!-- Authenticated Views -->
+          <!-- Authenticated Pages -->
           <StackPanel Visibility="{Binding IsAuthenticated, Converter={StaticResource BoolToVis}}">
 
-            <!-- 1. OVERVIEW -->
-            <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=Overview}">
+            <!-- 1. HOME -->
+            <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=Home}">
               <Border Style="{StaticResource CardStyle}">
                 <DockPanel>
                   <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button Content="Start Governance" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding AutostartCommand}" Visibility="{Binding ShowStartGovernanceOverview, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0" />
-                    <Button Content="Manage Services" Style="{StaticResource ActionBtnStyle}" Click="OnNavServicesClick" />
+                    <Button Content="Start Governance" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding AutostartCommand}" Visibility="{Binding ShowStartGovernanceOverview, Converter={StaticResource BoolToVis}}" />
                   </StackPanel>
                   <StackPanel>
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
-                      <TextBlock Text="System Verdict: " Foreground="{DynamicResource TextMutedBrush}" FontSize="12" VerticalAlignment="Center" />
-                      <Border Background="{DynamicResource BgElevatedBrush}" BorderBrush="{DynamicResource BorderStrongBrush}" BorderThickness="1" CornerRadius="10" Padding="8,2">
-                        <TextBlock Text="{Binding OverallVerdict.Label}" FontWeight="Bold" FontSize="11" />
-                      </Border>
-                    </StackPanel>
-                    <TextBlock Text="{Binding OverallVerdict.Detail}" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+                    <TextBlock Text="GOVERNANCE STATUS" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextMutedBrush}" />
+                    <TextBlock Text="{Binding OverallVerdict.Label}" FontSize="24" FontWeight="Bold" Margin="0,4,0,4" />
+                    <TextBlock Text="{Binding OverallVerdict.Detail}" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" FontSize="13" />
                   </StackPanel>
                 </DockPanel>
               </Border>
 
-              <Border Style="{StaticResource CardStyle}" Padding="0">
-                <StackPanel>
-                  <Border Padding="16,12" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1">
-                    <DockPanel>
-                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <TextBlock Text="{Binding BrokerStateLabel}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0" />
-                        <Button Content="Open" Style="{StaticResource ActionBtnStyle}" Click="OnNavServicesClick" />
-                      </StackPanel>
+              <Grid Margin="0,0,0,14">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="14" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+
+                <!-- PET Feature Card -->
+                <Border Grid.Column="0" Style="{StaticResource CardStyle}" Margin="0">
+                  <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                      <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitchStyle}" IsChecked="{Binding IsPetEnabled, Mode=OneWay}" Command="{Binding TogglePetCommand}" IsEnabled="{Binding CanTogglePet}" AutomationProperties.Name="Toggle PET" />
                       <StackPanel>
-                        <TextBlock Text="Governance Broker" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding BrokerRowSummary}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
+                        <TextBlock Text="PET" FontSize="15" FontWeight="Bold" />
+                        <TextBlock Text="{Binding PetConsumerStatusLabel}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2,0,0" />
                       </StackPanel>
                     </DockPanel>
-                  </Border>
-                  <Border Padding="16,12" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1">
-                    <DockPanel>
-                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <TextBlock Text="{Binding ExtensionStateLabel}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0" />
-                        <Button Content="Open" Style="{StaticResource ActionBtnStyle}" Click="OnNavServicesClick" />
-                      </StackPanel>
+                    <TextBlock Text="{Binding PetConsumerSummary}" Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,12" />
+                    <Button Content="Open PET Settings" Style="{StaticResource ActionBtnStyle}" HorizontalAlignment="Left" Click="OnNavPetClick" />
+                  </StackPanel>
+                </Border>
+
+                <!-- Browser Extensions Feature Card -->
+                <Border Grid.Column="2" Style="{StaticResource CardStyle}" Margin="0">
+                  <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                      <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitchStyle}" IsChecked="{Binding IsBrowserExtensionsEnabled, Mode=OneWay}" Command="{Binding ToggleBrowserExtensionsCommand}" IsEnabled="{Binding CanToggleBrowserExtensions}" AutomationProperties.Name="Toggle Browser Extensions" />
                       <StackPanel>
-                        <TextBlock Text="PET &amp; Edge Extension Bridge" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding PetRowSummary}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
+                        <TextBlock Text="Browser Extensions" FontSize="15" FontWeight="Bold" />
+                        <TextBlock Text="{Binding BrowserExtensionsConsumerStatusLabel}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2,0,0" />
                       </StackPanel>
                     </DockPanel>
-                  </Border>
-                  <Border Padding="16,12" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="0,0,0,1">
-                    <DockPanel>
-                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <TextBlock Text="{Binding McpStateLabel}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0" />
-                        <Button Content="Open" Style="{StaticResource ActionBtnStyle}" Click="OnNavServicesClick" />
-                      </StackPanel>
-                      <StackPanel>
-                        <TextBlock Text="MCP Bridge (broker-mcp.js)" FontWeight="SemiBold" />
-                        <TextBlock Text="{Binding McpRowSummary}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
-                      </StackPanel>
-                    </DockPanel>
-                  </Border>
-                  <Border Padding="16,12">
-                    <DockPanel>
-                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                        <TextBlock Text="{Binding AntigravityStateLabel}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,10,0" />
-                        <Button Content="Open" Style="{StaticResource ActionBtnStyle}" Click="OnNavServicesClick" />
-                      </StackPanel>
-                      <StackPanel>
-                        <TextBlock Text="Antigravity Desktop" FontWeight="SemiBold" />
-                        <TextBlock Text="External client lifecycle is unmanaged by Governance" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
-                      </StackPanel>
-                    </DockPanel>
-                  </Border>
-                </StackPanel>
-              </Border>
+                    <TextBlock Text="{Binding EdgeIntegrationDetailLabel}" Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,12" />
+                    <Button Content="Manage Browsers" Style="{StaticResource ActionBtnStyle}" HorizontalAlignment="Left" Click="OnNavBrowserExtensionsClick" />
+                  </StackPanel>
+                </Border>
+              </Grid>
 
               <Border Style="{StaticResource CardStyle}" Visibility="{Binding Warnings.Count, Converter={StaticResource NonEmptyToVis}}">
                 <StackPanel>
-                  <TextBlock Text="Actionable Warnings" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8" />
+                  <TextBlock Text="Needs Attention" FontSize="14" FontWeight="Bold" Margin="0,0,0,8" />
                   <ItemsControl ItemsSource="{Binding Warnings}">
                     <ItemsControl.ItemTemplate>
                       <DataTemplate>
-                        <Border Background="{DynamicResource WarnBgBrush}" BorderBrush="{DynamicResource WarnFgBrush}" BorderThickness="1" CornerRadius="6" Padding="10,8" Margin="0,0,0,6">
-                          <TextBlock Text="{Binding}" Foreground="{DynamicResource WarnFgBrush}" TextWrapping="Wrap" />
+                        <Border Background="{DynamicResource WarnBgBrush}" BorderBrush="{DynamicResource WarnFgBrush}" BorderThickness="1" CornerRadius="6" Padding="10,7" Margin="0,0,0,6">
+                          <TextBlock Text="{Binding}" Foreground="{DynamicResource WarnFgBrush}" TextWrapping="Wrap" FontSize="12.5" />
                         </Border>
                       </DataTemplate>
                     </ItemsControl.ItemTemplate>
@@ -262,261 +416,284 @@
 
               <Border Style="{StaticResource CardStyle}">
                 <DockPanel>
-                  <Button DockPanel.Dock="Right" Content="View All Activity" Style="{StaticResource ActionBtnStyle}" Click="OnNavActivityClick" />
+                  <Button DockPanel.Dock="Right" Content="View Activity" Style="{StaticResource ActionBtnStyle}" Click="OnNavActivityClick" />
                   <StackPanel>
-                    <TextBlock Text="Recent Activity" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,4" />
-                    <TextBlock Text="{Binding ActivitySummaryLabel}" Foreground="{DynamicResource TextMutedBrush}" />
+                    <TextBlock Text="Recent Activity" FontSize="14" FontWeight="Bold" />
+                    <TextBlock Text="{Binding ActivitySummaryLabel}" Foreground="{DynamicResource TextMutedBrush}" Margin="0,4,0,0" FontSize="12.5" />
                   </StackPanel>
                 </DockPanel>
               </Border>
             </StackPanel>
 
-            <!-- 2. SERVICES & INTEGRATIONS -->
-            <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=Services}">
+            <!-- 2. PET -->
+            <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=Pet}">
               <Border Style="{StaticResource CardStyle}">
                 <StackPanel>
                   <DockPanel Margin="0,0,0,12">
-                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                      <TextBlock Text="{Binding BrokerStateLabel}" FontWeight="SemiBold" Margin="0,0,8,0" />
-                      <TextBlock Text="{Binding BrokerOwnershipLabel}" Foreground="{DynamicResource TextMutedBrush}" />
+                    <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitchStyle}" IsChecked="{Binding IsPetEnabled, Mode=OneWay}" Command="{Binding TogglePetCommand}" IsEnabled="{Binding CanTogglePet}" AutomationProperties.Name="PET On Off Switch" />
+                    <StackPanel>
+                      <TextBlock Text="Enable PET" FontSize="16" FontWeight="Bold" />
+                      <TextBlock Text="Allow PET to read Governance status and tasks." Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" Margin="0,2,0,0" />
                     </StackPanel>
-                    <TextBlock Text="Governance Broker" FontSize="15" FontWeight="SemiBold" />
                   </DockPanel>
-                  <Grid Margin="0,0,0,12">
+                  <Separator Background="{DynamicResource BorderBrushMain}" Margin="0,4,0,14" />
+                  <Grid>
                     <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="160" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="12" />
                       <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions>
-                      <RowDefinition Height="Auto" />
-                      <RowDefinition Height="Auto" />
-                      <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Process ID" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,4" />
-                    <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding BrokerPidLabel}" FontFamily="Consolas" Margin="0,0,0,4" />
-                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Session Policy" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,4" />
-                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding BrokerSessionPolicyLabel}" Margin="0,0,0,4" />
-                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Last Operation" Foreground="{DynamicResource TextMutedBrush}" />
-                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding BrokerLastOpLabel}" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+                    <Border Grid.Column="0" Style="{StaticResource MiniCardStyle}">
+                      <StackPanel>
+                        <TextBlock Text="Current Status" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" />
+                        <TextBlock Text="{Binding PetConsumerStatusLabel}" FontSize="15" FontWeight="Bold" Margin="0,4,0,0" />
+                      </StackPanel>
+                    </Border>
+                    <Border Grid.Column="2" Style="{StaticResource MiniCardStyle}">
+                      <StackPanel>
+                        <TextBlock Text="Governance Service" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" />
+                        <TextBlock Text="{Binding GovernanceServiceConsumerLabel}" FontSize="15" FontWeight="Bold" Margin="0,4,0,0" />
+                      </StackPanel>
+                    </Border>
                   </Grid>
-                  <StackPanel Orientation="Horizontal">
-                    <Button Content="Start Broker" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding StartBrokerCommand}" Margin="0,0,8,0" />
-                    <Button Content="Stop Broker" Style="{StaticResource DangerBtnStyle}" Command="{Binding StopBrokerCommand}" Margin="0,0,8,0" />
-                    <Button Content="Restart Broker" Style="{StaticResource ActionBtnStyle}" Command="{Binding RestartBrokerCommand}" Margin="0,0,8,0" />
-                    <Button Content="Run Auto-start All" Style="{StaticResource ActionBtnStyle}" Command="{Binding AutostartCommand}" Margin="0,0,8,0" />
-                    <Button Content="Verify External Identity" Style="{StaticResource ActionBtnStyle}" Command="{Binding AdoptBrokerCommand}" Visibility="{Binding CanAdoptExternal, Converter={StaticResource BoolToVis}}" Margin="0,0,8,0" />
-                    <Button Content="Recover Stale Lock" Style="{StaticResource DangerBtnStyle}" Command="{Binding RecoverStaleLockCommand}" Visibility="{Binding CanRecoverStaleLock, Converter={StaticResource BoolToVis}}" />
-                  </StackPanel>
-                  <TextBlock Text="{Binding BrokerLastErrorLabel}" Foreground="{DynamicResource ErrFgBrush}" Visibility="{Binding BrokerLastErrorLabel, Converter={StaticResource NonEmptyToVis}}" Margin="0,10,0,0" TextWrapping="Wrap" />
-                </StackPanel>
-              </Border>
-
-              <!-- PET & Edge Extension Bridge (Read-only policy; zero Enable/Disable toggle per Phase 2/3) -->
-              <Border Style="{StaticResource CardStyle}">
-                <StackPanel>
-                  <DockPanel Margin="0,0,0,10">
-                    <TextBlock DockPanel.Dock="Right" Text="{Binding ExtensionStateLabel}" FontWeight="SemiBold" />
-                    <StackPanel>
-                      <TextBlock Text="PET &amp; Edge Extension Bridge" FontSize="15" FontWeight="SemiBold" />
-                      <TextBlock Text="Read-only Broker PET policy, DPAPI credential health, Edge registration, and short-lived Host probe." FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
-                    </StackPanel>
-                  </DockPanel>
-                  <UniformGrid Columns="4" Margin="0,0,0,12">
-                    <Border Style="{StaticResource MiniCardStyle}" Margin="0,0,8,0">
-                      <StackPanel>
-                        <TextBlock Text="1. Broker Access Policy" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
-                        <TextBlock Text="{Binding PetPolicyLabel}" FontWeight="SemiBold" Margin="0,4,0,0" />
-                      </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource MiniCardStyle}" Margin="0,0,8,0">
-                      <StackPanel>
-                        <TextBlock Text="2. Native Host Probe" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
-                        <TextBlock Text="{Binding ExtensionHostProbeLabel}" FontWeight="SemiBold" Margin="0,4,0,0" />
-                      </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource MiniCardStyle}" Margin="0,0,8,0">
-                      <StackPanel>
-                        <TextBlock Text="3. Edge Native Messaging" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
-                        <TextBlock Text="{Binding EdgeNmStatusLabel}" FontWeight="SemiBold" Margin="0,4,0,0" />
-                      </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource MiniCardStyle}">
-                      <StackPanel>
-                        <TextBlock Text="4. Extension Attachment" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" />
-                        <TextBlock Text="{Binding ExtensionAttachmentLabel}" FontWeight="SemiBold" Margin="0,4,0,0" />
-                      </StackPanel>
-                    </Border>
-                  </UniformGrid>
-                  <StackPanel Orientation="Horizontal">
-                    <Button Content="Probe Host" Style="{StaticResource ActionBtnStyle}" Command="{Binding ProbeExtensionCommand}" Margin="0,0,8,0" />
-                    <Button Content="Pause Monitoring" Style="{StaticResource ActionBtnStyle}" Command="{Binding PauseExtensionCommand}" />
-                  </StackPanel>
-                </StackPanel>
-              </Border>
-
-              <!-- MCP Bridge -->
-              <Border Style="{StaticResource CardStyle}">
-                <StackPanel>
-                  <DockPanel Margin="0,0,0,10">
-                    <TextBlock DockPanel.Dock="Right" Text="{Binding McpStateLabel}" FontWeight="SemiBold" />
-                    <StackPanel>
-                      <TextBlock Text="MCP Bridge &amp; Antigravity Desktop" FontSize="15" FontWeight="SemiBold" />
-                      <TextBlock Text="Verifies local broker-mcp.js + Worker DPAPI + Broker connectivity. Antigravity Desktop lifecycle is externally managed." FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
-                    </StackPanel>
-                  </DockPanel>
-                  <TextBlock Text="{Binding McpRowSummary}" FontFamily="Consolas" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,10" />
-                  <StackPanel Orientation="Horizontal">
-                    <Button Content="Probe MCP" Style="{StaticResource ActionBtnStyle}" Command="{Binding ProbeMcpCommand}" Margin="0,0,8,0" />
-                    <Button Content="Pause Monitoring" Style="{StaticResource ActionBtnStyle}" Command="{Binding PauseMcpCommand}" />
-                  </StackPanel>
+                  <TextBlock Text="{Binding PetConsumerSummary}" Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" TextWrapping="Wrap" Margin="0,12,0,0" />
                 </StackPanel>
               </Border>
             </StackPanel>
 
-            <!-- 3. ACTIVITY -->
+            <!-- 3. BROWSER EXTENSIONS -->
+            <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=BrowserExtensions}">
+              <Border Style="{StaticResource CardStyle}">
+                <DockPanel>
+                  <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitchStyle}" IsChecked="{Binding IsBrowserExtensionsEnabled, Mode=OneWay}" Command="{Binding ToggleBrowserExtensionsCommand}" IsEnabled="{Binding CanToggleBrowserExtensions}" AutomationProperties.Name="Browser Extensions On Off Switch" />
+                  <StackPanel>
+                    <TextBlock Text="Enable Browser Extensions" FontSize="16" FontWeight="Bold" />
+                    <TextBlock Text="Control whether browser extensions can connect to Governance. Turning this off does not affect PET." Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" Margin="0,2,0,0" TextWrapping="Wrap" />
+                  </StackPanel>
+                </DockPanel>
+              </Border>
+
+              <Border Style="{StaticResource CardStyle}">
+                <StackPanel>
+                  <TextBlock Text="Supported Browsers" FontSize="15" FontWeight="Bold" Margin="0,0,0,12" />
+
+                  <Border Style="{StaticResource MiniCardStyle}" Margin="0,0,0,10">
+                    <DockPanel>
+                      <Border DockPanel.Dock="Right" Background="{DynamicResource BgSurfaceBrush}" BorderBrush="{DynamicResource BorderStrongBrush}" BorderThickness="1" CornerRadius="99" Padding="10,4" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding EdgeIntegrationStatusLabel}" FontSize="12" FontWeight="SemiBold" />
+                      </Border>
+                      <StackPanel>
+                        <TextBlock Text="Microsoft Edge" FontSize="14" FontWeight="Bold" />
+                        <TextBlock Text="{Binding EdgeIntegrationDetailLabel}" Foreground="{DynamicResource TextMutedBrush}" FontSize="12" Margin="0,2,0,0" TextWrapping="Wrap" />
+                      </StackPanel>
+                    </DockPanel>
+                  </Border>
+
+                  <Border Style="{StaticResource MiniCardStyle}" Margin="0,0,0,10">
+                    <DockPanel>
+                      <Border DockPanel.Dock="Right" Background="{DynamicResource BgSurfaceBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1" CornerRadius="99" Padding="10,4" VerticalAlignment="Center">
+                        <TextBlock Text="Planned — Not Yet Supported" Foreground="{DynamicResource TextMutedBrush}" FontSize="11.5" />
+                      </Border>
+                      <StackPanel>
+                        <TextBlock Text="Google Chrome" FontSize="14" FontWeight="SemiBold" />
+                        <TextBlock Text="Support for Google Chrome is planned for a future update." Foreground="{DynamicResource TextMutedBrush}" FontSize="12" Margin="0,2,0,0" />
+                      </StackPanel>
+                    </DockPanel>
+                  </Border>
+
+                  <Border Style="{StaticResource MiniCardStyle}">
+                    <DockPanel>
+                      <Border DockPanel.Dock="Right" Background="{DynamicResource BgSurfaceBrush}" BorderBrush="{DynamicResource BorderBrushMain}" BorderThickness="1" CornerRadius="99" Padding="10,4" VerticalAlignment="Center">
+                        <TextBlock Text="Planned — Not Yet Supported" Foreground="{DynamicResource TextMutedBrush}" FontSize="11.5" />
+                      </Border>
+                      <StackPanel>
+                        <TextBlock Text="Opera GX" FontSize="14" FontWeight="SemiBold" />
+                        <TextBlock Text="Support for Opera GX is planned for a future update." Foreground="{DynamicResource TextMutedBrush}" FontSize="12" Margin="0,2,0,0" />
+                      </StackPanel>
+                    </DockPanel>
+                  </Border>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+
+            <!-- 4. ACTIVITY -->
             <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=Activity}">
-              <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
-                <Button Content="Tasks" Style="{StaticResource ActionBtnStyle}" Click="OnTasksTabClick" Margin="0,0,8,0" />
-                <Button Content="Events" Style="{StaticResource ActionBtnStyle}" Click="OnEventsTabClick" />
-              </StackPanel>
-
-              <Border Style="{StaticResource CardStyle}" Visibility="{Binding IsTasksTab, Converter={StaticResource BoolToVis}}">
+              <Border Style="{StaticResource CardStyle}">
                 <StackPanel>
-                  <DockPanel Margin="0,0,0,10">
-                    <ComboBox DockPanel.Dock="Right" Width="180" SelectedValuePath="Content" SelectedValue="{Binding TaskStateFilter}">
-                      <ComboBoxItem Content="ALL" />
-                      <ComboBoxItem Content="AWAITING_APPROVAL" />
-                      <ComboBoxItem Content="QUEUED" />
-                      <ComboBoxItem Content="RUNNING" />
-                      <ComboBoxItem Content="COMPLETED" />
-                      <ComboBoxItem Content="FAILED" />
-                      <ComboBoxItem Content="CANCELLED" />
-                    </ComboBox>
-                    <TextBlock Text="Broker Task Queue" FontSize="15" FontWeight="SemiBold" />
+                  <DockPanel Margin="0,0,0,12">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                      <Button Content="Tasks" Style="{StaticResource ActionBtnStyle}" Click="OnTasksTabClick" Margin="0,0,6,0" />
+                      <Button Content="Recent Activity" Style="{StaticResource ActionBtnStyle}" Click="OnEventsTabClick" />
+                    </StackPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                      <ComboBox Width="150" SelectedValuePath="Content" SelectedValue="{Binding TaskStateFilter}" Visibility="{Binding IsTasksTab, Converter={StaticResource BoolToVis}}">
+                        <ComboBoxItem Content="ALL" />
+                        <ComboBoxItem Content="RUNNING" />
+                        <ComboBoxItem Content="QUEUED" />
+                        <ComboBoxItem Content="AWAITING_APPROVAL" />
+                        <ComboBoxItem Content="COMPLETED" />
+                        <ComboBoxItem Content="FAILED" />
+                      </ComboBox>
+                      <TextBox Width="220" Text="{Binding EventSearch, UpdateSourceTrigger=PropertyChanged}" Visibility="{Binding IsEventsTab, Converter={StaticResource BoolToVis}}" />
+                    </StackPanel>
                   </DockPanel>
-                  <DataGrid ItemsSource="{Binding FilteredTasks}" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column" Background="{DynamicResource BgCanvasBrush}" Foreground="{DynamicResource TextPrimaryBrush}" MaxHeight="440">
+
+                  <DataGrid ItemsSource="{Binding FilteredTasks}" AutoGenerateColumns="False" IsReadOnly="True" Height="420" Visibility="{Binding IsTasksTab, Converter={StaticResource BoolToVis}}">
                     <DataGrid.Columns>
-                      <DataGridTextColumn Header="Task ID" Binding="{Binding Id}" Width="180" />
-                      <DataGridTextColumn Header="Gen" Binding="{Binding ExecutionGen}" Width="60" />
-                      <DataGridTextColumn Header="State" Binding="{Binding State}" Width="140" />
-                      <DataGridTextColumn Header="Updated" Binding="{Binding UpdatedAt}" Width="180" />
+                      <DataGridTextColumn Header="Task" Binding="{Binding Id}" Width="140" />
+                      <DataGridTextColumn Header="Status" Binding="{Binding State}" Width="140" />
                       <DataGridTextColumn Header="Summary" Binding="{Binding Summary}" Width="*" />
+                      <DataGridTextColumn Header="Updated" Binding="{Binding UpdatedAt}" Width="170" />
                     </DataGrid.Columns>
                   </DataGrid>
-                </StackPanel>
-              </Border>
 
-              <Border Style="{StaticResource CardStyle}" Visibility="{Binding IsEventsTab, Converter={StaticResource BoolToVis}}">
-                <StackPanel>
-                  <DockPanel Margin="0,0,0,10">
-                    <TextBox DockPanel.Dock="Right" Width="260" Padding="6,4" Text="{Binding EventSearch, UpdateSourceTrigger=PropertyChanged}" Background="{DynamicResource BgInputBrush}" Foreground="{DynamicResource TextPrimaryBrush}" />
-                    <TextBlock Text="Event Timeline" FontSize="15" FontWeight="SemiBold" />
-                  </DockPanel>
-                  <DataGrid ItemsSource="{Binding FilteredEvents}" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column" Background="{DynamicResource BgCanvasBrush}" Foreground="{DynamicResource TextPrimaryBrush}" MaxHeight="440">
+                  <DataGrid ItemsSource="{Binding FilteredEvents}" AutoGenerateColumns="False" IsReadOnly="True" Height="420" Visibility="{Binding IsEventsTab, Converter={StaticResource BoolToVis}}">
                     <DataGrid.Columns>
-                      <DataGridTextColumn Header="Seq" Binding="{Binding Seq}" Width="70" />
-                      <DataGridTextColumn Header="Timestamp" Binding="{Binding Timestamp}" Width="180" />
-                      <DataGridTextColumn Header="Type" Binding="{Binding EventType}" Width="170" />
-                      <DataGridTextColumn Header="Outcome" Binding="{Binding Outcome}" Width="130" />
-                      <DataGridTextColumn Header="Summary" Binding="{Binding Summary}" Width="*" />
+                      <DataGridTextColumn Header="#" Binding="{Binding Seq}" Width="60" />
+                      <DataGridTextColumn Header="Activity" Binding="{Binding EventType}" Width="180" />
+                      <DataGridTextColumn Header="Outcome" Binding="{Binding Outcome}" Width="110" />
+                      <DataGridTextColumn Header="Details" Binding="{Binding Summary}" Width="*" />
+                      <DataGridTextColumn Header="Time" Binding="{Binding Timestamp}" Width="170" />
                     </DataGrid.Columns>
                   </DataGrid>
                 </StackPanel>
               </Border>
             </StackPanel>
 
-            <!-- 4. SECURITY & CREDENTIALS -->
-            <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=Security}">
+            <!-- 5. SETTINGS -->
+            <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=Settings}">
               <Border Style="{StaticResource CardStyle}">
                 <StackPanel>
-                  <TextBlock Text="Windows DPAPI Role Credentials" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,4" />
-                  <TextBlock Text="Protected under CurrentUser DPAPI and restrictive NTFS ACLs. Plaintext tokens are never exposed to the UI." FontSize="12" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,12" />
-                  <ItemsControl ItemsSource="{Binding CredentialRoles}">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate>
-                        <Border Style="{StaticResource MiniCardStyle}" Margin="0,0,0,8">
-                          <DockPanel>
-                            <TextBlock DockPanel.Dock="Right" Text="{Binding Status}" FontWeight="SemiBold" />
-                            <StackPanel>
-                              <TextBlock Text="{Binding Role}" FontWeight="Bold" />
-                              <TextBlock Text="{Binding KeyId, StringFormat='Key ID: {0}'}" FontFamily="Consolas" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
-                              <TextBlock Text="{Binding CreatedAt, StringFormat='Created: {0}'}" FontFamily="Consolas" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
-                              <TextBlock Text="{Binding AclOk, StringFormat='NTFS ACL Healthy: {0}'}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
-                            </StackPanel>
-                          </DockPanel>
-                        </Border>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
+                  <TextBlock Text="Appearance" FontSize="15" FontWeight="Bold" Margin="0,0,0,10" />
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="{Binding ThemeToggleLabel}" Style="{StaticResource ActionBtnStyle}" Click="OnToggleThemeClick" />
+                    <StackPanel>
+                      <TextBlock Text="Color Theme" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding ThemeDisplayLabel, StringFormat=Current theme: {0}}" Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" Margin="0,2,0,0" />
+                    </StackPanel>
+                  </DockPanel>
                 </StackPanel>
               </Border>
+
               <Border Style="{StaticResource CardStyle}">
                 <StackPanel>
-                  <TextBlock Text="Session &amp; Authorization Boundaries" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8" />
-                  <TextBlock Text="· Transport Scope: 127.0.0.1 loopback only (Host + Origin + Sec-Fetch-Site validated)" Margin="0,0,0,4" />
-                  <TextBlock Text="· Session Protection: HttpOnly + SameSite=Strict session cookie + in-memory CSRF token per process" Margin="0,0,0,4" />
-                  <TextBlock Text="· Authorization Plane: Governance Broker enforces role separation (owner / worker / pet) and PET policy" />
+                  <TextBlock Text="Shortcuts &amp; Application" FontSize="15" FontWeight="Bold" Margin="0,0,0,10" />
+                  <DockPanel Margin="0,0,0,12">
+                    <Button DockPanel.Dock="Right" Content="Open Quick Actions" Style="{StaticResource ActionBtnStyle}" Click="OnOpenCommandPaletteClick" />
+                    <StackPanel>
+                      <TextBlock Text="Command Palette" FontWeight="SemiBold" />
+                      <TextBlock Text="Press Ctrl+K anywhere in Governance Desktop to jump to any page or action." Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" Margin="0,2,0,0" />
+                    </StackPanel>
+                  </DockPanel>
+                  <Separator Background="{DynamicResource BorderBrushMain}" Margin="0,0,0,12" />
+                  <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="Quit Governance" Style="{StaticResource DangerBtnStyle}" Command="{Binding QuitGovernanceCommand}" />
+                    <StackPanel>
+                      <TextBlock Text="Close Desktop App" FontWeight="SemiBold" />
+                      <TextBlock Text="Closes Governance Desktop while leaving background services running." Foreground="{DynamicResource TextMutedBrush}" FontSize="12.5" Margin="0,2,0,0" />
+                    </StackPanel>
+                  </DockPanel>
                 </StackPanel>
               </Border>
             </StackPanel>
 
-            <!-- 5. DIAGNOSTICS & RECOVERY -->
+            <!-- 6. ADVANCED DIAGNOSTICS -->
             <StackPanel Visibility="{Binding ActiveView, Converter={StaticResource EnumToVis}, ConverterParameter=Diagnostics}">
               <Border Style="{StaticResource CardStyle}">
                 <StackPanel>
                   <DockPanel Margin="0,0,0,10">
-                    <Button DockPanel.Dock="Right" Content="Run Diagnostics" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding RunDiagnosticsCommand}" />
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                      <Button Content="Auto-start All" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding AutostartCommand}" Margin="0,0,6,0" />
+                      <Button Content="Start Broker" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding StartBrokerCommand}" Margin="0,0,6,0" />
+                      <Button Content="Restart" Style="{StaticResource ActionBtnStyle}" Command="{Binding RestartBrokerCommand}" Margin="0,0,6,0" />
+                      <Button Content="Stop" Style="{StaticResource DangerBtnStyle}" Command="{Binding StopBrokerCommand}" />
+                    </StackPanel>
                     <StackPanel>
-                      <TextBlock Text="Read-Only Diagnostics &amp; Inspection" FontSize="15" FontWeight="SemiBold" />
-                      <TextBlock Text="Executes non-mutating Broker health, task, subscription, and Edge Native Messaging checks." FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
+                      <TextBlock Text="Governance Broker &amp; Supervisor" FontSize="15" FontWeight="Bold" />
+                      <TextBlock Text="{Binding BrokerRowSummary}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2,0,0" />
                     </StackPanel>
                   </DockPanel>
-                  <ItemsControl ItemsSource="{Binding DiagnosticChecks}">
-                    <ItemsControl.ItemTemplate>
-                      <DataTemplate>
-                        <Border Style="{StaticResource MiniCardStyle}" Margin="0,0,0,6">
-                          <DockPanel>
-                            <TextBlock DockPanel.Dock="Right" Text="{Binding Status}" FontWeight="SemiBold" />
-                            <StackPanel>
-                              <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                              <TextBlock Text="{Binding Detail}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
-                            </StackPanel>
-                          </DockPanel>
-                        </Border>
-                      </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                  </ItemsControl>
+                  <TextBlock Text="{Binding BrokerSessionPolicyLabel}" Foreground="{DynamicResource TextMutedBrush}" FontSize="12" />
+                  <TextBlock Text="{Binding BrokerLastOpLabel}" FontFamily="Consolas" FontSize="11.5" Margin="0,4,0,0" />
+                  <TextBlock Text="{Binding BrokerLastErrorLabel}" Foreground="{DynamicResource ErrFgBrush}" FontSize="12" Margin="0,4,0,0" Visibility="{Binding BrokerLastErrorLabel, Converter={StaticResource NonEmptyToVis}}" />
+                  <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                    <Button Content="Adopt External Broker" Style="{StaticResource ActionBtnStyle}" Command="{Binding AdoptBrokerCommand}" Visibility="{Binding CanAdoptExternal, Converter={StaticResource BoolToVis}}" Margin="0,0,6,0" />
+                    <Button Content="Recover Stale Lock" Style="{StaticResource DangerBtnStyle}" Command="{Binding RecoverStaleLockCommand}" Visibility="{Binding CanRecoverStaleLock, Converter={StaticResource BoolToVis}}" />
+                  </StackPanel>
                 </StackPanel>
               </Border>
 
               <Border Style="{StaticResource CardStyle}">
                 <StackPanel>
-                  <TextBlock Text="2. Edge Native Messaging Registration &amp; Manifest Inspection" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8" />
-                  <TextBlock Text="{Binding EdgeNmStatusLabel, StringFormat='Status: {0}'}" FontWeight="SemiBold" Margin="0,0,0,4" />
-                  <TextBlock Text="{Binding EdgeNmAllowedIdsLabel, StringFormat='Allowed Extensions: {0}'}" FontFamily="Consolas" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" Margin="0,0,0,4" />
-                  <TextBlock Text="{Binding EdgeNmDetailLabel}" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+                  <TextBlock Text="Bridge Probes &amp; Policies" FontSize="15" FontWeight="Bold" Margin="0,0,0,10" />
+                  <DockPanel Margin="0,0,0,10">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                      <Button Content="Probe MCP" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding ProbeMcpCommand}" Margin="0,0,6,0" />
+                      <Button Content="Pause MCP" Style="{StaticResource ActionBtnStyle}" Command="{Binding PauseMcpCommand}" />
+                    </StackPanel>
+                    <StackPanel>
+                      <TextBlock Text="MCP Bridge" FontWeight="SemiBold" />
+                      <TextBlock Text="{Binding McpRowSummary}" FontSize="12" Foreground="{DynamicResource TextMutedBrush}" />
+                    </StackPanel>
+                  </DockPanel>
+                  <Separator Background="{DynamicResource BorderBrushMain}" Margin="0,0,0,10" />
+                  <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                      <Button Content="Probe Host" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding ProbeExtensionCommand}" Margin="0,0,6,0" />
+                      <Button Content="Pause Host" Style="{StaticResource ActionBtnStyle}" Command="{Binding PauseExtensionCommand}" />
+                    </StackPanel>
+                    <StackPanel>
+                      <TextBlock Text="Extension Host &amp; Native Messaging" FontWeight="SemiBold" />
+                      <TextBlock FontSize="12" Foreground="{DynamicResource TextMutedBrush}">
+                        <Run Text="Probe: " /><Run Text="{Binding ExtensionHostProbeLabel, Mode=OneWay}" />
+                        <Run Text=" · PET: " /><Run Text="{Binding PetPolicyLabel, Mode=OneWay}" />
+                        <Run Text=" · Ext Policy: " /><Run Text="{Binding ExtensionPolicyLabel, Mode=OneWay}" />
+                        <Run Text=" · Edge NM: " /><Run Text="{Binding EdgeNmStatusLabel, Mode=OneWay}" />
+                      </TextBlock>
+                    </StackPanel>
+                  </DockPanel>
+                  <TextBlock Text="{Binding EdgeNmDetailLabel}" FontFamily="Consolas" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,8,0,0" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding EdgeNmAllowedIdsLabel, StringFormat=Allowed Edge Extension IDs: {0}}" FontFamily="Consolas" FontSize="11.5" Foreground="{DynamicResource TextMutedBrush}" Margin="0,2,0,0" TextWrapping="Wrap" />
                 </StackPanel>
               </Border>
 
-              <!-- Section 3: Collapsible Diagnostics Telemetry (collapsed by default, bounded scrollable, Copy Telemetry) -->
               <Border Style="{StaticResource CardStyle}">
-                <Expander Header="3. Bridge Readiness Probe Telemetry" IsExpanded="{Binding IsTelemetryExpanded}" Foreground="{DynamicResource TextPrimaryBrush}" FontSize="14" FontWeight="SemiBold">
+                <StackPanel>
+                  <TextBlock Text="Windows DPAPI Credentials &amp; ACLs" FontSize="15" FontWeight="Bold" Margin="0,0,0,8" />
+                  <DataGrid ItemsSource="{Binding CredentialRoles}" AutoGenerateColumns="False" IsReadOnly="True" Height="155">
+                    <DataGrid.Columns>
+                      <DataGridTextColumn Header="Role" Binding="{Binding Role}" Width="90" />
+                      <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="165" />
+                      <DataGridTextColumn Header="ACL" Binding="{Binding AclOk}" Width="65" />
+                      <DataGridTextColumn Header="Key ID" Binding="{Binding KeyId}" Width="150" />
+                      <DataGridTextColumn Header="Recovery" Binding="{Binding Recovery}" Width="*" />
+                    </DataGrid.Columns>
+                  </DataGrid>
+                </StackPanel>
+              </Border>
+
+              <Border Style="{StaticResource CardStyle}">
+                <StackPanel>
+                  <DockPanel Margin="0,0,0,10">
+                    <Button DockPanel.Dock="Right" Content="Run Diagnostics" Style="{StaticResource PrimaryBtnStyle}" Command="{Binding RunDiagnosticsCommand}" />
+                    <TextBlock Text="Read-Only Diagnostic Checks" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+                  </DockPanel>
+                  <DataGrid ItemsSource="{Binding DiagnosticChecks}" AutoGenerateColumns="False" IsReadOnly="True" Height="160">
+                    <DataGrid.Columns>
+                      <DataGridTextColumn Header="Check" Binding="{Binding Name}" Width="240" />
+                      <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="90" />
+                      <DataGridTextColumn Header="Latency (ms)" Binding="{Binding LatencyMs}" Width="95" />
+                      <DataGridTextColumn Header="Detail" Binding="{Binding Detail}" Width="*" />
+                    </DataGrid.Columns>
+                  </DataGrid>
+                </StackPanel>
+              </Border>
+
+              <Border Style="{StaticResource CardStyle}">
+                <Expander Header="Raw Bridge Telemetry" IsExpanded="{Binding IsTelemetryExpanded}" Foreground="{DynamicResource TextPrimaryBrush}">
                   <StackPanel Margin="0,10,0,0">
-                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,8">
-                      <Button Content="Copy Telemetry" Style="{StaticResource ActionBtnStyle}" Click="OnCopyTelemetryClick" />
-                    </StackPanel>
-                    <TextBox Text="{Binding TelemetryJson, Mode=OneWay}"
-                             IsReadOnly="True"
-                             MaxHeight="350"
-                             VerticalScrollBarVisibility="Auto"
-                             HorizontalScrollBarVisibility="Auto"
-                             FontFamily="Consolas"
-                             FontSize="12"
-                             Background="{DynamicResource BgCanvasBrush}"
-                             Foreground="{DynamicResource TextPrimaryBrush}"
-                             BorderBrush="{DynamicResource BorderBrushMain}"
-                             Padding="10"
-                             TextWrapping="NoWrap" />
+                    <Button Content="Copy Telemetry JSON" Style="{StaticResource ActionBtnStyle}" Click="OnCopyTelemetryClick" HorizontalAlignment="Left" Margin="0,0,0,8" />
+                    <TextBox Text="{Binding TelemetryJson, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" FontSize="11.5" TextWrapping="Wrap" MaxHeight="200" VerticalScrollBarVisibility="Auto" />
                   </StackPanel>
                 </Expander>
               </Border>
