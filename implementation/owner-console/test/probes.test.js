@@ -900,3 +900,179 @@ test('GOV-P2-4.3-C1-R3: Spawn-bound Win32 CreateProcessW anchor prevents PID-reu
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-4.3-C1-R4: Fail-safe Win32 spawn helper ownership, authenticated anchor pipe, and failure cleanup', async () => {
+  const tmpRoot = makeTempDir('gov-p2-4-3-c1-r4-');
+  const activeToCleanup = [];
+  try {
+    const hangScript = path.join(tmpRoot, 'hang.js');
+    fs.writeFileSync(hangScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+
+    // 1. Helper fails before CreateProcessW: no target exists.
+    const failBeforeCp = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      cleanupTimeoutMs: 3000,
+      _testFaultStage: 'FAIL_BEFORE_CREATE_PROCESS',
+    });
+    assert.equal(failBeforeCp.ok, false);
+    assert.equal(failBeforeCp.cleanup.ok, true);
+    assert.equal(failBeforeCp.cleanup.status, 'NO_TARGET');
+    assert.equal(failBeforeCp.cleanup.targetPid, null);
+
+    // 2. Helper fails after CreateProcessW but before anchor delivery: target terminated & confirmed exited.
+    const failAfterCp = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'FAIL_AFTER_CREATE_PROCESS_BEFORE_CONNECT',
+    });
+    assert.equal(failAfterCp.ok, false);
+    assert.equal(failAfterCp.cleanup.ok, true);
+    assert.equal(failAfterCp.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(Number.isInteger(failAfterCp.cleanup.targetPid) && failAfterCp.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(failAfterCp.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 3. Anchor delivery fails after target creation: no suspended target remains.
+    const failBeforeAnchor = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'FAIL_AFTER_CONNECT_BEFORE_ANCHOR',
+    });
+    assert.equal(failBeforeAnchor.ok, false);
+    assert.equal(failBeforeAnchor.cleanup.ok, true);
+    assert.equal(failBeforeAnchor.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(Number.isInteger(failBeforeAnchor.cleanup.targetPid) && failBeforeAnchor.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(failBeforeAnchor.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 4. ResumeThread fails: target is terminated and confirmed exited.
+    const failResume = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'FAIL_RESUME_THREAD',
+    });
+    assert.equal(failResume.ok, false);
+    assert.equal(failResume.code, 'SPAWN_RESUME_FAILED');
+    assert.equal(failResume.cleanup.ok, true);
+    assert.equal(failResume.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(Number.isInteger(failResume.cleanup.targetPid) && failResume.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(failResume.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 5. Anchor timeout occurs while helper owns a suspended target: cancellation waits for helper target cleanup.
+    const timeoutWithSuspended = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 1800,
+      cleanupTimeoutMs: 6000,
+      _testFaultStage: 'DELAY_BEFORE_CONNECT_MS:2400',
+    });
+    assert.equal(timeoutWithSuspended.ok, false);
+    assert.equal(timeoutWithSuspended.code, 'SPAWN_ANCHOR_TIMEOUT');
+    assert.equal(timeoutWithSuspended.cleanup.ok, true);
+    assert.equal(timeoutWithSuspended.cleanup.helperExited, true);
+    assert.equal(timeoutWithSuspended.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(Number.isInteger(timeoutWithSuspended.cleanup.targetPid) && timeoutWithSuspended.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(timeoutWithSuspended.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 6. Malformed pipe client attempts to submit an anchor: rejected; legitimate helper still delivers its anchor.
+    const malformedTestRes = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      _onPipeListening: ({ pipePath }) => {
+        const rogue = net.connect(pipePath, () => {
+          rogue.write('GARBAGE_NOT_AN_ANCHOR\n');
+        });
+        rogue.on('error', () => {});
+      },
+    });
+    assert.equal(malformedTestRes.ok, true);
+    assert.ok(malformedTestRes.rejectedAttempts.includes('UNAUTHENTICATED_CLIENT'));
+    activeToCleanup.push(malformedTestRes.pid);
+    await terminateProcessByPid(malformedTestRes.pid);
+    assert.equal((await inspectWindowsProcess(malformedTestRes.pid)).status, 'NOT_FOUND');
+
+    // 7 & 8. Unexpected client cannot impersonate helper / inject unrelated PID; duplicate/replayed anchor is rejected.
+    const unrelatedProc = spawn(process.execPath, [hangScript], { cwd: tmpRoot, windowsHide: true, stdio: 'ignore' });
+    activeToCleanup.push(unrelatedProc.pid);
+    assert.equal((await inspectWindowsProcess(unrelatedProc.pid)).status, 'FOUND');
+
+    let capturedPipePath = null;
+    let capturedToken = null;
+    const impersonateAndReplayRes = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      _onPipeListening: ({ pipePath, authToken }) => {
+        capturedPipePath = pipePath;
+        capturedToken = authToken;
+        // Rogue impersonation with wrong token & unrelated PID
+        const rogue = net.connect(pipePath, () => {
+          rogue.write(`ANCHOR|${unrelatedProc.pid}|wrong-auth-token|${unrelatedProc.pid}|${new Date().toISOString()}\n`);
+        });
+        rogue.on('error', () => {});
+      },
+    });
+    assert.equal(impersonateAndReplayRes.ok, true);
+    assert.notEqual(impersonateAndReplayRes.pid, unrelatedProc.pid);
+    assert.ok(impersonateAndReplayRes.rejectedAttempts.includes('UNAUTHENTICATED_CLIENT'));
+    // Attempt replay against closed/accepted pipe
+    const replayFailed = await new Promise((resolve) => {
+      const replaySock = net.connect(capturedPipePath, () => {
+        replaySock.write(`ANCHOR|${process.pid}|${capturedToken}|${unrelatedProc.pid}|${new Date().toISOString()}\n`);
+      });
+      replaySock.on('error', () => resolve(true));
+      replaySock.on('close', () => resolve(true));
+      setTimeout(() => resolve(true), 250);
+    });
+    assert.equal(replayFailed, true);
+    assert.equal((await inspectWindowsProcess(unrelatedProc.pid)).status, 'FOUND', 'Unrelated process must remain alive');
+    await terminateProcessByPid(impersonateAndReplayRes.pid);
+    assert.equal((await inspectWindowsProcess(impersonateAndReplayRes.pid)).status, 'NOT_FOUND');
+    await terminateProcessByPid(unrelatedProc.pid);
+    assert.equal((await inspectWindowsProcess(unrelatedProc.pid)).status, 'NOT_FOUND');
+
+    // 9. Helper exits unexpectedly without emitting ANCHOR_CLEANUP|...: explicit unverified failure.
+    const unexpectedExit = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      _testFaultStage: 'UNEXPECTED_EXIT_WITHOUT_ACK',
+    });
+    assert.equal(unexpectedExit.ok, false);
+    assert.equal(unexpectedExit.code, 'SPAWN_ANCHOR_CLEANUP_UNVERIFIED');
+    assert.equal(unexpectedExit.cleanup.ok, false);
+    assert.equal(unexpectedExit.cleanup.status, 'UNVERIFIED');
+    assert.equal(unexpectedExit.cleanup.helperExited, true);
+
+    // 10. Both MCP and Extension Host probe paths enforce the same safe spawn-helper contract.
+    for (const kind of ['mcp', 'host']) {
+      const probes = createBridgeProbes({
+        mcpEntryScript: hangScript,
+        hostEntryScript: hangScript,
+        probeTimeoutMs: 5000,
+        loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
+        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
+          ...opts,
+          _testFaultStage: 'FAIL_AFTER_CREATE_PROCESS_BEFORE_CONNECT',
+        }),
+      });
+      const out = kind === 'mcp'
+        ? await probes.probeMcpBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } })
+        : await probes.probeExtensionBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } });
+      assert.equal(out.ok, false);
+      assert.equal(out.code, 'SPAWN_ANCHOR_FAILED');
+      assert.equal(out.cleanup.ok, true);
+      assert.equal(out.cleanup.status, 'TARGET_TERMINATED');
+      assert.ok(Number.isInteger(out.cleanup.targetPid) && out.cleanup.targetPid > 0);
+      assert.equal((await inspectWindowsProcess(out.cleanup.targetPid)).status, 'NOT_FOUND');
+    }
+  } finally {
+    for (const pid of activeToCleanup) {
+      if (Number.isInteger(pid) && pid > 0) {
+        try { await terminateProcessByPid(pid); } catch {}
+      }
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

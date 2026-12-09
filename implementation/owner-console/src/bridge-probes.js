@@ -502,27 +502,33 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
   const anchorTimeoutMs = Number.isInteger(spawnOptions.anchorTimeoutMs) && spawnOptions.anchorTimeoutMs > 0
     ? spawnOptions.anchorTimeoutMs
     : 5000;
+  const cleanupTimeoutMs = Number.isInteger(spawnOptions.cleanupTimeoutMs) && spawnOptions.cleanupTimeoutMs > 0
+    ? spawnOptions.cleanupTimeoutMs
+    : 4000;
   const resolvedExe = path.resolve(exePath);
   const scriptArgs = Array.isArray(args) ? args : [];
   const cmdLine = [`"${resolvedExe}"`, ...scriptArgs.map((a) => `"${String(a).replace(/"/g, '\\"')}"`)].join(' ');
   const cwd = spawnOptions.cwd ? path.resolve(spawnOptions.cwd) : path.dirname(resolvedExe);
+  const faultStage = typeof spawnOptions._testFaultStage === 'string' ? spawnOptions._testFaultStage : '';
 
   const pipeShortName = `gov-probe-anchor-${process.pid}-${crypto.randomUUID()}`;
   const pipePath = `\\\\.\\pipe\\${pipeShortName}`;
+  const authToken = crypto.randomBytes(32).toString('hex');
 
-  const pipeB64 = Buffer.from(pipeShortName, 'utf8').toString('base64');
-  const exeB64 = Buffer.from(resolvedExe, 'utf8').toString('base64');
-  const cmdB64 = Buffer.from(cmdLine, 'utf8').toString('base64');
-  const cwdB64 = Buffer.from(cwd, 'utf8').toString('base64');
-
+  // Pipe name and per-invocation authToken are passed strictly via private stdin pipe, never CLI/env/logs.
   const psScript = [
     '$ErrorActionPreference = "Stop"',
+    '$cfgLine = [Console]::In.ReadLine()',
+    'if ([string]::IsNullOrEmpty($cfgLine)) { [Console]::Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|Missing stdin config"); exit 120 }',
+    '$cfg = $cfgLine | ConvertFrom-Json',
     'Add-Type -TypeDefinition @"',
     'using System;',
+    'using System.Diagnostics;',
     'using System.IO;',
     'using System.IO.Pipes;',
     'using System.Runtime.InteropServices;',
     'using System.Text;',
+    'using System.Threading;',
     'public class GovSpawnAnchor {',
     '  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]',
     '  public struct STARTUPINFO {',
@@ -550,7 +556,44 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetExitCodeProcess(IntPtr h, out int code);',
     '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool TerminateProcess(IntPtr h, uint code);',
     '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);',
-    '  public static int Run(string pipeName, string exe, string cmdLine, string cwd) {',
+    '  private static string ReadPipeLine(NamedPipeClientStream pipe, int timeoutMs) {',
+    '    var sb = new StringBuilder();',
+    '    var buf = new byte[1];',
+    '    var sw = Stopwatch.StartNew();',
+    '    while (sw.ElapsedMilliseconds < timeoutMs) {',
+    '      int remaining = Math.Max(1, timeoutMs - (int)sw.ElapsedMilliseconds);',
+    '      var task = pipe.ReadAsync(buf, 0, 1);',
+    '      if (!task.Wait(remaining)) return null;',
+    '      int n = task.Result;',
+    '      if (n <= 0) return null;',
+    '      char c = (char)buf[0];',
+    '      if (c == \'\\n\') return sb.ToString().Trim();',
+    '      if (c != \'\\r\') sb.Append(c);',
+    '      if (sb.Length > 256) return null;',
+    '    }',
+    '    return null;',
+    '  }',
+    '  private static void CleanupSuspendedTarget(IntPtr hProcess, int pid, string reason) {',
+    '    if (hProcess == IntPtr.Zero) {',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|" + reason);',
+    '      return;',
+    '    }',
+    '    try { TerminateProcess(hProcess, 1); } catch {}',
+    '    uint w = WaitForSingleObject(hProcess, 3500);',
+    '    if (w == 0) {',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|TARGET_TERMINATED|" + pid + "|" + reason);',
+    '    } else {',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|TARGET_CLEANUP_FAILED|" + pid + "|WaitResult=" + w + ";" + reason);',
+    '    }',
+    '  }',
+    '  public static int Run(string pipeName, string authToken, string exe, string cmdLine, string cwd, string faultStage) {',
+    '    if (faultStage == "FAIL_BEFORE_CREATE_PROCESS") {',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|Injected failure before CreateProcessW");',
+    '      return 128;',
+    '    }',
+    '    if (faultStage == "UNEXPECTED_EXIT_WITHOUT_ACK") {',
+    '      return 199;',
+    '    }',
     '    var si = new STARTUPINFO();',
     '    si.cb = Marshal.SizeOf(typeof(STARTUPINFO));',
     '    si.dwFlags = 0x00000100;',
@@ -560,38 +603,64 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '    PROCESS_INFORMATION pi;',
     '    var sbCmd = new StringBuilder(cmdLine);',
     '    if (!CreateProcessW(exe, sbCmd, IntPtr.Zero, IntPtr.Zero, true, 0x00000004u | 0x08000000u, IntPtr.Zero, cwd, ref si, out pi)) {',
-    '      Console.Error.WriteLine("CreateProcessW failed: " + Marshal.GetLastWin32Error());',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|CreateProcessW failed: " + Marshal.GetLastWin32Error());',
     '      return 127;',
     '    }',
+    '    bool handedOff = false;',
+    '    int pid = 0;',
     '    try {',
-    '      int pid = GetProcessId(pi.hProcess);',
+    '      pid = GetProcessId(pi.hProcess);',
+    '      if (faultStage == "FAIL_AFTER_CREATE_PROCESS_BEFORE_CONNECT") {',
+    '        CleanupSuspendedTarget(pi.hProcess, pid, "Injected failure after CreateProcessW");',
+    '        return 126;',
+    '      }',
+    '      if (!string.IsNullOrEmpty(faultStage) && faultStage.StartsWith("DELAY_BEFORE_CONNECT_MS:")) {',
+    '        int delayMs = 0;',
+    '        int.TryParse(faultStage.Substring("DELAY_BEFORE_CONNECT_MS:".Length), out delayMs);',
+    '        if (delayMs > 0) Thread.Sleep(delayMs);',
+    '      }',
     '      long ct, et, kt, ut;',
     '      if (pid <= 0 || !GetProcessTimes(pi.hProcess, out ct, out et, out kt, out ut)) {',
-    '        TerminateProcess(pi.hProcess, 1);',
-    '        Console.Error.WriteLine("GetProcessTimes failed: " + Marshal.GetLastWin32Error());',
+    '        CleanupSuspendedTarget(pi.hProcess, pid, "GetProcessTimes failed: " + Marshal.GetLastWin32Error());',
     '        return 126;',
     '      }',
     '      string ctIso = DateTime.FromFileTimeUtc(ct).ToString("o");',
-    '      using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out)) {',
-    '        client.Connect(3000);',
-    '        byte[] msg = Encoding.UTF8.GetBytes("ANCHOR|" + pid + "|" + ctIso + "\\n");',
+    '      int helperPid = Process.GetCurrentProcess().Id;',
+    '      using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous)) {',
+    '        client.Connect(800);',
+    '        if (faultStage == "FAIL_AFTER_CONNECT_BEFORE_ANCHOR") {',
+    '          CleanupSuspendedTarget(pi.hProcess, pid, "Injected failure before anchor write");',
+    '          return 125;',
+    '        }',
+    '        byte[] msg = Encoding.UTF8.GetBytes("ANCHOR|" + helperPid + "|" + authToken + "|" + pid + "|" + ctIso + "\\n");',
     '        client.Write(msg, 0, msg.Length);',
     '        client.Flush();',
+    '        string cmd = ReadPipeLine(client, 3000);',
+    '        if (cmd != "RESUME") {',
+    '          CleanupSuspendedTarget(pi.hProcess, pid, "Host aborted or timed out: " + (cmd ?? "EOF"));',
+    '          return 124;',
+    '        }',
+    '        if (faultStage == "FAIL_RESUME_THREAD" || ResumeThread(pi.hThread) == 0xFFFFFFFFu) {',
+    '          CleanupSuspendedTarget(pi.hProcess, pid, "ResumeThread failed");',
+    '          byte[] failMsg = Encoding.UTF8.GetBytes("RESUME_FAILED|" + pid + "\\n");',
+    '          try { client.Write(failMsg, 0, failMsg.Length); client.Flush(); } catch {}',
+    '          return 125;',
+    '        }',
+    '        byte[] okMsg = Encoding.UTF8.GetBytes("RESUMED|" + pid + "\\n");',
+    '        client.Write(okMsg, 0, okMsg.Length);',
+    '        client.Flush();',
     '      }',
-    '      if (ResumeThread(pi.hThread) == 0xFFFFFFFFu) {',
-    '        TerminateProcess(pi.hProcess, 1);',
-    '        Console.Error.WriteLine("ResumeThread failed: " + Marshal.GetLastWin32Error());',
-    '        return 125;',
-    '      }',
+    '      handedOff = true;',
     '      CloseHandle(pi.hThread); pi.hThread = IntPtr.Zero;',
     '      WaitForSingleObject(pi.hProcess, 0xFFFFFFFFu);',
     '      int code = 0;',
     '      GetExitCodeProcess(pi.hProcess, out code);',
     '      return code;',
     '    } catch (Exception ex) {',
-    '      try { TerminateProcess(pi.hProcess, 1); } catch {}',
-    '      Console.Error.WriteLine(ex.Message);',
-    '      return 124;',
+    '      if (!handedOff) {',
+    '        CleanupSuspendedTarget(pi.hProcess, pid, ex.Message);',
+    '      }',
+    '      return 123;',
     '    } finally {',
     '      if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);',
     '      if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);',
@@ -599,81 +668,207 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '  }',
     '}',
     '"@',
-    `$pipe = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${pipeB64}'))`,
-    `$exe = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${exeB64}'))`,
-    `$cmd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cmdB64}'))`,
-    `$cwd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cwdB64}'))`,
-    '$ec = [GovSpawnAnchor]::Run($pipe, $exe, $cmd, $cwd)',
+    '$ec = [GovSpawnAnchor]::Run([string]$cfg.pipeName, [string]$cfg.authToken, [string]$cfg.exe, [string]$cfg.cmd, [string]$cfg.cwd, [string]$cfg.faultStage)',
     'exit $ec',
   ].join('\n');
 
   return new Promise((resolve) => {
     let settled = false;
+    let cleanupDone = false;
+    let anchorAccepted = false;
+    let acceptedData = null;
+    let cancelling = false;
     let wrapper = null;
+    let wrapperExited = false;
+    let wrapperExitCode = null;
     let pipeServer = null;
+    let activeHelperSocket = null;
     let anchorErr = '';
+    const rejectedAttempts = [];
 
-    const cleanupPipe = () => {
+    const closePipeServer = () => {
       if (pipeServer) {
         try { pipeServer.close(); } catch {}
         pipeServer = null;
       }
     };
 
-    const fail = (errMsg) => {
+    const parseHelperCleanup = () => {
+      const lines = anchorErr.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i -= 1) {
+        if (lines[i].startsWith('ANCHOR_CLEANUP|')) {
+          const parts = lines[i].split('|');
+          const status = parts[1] || 'UNVERIFIED';
+          const pidNum = Number.parseInt(parts[2] || '0', 10);
+          const detail = parts.slice(3).join('|');
+          return {
+            found: true,
+            status,
+            pid: Number.isInteger(pidNum) && pidNum > 0 ? pidNum : null,
+            detail,
+          };
+        }
+      }
+      return { found: false, status: 'UNVERIFIED', pid: null, detail: anchorErr.trim() };
+    };
+
+    const finishSuccess = (data) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      cleanupPipe();
-      if (wrapper && wrapper.exitCode === null && wrapper.signalCode === null) {
-        try { wrapper.kill('SIGKILL'); } catch {}
+      closePipeServer();
+      resolve({
+        ok: true,
+        child: wrapper,
+        pid: data.pid,
+        initialCreationDate: data.initialCreationDate,
+        spawnedAtMs: Date.now(),
+        rejectedAttempts: rejectedAttempts.slice(),
+      });
+    };
+
+    const abortAndWaitForCleanup = async (reason, code = 'SPAWN_ANCHOR_FAILED') => {
+      if (settled) return;
+      settled = true;
+      cancelling = true;
+      clearTimeout(timer);
+
+      if (activeHelperSocket && !activeHelperSocket.destroyed) {
+        try {
+          activeHelperSocket.write('ABORT\n');
+          activeHelperSocket.end();
+        } catch {}
       }
+      closePipeServer();
+
+      if (wrapper && !wrapperExited && wrapper.exitCode === null && wrapper.signalCode === null) {
+        try {
+          if (wrapper.stdin && !wrapper.stdin.destroyed) wrapper.stdin.end();
+        } catch {}
+        await waitForNaturalExit(wrapper, cleanupTimeoutMs);
+      }
+      await drainChildStreams(wrapper, 150);
+      cleanupDone = true;
+
+      const helperStillAlive = Boolean(wrapper && wrapper.exitCode === null && wrapper.signalCode === null);
+      const parsed = parseHelperCleanup();
+      const targetCleanupVerified = !helperStillAlive &&
+        parsed.found &&
+        (parsed.status === 'NO_TARGET' || parsed.status === 'TARGET_TERMINATED');
+
       resolve({
         ok: false,
-        code: 'SPAWN_ANCHOR_FAILED',
-        error: redactString(errMsg || 'Failed to capture spawn-bound Win32 process anchor.'),
+        code: targetCleanupVerified ? code : 'SPAWN_ANCHOR_CLEANUP_UNVERIFIED',
+        error: redactString(reason || 'Failed to capture spawn-bound Win32 process anchor.'),
+        cleanup: {
+          ok: targetCleanupVerified,
+          status: targetCleanupVerified ? parsed.status : (helperStillAlive ? 'HELPER_CLEANUP_TIMEOUT' : parsed.status),
+          targetPid: parsed.pid || (acceptedData && acceptedData.pid) || null,
+          helperExited: !helperStillAlive,
+          helperExitCode: wrapper ? (wrapper.exitCode ?? wrapperExitCode) : null,
+          detail: redactString(parsed.detail || ''),
+        },
+        rejectedAttempts: rejectedAttempts.slice(),
       });
     };
 
     const timer = setTimeout(() => {
-      fail(`Win32 spawn-bound anchor timed out after ${anchorTimeoutMs} ms.`);
+      abortAndWaitForCleanup(`Win32 spawn-bound anchor timed out after ${anchorTimeoutMs} ms.`, 'SPAWN_ANCHOR_TIMEOUT');
     }, anchorTimeoutMs);
 
     pipeServer = net.createServer((socket) => {
       let buf = '';
+      let clientAuthenticated = false;
+
       socket.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
-        const nl = buf.indexOf('\n');
-        if (nl === -1) return;
-        const line = buf.slice(0, nl).trim();
-        try { socket.destroy(); } catch {}
-        const parts = line.split('|');
-        const parsedPid = Number.parseInt(parts[1] || '', 10);
-        const parsedCt = parts[2] || '';
-        if (parts[0] !== 'ANCHOR' || !Number.isInteger(parsedPid) || parsedPid <= 0 || !parsedCt || Number.isNaN(Date.parse(parsedCt))) {
-          fail('Malformed Win32 spawn-bound anchor payload.');
+        if (buf.length + chunk.length > 2048) {
+          rejectedAttempts.push('OVERSIZED_PIPE_PAYLOAD');
+          try { socket.destroy(); } catch {}
           return;
         }
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        cleanupPipe();
-        resolve({
-          ok: true,
-          child: wrapper,
-          pid: parsedPid,
-          initialCreationDate: parsedCt,
-          spawnedAtMs: Date.now(),
-        });
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+
+          if (!clientAuthenticated) {
+            if (cancelling || settled || anchorAccepted) {
+              rejectedAttempts.push('DUPLICATE_OR_LATE_ANCHOR');
+              try {
+                socket.write('ABORT\n');
+                socket.destroy();
+              } catch {}
+              return;
+            }
+            const parts = line.split('|');
+            const msgType = parts[0];
+            const helperPid = Number.parseInt(parts[1] || '', 10);
+            const recvToken = parts[2] || '';
+            const targetPid = Number.parseInt(parts[3] || '', 10);
+            const parsedCt = parts[4] || '';
+            const tokenMatches = typeof recvToken === 'string' &&
+              recvToken.length === authToken.length &&
+              crypto.timingSafeEqual(Buffer.from(recvToken, 'utf8'), Buffer.from(authToken, 'utf8'));
+            const helperPidMatches = Boolean(wrapper && Number.isInteger(wrapper.pid) && helperPid === wrapper.pid);
+
+            if (
+              msgType !== 'ANCHOR' ||
+              parts.length !== 5 ||
+              !helperPidMatches ||
+              !tokenMatches ||
+              !Number.isInteger(targetPid) ||
+              targetPid <= 0 ||
+              !parsedCt ||
+              Number.isNaN(Date.parse(parsedCt))
+            ) {
+              // Reject rogue/malformed client without tearing down the server or cancelling the legitimate helper.
+              rejectedAttempts.push(helperPidMatches && tokenMatches ? 'MALFORMED_ANCHOR' : 'UNAUTHENTICATED_CLIENT');
+              try { socket.destroy(); } catch {}
+              return;
+            }
+
+            clientAuthenticated = true;
+            anchorAccepted = true;
+            acceptedData = { pid: targetPid, initialCreationDate: parsedCt };
+            activeHelperSocket = socket;
+            try {
+              socket.write('RESUME\n');
+            } catch (writeErr) {
+              abortAndWaitForCleanup(writeErr.message || 'Failed to send RESUME to helper.');
+            }
+            return;
+          }
+
+          if (line.startsWith('RESUMED|')) {
+            try { socket.destroy(); } catch {}
+            finishSuccess(acceptedData);
+            return;
+          }
+          if (line.startsWith('RESUME_FAILED|')) {
+            try { socket.destroy(); } catch {}
+            abortAndWaitForCleanup('Win32 helper ResumeThread failed and cleaned up target.', 'SPAWN_RESUME_FAILED');
+            return;
+          }
+          rejectedAttempts.push('UNEXPECTED_CONTROL_MESSAGE');
+          try { socket.destroy(); } catch {}
+          return;
+        }
       });
       socket.on('error', () => {});
     });
 
     pipeServer.on('error', (err) => {
-      fail(err.message || 'Anchor Named Pipe error.');
+      abortAndWaitForCleanup(err.message || 'Anchor Named Pipe error.');
     });
 
     pipeServer.listen(pipePath, () => {
+      if (typeof spawnOptions._onPipeListening === 'function') {
+        try {
+          spawnOptions._onPipeListening({ pipePath, authToken });
+        } catch {}
+      }
       try {
         wrapper = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
           cwd,
@@ -682,25 +877,41 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
           stdio: ['pipe', 'pipe', 'pipe'],
         });
       } catch (spawnErr) {
-        fail(spawnErr.message || 'Failed to launch Win32 anchor wrapper.');
+        abortAndWaitForCleanup(spawnErr.message || 'Failed to launch Win32 anchor wrapper.');
         return;
       }
 
       if (wrapper.stderr) {
         wrapper.stderr.on('data', (d) => {
-          if (!settled && anchorErr.length < 1024) {
+          if (!cleanupDone && anchorErr.length < 2048) {
             anchorErr += d.toString('utf8');
           }
         });
       }
       wrapper.on('error', (err) => {
-        fail(err.message || 'Win32 anchor wrapper process error.');
+        abortAndWaitForCleanup(err.message || 'Win32 anchor wrapper process error.');
       });
       wrapper.on('exit', (code) => {
-        if (!settled) {
-          fail(anchorErr.trim() || `Win32 anchor wrapper exited with code ${code} before delivering spawn anchor.`);
+        wrapperExited = true;
+        wrapperExitCode = code;
+        if (!settled && !cancelling) {
+          abortAndWaitForCleanup(anchorErr.trim() || `Win32 anchor wrapper exited with code ${code} before delivering spawn anchor.`);
         }
       });
+
+      try {
+        const cfgPayload = JSON.stringify({
+          pipeName: pipeShortName,
+          authToken,
+          exe: resolvedExe,
+          cmd: cmdLine,
+          cwd,
+          faultStage,
+        });
+        wrapper.stdin.write(`${cfgPayload}\n`);
+      } catch (stdinErr) {
+        abortAndWaitForCleanup(stdinErr.message || 'Failed to write config to Win32 anchor wrapper.');
+      }
     });
   });
 }
@@ -839,7 +1050,7 @@ function createBridgeProbes(options = {}) {
         state: 'ERROR',
         code: (spawnRes && spawnRes.code) || 'SPAWN_ANCHOR_FAILED',
         error: redactString((spawnRes && spawnRes.error) || 'Failed to capture spawn-bound MCP process anchor.'),
-        cleanup: {
+        cleanup: (spawnRes && spawnRes.cleanup) ? spawnRes.cleanup : {
           ok: false,
           status: 'IDENTITY_UNVERIFIED',
           code: 'PROCESS_IDENTITY_UNVERIFIED',
@@ -1038,7 +1249,7 @@ function createBridgeProbes(options = {}) {
         state: 'ERROR',
         code: (spawnRes && spawnRes.code) || 'SPAWN_ANCHOR_FAILED',
         error: redactString((spawnRes && spawnRes.error) || 'Failed to capture spawn-bound Host process anchor.'),
-        cleanup: {
+        cleanup: (spawnRes && spawnRes.cleanup) ? spawnRes.cleanup : {
           ok: false,
           status: 'IDENTITY_UNVERIFIED',
           code: 'PROCESS_IDENTITY_UNVERIFIED',

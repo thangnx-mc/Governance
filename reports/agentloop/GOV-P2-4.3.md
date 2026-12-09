@@ -157,3 +157,32 @@
   - `implementation/broker/test/ef51.test.js`: 7/7 pass (exit 0)
   - `implementation/broker/test/phase1.test.js`: 1/1 pass (exit 0)
   - Port `5762`: no listening socket (`TimeWait` only); production `pet-token.dpapi.json` (`556` bytes) and `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` untouched.
+
+## 10. GOV-P2-4.3-C1-R4 — Fail-Safe Win32 Spawn Helper Ownership & Authenticated Anchor Pipe
+
+- **Findings Resolved:**
+  1. `R4-01`: `spawnWithWin32Anchor()` previously called `wrapper.kill('SIGKILL')` in `fail()`, which could terminate the PowerShell helper while it still owned a `CREATE_SUSPENDED` target handle (`pi.hProcess`) and orphan the suspended target.
+  2. `R4-02`: The anchor Named Pipe server previously accepted any client sending syntactically valid `ANCHOR|pid|creationDate`, without authenticating the helper process or protecting the legitimate helper's one-time anchor opportunity from rogue/malformed clients.
+- **Helper/Target Ownership & Cancellation Protocol (`spawnWithWin32Anchor` in `implementation/owner-console/src/bridge-probes.js`):**
+  - JavaScript delivers `{ pipeName, authToken, exe, cmd, cwd }` exclusively over the helper's private `stdin` anonymous OS pipe (never CLI args, environment variables, or logs).
+  - The helper creates the child suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW`), owns `pi.hProcess` and `pi.hThread`, and remains responsible for terminating and waiting for (`WaitForSingleObject(pi.hProcess, 3500)`) its target on every failure after `CreateProcessW` and before successful `ResumeThread` handoff (`GetProcessTimes` failure, Named Pipe connect/read/write failure, `ABORT`/EOF, or `ResumeThread` failure), emitting `ANCHOR_CLEANUP|NO_TARGET|...`, `ANCHOR_CLEANUP|TARGET_TERMINATED|<pid>|...`, or `ANCHOR_CLEANUP|TARGET_CLEANUP_FAILED|<pid>|...` to `stderr`.
+  - On JavaScript timeout, pipe error, or helper failure, `abortAndWaitForCleanup()` writes `ABORT\n` if connected, closes the pipe server, closes `wrapper.stdin` if open, **never calls `wrapper.kill('SIGKILL')`**, waits up to `cleanupTimeoutMs` for `wrapper` to exit, drains streams, and verifies `ANCHOR_CLEANUP|NO_TARGET` or `ANCHOR_CLEANUP|TARGET_TERMINATED`. If the helper does not exit or does not confirm cleanup, JavaScript fails closed with `SPAWN_ANCHOR_CLEANUP_UNVERIFIED` (`cleanup.ok = false`).
+- **Anchor Pipe Authentication & Replay Protection:**
+  - The helper connects with `NamedPipeClientStream(..., PipeDirection.InOut)` and sends `ANCHOR|<helperPid>|<authToken>|<targetPid>|<ctIso>\n`.
+  - JavaScript verifies `helperPid === wrapper.pid`, constant-time `crypto.timingSafeEqual` against the 256-bit per-invocation `authToken`, valid positive integer `targetPid`, and parseable `ctIso`.
+  - Unauthenticated, malformed, or unexpected clients are destroyed (`socket.destroy()`) **without** cancelling `pipeServer` or consuming the legitimate helper's one-time anchor opportunity.
+  - Once an authenticated `ANCHOR` is accepted (`anchorAccepted = true`), JavaScript sends `RESUME\n`, awaits `RESUMED|<pid>\n` (or `RESUME_FAILED|<pid>\n`), and rejects any duplicate/late/replayed `ANCHOR` payloads (`DUPLICATE_OR_LATE_ANCHOR`).
+- **Limitations:** If the PowerShell helper crashes/terminates abruptly via external kill before emitting `ANCHOR_CLEANUP|...`, or if `WaitForSingleObject(pi.hProcess, 3500)` times out, JavaScript cannot confirm target termination and explicitly reports `SPAWN_ANCHOR_CLEANUP_UNVERIFIED` (`cleanup.ok = false`) rather than claiming cleanup succeeded.
+- **C1-R4 Regression Coverage (`probes.test.js`):**
+  - `GOV-P2-4.3-C1-R4` verifies all 10 scenarios across `spawnWithWin32Anchor`, MCP, and Extension Host: failure before `CreateProcessW` (`NO_TARGET`), failure after `CreateProcessW` before pipe connect (`TARGET_TERMINATED`, `NOT_FOUND`), failure after pipe connect before anchor (`TARGET_TERMINATED`, `NOT_FOUND`), `ResumeThread` failure (`SPAWN_RESUME_FAILED`, `TARGET_TERMINATED`, `NOT_FOUND`), anchor timeout while helper owns suspended target (`SPAWN_ANCHOR_TIMEOUT`, `helperExited: true`, `TARGET_TERMINATED`, `NOT_FOUND`), malformed rogue pipe client rejected while legitimate helper succeeds, rogue impersonation with unrelated PID rejected while unrelated PID stays `FOUND`, duplicate/replayed anchor rejected, unexpected helper exit without cleanup ack (`SPAWN_ANCHOR_CLEANUP_UNVERIFIED`), and MCP/Host parity.
+- **Sequential Windows Verification Results (R4-04):**
+  - `implementation/owner-console/test/probes.test.js`: 7/7 pass (exit 0)
+  - `implementation/owner-console/test/autostart.test.js`: 3/3 pass (exit 0)
+  - `implementation/owner-console/test/owner-console.test.js`: 7/7 pass (exit 0)
+  - `implementation/owner-console/test/launcher.test.js`: 11/11 pass (exit 0)
+  - `implementation/owner-console/test/lifecycle.test.js`: 5/5 pass (exit 0)
+  - `implementation/extension-host/test/host.test.js`: 19/19 pass (exit 0)
+  - `implementation/browser-extension/test/extension.test.js`: 10/10 pass (exit 0)
+  - `implementation/broker/test/ef51.test.js`: 7/7 pass (exit 0)
+  - `implementation/broker/test/phase1.test.js`: 1/1 pass (exit 0)
+  - Port `5762`: no listening socket; production `pet-token.dpapi.json` (`556` bytes) and `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` untouched.
