@@ -1,0 +1,65 @@
+# GOV-P2-4.5 — Owner Console UX Restructure & Operational Usability
+
+- **Baseline:** `d400dddc740c5ce36741cc2a0fe2fa6052051136`
+- **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`
+
+## 1. Before / After Navigation Structure
+
+| Before (`GOV-P2-4.4`) | After (`GOV-P2-4.5`) | Purpose |
+|---|---|---|
+| **Dashboard** (Broker + MCP + Extension + Credentials + Edge NM + 4-layer TCP/JSON + Integrations + Communication Evidence stacked vertically) | **Dashboard** (`#view-dashboard`) | Concise system overview: Overall status, 4 component summary cards with page links, current warnings/actionable errors, recent operations & events |
+| **Connections** | **Connections** (`#view-connections`) | Dedicated status, ownership, probe status, last probe, failure reasons & controls for Broker, MCP Bridge, Antigravity Desktop (`UNKNOWN`), Edge Extension (`UNKNOWN`), Native Messaging Host, plus Webhook Consumers |
+| *(Inside Dashboard)* | **Operations** (`#view-operations`) | Auto-start All, Broker Supervisor (`Start`/`Stop`/`Restart`/`Adopt`/`Recover Stale Lock`), verified process identity, and Recent Operational Actions |
+| *(Inside Dashboard)* | **Credentials & Security** (`#view-credentials`) | Exclusive home of Owner/Worker/PET DPAPI credential status, `keyId`, `createdAt`, `aclOk`, actionable CLI guidance, and security boundary posture |
+| **Task Monitor** | **Task Monitor** (`#view-tasks`) | Task state filter (`ALL`/`NON_TERMINAL`/`COMPLETED`/`FAILED`/`CANCELLED`), task list, and selectable Task Detail panel |
+| **Event Timeline** | **Event Timeline** (`#view-events`) | Text search + outcome filter, `CURSOR_EXPIRED` recovery banners, and expandable `<details>` inspection per event |
+| **Diagnostics** (on-demand checks only) | **Diagnostics** (`#view-diagnostics`) | 4 collapsible `<details>` groups: Broker transport/protocol layers, Edge Native Messaging registration & manifest verification, detailed Bridge probe output, and on-demand Diagnostics Runner + Missing Broker Interfaces |
+
+## 2. UI Changes by Page & Everyday UX
+
+- **Authentication & Everyday UX (`public/index.html`, `public/app.js`):**
+  - Removed `#logout-btn` from normal application navigation while keeping `POST /api/auth/logout` intact in `src/server.js`.
+  - Preserved launcher-mediated one-click unlock (`POST /api/auth/launcher-exchange`) and added transparent single-retry session recovery on `401` when a valid Launcher arm is present, falling back to `#auth-panel` without bypassing authentication.
+  - Preserved explicit `Quit Governance` (`#quit-governance-btn` -> `POST /api/lifecycle/quit`) and closing-window independence (closing UI does not stop Broker).
+- **Accessibility & Desktop Usability (`public/styles.css`, `public/index.html`, `public/app.js`):**
+  - Added `aria-current="page"` tracking on `.nav-btn`, `:focus-visible` keyboard focus rings, compact `.summary-grid` / `.two-col-grid` layouts, `.filter-bar` controls, and `<details class="diag-group">` collapsible technical sections.
+
+## 3. Source Files Changed / Created
+
+- [implementation/owner-console/public/index.html](file:///C:/PROJECT/Governance/implementation/owner-console/public/index.html)
+- [implementation/owner-console/public/styles.css](file:///C:/PROJECT/Governance/implementation/owner-console/public/styles.css)
+- [implementation/owner-console/public/app.js](file:///C:/PROJECT/Governance/implementation/owner-console/public/app.js)
+- [implementation/owner-console/test/dashboard.test.js](file:///C:/PROJECT/Governance/implementation/owner-console/test/dashboard.test.js)
+- [docs/ROADMAP.md](file:///C:/PROJECT/Governance/docs/ROADMAP.md)
+- [docs/PROJECT_CONTEXT.md](file:///C:/PROJECT/Governance/docs/PROJECT_CONTEXT.md)
+- [reports/agentloop/GOV-P2-4.5.md](file:///C:/PROJECT/Governance/reports/agentloop/GOV-P2-4.5.md)
+
+## 4. API Compatibility & Security Regression Results
+
+- Zero breaking changes to backend routes (`src/server.js`, `src/autostart-coordinator.js`, `src/broker-supervisor.js`, `src/bridge-probes.js`, `src/auth.js` unchanged).
+- `gov_session` cookie (`HttpOnly; SameSite=Strict`), `Host` / `Origin` checks, `X-Governance-CSRF` enforcement, `POST /api/auth/logout`, `POST /api/auth/launcher-exchange`, and `POST /api/lifecycle/quit` security checks all remain passing.
+- `app.js` verified free of `localStorage`, `sessionStorage`, `innerHTML`, and token patterns (`owner-console.test.js`, `lifecycle.test.js`, `dashboard.test.js`).
+
+## 5. Automated Test Results (Sequential Windows Runs)
+
+- `implementation/owner-console/test/dashboard.test.js`: 3/3 pass (exit 0) — 7-page navigation, concise Dashboard, exclusive Credentials isolation, Diagnostics collapsible groups & runner, Connections/Operations controls & duplicate/stale guards, 401 session recovery, no `#logout-btn`, `POST /api/lifecycle/quit` security (401/403/415/400/200), and real coordinator + `server.js` + isolated `broker.js` Quit Governance integration.
+- `implementation/owner-console/test/probes.test.js`: 9/9 pass (exit 0)
+- `implementation/owner-console/test/autostart.test.js`: 3/3 pass (exit 0)
+- `implementation/owner-console/test/owner-console.test.js`: 7/7 pass (exit 0)
+- `implementation/owner-console/test/launcher.test.js`: 11/11 pass (exit 0)
+- `implementation/owner-console/test/lifecycle.test.js`: 5/5 pass (exit 0)
+- `implementation/extension-host/test/host.test.js`: 19/19 pass (exit 0)
+- `implementation/browser-extension/test/extension.test.js`: 10/10 pass (exit 0)
+- `implementation/broker/test/ef51.test.js`: 7/7 pass (exit 0)
+- `implementation/broker/test/phase1.test.js`: 1/1 pass (exit 0, re-run after closing old installed `127.0.0.1:5762` Owner Console instance)
+
+## 6. Build & Installation Evidence
+
+- Built launcher: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\implementation\owner-console\packaging\build-launcher.ps1` -> exit 0 (`C:\PROJECT\Governance\implementation\owner-console\packaging\dist\GovernanceLauncher.exe`, SHA256 `8D66D8E9673D917D697E4634898477A927A9B627ED01AAA2710849374E82AD04`).
+- Safely closed the prior running installed Owner Console (`127.0.0.1:5762`) via authenticated `arm_launch_unlock` -> `POST /api/auth/launcher-exchange` -> `POST /api/lifecycle/quit` (`200 OK`, `brokerStopped: false`).
+- Installed via official installer: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\implementation\owner-console\packaging\install-governance.ps1` -> exit 0 (`Installed Governance to C:\Users\nguye\AppData\Local\Governance\App`).
+- Verified installed file SHA256 parity with repository (`GovernanceLauncher.exe`, `public/index.html`, `public/app.js`), verified Desktop (`C:\Users\nguye\OneDrive\Desktop\Governance.lnk`) and Start Menu (`C:\Users\nguye\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Governance\Governance.lnk`) shortcuts, and confirmed `pet-token.dpapi.json` (`556` bytes) and `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` remain untouched.
+
+## 7. Known Limitations
+
+- UI tests execute real `public/app.js` and `public/index.html` inside a deterministic Node `vm` DOM/fetch harness; visual layout rendering inside live Microsoft Edge App Mode on the Owner's Desktop requires manual visual inspection after launching the `Governance.lnk` shortcut.

@@ -148,6 +148,9 @@ function createUiHarness(fetchHandler, options = {}) {
       if (k === 'class') this.className = val;
     }
     getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
+    removeAttribute(k) {
+      delete this.attrs[k];
+    }
     appendChild(child) {
       if (!child) return child;
       child.parentNode = this;
@@ -187,7 +190,6 @@ function createUiHarness(fetchHandler, options = {}) {
     ['broker-target', 'span', 'mono muted'],
     ['last-poll', 'span', 'mono muted'],
     ['refresh-btn', 'button', 'btn'],
-    ['logout-btn', 'button', 'btn hidden'],
     ['quit-governance-btn', 'button', 'btn btn-danger hidden'],
     ['global-banner', 'div', 'banner hidden'],
     ['auth-panel', 'section', 'panel hidden'],
@@ -201,19 +203,24 @@ function createUiHarness(fetchHandler, options = {}) {
     ['main-views', 'main', 'content'],
     ['view-dashboard', 'section', 'view active'],
     ['view-connections', 'section', 'view'],
+    ['view-operations', 'section', 'view'],
+    ['view-credentials', 'section', 'view'],
     ['view-tasks', 'section', 'view'],
     ['view-events', 'section', 'view'],
     ['view-diagnostics', 'section', 'view'],
   ];
   for (const [id, tag, cls] of rootIds) createById(id, tag, cls);
+  byId.get('view-title').textContent = 'Dashboard';
 
-  const navBtns = ['dashboard', 'connections', 'tasks', 'events', 'diagnostics'].map((v) => {
+  const viewsList = ['dashboard', 'connections', 'operations', 'credentials', 'tasks', 'events', 'diagnostics'];
+  const navBtns = viewsList.map((v) => {
     const b = new FakeElement('button');
     b.className = v === 'dashboard' ? 'nav-btn active' : 'nav-btn';
     b.setAttribute('data-view', v);
+    if (v === 'dashboard') b.setAttribute('aria-current', 'page');
     return b;
   });
-  const viewEls = ['dashboard', 'connections', 'tasks', 'events', 'diagnostics'].map((v) => byId.get(`view-${v}`));
+  const viewEls = viewsList.map((v) => byId.get(`view-${v}`));
 
   const fakeDocument = {
     createElement: (tag) => new FakeElement(tag),
@@ -267,11 +274,13 @@ function flushMicrotasks(ms = 30) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, action controls, duplicate/stale guards, and Quit UI', async () => {
+test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations, Credentials, Tasks, Events, Diagnostics, session recovery, no Logout, and Quit UI', async () => {
   const indexHtml = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
   const appSource = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
   assert.ok(indexHtml.includes('id="quit-governance-btn"'));
   assert.ok(indexHtml.includes('id="quit-screen"'));
+  assert.equal(indexHtml.includes('id="logout-btn"'), false, 'Logout button must not be exposed in normal UI');
+  assert.equal(appSource.includes('logout-btn'), false);
   assert.equal(appSource.includes('localStorage'), false);
   assert.equal(appSource.includes('sessionStorage'), false);
   assert.equal(appSource.includes('innerHTML'), false);
@@ -280,6 +289,7 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
   const calls = [];
   let currentScenario = 'initial_ready';
   let slowOverviewGate = null;
+  let forceNextBrokerStatus401 = false;
 
   const makeComponentsPayload = () => {
     if (currentScenario === 'degraded_paused') {
@@ -317,7 +327,7 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
             lastProbedAt: '2026-12-09T14:04:30.000Z',
             lastOperation: { action: 'probe', status: 'FAILED' },
             lastError: { code: 'HOST_PROBE_FAILED', message: 'Host bridge unavailable' },
-            details: { registryStatus: 'NOT_REGISTERED' },
+            details: { registryStatus: 'NOT_REGISTERED', hostOk: false },
           },
         },
       };
@@ -370,9 +380,11 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
       protocolHandshake: true,
       requestSucceeded: true,
     },
-    components: [],
-    warnings: [],
-    missingInterfaces: [],
+    lastSuccessfulCommunicationAt: '2026-12-09T14:00:00.000Z',
+    lastErrorAt: null,
+    lastError: null,
+    warnings: currentScenario === 'degraded_paused' ? ['Owner DPAPI credential warning sample'] : [],
+    missingInterfaces: ['GET /agentloop/health'],
   });
 
   const makeBrokerStatusPayload = () => {
@@ -393,7 +405,7 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
       pid: 4321,
       host: '127.0.0.1',
       port: 5761,
-      health: { ok: true, paused: false, taskCount: 0 },
+      health: { ok: true, paused: false, taskCount: 1 },
       lastOperation: { action: 'start', status: 'RUNNING_SUPERVISED' },
     };
   };
@@ -411,6 +423,9 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
     });
 
     if (url === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_test_123' });
+    if (url === '/api/auth/launcher-exchange') {
+      return jsonRes(200, { ok: true, csrfToken: 'csrf_recovered_456' });
+    }
     if (url === '/api/overview') {
       if (slowOverviewGate) {
         const gate = slowOverviewGate;
@@ -420,10 +435,68 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
       }
       return jsonRes(200, makeOverviewPayload(currentScenario === 'degraded_paused' ? 'FRESH_SNAPSHOT_2026' : '2026-12-09T14:00:00.000Z'));
     }
-    if (url === '/api/broker/status') return jsonRes(200, makeBrokerStatusPayload());
-    if (url === '/api/credentials/status') return jsonRes(200, { roles: { owner: { status: 'PROVISIONED', aclOk: true }, worker: { status: 'PROVISIONED', aclOk: true }, pet: { status: 'PROVISIONED', aclOk: true } } });
-    if (url === '/api/edge/native-messaging/status') return jsonRes(200, { status: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'REGISTERED_VALID', registryStatus: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'REGISTERED', manifestExists: true, launcherExists: true, extensionIdConsistent: true });
+    if (url === '/api/broker/status') {
+      if (forceNextBrokerStatus401) {
+        forceNextBrokerStatus401 = false;
+        return jsonRes(401, { error: 'Authentication required.' });
+      }
+      return jsonRes(200, makeBrokerStatusPayload());
+    }
+    if (url === '/api/credentials/status') {
+      return jsonRes(200, {
+        roles: {
+          owner: { status: 'PROVISIONED', keyId: 'own-key-1', createdAt: '2026-12-09T10:00:00Z', aclOk: true },
+          worker: { status: 'CREDENTIAL_NOT_PROVISIONED', keyId: null, createdAt: null, aclOk: false },
+          pet: { status: 'PROVISIONED', keyId: 'pet-key-1', createdAt: '2026-12-08T14:51:28Z', aclOk: true },
+        },
+      });
+    }
+    if (url === '/api/edge/native-messaging/status') {
+      return jsonRes(200, {
+        status: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'REGISTERED_VALID',
+        registryStatus: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'REGISTERED',
+        manifestExists: true,
+        launcherExists: true,
+        extensionIdConsistent: true,
+        manifestHostName: 'com.governance.broker_bridge',
+        allowedExtensionIds: ['oedbgdahjdbpahemcfnmjcleccdhlgpi'],
+      });
+    }
     if (url === '/api/lifecycle/components') return jsonRes(200, makeComponentsPayload());
+    if (url === '/api/connections') {
+      return jsonRes(200, {
+        connections: [
+          { component: 'Governance Broker HTTP API', endpointIdentity: 'http://127.0.0.1:5761', verifiedState: 'VERIFIED_OK', lastSuccessfulRequestAt: '2026-12-09T14:00:00Z', lastError: null },
+          { component: 'Webhook Consumer (sub-1)', endpointIdentity: 'https://example.invalid/hook', verifiedState: 'ACTIVE', lastSuccessfulRequestAt: '2026-12-09T13:55:00Z', lastError: null },
+        ],
+      });
+    }
+    if (url === '/api/tasks') {
+      return jsonRes(200, {
+        ok: true,
+        checkedAt: '2026-12-09T14:00:00Z',
+        paused: false,
+        tasks: [
+          { id: 'task-run-1', executionGen: 2, state: 'RUNNING', createdAt: '2026-12-09T13:50:00Z', updatedAt: '2026-12-09T13:59:00Z', summary: 'Active verification task' },
+          { id: 'task-done-2', executionGen: 1, state: 'COMPLETED', createdAt: '2026-12-09T13:00:00Z', updatedAt: '2026-12-09T13:10:00Z', resultSummary: 'Completed build check' },
+        ],
+      });
+    }
+    if (url.startsWith('/api/events')) {
+      return jsonRes(200, {
+        ok: true,
+        events: [
+          { seq: 12, timestamp: '2026-12-09T14:00:00Z', eventType: 'TASK_COMPLETED', source: 'broker', destination: 'sub-1', correlationId: 'corr-12', outcome: 'committed', summary: 'Finished build check' },
+          { seq: 11, timestamp: '2026-12-09T13:55:00Z', eventType: 'DELIVERY_FAILED', source: 'webhook', destination: 'sub-2', correlationId: 'corr-11', outcome: 'failure_or_halt', summary: 'Timeout reaching webhook' },
+        ],
+      });
+    }
+    if (url === '/api/diagnostics/run') {
+      return jsonRes(200, {
+        executedAt: '2026-12-09T14:01:00Z',
+        checks: [{ name: 'Broker Health Check', supported: true, status: 'PASS', latencyMs: 4, detail: 'ok=true' }],
+      });
+    }
     if (url === '/api/mcp/probe' && slowProbeGate) {
       await slowProbeGate.promise;
       return jsonRes(200, { ok: true });
@@ -440,21 +513,31 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
   const ui = createUiHarness(fetchHandler);
   await flushMicrotasks(40);
 
-  // 1. All 3 component cards rendered with accurate states + honest UNKNOWN external client status + no fake Start/Stop buttons.
-  const brokerCard = ui.getElementById('broker-lifecycle-card');
-  const mcpCard = ui.getElementById('mcp-bridge-card');
-  const extCard = ui.getElementById('extension-bridge-card');
-  assert.ok(brokerCard && brokerCard.textContent.includes('RUNNING_SUPERVISED'));
-  assert.ok(mcpCard && mcpCard.textContent.includes('READY'));
-  assert.ok(mcpCard.textContent.includes('Antigravity Desktop ConnectionUNKNOWN'));
-  assert.equal(mcpCard.textContent.includes('Start MCP'), false);
-  assert.equal(mcpCard.textContent.includes('Stop MCP'), false);
-  assert.ok(extCard && extCard.textContent.includes('READY') && extCard.textContent.includes('REGISTERED_VALID'));
-  assert.ok(extCard.textContent.includes('Edge Extension ConnectionUNKNOWN'));
-  assert.equal(extCard.textContent.includes('Enable Extension'), false);
-  assert.equal(extCard.textContent.includes('Disable Extension'), false);
+  // 1. Dashboard is concise: shows summaries and quick nav links, NO credential tables, NO detailed probe/NM dumps.
+  assert.equal(ui.getElementById('view-title').textContent, 'Dashboard');
+  assert.ok(ui.getElementById('dashboard-overall-card').textContent.includes('READY'));
+  assert.ok(ui.getElementById('dash-card-broker').textContent.includes('RUNNING_SUPERVISED'));
+  assert.ok(ui.getElementById('dash-card-mcp').textContent.includes('READY'));
+  assert.ok(ui.getElementById('dash-card-extension').textContent.includes('REGISTERED_VALID'));
+  assert.ok(ui.getElementById('dash-card-antigravity').textContent.includes('UNKNOWN'));
+  assert.ok(ui.getElementById('dashboard-recent-events').textContent.includes('TASK_COMPLETED'));
+  assert.equal(ui.getElementById('credentials-status-card'), null, 'Credential table must not render on Dashboard');
+  assert.equal(ui.getElementById('edge-nm-status-card'), null, 'Detailed Edge NM breakdown must not render on Dashboard');
+  assert.equal(ui.getElementById('view-dashboard').textContent.includes('own-key-1'), false);
+  assert.equal(ui.getElementById('view-dashboard').textContent.includes('broker_task_state'), false);
 
-  // 2. Broker Stop / Restart require confirmation; cancelled confirm does NOT POST.
+  // Dashboard quick navigation link navigates to Operations.
+  await ui.getElementById('dash-nav-operations').click();
+  await flushMicrotasks(30);
+  assert.equal(ui.getElementById('view-title').textContent, 'Operations');
+
+  // 2. Operations page: Auto-start All + Broker Start/Stop/Restart + confirmation + duplicate guard.
+  const brokerCard = ui.getElementById('broker-lifecycle-card');
+  assert.ok(brokerCard && brokerCard.textContent.includes('RUNNING_SUPERVISED'));
+  await ui.getElementById('btn-run-autostart').click();
+  await flushMicrotasks(25);
+  assert.ok(calls.some((c) => c.url === '/api/lifecycle/autostart'));
+
   ui.pushConfirm(false);
   await ui.getElementById('btn-broker-stop').click();
   assert.equal(calls.some((c) => c.url === '/api/broker/stop'), false);
@@ -472,7 +555,18 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
   await flushMicrotasks(25);
   assert.ok(calls.some((c) => c.url === '/api/broker/restart' && c.body.confirm === true));
 
-  // 3. Duplicate action prevention: while /api/mcp/probe is in flight, second click is ignored and buttons are disabled.
+  // 3. Connections page: all 5 separate entities, honest UNKNOWN for Desktop & Edge Extension, Probe/Pause/Resume + duplicate guard.
+  await ui.clickNav('connections');
+  await flushMicrotasks(30);
+  assert.equal(ui.getElementById('view-title').textContent, 'Connections');
+  assert.ok(ui.getElementById('conn-card-broker').textContent.includes('VERIFIED_OK'));
+  assert.ok(ui.getElementById('mcp-bridge-card').textContent.includes('READY'));
+  assert.ok(ui.getElementById('conn-card-antigravity').textContent.includes('UNKNOWN'));
+  assert.ok(ui.getElementById('conn-card-edge-extension').textContent.includes('UNKNOWN'));
+  assert.ok(ui.getElementById('extension-bridge-card').textContent.includes('REGISTERED_VALID'));
+  assert.equal(ui.getElementById('mcp-bridge-card').textContent.includes('Start MCP'), false);
+  assert.equal(ui.getElementById('extension-bridge-card').textContent.includes('Enable Extension'), false);
+
   let releaseProbe;
   slowProbeGate = { promise: new Promise((r) => { releaseProbe = r; }) };
   const probeClick1 = ui.getElementById('btn-mcp-probe').click();
@@ -487,7 +581,6 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
   await probeClick1;
   await flushMicrotasks(25);
 
-  // 4. Pause Monitoring (MCP) & Probe (Extension).
   ui.pushConfirm(true);
   await ui.getElementById('btn-mcp-pause').click();
   await flushMicrotasks(25);
@@ -496,7 +589,57 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
   await flushMicrotasks(25);
   assert.ok(calls.some((c) => c.url === '/api/extension/probe'));
 
-  // 5. Stale response handling: an earlier slow refresh resolving AFTER a newer refresh must NOT overwrite newer DOM.
+  // 4. Credentials & Security page: exclusive home of DPAPI credential table & actionable guidance (no secrets).
+  await ui.clickNav('credentials');
+  await flushMicrotasks(30);
+  assert.equal(ui.getElementById('view-title').textContent, 'Credentials & Security');
+  const credCard = ui.getElementById('credentials-status-card');
+  const credGuide = ui.getElementById('credentials-guidance-card');
+  assert.ok(credCard && credCard.textContent.includes('own-key-1') && credCard.textContent.includes('pet-key-1'));
+  assert.ok(credGuide && credGuide.textContent.includes('manage-credential.js worker provision'));
+
+  // 5. Task Monitor page: filtering + task detail panel.
+  await ui.clickNav('tasks');
+  await flushMicrotasks(30);
+  assert.equal(ui.getElementById('view-title').textContent, 'Task Monitor');
+  assert.ok(ui.getElementById('task-detail-panel').textContent.includes('task-run-1'));
+  ui.getElementById('task-state-filter').value = 'COMPLETED';
+  await ui.getElementById('task-state-filter').dispatch('change', {});
+  assert.ok(ui.getElementById('task-detail-panel').textContent.includes('task-done-2'));
+
+  // 6. Event Timeline page: search + outcome filter + expandable detail.
+  await ui.clickNav('events');
+  await flushMicrotasks(30);
+  assert.equal(ui.getElementById('view-title').textContent, 'Event Timeline');
+  assert.ok(ui.getElementById('event-timeline-panel').textContent.includes('TASK_COMPLETED'));
+  ui.getElementById('event-search-input').value = 'corr-11';
+  await ui.getElementById('event-search-input').dispatch('input', {});
+  assert.ok(ui.getElementById('event-timeline-panel').textContent.includes('DELIVERY_FAILED'));
+  assert.equal(ui.getElementById('event-timeline-panel').textContent.includes('TASK_COMPLETED'), false);
+
+  // 7. Diagnostics page: grouped sections, Edge NM breakdown, detailed probe output, and on-demand diagnostics runner.
+  await ui.clickNav('diagnostics');
+  await flushMicrotasks(30);
+  assert.equal(ui.getElementById('view-title').textContent, 'Diagnostics');
+  assert.ok(ui.getElementById('diag-group-layers'));
+  assert.ok(ui.getElementById('edge-nm-status-card').textContent.includes('com.governance.broker_bridge'));
+  assert.ok(ui.getElementById('diagnostics-probes-section').textContent.includes('broker_task_state'));
+  assert.equal(ui.getElementById('view-diagnostics').textContent.includes('own-key-1'), false, 'Credential details must not appear in Diagnostics');
+  assert.equal(ui.getElementById('view-diagnostics').textContent.includes('DPAPI Credential Store Status'), false, 'Credential card must not appear in Diagnostics');
+  await ui.getElementById('btn-run-diagnostics').click();
+  await flushMicrotasks(25);
+  assert.ok(calls.some((c) => c.url === '/api/diagnostics/run'));
+
+  // 8. 401 session expiry recovery via launcher-exchange restores session transparently.
+  forceNextBrokerStatus401 = true;
+  await ui.clickNav('operations');
+  await flushMicrotasks(30);
+  assert.ok(calls.some((c) => c.url === '/api/auth/launcher-exchange'));
+  assert.ok(ui.getElementById('broker-lifecycle-card').textContent.includes('RUNNING_SUPERVISED'));
+
+  // 9. Stale-response protection on Dashboard + Broker Start action when STOPPED on Operations.
+  await ui.clickNav('dashboard');
+  await flushMicrotasks(25);
   let releaseSlowOverview;
   slowOverviewGate = { promise: new Promise((r) => { releaseSlowOverview = r; }) };
   const slowRefresh = ui.getElementById('refresh-btn').click();
@@ -505,20 +648,20 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
   await ui.getElementById('refresh-btn').click();
   await flushMicrotasks(25);
   assert.ok(ui.getElementById('last-poll').textContent.includes('FRESH_SNAPSHOT_2026'));
-  assert.ok(ui.getElementById('broker-lifecycle-card').textContent.includes('STOPPED'));
-  assert.ok(ui.getElementById('btn-mcp-resume'), 'Paused MCP monitoring should show Resume Monitoring');
-  assert.ok(ui.getElementById('extension-bridge-card').textContent.includes('DEGRADED'));
+  assert.ok(ui.getElementById('dash-card-broker').textContent.includes('STOPPED'));
+  assert.ok(ui.getElementById('dashboard-alerts-card').textContent.includes('Host bridge unavailable'));
   releaseSlowOverview();
   await slowRefresh;
   await flushMicrotasks(25);
-  assert.ok(ui.getElementById('last-poll').textContent.includes('FRESH_SNAPSHOT_2026'), 'Stale snapshot must not overwrite newer snapshot');
+  assert.ok(ui.getElementById('last-poll').textContent.includes('FRESH_SNAPSHOT_2026'));
 
-  // 6. Broker Start action when STOPPED.
+  await ui.clickNav('operations');
+  await flushMicrotasks(25);
   await ui.getElementById('btn-broker-start').click();
   await flushMicrotasks(25);
   assert.ok(calls.some((c) => c.url === '/api/broker/start' && c.body.confirm === true));
 
-  // 7. Quit Governance: cancelled confirm does not quit; confirmed quit posts /api/lifecycle/quit, shows #quit-screen, and calls window.close().
+  // 10. Quit Governance: cancelled confirm does not quit; confirmed quit posts /api/lifecycle/quit with recovered CSRF, shows #quit-screen, and calls window.close().
   ui.pushConfirm(false);
   await ui.getElementById('quit-governance-btn').click();
   assert.equal(calls.some((c) => c.url === '/api/lifecycle/quit'), false);
@@ -529,7 +672,7 @@ test('GOV-P2-4.4: Dashboard component cards, state mapping, honest unknowns, act
   await flushMicrotasks(25);
   const quitCall = calls.find((c) => c.url === '/api/lifecycle/quit');
   assert.ok(quitCall);
-  assert.equal(quitCall.headers['x-governance-csrf'], 'csrf_test_123');
+  assert.equal(quitCall.headers['x-governance-csrf'], 'csrf_recovered_456');
   assert.equal(quitCall.body.confirm, true);
   assert.equal(ui.getClosedCount(), 1);
   assert.equal(ui.getElementById('quit-screen').classList.contains('hidden'), false);

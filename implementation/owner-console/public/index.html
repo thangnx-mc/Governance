@@ -13,9 +13,11 @@
         <div class="brand-title">Governance</div>
         <div class="brand-sub">Owner Console · Operational Control</div>
       </div>
-      <nav class="nav">
-        <button class="nav-btn active" data-view="dashboard" type="button">Dashboard</button>
+      <nav class="nav" aria-label="Console Sections">
+        <button class="nav-btn active" data-view="dashboard" type="button" aria-current="page">Dashboard</button>
         <button class="nav-btn" data-view="connections" type="button">Connections</button>
+        <button class="nav-btn" data-view="operations" type="button">Operations</button>
+        <button class="nav-btn" data-view="credentials" type="button">Credentials &amp; Security</button>
         <button class="nav-btn" data-view="tasks" type="button">Task Monitor</button>
         <button class="nav-btn" data-view="events" type="button">Event Timeline</button>
         <button class="nav-btn" data-view="diagnostics" type="button">Diagnostics</button>
@@ -35,7 +37,6 @@
         <div class="topbar-right">
           <span id="last-poll" class="mono muted">Not yet polled</span>
           <button id="refresh-btn" class="btn" type="button">Refresh</button>
-          <button id="logout-btn" class="btn hidden" type="button">Logout</button>
           <button id="quit-governance-btn" class="btn btn-danger hidden" type="button">Quit Governance</button>
         </div>
       </header>
@@ -59,11 +60,13 @@
       </section>
 
       <main id="main-views" class="content">
-        <section id="view-dashboard" class="view active"></section>
-        <section id="view-connections" class="view"></section>
-        <section id="view-tasks" class="view"></section>
-        <section id="view-events" class="view"></section>
-        <section id="view-diagnostics" class="view"></section>
+        <section id="view-dashboard" class="view active" aria-label="Dashboard"></section>
+        <section id="view-connections" class="view" aria-label="Connections"></section>
+        <section id="view-operations" class="view" aria-label="Operations"></section>
+        <section id="view-credentials" class="view" aria-label="Credentials and Security"></section>
+        <section id="view-tasks" class="view" aria-label="Task Monitor"></section>
+        <section id="view-events" class="view" aria-label="Event Timeline"></section>
+        <section id="view-diagnostics" class="view" aria-label="Diagnostics"></section>
       </main>
     </div>
   </div>

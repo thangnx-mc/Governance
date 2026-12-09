@@ -2,6 +2,8 @@
   const VIEW_TITLES = {
     dashboard: 'Dashboard',
     connections: 'Connections',
+    operations: 'Operations',
+    credentials: 'Credentials & Security',
     tasks: 'Task Monitor',
     events: 'Event Timeline',
     diagnostics: 'Diagnostics',
@@ -13,6 +15,8 @@
   let refreshSeq = 0;
   let hasQuit = false;
   let transientPollTimer = null;
+  let sessionRecoverInFlight = null;
+
   const inFlightOps = {
     broker: false,
     mcp: false,
@@ -20,14 +24,27 @@
     autostart: false,
     quit: false,
   };
-  let lastDashboardSnapshot = null;
+
+  const stateCache = {
+    dashboard: null,
+    connections: null,
+    operations: null,
+    credentials: null,
+    tasks: null,
+    selectedTaskId: null,
+    taskStateFilter: 'ALL',
+    events: null,
+    eventSearch: '',
+    eventOutcomeFilter: 'ALL',
+    diagnostics: null,
+  };
 
   function el(tag, attrs = {}, children = []) {
     const node = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
       if (k === 'className') node.className = v;
       else if (k === 'text') node.textContent = v;
-      else node.setAttribute(k, v);
+      else if (v !== undefined && v !== null) node.setAttribute(k, v);
     }
     for (const child of children) {
       if (typeof child === 'string') node.appendChild(document.createTextNode(child));
@@ -43,10 +60,22 @@
   function badge(label) {
     const s = String(label || 'UNKNOWN');
     let cls = 'badge badge-unk';
-    if (/^(VERIFIED_OK|PASS|HEALTHY|REACHABLE_LISTENER|ACTIVE|OBSERVED|committed|true|RUNNING_SUPERVISED|PROVISIONED|REGISTERED|READY|REGISTERED_VALID)$/i.test(s)) cls = 'badge badge-ok';
-    else if (/^(PAUSED|PAUSED_IN_SESSION|STALE|OFFLINE|EXPIRATION_PENDING|NONE_REGISTERED|HALTED|ATTACHED_EXTERNAL|STARTING|STOPPING|RESTARTING|PROBING|DEGRADED|STALE_LOCK_DETECTED|NOT_REGISTERED)$/i.test(s)) cls = 'badge badge-warn';
-    else if (/^(FAIL|UNREACHABLE|ERROR|AUTH_OR_PROTOCOL_ERROR|AUTH_ERROR|failure_or_halt|false|PORT_CONFLICT|CREDENTIAL_ERROR|CREDENTIAL_NOT_PROVISIONED|CREDENTIAL_CORRUPT|CREDENTIAL_ACL_INVALID|MANIFEST_MISSING|MANIFEST_INVALID|LAUNCHER_MISSING|EXTENSION_ID_MISMATCH|HOST_NAME_MISMATCH)$/i.test(s)) cls = 'badge badge-err';
+    if (/^(VERIFIED_OK|PASS|HEALTHY|REACHABLE_LISTENER|ACTIVE|OBSERVED|committed|true|RUNNING_SUPERVISED|PROVISIONED|REGISTERED|READY|REGISTERED_VALID|COMPLETED)$/i.test(s)) cls = 'badge badge-ok';
+    else if (/^(PAUSED|PAUSED_IN_SESSION|STALE|OFFLINE|EXPIRATION_PENDING|NONE_REGISTERED|HALTED|ATTACHED_EXTERNAL|STARTING|STOPPING|RESTARTING|PROBING|DEGRADED|STALE_LOCK_DETECTED|NOT_REGISTERED|RUNNING|PENDING|INTERRUPTED|CANCELLING)$/i.test(s)) cls = 'badge badge-warn';
+    else if (/^(FAIL|UNREACHABLE|ERROR|AUTH_OR_PROTOCOL_ERROR|AUTH_ERROR|failure_or_halt|false|PORT_CONFLICT|CREDENTIAL_ERROR|CREDENTIAL_NOT_PROVISIONED|CREDENTIAL_CORRUPT|CREDENTIAL_ACL_INVALID|MANIFEST_MISSING|MANIFEST_INVALID|LAUNCHER_MISSING|EXTENSION_ID_MISMATCH|HOST_NAME_MISMATCH|FAILED|CANCELLED)$/i.test(s)) cls = 'badge badge-err';
     return el('span', { className: cls, text: s });
+  }
+
+  function setBanner(msg, isError) {
+    const banner = document.getElementById('global-banner');
+    if (!banner) return;
+    if (!msg) {
+      banner.className = 'banner hidden';
+      banner.textContent = '';
+      return;
+    }
+    banner.className = isError ? 'banner error' : 'banner';
+    banner.textContent = msg;
   }
 
   function clearTransientPoll() {
@@ -58,7 +87,8 @@
 
   function scheduleTransientPoll(componentsData) {
     clearTransientPoll();
-    if (hasQuit || activeView !== 'dashboard' || !componentsData) return;
+    if (hasQuit || !componentsData) return;
+    if (activeView !== 'dashboard' && activeView !== 'connections' && activeView !== 'operations') return;
     const comps = componentsData.components || {};
     const brokerSt = comps.broker && comps.broker.state;
     const mcpSt = comps.mcp && comps.mcp.state;
@@ -71,36 +101,23 @@
     if (isTransient) {
       transientPollTimer = setTimeout(() => {
         transientPollTimer = null;
-        if (!hasQuit && activeView === 'dashboard') {
+        if (!hasQuit && (activeView === 'dashboard' || activeView === 'connections' || activeView === 'operations')) {
           refreshActiveView().catch(() => {});
         }
       }, 1500);
     }
   }
 
-  function setBanner(msg, isError) {
-    const banner = document.getElementById('global-banner');
-    if (!msg) {
-      banner.className = 'banner hidden';
-      banner.textContent = '';
-      return;
-    }
-    banner.className = isError ? 'banner error' : 'banner';
-    banner.textContent = msg;
-  }
-
   function setAuthenticatedUi(isAuthed) {
     const authPanel = document.getElementById('auth-panel');
     const quitScreen = document.getElementById('quit-screen');
     const mainViews = document.getElementById('main-views');
-    const logoutBtn = document.getElementById('logout-btn');
     const quitBtn = document.getElementById('quit-governance-btn');
     const refreshBtn = document.getElementById('refresh-btn');
     if (hasQuit) {
       clearTransientPoll();
       if (authPanel) authPanel.classList.add('hidden');
       if (mainViews) mainViews.classList.add('hidden');
-      if (logoutBtn) logoutBtn.classList.add('hidden');
       if (quitBtn) quitBtn.classList.add('hidden');
       if (refreshBtn) refreshBtn.disabled = true;
       if (quitScreen) quitScreen.classList.remove('hidden');
@@ -109,15 +126,43 @@
     if (quitScreen) quitScreen.classList.add('hidden');
     if (authPanel) authPanel.classList.toggle('hidden', isAuthed);
     if (mainViews) mainViews.classList.toggle('hidden', !isAuthed);
-    if (logoutBtn) logoutBtn.classList.toggle('hidden', !isAuthed);
     if (quitBtn) quitBtn.classList.toggle('hidden', !isAuthed);
     if (refreshBtn) refreshBtn.disabled = !isAuthed;
     if (!isAuthed) clearTransientPoll();
   }
 
-  async function apiGet(path) {
+  async function tryLauncherExchangeOnce() {
+    if (sessionRecoverInFlight) return sessionRecoverInFlight;
+    sessionRecoverInFlight = (async () => {
+      try {
+        const exch = await fetch('/api/auth/launcher-exchange', {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        });
+        if (exch.ok) {
+          const exchData = await exch.json();
+          csrfToken = exchData.csrfToken || null;
+          setAuthenticatedUi(true);
+          return true;
+        }
+      } catch {}
+      return false;
+    })().finally(() => {
+      sessionRecoverInFlight = null;
+    });
+    return sessionRecoverInFlight;
+  }
+
+  async function apiGet(path, allowRetry = true) {
     const res = await fetch(path, { cache: 'no-store', credentials: 'same-origin' });
     if (res.status === 401) {
+      if (allowRetry && !hasQuit) {
+        const recovered = await tryLauncherExchangeOnce();
+        if (recovered) return apiGet(path, false);
+      }
       csrfToken = null;
       setAuthenticatedUi(false);
       throw new Error('Authentication required.');
@@ -126,17 +171,24 @@
     return res.json();
   }
 
-  async function apiPost(path, bodyObj) {
-    const headers = { 'content-type': 'application/json' };
-    if (csrfToken) headers['x-governance-csrf'] = csrfToken;
+  async function apiPost(path, bodyObj, allowRetry = true) {
+    const buildHeaders = () => {
+      const h = { 'content-type': 'application/json' };
+      if (csrfToken) h['x-governance-csrf'] = csrfToken;
+      return h;
+    };
     const res = await fetch(path, {
       method: 'POST',
       cache: 'no-store',
       credentials: 'same-origin',
-      headers,
+      headers: buildHeaders(),
       body: JSON.stringify(bodyObj || {}),
     });
-    if (res.status === 401 && path !== '/api/auth/bootstrap') {
+    if (res.status === 401 && path !== '/api/auth/bootstrap' && path !== '/api/auth/launcher-exchange') {
+      if (allowRetry && !hasQuit) {
+        const recovered = await tryLauncherExchangeOnce();
+        if (recovered) return apiPost(path, bodyObj, false);
+      }
       csrfToken = null;
       setAuthenticatedUi(false);
     }
@@ -145,10 +197,31 @@
     return json;
   }
 
-  function rerenderLastDashboardIfActive() {
-    if (activeView === 'dashboard' && lastDashboardSnapshot && !hasQuit) {
-      const s = lastDashboardSnapshot;
-      renderDashboard(s.overview, s.broker, s.cred, s.edge, s.componentsData);
+  function navigateTo(viewName) {
+    if (!VIEW_TITLES[viewName] || hasQuit) return;
+    activeView = viewName;
+    document.querySelectorAll('.nav-btn').forEach((b) => {
+      const isMatch = b.getAttribute('data-view') === viewName;
+      b.classList.toggle('active', isMatch);
+      if (isMatch) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('.view').forEach((v) => {
+      v.classList.toggle('active', v.id === `view-${viewName}`);
+    });
+    const titleEl = document.getElementById('view-title');
+    if (titleEl) titleEl.textContent = VIEW_TITLES[viewName] || 'Owner Console';
+    refreshActiveView();
+  }
+
+  function rerenderActiveFromCache() {
+    if (hasQuit) return;
+    if (activeView === 'connections' && stateCache.connections) {
+      const c = stateCache.connections;
+      renderConnections(c.connData, c.componentsData, c.edgeStatus);
+    } else if (activeView === 'operations' && stateCache.operations) {
+      const o = stateCache.operations;
+      renderOperations(o.brokerStatus, o.componentsData);
     }
   }
 
@@ -157,14 +230,12 @@
     if (opKey !== 'autostart' && inFlightOps.autostart) return;
     if (opKey === 'autostart' && (inFlightOps.broker || inFlightOps.mcp || inFlightOps.extension)) return;
     inFlightOps[opKey] = true;
-    rerenderLastDashboardIfActive();
+    rerenderActiveFromCache();
     try {
       await fn();
     } finally {
       inFlightOps[opKey] = false;
-      if (!hasQuit) {
-        rerenderLastDashboardIfActive();
-      }
+      if (!hasQuit) rerenderActiveFromCache();
     }
   }
 
@@ -203,11 +274,568 @@
     });
   }
 
+  function makeNavButton(label, targetView, id) {
+    const attrs = { className: 'btn btn-secondary btn-sm', type: 'button', text: label };
+    if (id) attrs.id = id;
+    const btn = el('button', attrs);
+    btn.addEventListener('click', () => navigateTo(targetView));
+    return btn;
+  }
+
+  function computeOverallStatus(brokerComp, mcpComp, extComp, componentsData) {
+    const bState = (brokerComp && brokerComp.state) || 'UNKNOWN';
+    const mState = (mcpComp && mcpComp.state) || 'UNKNOWN';
+    const eState = (extComp && extComp.state) || 'UNKNOWN';
+
+    if (componentsData && componentsData.autostartInFlight ||
+      bState === 'STARTING' || bState === 'STOPPING' || bState === 'RESTARTING' ||
+      mState === 'PROBING' || eState === 'PROBING') {
+      return {
+        badge: 'STARTING',
+        summary: 'Governance is actively starting or verifying local components.',
+        targetView: 'operations',
+        actionLabel: 'Open Operations',
+      };
+    }
+    if (bState === 'CREDENTIAL_ERROR') {
+      return {
+        badge: 'DEGRADED',
+        summary: 'Broker startup is blocked by missing or invalid DPAPI credentials.',
+        targetView: 'credentials',
+        actionLabel: 'Review Credentials',
+      };
+    }
+    if (bState === 'RUNNING_SUPERVISED' || bState === 'ATTACHED_EXTERNAL') {
+      if ((mState === 'READY' || (mcpComp && mcpComp.monitoringPaused)) &&
+        (eState === 'READY' || (extComp && extComp.monitoringPaused))) {
+        return {
+          badge: 'READY',
+          summary: 'Governance Broker is running and local readiness probes are healthy. External Desktop and Edge runtime attachment remain UNKNOWN until independently observed.',
+          targetView: 'operations',
+          actionLabel: 'Open Operations',
+        };
+      }
+      return {
+        badge: 'DEGRADED',
+        summary: 'Broker is running, but one or more bridge readiness checks require attention.',
+        targetView: 'connections',
+        actionLabel: 'Inspect Connections',
+      };
+    }
+    if (bState === 'STOPPED') {
+      return {
+        badge: 'STOPPED',
+        summary: 'Governance Broker is currently stopped.',
+        targetView: 'operations',
+        actionLabel: 'Start in Operations',
+      };
+    }
+    return {
+      badge: 'DEGRADED',
+      summary: `Broker requires attention (${bState}).`,
+      targetView: 'operations',
+      actionLabel: 'Open Operations',
+    };
+  }
+
+  // Page A: Dashboard (concise overview only)
+  function renderDashboard(overview, componentsData, edgeStatus, eventsSnap) {
+    stateCache.dashboard = { overview, componentsData, edgeStatus, eventsSnap };
+    const root = document.getElementById('view-dashboard');
+    clear(root);
+
+    const brokerTargetEl = document.getElementById('broker-target');
+    if (brokerTargetEl) brokerTargetEl.textContent = (overview && overview.brokerTarget) || 'http://127.0.0.1:5761';
+    const lastPollEl = document.getElementById('last-poll');
+    if (lastPollEl) lastPollEl.textContent = `Checked ${(overview && overview.checkedAt) || (componentsData && componentsData.checkedAt) || 'now'}`;
+
+    setBanner(null, false);
+
+    const comps = (componentsData && componentsData.components) || {};
+    const brokerComp = comps.broker || null;
+    const mcpComp = comps.mcp || null;
+    const extComp = comps.extension || null;
+    const manualStop = (componentsData && componentsData.manualStopFlags) || {};
+
+    // 1. Overall Governance status
+    const overall = computeOverallStatus(brokerComp, mcpComp, extComp, componentsData);
+    root.appendChild(el('div', { className: 'panel status-strip', id: 'dashboard-overall-card' }, [
+      el('div', {}, [
+        el('div', { className: 'component-card-header' }, [
+          el('h2', { text: 'Overall Governance Status' }),
+          badge(overall.badge),
+        ]),
+        el('p', { className: 'muted', text: overall.summary }),
+      ]),
+      makeNavButton(overall.actionLabel, overall.targetView, 'dash-overall-action'),
+    ]));
+
+    // 2. Concise Component Summary Cards (linking to Operations / Connections)
+    const bState = (brokerComp && brokerComp.state) || 'UNKNOWN';
+    const bHealth = brokerComp && brokerComp.healthVerified ? 'Authenticated health verified' : 'Health unverified / stopped';
+    const mState = (mcpComp && mcpComp.state) || 'UNKNOWN';
+    const mNote = (mcpComp && mcpComp.monitoringPaused) || manualStop.mcp ? 'Monitoring paused in session' : 'Local stdio readiness probe';
+    const eState = (extComp && extComp.state) || 'UNKNOWN';
+    const nmState = (edgeStatus && edgeStatus.status) || 'UNKNOWN';
+
+    const summaryGrid = el('div', { className: 'summary-grid', id: 'dashboard-summary-grid' }, [
+      el('div', { className: 'panel summary-card', id: 'dash-card-broker' }, [
+        el('div', {}, [
+          el('div', { className: 'component-card-header' }, [
+            el('h2', { text: 'Governance Broker' }),
+            badge(bState),
+          ]),
+          el('div', { className: 'muted', text: `${bHealth}${(brokerComp && brokerComp.ownership) ? ` · ${brokerComp.ownership}` : ''}` }),
+        ]),
+        makeNavButton('Manage in Operations', 'operations', 'dash-nav-operations'),
+      ]),
+      el('div', { className: 'panel summary-card', id: 'dash-card-mcp' }, [
+        el('div', {}, [
+          el('div', { className: 'component-card-header' }, [
+            el('h2', { text: 'MCP Bridge' }),
+            badge(mState),
+          ]),
+          el('div', { className: 'muted', text: mNote }),
+        ]),
+        makeNavButton('View in Connections', 'connections', 'dash-nav-mcp-conn'),
+      ]),
+      el('div', { className: 'panel summary-card', id: 'dash-card-extension' }, [
+        el('div', {}, [
+          el('div', { className: 'component-card-header' }, [
+            el('h2', { text: 'Extension & Native Messaging' }),
+            badge(eState),
+          ]),
+          el('div', { className: 'muted', text: `Edge registration: ${nmState}` }),
+        ]),
+        makeNavButton('View in Connections', 'connections', 'dash-nav-ext-conn'),
+      ]),
+      el('div', { className: 'panel summary-card', id: 'dash-card-antigravity' }, [
+        el('div', {}, [
+          el('div', { className: 'component-card-header' }, [
+            el('h2', { text: 'Antigravity Desktop' }),
+            badge('UNKNOWN'),
+          ]),
+          el('div', { className: 'muted', text: 'Externally managed client; attachment not exposed.' }),
+        ]),
+        makeNavButton('View in Connections', 'connections', 'dash-nav-agy-conn'),
+      ]),
+    ]);
+    root.appendChild(summaryGrid);
+
+    // 3. Current Warnings & Actionable Errors
+    const alerts = [];
+    if (overview && Array.isArray(overview.warnings)) {
+      for (const w of overview.warnings) {
+        const target = /credential|dpapi/i.test(w) ? 'credentials' : 'diagnostics';
+        alerts.push({ text: w, view: target, label: target === 'credentials' ? 'Open Credentials' : 'Open Diagnostics' });
+      }
+    }
+    if (brokerComp && brokerComp.lastError) {
+      const target = brokerComp.state === 'CREDENTIAL_ERROR' ? 'credentials' : 'operations';
+      alerts.push({
+        text: `Broker: ${brokerComp.lastError.code || 'ERROR'} — ${brokerComp.lastError.message}`,
+        view: target,
+        label: target === 'credentials' ? 'Review Credentials' : 'Open Operations',
+      });
+    }
+    if (mcpComp && mcpComp.lastError) {
+      const target = /credential/i.test(mcpComp.lastError.code || '') ? 'credentials' : 'diagnostics';
+      alerts.push({
+        text: `MCP Bridge: ${mcpComp.lastError.code || 'ERROR'} — ${mcpComp.lastError.message}`,
+        view: target,
+        label: target === 'credentials' ? 'Review Credentials' : 'Open Diagnostics',
+      });
+    }
+    if (extComp && extComp.lastError) {
+      const target = /credential/i.test(extComp.lastError.code || '') ? 'credentials' : 'diagnostics';
+      alerts.push({
+        text: `Extension Bridge: ${extComp.lastError.code || 'ERROR'} — ${extComp.lastError.message}`,
+        view: target,
+        label: target === 'credentials' ? 'Review Credentials' : 'Open Diagnostics',
+      });
+    }
+
+    const alertsPanel = el('div', { className: 'panel', id: 'dashboard-alerts-card' }, [
+      el('h2', { text: 'Current Warnings & Actionable Errors' }),
+    ]);
+    if (alerts.length === 0) {
+      alertsPanel.appendChild(el('div', { className: 'empty-state', text: 'No active warnings or errors.' }));
+    } else {
+      for (const a of alerts.slice(0, 6)) {
+        alertsPanel.appendChild(el('div', { className: 'alert-row' }, [
+          el('span', { text: a.text }),
+          makeNavButton(a.label, a.view),
+        ]));
+      }
+    }
+    root.appendChild(alertsPanel);
+
+    // 4. Recent Operations & Recent Events
+    const recentOps = [];
+    if (componentsData && componentsData.lastAutostart) {
+      recentOps.push(`Auto-start All: ${componentsData.lastAutostart.ok ? 'OK' : 'DEGRADED'} (${componentsData.lastAutostart.completedAt || '—'})`);
+    }
+    if (brokerComp && brokerComp.lastOperation) {
+      recentOps.push(`Broker: ${brokerComp.lastOperation.action} (${brokerComp.lastOperation.status})`);
+    }
+    if (mcpComp && mcpComp.lastOperation) {
+      recentOps.push(`MCP Probe: ${mcpComp.lastOperation.action} (${mcpComp.lastOperation.status})`);
+    }
+    if (extComp && extComp.lastOperation) {
+      recentOps.push(`Extension Host Probe: ${extComp.lastOperation.action} (${extComp.lastOperation.status})`);
+    }
+
+    const opsBox = el('div', { className: 'panel', id: 'dashboard-recent-ops' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: 'Recent Operations' }),
+        makeNavButton('Operations', 'operations'),
+      ]),
+    ]);
+    if (recentOps.length === 0) {
+      opsBox.appendChild(el('div', { className: 'empty-state', text: 'No lifecycle operations recorded in this session.' }));
+    } else {
+      opsBox.appendChild(el('ul', { className: 'clean-list' }, recentOps.map((line) => el('li', { className: 'mono', text: line }))));
+    }
+
+    const evList = (eventsSnap && Array.isArray(eventsSnap.events)) ? eventsSnap.events.slice(0, 5) : [];
+    const evBox = el('div', { className: 'panel', id: 'dashboard-recent-events' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: 'Recent Events' }),
+        makeNavButton('Event Timeline', 'events'),
+      ]),
+    ]);
+    if (evList.length === 0) {
+      evBox.appendChild(el('div', { className: 'empty-state', text: (eventsSnap && eventsSnap.error) ? `Unavailable: ${eventsSnap.error}` : 'No recent Broker events.' }));
+    } else {
+      evBox.appendChild(el('ul', { className: 'clean-list' }, evList.map((ev) => el('li', {
+        className: 'mono',
+        text: `#${ev.seq ?? '-'} · ${ev.eventType} (${ev.outcome || 'UNKNOWN'})`,
+      }))));
+    }
+
+    root.appendChild(el('div', { className: 'two-col-grid', id: 'dashboard-recent-grid' }, [opsBox, evBox]));
+    scheduleTransientPoll(componentsData);
+  }
+
+  // Page B: Connections
+  function renderMcpBridgeCard(mcp, manualStopFlags) {
+    const st = (mcp && mcp.state) || 'UNKNOWN';
+    const paused = Boolean((mcp && mcp.monitoringPaused) || (manualStopFlags && manualStopFlags.mcp));
+    const probing = st === 'PROBING' || inFlightOps.mcp;
+    const busy = Boolean(probing || inFlightOps.autostart || inFlightOps.quit);
+
+    const panel = el('div', { className: 'panel', id: 'mcp-bridge-card' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: 'MCP Bridge (broker-mcp.js)' }),
+        badge(st),
+      ]),
+    ]);
+
+    if (!mcp) {
+      panel.appendChild(el('div', { className: 'empty-state', text: 'MCP bridge status unavailable.' }));
+      return panel;
+    }
+
+    panel.appendChild(el('div', { className: 'kv-grid' }, [
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Probe Status' }),
+        badge(st),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Monitoring' }),
+        badge(paused ? 'PAUSED_IN_SESSION' : 'ACTIVE'),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Ownership (Client / Probe)' }),
+        el('div', { className: 'mono', text: `${mcp.ownership || 'EXTERNAL_CLIENT_MANAGED'} / ${mcp.probeOwnership || 'GOVERNANCE_SHORT_LIVED_STDIO'}` }),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Last Successful Probe' }),
+        el('div', { className: 'mono', text: mcp.lastProbedAt || 'NONE' }),
+      ]),
+    ]));
+
+    const probeBtn = el('button', {
+      className: 'btn',
+      id: paused ? 'btn-mcp-resume' : 'btn-mcp-probe',
+      type: 'button',
+      text: probing ? 'Probing...' : (paused ? 'Resume Monitoring' : 'Probe MCP'),
+    });
+    probeBtn.disabled = busy;
+    probeBtn.addEventListener('click', () => runComponentAction('mcp', '/api/mcp/probe', {}, null, 'MCP probe'));
+
+    const btnRow = el('div', { className: 'btn-row' }, [probeBtn]);
+    if (!paused) {
+      const pauseBtn = el('button', {
+        className: 'btn btn-secondary',
+        id: 'btn-mcp-pause',
+        type: 'button',
+        text: 'Pause Monitoring',
+      });
+      pauseBtn.disabled = busy;
+      pauseBtn.addEventListener('click', () => runComponentAction(
+        'mcp',
+        '/api/mcp/stop',
+        { confirm: true },
+        'Pause MCP readiness monitoring for this Governance session? This stops automatic MCP probes only and does NOT stop Antigravity Desktop.',
+        'Pause MCP monitoring'
+      ));
+      btnRow.appendChild(pauseBtn);
+    }
+    panel.appendChild(btnRow);
+
+    if (mcp.lastError) {
+      panel.appendChild(el('div', {
+        className: 'recovery-box',
+        text: `${mcp.lastError.code || 'ERROR'}: ${mcp.lastError.message || 'MCP bridge probe failed.'}`,
+      }));
+    }
+
+    panel.appendChild(el('div', {
+      className: 'boundary-note',
+      text: 'A READY probe verifies broker-mcp.js + worker DPAPI + Broker connectivity only; it does not establish Antigravity Desktop attachment.',
+    }));
+    return panel;
+  }
+
+  function renderExtensionBridgeCard(ext, edgeStatus, manualStopFlags) {
+    const st = (ext && ext.state) || 'UNKNOWN';
+    const paused = Boolean((ext && ext.monitoringPaused) || (manualStopFlags && manualStopFlags.extension));
+    const probing = st === 'PROBING' || inFlightOps.extension;
+    const busy = Boolean(probing || inFlightOps.autostart || inFlightOps.quit);
+
+    const panel = el('div', { className: 'panel', id: 'extension-bridge-card' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: 'Native Messaging Host (host.js)' }),
+        badge(st),
+      ]),
+    ]);
+
+    if (!ext) {
+      panel.appendChild(el('div', { className: 'empty-state', text: 'Native Messaging Host status unavailable.' }));
+      return panel;
+    }
+
+    const nmStatus = (edgeStatus && edgeStatus.status) ||
+      (ext.details && ext.details.registryStatus) ||
+      'UNKNOWN';
+
+    panel.appendChild(el('div', { className: 'kv-grid' }, [
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Probe Status' }),
+        badge(st),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Edge HKCU Registration' }),
+        badge(nmStatus),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Monitoring' }),
+        badge(paused ? 'PAUSED_IN_SESSION' : 'ACTIVE'),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Ownership (Ext / Probe)' }),
+        el('div', { className: 'mono', text: `${ext.ownership || 'BROWSER_MANAGED'} / ${ext.probeOwnership || 'GOVERNANCE_SHORT_LIVED_STDIO'}` }),
+      ]),
+      el('div', {}, [
+        el('div', { className: 'metric-label', text: 'Last Successful Probe' }),
+        el('div', { className: 'mono', text: ext.lastProbedAt || 'NONE' }),
+      ]),
+    ]));
+
+    const probeBtn = el('button', {
+      className: 'btn',
+      id: paused ? 'btn-extension-resume' : 'btn-extension-probe',
+      type: 'button',
+      text: probing ? 'Probing...' : (paused ? 'Resume Monitoring' : 'Probe Extension Host'),
+    });
+    probeBtn.disabled = busy;
+    probeBtn.addEventListener('click', () => runComponentAction('extension', '/api/extension/probe', {}, null, 'Extension probe'));
+
+    const btnRow = el('div', { className: 'btn-row' }, [probeBtn]);
+    if (!paused) {
+      const pauseBtn = el('button', {
+        className: 'btn btn-secondary',
+        id: 'btn-extension-pause',
+        type: 'button',
+        text: 'Pause Monitoring',
+      });
+      pauseBtn.disabled = busy;
+      pauseBtn.addEventListener('click', () => runComponentAction(
+        'extension',
+        '/api/extension/stop',
+        { confirm: true },
+        'Pause Extension Host readiness monitoring for this Governance session? This stops automatic Host probes only and does NOT disable the Edge Extension.',
+        'Pause Extension monitoring'
+      ));
+      btnRow.appendChild(pauseBtn);
+    }
+    panel.appendChild(btnRow);
+
+    if (ext.lastError) {
+      panel.appendChild(el('div', {
+        className: 'recovery-box',
+        text: `${ext.lastError.code || 'ERROR'}: ${ext.lastError.message || 'Extension Host probe failed.'}`,
+      }));
+    }
+
+    panel.appendChild(el('div', {
+      className: 'boundary-note',
+      text: 'A READY Host probe verifies Edge HKCU registration + host.js + pet DPAPI + Broker health only; it does not establish live Edge Extension connectNative.',
+    }));
+    return panel;
+  }
+
+  function renderConnections(connData, componentsData, edgeStatus) {
+    stateCache.connections = { connData, componentsData, edgeStatus };
+    const root = document.getElementById('view-connections');
+    clear(root);
+
+    const comps = (componentsData && componentsData.components) || {};
+    const manualStop = (componentsData && componentsData.manualStopFlags) || {};
+    const brokerComp = comps.broker || null;
+    const mcpComp = comps.mcp || null;
+    const extComp = comps.extension || null;
+    const connRows = (connData && Array.isArray(connData.connections)) ? connData.connections : [];
+    const brokerApiRow = connRows.find((c) => /Governance Broker HTTP API/i.test(c.component || '')) || null;
+
+    const brokerConnCard = el('div', { className: 'panel', id: 'conn-card-broker' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: 'Governance Broker' }),
+        badge((brokerApiRow && brokerApiRow.verifiedState) || (brokerComp && brokerComp.healthVerified ? 'VERIFIED_OK' : 'UNREACHABLE')),
+      ]),
+      el('div', { className: 'kv-grid' }, [
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Ownership' }),
+          badge((brokerComp && brokerComp.ownership) || 'NONE'),
+        ]),
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Endpoint' }),
+          el('div', { className: 'mono', text: (brokerApiRow && brokerApiRow.endpointIdentity) || 'http://127.0.0.1:5761' }),
+        ]),
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Last Verified' }),
+          el('div', { className: 'mono', text: (brokerApiRow && brokerApiRow.lastSuccessfulRequestAt) || 'NONE' }),
+        ]),
+      ]),
+      brokerApiRow && brokerApiRow.lastError
+        ? el('div', { className: 'recovery-box', text: brokerApiRow.lastError })
+        : el('div', { className: 'boundary-note', text: 'Central orchestration and task persistence authority.' }),
+    ]);
+
+    const agyCard = el('div', { className: 'panel', id: 'conn-card-antigravity' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: 'Antigravity Desktop' }),
+        badge(mcpComp && mcpComp.externalClientConnected === true ? 'VERIFIED_OK' : 'UNKNOWN'),
+      ]),
+      el('div', { className: 'kv-grid' }, [
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Ownership' }),
+          badge('EXTERNAL_CLIENT_MANAGED'),
+        ]),
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Live Attachment' }),
+          badge('UNKNOWN'),
+        ]),
+      ]),
+      el('div', {
+        className: 'boundary-note',
+        text: 'Antigravity Desktop manages its own MCP client session. A successful MCP Bridge configuration or probe never implies live Desktop attachment.',
+      }),
+    ]);
+
+    const edgeExtCard = el('div', { className: 'panel', id: 'conn-card-edge-extension' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: 'Edge Extension' }),
+        badge(extComp && extComp.extensionConnected === true ? 'VERIFIED_OK' : 'UNKNOWN'),
+      ]),
+      el('div', { className: 'kv-grid' }, [
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Ownership' }),
+          badge('BROWSER_MANAGED'),
+        ]),
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Live connectNative' }),
+          badge('UNKNOWN'),
+        ]),
+      ]),
+      el('div', {
+        className: 'boundary-note',
+        text: 'Microsoft Edge manages Extension activation and connectNative. HKCU registration or Host probe READY never proves the Edge Extension is actively connected.',
+      }),
+    ]);
+
+    root.appendChild(el('div', { className: 'component-cards-grid', id: 'connections-primary-grid' }, [
+      brokerConnCard,
+      renderMcpBridgeCard(mcpComp, manualStop),
+      agyCard,
+      edgeExtCard,
+      renderExtensionBridgeCard(extComp, edgeStatus, manualStop),
+    ]));
+
+    const webhookRows = connRows.filter((c) => /^Webhook Consumer/i.test(c.component || ''));
+    const subsPanel = el('div', { className: 'panel', id: 'connections-webhooks-panel' }, [
+      el('h2', { text: `Webhook Consumers (${webhookRows.length})` }),
+    ]);
+    if (webhookRows.length === 0) {
+      subsPanel.appendChild(el('div', { className: 'empty-state', text: 'No webhook consumers registered.' }));
+    } else {
+      subsPanel.appendChild(el('table', {}, [
+        el('thead', {}, [
+          el('tr', {}, [
+            el('th', { text: 'Consumer' }),
+            el('th', { text: 'Endpoint' }),
+            el('th', { text: 'State' }),
+            el('th', { text: 'Last Delivery' }),
+            el('th', { text: 'Error / Retry' }),
+          ]),
+        ]),
+        el('tbody', {}, webhookRows.map((w) => el('tr', {}, [
+          el('td', { text: w.component }),
+          el('td', { className: 'mono', text: w.endpointIdentity }),
+          el('td', {}, [badge(w.verifiedState)]),
+          el('td', { className: 'mono', text: w.lastSuccessfulRequestAt || 'NONE' }),
+          el('td', { className: 'mono', text: w.lastError || 'NONE' }),
+        ]))),
+      ]));
+    }
+    root.appendChild(subsPanel);
+    scheduleTransientPoll(componentsData);
+  }
+
+  // Page C: Operations
+  function renderOperationalControlsBar(componentsData) {
+    const anyBusy = Boolean(
+      inFlightOps.autostart || inFlightOps.broker || inFlightOps.mcp || inFlightOps.extension || inFlightOps.quit
+    );
+    const autoBtn = el('button', {
+      className: 'btn',
+      id: 'btn-run-autostart',
+      type: 'button',
+      text: inFlightOps.autostart ? 'Running Auto-start All...' : 'Run Auto-start All',
+    });
+    autoBtn.disabled = anyBusy;
+    autoBtn.addEventListener('click', () => runComponentAction('autostart', '/api/lifecycle/autostart', {}, null, 'Auto-start All'));
+
+    const flags = (componentsData && componentsData.manualStopFlags) || {};
+    const summaryText = componentsData && componentsData.lastAutostart
+      ? `Last Auto-start: ${componentsData.lastAutostart.ok ? 'OK' : 'DEGRADED'} @ ${componentsData.lastAutostart.completedAt || componentsData.checkedAt || '—'} | Manual flags: broker=${Boolean(flags.broker)}, mcp=${Boolean(flags.mcp)}, ext=${Boolean(flags.extension)}`
+      : `Session controls respect manualStopFlags (broker=${Boolean(flags.broker)}, mcp=${Boolean(flags.mcp)}, ext=${Boolean(flags.extension)}).`;
+
+    return el('div', { className: 'panel status-strip', id: 'operational-controls-bar' }, [
+      el('div', {}, [
+        el('h2', { text: 'Auto-start & Session Coordinator', style: 'margin:0 0 4px' }),
+        el('div', { className: 'mono muted', text: summaryText }),
+      ]),
+      el('div', { className: 'btn-row', style: 'margin-top:0' }, [autoBtn]),
+    ]);
+  }
+
   function renderBrokerLifecycleCard(status, brokerComp, manualStopFlags) {
     const compState = (status && status.state) || (brokerComp && brokerComp.state) || 'UNKNOWN';
     const panel = el('div', { className: 'panel', id: 'broker-lifecycle-card' }, [
       el('div', { className: 'component-card-header' }, [
-        el('h2', { text: 'Governance Broker' }),
+        el('h2', { text: 'Broker Lifecycle Supervisor' }),
         badge(compState),
       ]),
     ]);
@@ -237,13 +865,13 @@
       (brokerComp && brokerComp.manuallyStoppedInSession)
     );
 
-    const kv = el('div', { className: 'kv-grid' }, [
+    panel.appendChild(el('div', { className: 'kv-grid' }, [
       el('div', {}, [
         el('div', { className: 'metric-label', text: 'Lifecycle State' }),
         badge(st),
       ]),
       el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Ownership' }),
+        el('div', { className: 'metric-label', text: 'Supervisor Ownership' }),
         badge(ownership),
       ]),
       el('div', {}, [
@@ -266,8 +894,7 @@
         el('div', { className: 'metric-label', text: 'Last Operation' }),
         el('div', { className: 'mono', text: lastOp ? `${lastOp.action} (${lastOp.status})` : 'NONE' }),
       ]),
-    ]);
-    panel.appendChild(kv);
+    ]));
 
     if (status && status.processIdentity) {
       panel.appendChild(el('p', {
@@ -356,282 +983,398 @@
     return panel;
   }
 
-  function renderMcpBridgeCard(mcp, manualStopFlags) {
-    const st = (mcp && mcp.state) || 'UNKNOWN';
-    const paused = Boolean((mcp && mcp.monitoringPaused) || (manualStopFlags && manualStopFlags.mcp));
-    const probing = st === 'PROBING' || inFlightOps.mcp;
-    const busy = Boolean(probing || inFlightOps.autostart || inFlightOps.quit);
+  function renderOperations(brokerStatus, componentsData) {
+    stateCache.operations = { brokerStatus, componentsData };
+    const root = document.getElementById('view-operations');
+    clear(root);
 
-    const panel = el('div', { className: 'panel', id: 'mcp-bridge-card' }, [
-      el('div', { className: 'component-card-header' }, [
-        el('h2', { text: 'MCP Bridge (broker-mcp.js)' }),
-        badge(st),
-      ]),
-    ]);
+    const comps = (componentsData && componentsData.components) || {};
+    const manualStop = (componentsData && componentsData.manualStopFlags) || {};
 
-    if (!mcp) {
-      panel.appendChild(el('div', { className: 'empty-state', text: 'MCP bridge status unavailable.' }));
-      return panel;
-    }
+    root.appendChild(renderOperationalControlsBar(componentsData));
+    root.appendChild(renderBrokerLifecycleCard(brokerStatus, comps.broker || null, manualStop));
 
-    const clientStatusText = mcp.externalClientConnected === true
-      ? 'VERIFIED_OK'
-      : 'UNKNOWN';
-
-    panel.appendChild(el('div', { className: 'kv-grid' }, [
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Probe State' }),
-        badge(st),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Monitoring' }),
-        badge(paused ? 'PAUSED_IN_SESSION' : 'ACTIVE'),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Antigravity Desktop Connection' }),
-        badge(clientStatusText),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Ownership (Client / Probe)' }),
-        el('div', { className: 'mono', text: `${mcp.ownership || 'EXTERNAL_CLIENT_MANAGED'} / ${mcp.probeOwnership || 'GOVERNANCE_SHORT_LIVED_STDIO'}` }),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Last Probed' }),
-        el('div', { className: 'mono', text: mcp.lastProbedAt || 'NONE' }),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Last Operation' }),
-        el('div', { className: 'mono', text: mcp.lastOperation ? `${mcp.lastOperation.action} (${mcp.lastOperation.status})` : 'NONE' }),
-      ]),
-    ]));
-
-    if (mcp.details) {
-      const d = mcp.details;
-      panel.appendChild(el('p', {
-        className: 'mono muted',
-        text: `Last Probe Result: tools=${Array.isArray(d.toolNames) ? d.toolNames.length : (d.toolsCount ?? '—')}, broker_task_state=${Boolean(d.brokerTaskStateOk)}`,
-      }));
-    }
-
-    const probeBtn = el('button', {
-      className: 'btn',
-      id: paused ? 'btn-mcp-resume' : 'btn-mcp-probe',
-      type: 'button',
-      text: probing ? 'Probing...' : (paused ? 'Resume Monitoring' : 'Probe MCP'),
-    });
-    probeBtn.disabled = busy;
-    probeBtn.addEventListener('click', () => runComponentAction('mcp', '/api/mcp/probe', {}, null, 'MCP probe'));
-
-    const btnRow = el('div', { className: 'btn-row' }, [probeBtn]);
-
-    if (!paused) {
-      const pauseBtn = el('button', {
-        className: 'btn btn-secondary',
-        id: 'btn-mcp-pause',
-        type: 'button',
-        text: 'Pause Monitoring',
+    const rows = [];
+    if (componentsData && componentsData.lastAutostart) {
+      rows.push({
+        target: 'Auto-start All',
+        action: 'autostart',
+        status: componentsData.lastAutostart.ok ? 'OK' : 'DEGRADED',
+        at: componentsData.lastAutostart.completedAt || componentsData.checkedAt || '—',
+        note: componentsData.lastAutostart.error || 'Respects session manualStopFlags',
       });
-      pauseBtn.disabled = busy;
-      pauseBtn.addEventListener('click', () => runComponentAction(
-        'mcp',
-        '/api/mcp/stop',
-        { confirm: true },
-        'Pause MCP readiness monitoring for this Governance session? This stops automatic MCP probes only and does NOT stop Antigravity Desktop.',
-        'Pause MCP monitoring'
-      ));
-      btnRow.appendChild(pauseBtn);
     }
-
-    panel.appendChild(btnRow);
-
-    if (mcp.lastError) {
-      panel.appendChild(el('div', {
-        className: 'recovery-box',
-        text: `${mcp.lastError.code || 'ERROR'}: ${mcp.lastError.message || 'MCP bridge probe failed.'}`,
-      }));
-    }
-
-    panel.appendChild(el('div', {
-      className: 'boundary-note',
-      text: mcp.note || 'A READY probe verifies broker-mcp.js + worker DPAPI + Broker connectivity only. Governance cannot start, stop, or verify live Antigravity Desktop MCP attachment.',
-    }));
-
-    return panel;
-  }
-
-  function renderExtensionBridgeCard(ext, edgeStatus, manualStopFlags) {
-    const st = (ext && ext.state) || 'UNKNOWN';
-    const paused = Boolean((ext && ext.monitoringPaused) || (manualStopFlags && manualStopFlags.extension));
-    const probing = st === 'PROBING' || inFlightOps.extension;
-    const busy = Boolean(probing || inFlightOps.autostart || inFlightOps.quit);
-
-    const panel = el('div', { className: 'panel', id: 'extension-bridge-card' }, [
-      el('div', { className: 'component-card-header' }, [
-        el('h2', { text: 'Extension Bridge (Native Messaging Host)' }),
-        badge(st),
-      ]),
-    ]);
-
-    if (!ext) {
-      panel.appendChild(el('div', { className: 'empty-state', text: 'Extension bridge status unavailable.' }));
-      return panel;
-    }
-
-    const nmStatus = (edgeStatus && edgeStatus.status) ||
-      (ext.details && ext.details.registryStatus) ||
-      'UNKNOWN';
-    const extConnectedText = ext.extensionConnected === true
-      ? 'VERIFIED_OK'
-      : 'UNKNOWN';
-
-    panel.appendChild(el('div', { className: 'kv-grid' }, [
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Probe State' }),
-        badge(st),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Edge NM Registration' }),
-        badge(nmStatus),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Monitoring' }),
-        badge(paused ? 'PAUSED_IN_SESSION' : 'ACTIVE'),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Edge Extension Connection' }),
-        badge(extConnectedText),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Ownership (Ext / Probe)' }),
-        el('div', { className: 'mono', text: `${ext.ownership || 'BROWSER_MANAGED'} / ${ext.probeOwnership || 'GOVERNANCE_SHORT_LIVED_STDIO'}` }),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Last Probed' }),
-        el('div', { className: 'mono', text: ext.lastProbedAt || 'NONE' }),
-      ]),
-      el('div', {}, [
-        el('div', { className: 'metric-label', text: 'Last Operation' }),
-        el('div', { className: 'mono', text: ext.lastOperation ? `${ext.lastOperation.action} (${ext.lastOperation.status})` : 'NONE' }),
-      ]),
-    ]));
-
-    if (ext.details) {
-      const d = ext.details;
-      panel.appendChild(el('p', {
-        className: 'mono muted',
-        text: `Last Host Probe: hostOk=${Boolean(d.hostOk)}, brokerOk=${Boolean(d.brokerOk)}, reg=${d.registryStatus || nmStatus}`,
-      }));
-    }
-
-    const probeBtn = el('button', {
-      className: 'btn',
-      id: paused ? 'btn-extension-resume' : 'btn-extension-probe',
-      type: 'button',
-      text: probing ? 'Probing...' : (paused ? 'Resume Monitoring' : 'Probe Extension Host'),
-    });
-    probeBtn.disabled = busy;
-    probeBtn.addEventListener('click', () => runComponentAction('extension', '/api/extension/probe', {}, null, 'Extension probe'));
-
-    const btnRow = el('div', { className: 'btn-row' }, [probeBtn]);
-
-    if (!paused) {
-      const pauseBtn = el('button', {
-        className: 'btn btn-secondary',
-        id: 'btn-extension-pause',
-        type: 'button',
-        text: 'Pause Monitoring',
+    const bOp = (brokerStatus && brokerStatus.lastOperation) || (comps.broker && comps.broker.lastOperation);
+    if (bOp) {
+      rows.push({
+        target: 'Broker Supervisor',
+        action: bOp.action || '—',
+        status: bOp.status || '—',
+        at: bOp.at || '—',
+        note: (brokerStatus && brokerStatus.lastError && brokerStatus.lastError.message) || '—',
       });
-      pauseBtn.disabled = busy;
-      pauseBtn.addEventListener('click', () => runComponentAction(
-        'extension',
-        '/api/extension/stop',
-        { confirm: true },
-        'Pause Extension Host readiness monitoring for this Governance session? This stops automatic Host probes only and does NOT disable the Edge Extension.',
-        'Pause Extension monitoring'
-      ));
-      btnRow.appendChild(pauseBtn);
+    }
+    if (comps.mcp && comps.mcp.lastOperation) {
+      rows.push({
+        target: 'MCP Bridge',
+        action: comps.mcp.lastOperation.action || '—',
+        status: comps.mcp.lastOperation.status || '—',
+        at: comps.mcp.lastOperation.at || comps.mcp.lastProbedAt || '—',
+        note: (comps.mcp.lastError && comps.mcp.lastError.message) || '—',
+      });
+    }
+    if (comps.extension && comps.extension.lastOperation) {
+      rows.push({
+        target: 'Extension Host',
+        action: comps.extension.lastOperation.action || '—',
+        status: comps.extension.lastOperation.status || '—',
+        at: comps.extension.lastOperation.at || comps.extension.lastProbedAt || '—',
+        note: (comps.extension.lastError && comps.extension.lastError.message) || '—',
+      });
     }
 
-    panel.appendChild(btnRow);
-
-    if (ext.lastError) {
-      panel.appendChild(el('div', {
-        className: 'recovery-box',
-        text: `${ext.lastError.code || 'ERROR'}: ${ext.lastError.message || 'Extension Host probe failed.'}`,
-      }));
-    }
-
-    panel.appendChild(el('div', {
-      className: 'boundary-note',
-      text: ext.note || 'A READY probe verifies Edge HKCU Native Messaging registration + host.js + pet DPAPI + Broker health only. Governance cannot enable/disable the Edge Extension or force connectNative.',
-    }));
-
-    return panel;
-  }
-
-  function renderOperationalControlsBar(componentsData) {
-    const anyBusy = Boolean(
-      inFlightOps.autostart || inFlightOps.broker || inFlightOps.mcp || inFlightOps.extension || inFlightOps.quit
-    );
-    const autoBtn = el('button', {
-      className: 'btn btn-secondary',
-      id: 'btn-run-autostart',
-      type: 'button',
-      text: inFlightOps.autostart ? 'Running Auto-start All...' : 'Run Auto-start All',
-    });
-    autoBtn.disabled = anyBusy;
-    autoBtn.addEventListener('click', () => runComponentAction('autostart', '/api/lifecycle/autostart', {}, null, 'Auto-start All'));
-
-    const summaryText = componentsData && componentsData.lastAutostart
-      ? `Last Auto-start: ${componentsData.lastAutostart.ok ? 'OK' : 'DEGRADED'} @ ${componentsData.lastAutostart.completedAt || componentsData.checkedAt || '—'}`
-      : 'Session controls respect manualStopFlags until Governance restarts.';
-
-    return el('div', { className: 'panel status-strip', id: 'operational-controls-bar' }, [
-      el('div', {}, [
-        el('strong', { text: 'Session Operational Control' }),
-        el('div', { className: 'mono muted', text: summaryText }),
-      ]),
-      el('div', { className: 'btn-row', style: 'margin-top:0' }, [autoBtn]),
+    const recentPanel = el('div', { className: 'panel', id: 'operations-recent-card' }, [
+      el('h2', { text: 'Recent Operational Actions' }),
     ]);
+    if (rows.length === 0) {
+      recentPanel.appendChild(el('div', { className: 'empty-state', text: 'No recent operational actions recorded.' }));
+    } else {
+      recentPanel.appendChild(el('table', {}, [
+        el('thead', {}, [
+          el('tr', {}, [
+            el('th', { text: 'Component' }),
+            el('th', { text: 'Action' }),
+            el('th', { text: 'Outcome' }),
+            el('th', { text: 'Timestamp' }),
+            el('th', { text: 'Detail' }),
+          ]),
+        ]),
+        el('tbody', {}, rows.map((r) => el('tr', {}, [
+          el('td', { text: r.target }),
+          el('td', { className: 'mono', text: r.action }),
+          el('td', {}, [badge(r.status)]),
+          el('td', { className: 'mono', text: r.at }),
+          el('td', { className: 'mono', text: r.note }),
+        ]))),
+      ]));
+    }
+    root.appendChild(recentPanel);
+    scheduleTransientPoll(componentsData);
   }
 
-  function renderCredentialsCard(credStatus) {
-    const panel = el('div', { className: 'panel', id: 'credentials-status-card' }, [
+  // Page D: Credentials & Security
+  function renderCredentials(credStatus, brokerStatus) {
+    stateCache.credentials = { credStatus, brokerStatus };
+    const root = document.getElementById('view-credentials');
+    clear(root);
+
+    const card = el('div', { className: 'panel', id: 'credentials-status-card' }, [
       el('h2', { text: 'DPAPI Credential Store Status' }),
     ]);
+
     if (!credStatus || !credStatus.roles) {
-      panel.appendChild(el('div', { className: 'empty-state', text: 'Credential metadata unavailable.' }));
-      return panel;
+      card.appendChild(el('div', { className: 'empty-state', text: 'Credential metadata unavailable.' }));
+      root.appendChild(card);
+      return;
     }
+
+    const roleDescriptions = {
+      owner: 'Broker supervision & Owner Console -> Broker auth',
+      worker: 'MCP Bridge (broker-mcp.js) & task execution auth',
+      pet: 'Edge Native Messaging Host (host.js) read-only auth',
+    };
+    const issueRoles = [];
     const rows = ['owner', 'worker', 'pet'].map((role) => {
       const r = credStatus.roles[role] || {};
+      const st = r.status || 'UNKNOWN';
+      if (st !== 'PROVISIONED' || !r.aclOk) {
+        issueRoles.push({ role, status: st, aclOk: Boolean(r.aclOk) });
+      }
       return el('tr', {}, [
         el('td', { className: 'mono', text: role }),
-        el('td', {}, [badge(r.status || 'UNKNOWN')]),
+        el('td', {}, [badge(st)]),
         el('td', { className: 'mono', text: r.keyId || '—' }),
         el('td', { className: 'mono', text: r.createdAt || '—' }),
         el('td', {}, [badge(String(Boolean(r.aclOk)))]),
+        el('td', { className: 'muted', text: roleDescriptions[role] }),
       ]);
     });
-    panel.appendChild(el('table', {}, [
+
+    card.appendChild(el('table', {}, [
       el('thead', {}, [
         el('tr', {}, [
           el('th', { text: 'Role' }),
-          el('th', { text: 'Status' }),
-          el('th', { text: 'keyId' }),
-          el('th', { text: 'createdAt' }),
+          el('th', { text: 'DPAPI Status' }),
+          el('th', { text: 'Key ID' }),
+          el('th', { text: 'Created' }),
           el('th', { text: 'ACL Healthy' }),
+          el('th', { text: 'Purpose' }),
         ]),
       ]),
       el('tbody', {}, rows),
     ]));
-    return panel;
+    root.appendChild(card);
+
+    const guidance = el('div', {
+      className: `panel guidance-card${issueRoles.length > 0 ? ' warn' : ''}`,
+      id: 'credentials-guidance-card',
+    }, [
+      el('h2', { text: 'Security Posture & Credential Guidance' }),
+    ]);
+
+    if (issueRoles.length > 0) {
+      guidance.appendChild(el('p', {
+        text: 'One or more DPAPI credential roles require attention before the affected components can operate:',
+      }));
+      guidance.appendChild(el('ul', { className: 'clean-list' }, issueRoles.map((ir) => {
+        const action = ir.status === 'CREDENTIAL_NOT_PROVISIONED' ? 'provision' : 'rotate';
+        return el('li', {
+          className: 'mono',
+          text: `${ir.role} (${ir.status}, aclOk=${ir.aclOk}): run "node implementation/extension-host/bin/manage-credential.js ${ir.role} ${action}" from an Owner shell.`,
+        });
+      })));
+    } else {
+      guidance.appendChild(el('p', {
+        text: 'All three CurrentUser DPAPI roles (owner, worker, pet) are provisioned with restrictive NTFS ACLs.',
+      }));
+    }
+
+    guidance.appendChild(el('div', {
+      className: 'boundary-note',
+      text: 'Plaintext credentials are never displayed, logged, or stored in browser JavaScript. Owner Console authenticates via CurrentUser Named Pipe unlock, HttpOnly SameSite=Strict session cookie, and in-memory CSRF.',
+    }));
+    root.appendChild(guidance);
   }
 
-  function renderEdgeNativeMessagingCard(edgeStatus) {
-    const panel = el('div', { className: 'panel', id: 'edge-nm-status-card' }, [
-      el('h2', { text: 'Edge Native Messaging Status (Read-Only)' }),
+  // Page E: Task Monitor
+  function renderTasks(data) {
+    stateCache.tasks = data;
+    const root = document.getElementById('view-tasks');
+    clear(root);
+
+    const allTasks = (data && Array.isArray(data.tasks)) ? data.tasks : [];
+    const filterVal = stateCache.taskStateFilter || 'ALL';
+    const filteredTasks = allTasks.filter((t) => {
+      if (filterVal === 'ALL') return true;
+      if (filterVal === 'NON_TERMINAL') {
+        return t.state !== 'COMPLETED' && t.state !== 'FAILED' && t.state !== 'CANCELLED';
+      }
+      return t.state === filterVal;
+    });
+
+    if (filteredTasks.length > 0 && !filteredTasks.some((t) => t.id === stateCache.selectedTaskId)) {
+      stateCache.selectedTaskId = filteredTasks[0].id;
+    }
+
+    const selectEl = el('select', { className: 'filter-select', id: 'task-state-filter', 'aria-label': 'Filter tasks by state' }, [
+      el('option', { value: 'ALL', text: 'All states' }),
+      el('option', { value: 'NON_TERMINAL', text: 'Active / Non-terminal' }),
+      el('option', { value: 'COMPLETED', text: 'Completed' }),
+      el('option', { value: 'FAILED', text: 'Failed' }),
+      el('option', { value: 'CANCELLED', text: 'Cancelled' }),
     ]);
+    selectEl.value = filterVal;
+    selectEl.addEventListener('change', () => {
+      stateCache.taskStateFilter = selectEl.value;
+      renderTasks(stateCache.tasks);
+    });
+
+    const panel = el('div', { className: 'panel', id: 'task-list-panel' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: `Task Monitor (${filteredTasks.length} of ${allTasks.length})` }),
+        badge(data && data.paused ? 'PAUSED' : (data && data.ok ? 'ACTIVE' : 'UNKNOWN')),
+      ]),
+      el('div', { className: 'filter-bar' }, [
+        selectEl,
+        el('span', { className: 'mono muted', text: data && data.checkedAt ? `Updated ${data.checkedAt}` : '' }),
+      ]),
+    ]);
+
+    if (data && !data.ok && data.error) {
+      panel.appendChild(el('div', { className: 'recovery-box', text: `Broker error: ${data.error}` }));
+    }
+
+    if (filteredTasks.length === 0) {
+      panel.appendChild(el('div', { className: 'empty-state', text: 'No matching tasks returned by Broker.' }));
+      root.appendChild(panel);
+      return;
+    }
+
+    panel.appendChild(el('table', {}, [
+      el('thead', {}, [
+        el('tr', {}, [
+          el('th', { text: 'Task ID' }),
+          el('th', { text: 'Status' }),
+          el('th', { text: 'Updated' }),
+          el('th', { text: 'Summary' }),
+        ]),
+      ]),
+      el('tbody', {}, filteredTasks.map((t) => {
+        const isSel = t.id === stateCache.selectedTaskId;
+        const viewBtn = el('button', {
+          className: 'btn btn-secondary btn-sm',
+          type: 'button',
+          text: `${t.id} (gen ${t.executionGen ?? '-'})`,
+        });
+        viewBtn.addEventListener('click', () => {
+          stateCache.selectedTaskId = t.id;
+          renderTasks(stateCache.tasks);
+        });
+        return el('tr', { className: isSel ? 'row-selected' : '' }, [
+          el('td', {}, [viewBtn]),
+          el('td', {}, [badge(t.state)]),
+          el('td', { className: 'mono', text: t.updatedAt || t.createdAt || '—' }),
+          el('td', { text: t.resultSummary || t.summary || '—' }),
+        ]);
+      })),
+    ]));
+    root.appendChild(panel);
+
+    const selected = filteredTasks.find((t) => t.id === stateCache.selectedTaskId) || filteredTasks[0];
+    const detailPanel = el('div', { className: 'panel', id: 'task-detail-panel' }, [
+      el('div', { className: 'component-card-header' }, [
+        el('h2', { text: `Task Detail: ${selected.id}` }),
+        badge(selected.state),
+      ]),
+      el('div', { className: 'kv-grid' }, [
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Execution Gen' }),
+          el('div', { className: 'mono', text: String(selected.executionGen ?? '—') }),
+        ]),
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Execution Lease' }),
+          el('div', { className: 'mono', text: selected.state === 'RUNNING' ? 'worker (via Broker lease)' : 'UNASSIGNED / NOT EXPOSED' }),
+        ]),
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Created' }),
+          el('div', { className: 'mono', text: selected.createdAt || '—' }),
+        ]),
+        el('div', {}, [
+          el('div', { className: 'metric-label', text: 'Updated' }),
+          el('div', { className: 'mono', text: selected.updatedAt || '—' }),
+        ]),
+      ]),
+      el('p', { className: 'mono', text: `Summary / Result: ${selected.resultSummary || selected.summary || '—'}` }),
+      el('p', { className: 'mono muted', text: `Failure / Interrupt Info: ${selected.interruptedReason || 'NONE'}` }),
+    ]);
+    root.appendChild(detailPanel);
+  }
+
+  // Page F: Event Timeline
+  function renderEvents(data) {
+    stateCache.events = data;
+    const root = document.getElementById('view-events');
+    clear(root);
+
+    const allEvents = (data && Array.isArray(data.events)) ? data.events : [];
+    const searchVal = String(stateCache.eventSearch || '').trim().toLowerCase();
+    const outcomeVal = stateCache.eventOutcomeFilter || 'ALL';
+
+    const filteredEvents = allEvents.filter((e) => {
+      if (outcomeVal === 'SUCCESS' && !/^(committed|ok|success|pass|verified_ok)$/i.test(String(e.outcome || ''))) {
+        return false;
+      }
+      if (outcomeVal === 'ISSUE' && /^(committed|ok|success|pass|verified_ok)$/i.test(String(e.outcome || ''))) {
+        return false;
+      }
+      if (!searchVal) return true;
+      const hay = [e.eventType, e.correlationId, e.source, e.destination, e.summary, String(e.seq ?? '')]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(searchVal);
+    });
+
+    const searchInput = el('input', {
+      className: 'filter-input',
+      id: 'event-search-input',
+      type: 'search',
+      placeholder: 'Filter by event type, correlation ID, source, or summary...',
+      'aria-label': 'Filter events',
+    });
+    searchInput.value = stateCache.eventSearch || '';
+    searchInput.addEventListener('input', () => {
+      stateCache.eventSearch = searchInput.value;
+      renderEvents(stateCache.events);
+    });
+
+    const outcomeSelect = el('select', {
+      className: 'filter-select',
+      id: 'event-outcome-filter',
+      'aria-label': 'Filter events by outcome',
+    }, [
+      el('option', { value: 'ALL', text: 'All outcomes' }),
+      el('option', { value: 'SUCCESS', text: 'Committed / OK' }),
+      el('option', { value: 'ISSUE', text: 'Failures / Other' }),
+    ]);
+    outcomeSelect.value = outcomeVal;
+    outcomeSelect.addEventListener('change', () => {
+      stateCache.eventOutcomeFilter = outcomeSelect.value;
+      renderEvents(stateCache.events);
+    });
+
+    const panel = el('div', { className: 'panel', id: 'event-timeline-panel' }, [
+      el('h2', { text: `Event Timeline (${filteredEvents.length} of ${allEvents.length} sanitized events)` }),
+      el('div', { className: 'filter-bar' }, [searchInput, outcomeSelect]),
+    ]);
+
+    if (data && (data.cursorRecoveryState === 'RECOVERED' || data.recoveredFromCursorExpired)) {
+      panel.appendChild(el('div', {
+        className: 'banner',
+        style: 'margin:0 0 12px',
+        text: `Cursor expired; recovered event stream from sinceSeq=${data.recoveredSinceSeq} (oldestAvailableSeq=${data.oldestAvailableSeq}).`,
+      }));
+    } else if (data && (data.resyncRequired || data.cursorRecoveryState === 'RECOVERY_FAILED')) {
+      const cachedNote = allEvents.length > 0 ? ' Showing cached events.' : '';
+      panel.appendChild(el('div', {
+        className: 'banner error',
+        style: 'margin:0 0 12px',
+        text: `Cursor expired (${data.reason || 'CURSOR_EXPIRED'}): recovery failed (${data.error || 'unknown error'}).${cachedNote}`,
+      }));
+    } else if (data && !data.ok && data.error) {
+      panel.appendChild(el('div', { className: 'recovery-box', text: `Broker error: ${data.error}` }));
+    }
+
+    if (filteredEvents.length === 0) {
+      const emptyMsg = (data && (data.resyncRequired || data.cursorRecoveryState === 'RECOVERY_FAILED'))
+        ? 'Event cursor expired and recovery failed; no cached events available.'
+        : 'No matching events returned by Broker.';
+      panel.appendChild(el('div', { className: 'empty-state', text: emptyMsg }));
+      root.appendChild(panel);
+      return;
+    }
+
+    panel.appendChild(el('table', {}, [
+      el('thead', {}, [
+        el('tr', {}, [
+          el('th', { text: 'Seq & Time' }),
+          el('th', { text: 'Event Type' }),
+          el('th', { text: 'Flow' }),
+          el('th', { text: 'Outcome' }),
+          el('th', { text: 'Detail' }),
+        ]),
+      ]),
+      el('tbody', {}, filteredEvents.map((e) => {
+        const detailToggle = el('details', {}, [
+          el('summary', { className: 'mono', text: e.summary ? e.summary.slice(0, 60) : 'Inspect' }),
+          el('div', { className: 'mono muted', text: `Correlation ID: ${e.correlationId || '—'}` }),
+          el('div', { className: 'mono', text: `Summary: ${e.summary || '—'}` }),
+        ]);
+        return el('tr', {}, [
+          el('td', { className: 'mono', text: `#${e.seq ?? '-'} · ${e.timestamp || '-'}` }),
+          el('td', { className: 'mono', text: e.eventType }),
+          el('td', { className: 'mono', text: `${e.source} → ${e.destination}` }),
+          el('td', {}, [badge(e.outcome)]),
+          el('td', {}, [detailToggle]),
+        ]);
+      })),
+    ]));
+    root.appendChild(panel);
+  }
+
+  // Page G: Diagnostics
+  function renderEdgeNativeMessagingCard(edgeStatus) {
+    const panel = el('div', { id: 'edge-nm-status-card' });
     if (!edgeStatus) {
       panel.appendChild(el('div', { className: 'empty-state', text: 'Edge Native Messaging status unavailable.' }));
       return panel;
@@ -669,245 +1412,126 @@
     return panel;
   }
 
-  function renderDashboard(data, brokerStatus, credStatus, edgeStatus, componentsData) {
-    lastDashboardSnapshot = {
-      overview: data,
-      broker: brokerStatus,
-      cred: credStatus,
-      edge: edgeStatus,
-      componentsData,
-    };
-    const root = document.getElementById('view-dashboard');
-    clear(root);
-
-    document.getElementById('broker-target').textContent = (data && data.brokerTarget) || 'http://127.0.0.1:5761';
-    document.getElementById('last-poll').textContent = `Checked ${(data && data.checkedAt) || (componentsData && componentsData.checkedAt) || 'now'}`;
-
-    if (data && data.warnings && data.warnings.length > 0) {
-      setBanner(data.warnings.join(' | '), !(data.brokerLayers && data.brokerLayers.requestSucceeded));
-    } else if (!inFlightOps.broker && !inFlightOps.mcp && !inFlightOps.extension && !inFlightOps.autostart) {
-      setBanner(null, false);
-    }
-
-    const comps = (componentsData && componentsData.components) || {};
-    const manualStopFlags = (componentsData && componentsData.manualStopFlags) || {};
-    root.appendChild(renderOperationalControlsBar(componentsData));
-    const cardsGrid = el('div', { className: 'component-cards-grid', id: 'component-cards-grid' }, [
-      renderBrokerLifecycleCard(brokerStatus, comps.broker || null, manualStopFlags),
-      renderMcpBridgeCard(comps.mcp || null, manualStopFlags),
-      renderExtensionBridgeCard(comps.extension || null, edgeStatus, manualStopFlags),
-    ]);
-    root.appendChild(cardsGrid);
-    scheduleTransientPoll(componentsData);
-
-    root.appendChild(renderCredentialsCard(credStatus));
-    root.appendChild(renderEdgeNativeMessagingCard(edgeStatus));
-
-    const layers = (data && data.brokerLayers) || {};
-    const cards = el('div', { className: 'grid-4' }, [
-      el('div', { className: 'panel' }, [
-        el('div', { className: 'metric-label', text: '1. Process / TCP Listener' }),
-        badge(layers.processAlive || 'UNKNOWN'),
-      ]),
-      el('div', { className: 'panel' }, [
-        el('div', { className: 'metric-label', text: '2. Service Responding' }),
-        badge(String(Boolean(layers.serviceResponding))),
-      ]),
-      el('div', { className: 'panel' }, [
-        el('div', { className: 'metric-label', text: '3. Protocol Handshake (JSON)' }),
-        badge(String(Boolean(layers.protocolHandshake))),
-      ]),
-      el('div', { className: 'panel' }, [
-        el('div', { className: 'metric-label', text: '4. Verified Request Success' }),
-        badge(String(Boolean(layers.requestSucceeded))),
-      ]),
-    ]);
-    root.appendChild(cards);
-
-    const summaryPanel = el('div', { className: 'panel' }, [
-      el('h2', { text: 'Integration & Daemon Availability' }),
-    ]);
-    const table = el('table', {}, [
-      el('thead', {}, [
-        el('tr', {}, [
-          el('th', { text: 'Component' }),
-          el('th', { text: 'State' }),
-          el('th', { text: 'Observed Detail' }),
-        ]),
-      ]),
-      el('tbody', {}, (data.components || []).map((c) => el('tr', {}, [
-        el('td', { text: c.name }),
-        el('td', {}, [badge(c.state)]),
-        el('td', { className: 'mono', text: c.detail || '—' }),
-      ]))),
-    ]);
-    summaryPanel.appendChild(table);
-    root.appendChild(summaryPanel);
-
-    const commPanel = el('div', { className: 'panel' }, [
-      el('h2', { text: 'Communication Evidence & Missing Broker Contracts' }),
-      el('p', { className: 'mono', text: `Last Successful Broker Request: ${data.lastSuccessfulCommunicationAt || 'NONE'}` }),
-      el('p', { className: 'mono', text: `Last Error: ${data.lastErrorAt ? `${data.lastErrorAt} (${data.lastError})` : 'NONE'}` }),
-      el('div', { className: 'metric-label', text: 'Missing Broker Interfaces (Reported as Gaps, Never Faked):' }),
-      el('ul', { className: 'clean-list' }, (data.missingInterfaces || []).map((m) => el('li', { className: 'mono', text: m }))),
-    ]);
-    root.appendChild(commPanel);
-  }
-
-  function renderConnections(data) {
-    const root = document.getElementById('view-connections');
-    clear(root);
-    const panel = el('div', { className: 'panel' }, [
-      el('h2', { text: `Known Integrations (${(data.connections || []).length})` }),
-    ]);
-    const table = el('table', {}, [
-      el('thead', {}, [
-        el('tr', {}, [
-          el('th', { text: 'Component' }),
-          el('th', { text: 'Transport / Protocol' }),
-          el('th', { text: 'Endpoint / Identity (No Secrets)' }),
-          el('th', { text: 'Verified State' }),
-          el('th', { text: 'Layers (Proc / Svc / Proto / Req)' }),
-          el('th', { text: 'Last Success' }),
-          el('th', { text: 'Last Error' }),
-        ]),
-      ]),
-      el('tbody', {}, (data.connections || []).map((c) => {
-        const l = c.layers || {};
-        const layerStr = `${l.processAlive} / ${l.serviceResponding} / ${l.protocolHandshake} / ${l.requestSucceeded}`;
-        return el('tr', {}, [
-          el('td', { text: c.component }),
-          el('td', { text: c.transport }),
-          el('td', { className: 'mono', text: c.endpointIdentity }),
-          el('td', {}, [badge(c.verifiedState)]),
-          el('td', { className: 'mono', text: layerStr }),
-          el('td', { className: 'mono', text: c.lastSuccessfulRequestAt || 'NONE' }),
-          el('td', { className: 'mono', text: c.lastError ? `${c.lastErrorAt || ''} ${c.lastError}`.trim() : 'NONE' }),
-        ]);
-      })),
-    ]);
-    panel.appendChild(table);
-    root.appendChild(panel);
-  }
-
-  function renderTasks(data) {
-    const root = document.getElementById('view-tasks');
-    clear(root);
-    const panel = el('div', { className: 'panel' }, [
-      el('h2', { text: `Task Monitor (${(data.tasks || []).length} non-terminal / retained)` }),
-    ]);
-    if (!data.ok && data.error) {
-      panel.appendChild(el('p', { className: 'mono', text: `Broker error: ${data.error}` }));
-    }
-    if (!data.tasks || data.tasks.length === 0) {
-      panel.appendChild(el('div', { className: 'empty-state', text: 'No tasks returned by Broker.' }));
-      root.appendChild(panel);
-      return;
-    }
-    const table = el('table', {}, [
-      el('thead', {}, [
-        el('tr', {}, [
-          el('th', { text: 'Task ID' }),
-          el('th', { text: 'Status' }),
-          el('th', { text: 'Created / Updated' }),
-          el('th', { text: 'Execution Component' }),
-          el('th', { text: 'Summary / Result' }),
-          el('th', { text: 'Failure / Interrupt Info' }),
-        ]),
-      ]),
-      el('tbody', {}, data.tasks.map((t) => el('tr', {}, [
-        el('td', { className: 'mono', text: `${t.id} (gen ${t.executionGen ?? '-'})` }),
-        el('td', {}, [badge(t.state)]),
-        el('td', { className: 'mono', text: `${t.createdAt || '-'}\n${t.updatedAt || '-'}` }),
-        el('td', { className: 'mono', text: t.state === 'RUNNING' ? 'worker (via Broker lease)' : 'UNASSIGNED / NOT EXPOSED' }),
-        el('td', { text: t.resultSummary || t.summary || '—' }),
-        el('td', { className: 'mono', text: t.interruptedReason || 'NONE' }),
-      ]))),
-    ]);
-    panel.appendChild(table);
-    root.appendChild(panel);
-  }
-
-  function renderEvents(data) {
-    const root = document.getElementById('view-events');
-    clear(root);
-    const panel = el('div', { className: 'panel' }, [
-      el('h2', { text: `Event Timeline (${(data.events || []).length} sanitized events)` }),
-    ]);
-
-    if (data.cursorRecoveryState === 'RECOVERED' || data.recoveredFromCursorExpired) {
-      panel.appendChild(el('div', {
-        className: 'banner',
-        text: `Cursor expired; recovered event stream from sinceSeq=${data.recoveredSinceSeq} (oldestAvailableSeq=${data.oldestAvailableSeq}).`,
-      }));
-    } else if (data.resyncRequired || data.cursorRecoveryState === 'RECOVERY_FAILED') {
-      const cachedNote = data.events && data.events.length > 0 ? ' Showing cached events.' : '';
-      panel.appendChild(el('div', {
-        className: 'banner error',
-        text: `Cursor expired (${data.reason || 'CURSOR_EXPIRED'}): recovery failed (${data.error || 'unknown error'}).${cachedNote}`,
-      }));
-    } else if (!data.ok && data.error) {
-      panel.appendChild(el('p', { className: 'mono', text: `Broker error: ${data.error}` }));
-    }
-
-    if (!data.events || data.events.length === 0) {
-      const emptyMsg = (data.resyncRequired || data.cursorRecoveryState === 'RECOVERY_FAILED')
-        ? 'Event cursor expired and recovery failed; no cached events available.'
-        : 'No events returned by Broker.';
-      panel.appendChild(el('div', { className: 'empty-state', text: emptyMsg }));
-      root.appendChild(panel);
-      return;
-    }
-    const table = el('table', {}, [
-      el('thead', {}, [
-        el('tr', {}, [
-          el('th', { text: 'Timestamp' }),
-          el('th', { text: 'Source → Destination' }),
-          el('th', { text: 'Event Type' }),
-          el('th', { text: 'Correlation ID' }),
-          el('th', { text: 'Outcome' }),
-          el('th', { text: 'Sanitized Summary' }),
-        ]),
-      ]),
-      el('tbody', {}, data.events.map((e) => el('tr', {}, [
-        el('td', { className: 'mono', text: `#${e.seq} · ${e.timestamp || '-'}` }),
-        el('td', { className: 'mono', text: `${e.source} → ${e.destination}` }),
-        el('td', { className: 'mono', text: e.eventType }),
-        el('td', { className: 'mono', text: e.correlationId || '—' }),
-        el('td', {}, [badge(e.outcome)]),
-        el('td', { className: 'mono', text: e.summary || '—' }),
-      ]))),
-    ]);
-    panel.appendChild(table);
-    root.appendChild(panel);
-  }
-
-  function renderDiagnostics(data) {
+  function renderDiagnostics(overview, brokerStatus, edgeStatus, componentsData, diagRunData) {
+    stateCache.diagnostics = { overview, brokerStatus, edgeStatus, componentsData, diagRunData };
     const root = document.getElementById('view-diagnostics');
     clear(root);
-    const btn = el('button', { className: 'btn', type: 'button', text: 'Run Read-Only Diagnostics' });
-    btn.addEventListener('click', async () => {
-      btn.disabled = true;
-      btn.textContent = 'Running...';
+
+    const layers = (overview && overview.brokerLayers) || {};
+    const comps = (componentsData && componentsData.components) || {};
+    const mcp = comps.mcp || null;
+    const ext = comps.extension || null;
+
+    // Group 1: Broker Transport & Protocol Layers
+    const layersGroup = el('details', { className: 'diag-group', id: 'diag-group-layers', open: 'open' }, [
+      el('summary', { className: 'diag-summary' }, [
+        el('span', { text: '1. Broker Transport, Protocol & Communication Evidence' }),
+        badge(layers.requestSucceeded ? 'VERIFIED_OK' : (layers.serviceResponding ? 'ERROR' : 'UNREACHABLE')),
+      ]),
+      el('div', { className: 'grid-4' }, [
+        el('div', { className: 'panel' }, [
+          el('div', { className: 'metric-label', text: '1. Process / TCP Listener' }),
+          badge(layers.processAlive || 'UNKNOWN'),
+        ]),
+        el('div', { className: 'panel' }, [
+          el('div', { className: 'metric-label', text: '2. Service Responding' }),
+          badge(String(Boolean(layers.serviceResponding))),
+        ]),
+        el('div', { className: 'panel' }, [
+          el('div', { className: 'metric-label', text: '3. Protocol Handshake (JSON)' }),
+          badge(String(Boolean(layers.protocolHandshake))),
+        ]),
+        el('div', { className: 'panel' }, [
+          el('div', { className: 'metric-label', text: '4. Verified Request Success' }),
+          badge(String(Boolean(layers.requestSucceeded))),
+        ]),
+      ]),
+      el('p', { className: 'mono', text: `Last Successful Broker Request: ${(overview && overview.lastSuccessfulCommunicationAt) || 'NONE'}` }),
+      el('p', { className: 'mono', text: `Last Error: ${(overview && overview.lastErrorAt) ? `${overview.lastErrorAt} (${overview.lastError})` : 'NONE'}` }),
+    ]);
+    root.appendChild(layersGroup);
+
+    // Group 2: Edge Native Messaging Registration & Manifest Verification
+    const edgeBad = edgeStatus && edgeStatus.status !== 'REGISTERED_VALID';
+    const edgeAttrs = { className: 'diag-group', id: 'diag-group-edge-nm' };
+    if (edgeBad) edgeAttrs.open = 'open';
+    const edgeGroup = el('details', edgeAttrs, [
+      el('summary', { className: 'diag-summary' }, [
+        el('span', { text: '2. Edge Native Messaging Registration & Manifest Verification' }),
+        badge((edgeStatus && edgeStatus.status) || 'UNKNOWN'),
+      ]),
+      renderEdgeNativeMessagingCard(edgeStatus),
+    ]);
+    root.appendChild(edgeGroup);
+
+    // Group 3: Detailed MCP & Extension Host Probe Results
+    const probeHasIssue = Boolean((mcp && mcp.lastError) || (ext && ext.lastError));
+    const probesAttrs = { className: 'diag-group', id: 'diag-group-probes' };
+    if (probeHasIssue || (mcp && mcp.details) || (ext && ext.details)) probesAttrs.open = 'open';
+    const probesBody = el('div', { id: 'diagnostics-probes-section' }, [
+      el('p', {
+        className: 'mono',
+        text: mcp
+          ? `MCP Bridge (${mcp.state}): probedAt=${mcp.lastProbedAt || 'NONE'}, ownership=${mcp.probeOwnership || 'GOVERNANCE_SHORT_LIVED_STDIO'}, details=${mcp.details ? JSON.stringify(mcp.details) : 'NONE'}`
+          : 'MCP Bridge: unavailable',
+      }),
+      mcp && mcp.lastError
+        ? el('div', { className: 'recovery-box', text: `MCP Error (${mcp.lastError.code || 'ERROR'}): ${mcp.lastError.message}` })
+        : null,
+      el('p', {
+        className: 'mono',
+        text: ext
+          ? `Extension Host (${ext.state}): probedAt=${ext.lastProbedAt || 'NONE'}, ownership=${ext.probeOwnership || 'GOVERNANCE_SHORT_LIVED_STDIO'}, details=${ext.details ? JSON.stringify(ext.details) : 'NONE'}`
+          : 'Extension Host: unavailable',
+      }),
+      ext && ext.lastError
+        ? el('div', { className: 'recovery-box', text: `Host Error (${ext.lastError.code || 'ERROR'}): ${ext.lastError.message}` })
+        : null,
+    ]);
+    const probesGroup = el('details', probesAttrs, [
+      el('summary', { className: 'diag-summary' }, [
+        el('span', { text: '3. Detailed Bridge Probe Output & Technical Errors' }),
+        badge(probeHasIssue ? 'ERROR' : ((mcp && mcp.state) || 'UNKNOWN')),
+      ]),
+      probesBody,
+    ]);
+    root.appendChild(probesGroup);
+
+    // Group 4: On-Demand Read-Only Diagnostics Runner & Missing Broker Interfaces
+    const runBtn = el('button', { className: 'btn', id: 'btn-run-diagnostics', type: 'button', text: 'Run Read-Only Diagnostics' });
+    runBtn.addEventListener('click', async () => {
+      runBtn.disabled = true;
+      runBtn.textContent = 'Running...';
       try {
         latestDiagnostics = await apiPost('/api/diagnostics/run', {});
-        renderDiagnostics(latestDiagnostics);
+        renderDiagnostics(
+          overview,
+          brokerStatus,
+          edgeStatus,
+          componentsData,
+          latestDiagnostics
+        );
       } catch (err) {
         setBanner(`Diagnostics failed: ${err.message}`, true);
       } finally {
-        btn.disabled = false;
+        runBtn.disabled = false;
+        runBtn.textContent = 'Run Read-Only Diagnostics';
       }
     });
 
-    const panel = el('div', { className: 'panel' }, [
-      el('h2', { text: 'Safe Read-Only Diagnostics' }),
+    const runnerAttrs = { className: 'diag-group', id: 'diag-group-runner', open: 'open' };
+    const runnerGroup = el('details', runnerAttrs, [
+      el('summary', { className: 'diag-summary' }, [
+        el('span', { text: '4. Read-Only Diagnostics Runner & Contract Gaps' }),
+        badge(diagRunData && diagRunData.executedAt ? 'OBSERVED' : 'READY'),
+      ]),
       el('p', { className: 'muted', text: 'Executes only supported read-only Broker checks. Arbitrary commands and direct probing are disabled.' }),
-      btn,
+      runBtn,
     ]);
 
-    if (data && Array.isArray(data.checks)) {
-      panel.appendChild(el('p', { className: 'mono muted', text: `Last run: ${data.executedAt}` }));
-      const table = el('table', {}, [
+    if (diagRunData && Array.isArray(diagRunData.checks)) {
+      runnerGroup.appendChild(el('p', { className: 'mono muted', text: `Last run: ${diagRunData.executedAt}` }));
+      runnerGroup.appendChild(el('table', {}, [
         el('thead', {}, [
           el('tr', {}, [
             el('th', { text: 'Check' }),
@@ -917,17 +1541,24 @@
             el('th', { text: 'Detail' }),
           ]),
         ]),
-        el('tbody', {}, data.checks.map((c) => el('tr', {}, [
+        el('tbody', {}, diagRunData.checks.map((c) => el('tr', {}, [
           el('td', { text: c.name }),
           el('td', { className: 'mono', text: c.supported ? 'YES' : 'MISSING_CONTRACT' }),
           el('td', {}, [badge(c.status)]),
           el('td', { className: 'mono', text: c.latencyMs !== null ? `${c.latencyMs} ms` : '—' }),
           el('td', { className: 'mono', text: c.detail }),
         ]))),
-      ]);
-      panel.appendChild(table);
+      ]));
     }
-    root.appendChild(panel);
+
+    if (overview && Array.isArray(overview.missingInterfaces) && overview.missingInterfaces.length > 0) {
+      runnerGroup.appendChild(el('details', { style: 'margin-top:12px' }, [
+        el('summary', { className: 'mono muted', text: `Missing Broker Interfaces (${overview.missingInterfaces.length})` }),
+        el('ul', { className: 'clean-list', style: 'margin-top:8px' }, overview.missingInterfaces.map((m) => el('li', { className: 'mono', text: m }))),
+      ]));
+    }
+
+    root.appendChild(runnerGroup);
   }
 
   async function refreshActiveView() {
@@ -936,20 +1567,37 @@
     const view = activeView;
     try {
       if (view === 'dashboard') {
-        const [overviewRes, brokerRes, credRes, edgeRes, componentsRes] = await Promise.all([
+        const [overviewRes, componentsRes, edgeRes, eventsRes] = await Promise.all([
           apiGet('/api/overview'),
-          apiGet('/api/broker/status').catch(() => null),
-          apiGet('/api/credentials/status').catch(() => null),
+          apiGet('/api/lifecycle/components').catch(() => null),
           apiGet('/api/edge/native-messaging/status').catch(() => null),
+          apiGet('/api/events?limit=5').catch(() => null),
+        ]);
+        if (seq !== refreshSeq || view !== activeView || hasQuit) return;
+        renderDashboard(overviewRes, componentsRes, edgeRes, eventsRes);
+      } else if (view === 'connections') {
+        const [connRes, componentsRes, edgeRes] = await Promise.all([
+          apiGet('/api/connections'),
+          apiGet('/api/lifecycle/components').catch(() => null),
+          apiGet('/api/edge/native-messaging/status').catch(() => null),
+        ]);
+        if (seq !== refreshSeq || view !== activeView || hasQuit) return;
+        renderConnections(connRes, componentsRes, edgeRes);
+      } else if (view === 'operations') {
+        const [brokerRes, componentsRes] = await Promise.all([
+          apiGet('/api/broker/status').catch(() => null),
           apiGet('/api/lifecycle/components').catch(() => null),
         ]);
         if (seq !== refreshSeq || view !== activeView || hasQuit) return;
-        renderDashboard(overviewRes, brokerRes, credRes, edgeRes, componentsRes);
-      } else if (view === 'connections') {
+        renderOperations(brokerRes, componentsRes);
+      } else if (view === 'credentials') {
         clearTransientPoll();
-        const connRes = await apiGet('/api/connections');
+        const [credRes, brokerRes] = await Promise.all([
+          apiGet('/api/credentials/status'),
+          apiGet('/api/broker/status').catch(() => null),
+        ]);
         if (seq !== refreshSeq || view !== activeView || hasQuit) return;
-        renderConnections(connRes);
+        renderCredentials(credRes, brokerRes);
       } else if (view === 'tasks') {
         clearTransientPoll();
         const taskRes = await apiGet('/api/tasks');
@@ -958,7 +1606,7 @@
       } else if (view === 'events') {
         clearTransientPoll();
         const evRoot = document.getElementById('view-events');
-        if (!evRoot.hasChildNodes()) {
+        if (evRoot && !evRoot.hasChildNodes()) {
           evRoot.appendChild(el('div', { className: 'panel' }, [
             el('div', { className: 'empty-state', text: 'Loading events (recovering expired cursor if needed)...' }),
           ]));
@@ -968,7 +1616,14 @@
         renderEvents(evRes);
       } else if (view === 'diagnostics') {
         clearTransientPoll();
-        renderDiagnostics(latestDiagnostics);
+        const [overviewRes, brokerRes, edgeRes, componentsRes] = await Promise.all([
+          apiGet('/api/overview'),
+          apiGet('/api/broker/status').catch(() => null),
+          apiGet('/api/edge/native-messaging/status').catch(() => null),
+          apiGet('/api/lifecycle/components').catch(() => null),
+        ]);
+        if (seq !== refreshSeq || view !== activeView || hasQuit) return;
+        renderDiagnostics(overviewRes, brokerRes, edgeRes, componentsRes, latestDiagnostics);
       }
     } catch (err) {
       if (seq !== refreshSeq || hasQuit) return;
@@ -978,11 +1633,7 @@
 
   document.querySelectorAll('.nav-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      activeView = btn.getAttribute('data-view');
-      document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
-      document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${activeView}`));
-      document.getElementById('view-title').textContent = VIEW_TITLES[activeView] || 'Owner Console';
-      refreshActiveView();
+      navigateTo(btn.getAttribute('data-view'));
     });
   });
 
@@ -999,17 +1650,8 @@
         return;
       }
       if (sess.status === 401) {
-        const exch = await fetch('/api/auth/launcher-exchange', {
-          method: 'POST',
-          cache: 'no-store',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: '{}',
-        });
-        if (exch.ok) {
-          const exchData = await exch.json();
-          csrfToken = exchData.csrfToken || null;
-          setAuthenticatedUi(true);
+        const recovered = await tryLauncherExchangeOnce();
+        if (recovered) {
           setBanner(null, false);
           await refreshActiveView();
           return;
@@ -1026,7 +1668,7 @@
       const input = document.getElementById('bootstrap-code');
       const code = input ? input.value : '';
       try {
-        const res = await apiPost('/api/auth/bootstrap', { code });
+        const res = await apiPost('/api/auth/bootstrap', { code }, false);
         if (input) input.value = '';
         csrfToken = res.csrfToken || null;
         setAuthenticatedUi(true);
@@ -1063,16 +1705,6 @@
     });
   }
 
-  const logoutBtn = document.getElementById('logout-btn');
-  if (logoutBtn) {
-    logoutBtn.addEventListener('click', async () => {
-      try { await apiPost('/api/auth/logout', {}); } catch {}
-      csrfToken = null;
-      setAuthenticatedUi(false);
-      setBanner('Session logged out.', false);
-    });
-  }
-
   const quitBtn = document.getElementById('quit-governance-btn');
   if (quitBtn) {
     quitBtn.addEventListener('click', async () => {
@@ -1082,7 +1714,7 @@
         return;
       }
       inFlightOps.quit = true;
-      rerenderLastDashboardIfActive();
+      rerenderActiveFromCache();
       try {
         setBanner(null, false);
         const res = await apiPost('/api/lifecycle/quit', { confirm: true });
@@ -1106,6 +1738,7 @@
     });
   }
 
-  document.getElementById('refresh-btn').addEventListener('click', refreshActiveView);
+  const refreshBtn = document.getElementById('refresh-btn');
+  if (refreshBtn) refreshBtn.addEventListener('click', refreshActiveView);
   initSession();
 })();
