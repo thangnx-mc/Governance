@@ -1,270 +1,291 @@
-# GOV-P2-4.7 — Governance Desktop Companion: Technical Research & Architecture
+# GOV-P2-4.7 — Governance Desktop Companion & Browser-Independent Platform: Technical Research & Architecture (Revision R1)
 
-**Phase:** 1 — Research & Design Only  
+**Phase:** 1 — Research & Architecture Revision R1  
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`  
 **Repository:** `thangnx-mc/Governance`  
-**Baseline:** `c6d14e63d1195c1c1f4ef28c3a58f80f274ebff0` (`GOV-P2-4.6`)  
-**Implementation Status:** NOT STARTED (strictly Phase 1 research & design; zero application source files modified)
+**Baseline:** `84e3885723047e8d7d2dafd27aca7a1e41cba4f3` (`GOV-P2-4.7` initial)  
+**Implementation Status:** NOT AUTHORIZED (strictly Phase 1 research & design; zero application source files modified)
 
 ---
 
-## 1. Executive Architecture Recommendation
+## 0. Normative Architecture Principle
 
-Governance should implement the **Governance Desktop Companion** as a standalone, lightweight Windows native **WPF (C#) application** (`GovernanceCompanion.exe`, targeting `.NET 8/9 WindowsDesktop` — verified installed on the target host as `Microsoft.WindowsDesktop.App 8.0.26 / 9.0.20 / 10.0.12`, with `.NET Framework 4.x WPF` noted as a zero-SDK fallback), coordinated by the existing Launcher (`GovernanceLauncher.exe` + `launch-owner-console.js`) and communicating exclusively with the loopback Owner Console BFF (`127.0.0.1:5762`) authenticated over the existing CurrentUser+SYSTEM Named Pipe.
+> **Governance MUST operate independently of all browsers. Core Service startup, availability, task execution, authorization, orchestration, Owner Console, and Desktop Companion MUST NOT require Microsoft Edge, Chrome, Opera GX, WebView2, or any browser renderer.**
+>
+> **Browser Extensions are optional external clients that communicate with Governance through explicitly authorized Extension integration interfaces.**
 
-Before building the companion executable (Phase 3), **Phase 2** should resolve three critical Owner Console usability and boundary items:
-1. **Eliminate the ~30–60s page navigation stall** caused by `app.js` clearing/blocking on every tab switch while `server.js`, `broker-supervisor.js`, `windows-inspect.js`, and `dpapi.js` spawn up to **15–21 sequential/parallel `powershell.exe` child processes per click**. Switching to instant cached tab rendering, background delta refresh, and backend TTL + single-flight inspection coalescing reduces tab switches to `< 16 ms` UI render and `< 300 ms` API refresh.
-2. **Fix Diagnostics telemetry layout:** Collapse `Bridge Readiness Probe Telemetry` by default inside an expandable `<details>` container, render JSON inside an independently scrollable `max-height: 350px` viewport, and provide a `Copy Telemetry` button.
-3. **Remove the user-facing PET Enable/Disable policy toggle** introduced in `GOV-P2-4.6` from the Owner Console UI while keeping the Broker `petEnabled` policy enabled (`true`) and leaving `pet-token.dpapi.json` and Edge Native Messaging registration completely untouched. Companion visibility (`Show PET` / `Hide PET`) must never alter Broker authorization.
+---
+
+## 1. Executive Architecture Recommendation (Revised)
+
+Governance must evolve from the transitional Edge App Mode renderer into a **browser-independent native Windows service and desktop platform** built on **pure WPF (.NET 8/9 WindowsDesktop)** — using **zero Edge App Mode, zero WebView2, and zero bundled Chromium** for both the **Native Owner Console** (`GovernanceConsole.exe`) and the **Native Desktop Companion** (`GovernanceCompanion.exe`), sharing a common `Governance.Client.dll` Named Pipe / loopback HTTP client library.
+
+- **Verified Host Toolchain:** `Microsoft.WindowsDesktop.App` (`8.0.26`, `9.0.20`, `10.0.12`) and `.NET 9/10` SDKs are already installed on the target host, alongside `.NET Framework 4.0.30319` (`PresentationFramework.dll`).
+- **Transitional Migration Boundary:** Edge App Mode may remain temporarily during migration, **but is demoted strictly to an optional fallback and MUST NOT remain a permanent architectural dependency**. `discoverEdgeExecutable()` (`EDGE_NOT_FOUND`) will no longer block Governance startup once the Native Owner Console is introduced.
+- **Multi-Browser Extension Model:** Browser Extensions (Edge, Chrome, Opera GX, and compatible Chromium browsers) are treated strictly as **optional external clients** with browser-specific registry/manifest adapters, isolated extension IDs, and independent `host.js` stdio processes using the read-only `pet` DPAPI role.
+- **Immediate Pre-Migration Fixes (Phase 2):** Resolve the ~30–60s Owner Console navigation stall (caused by 15–21 `powershell.exe` spawns per click) via instant cached rendering + backend TTL/single-flight coalescing, collapse `Bridge Readiness Probe Telemetry` (`max-height: 350px` scrollable + `Copy Telemetry`), and remove the user-facing PET Enable/Disable policy toggle while keeping Broker `petEnabled` enabled (`true`) and PET credentials/Native Messaging untouched.
 
 ---
 
 ## 2. Existing Architecture & Source-File Audit
 
 ### 2.1 Inspected Source Areas
-- **`implementation/owner-console/packaging/GovernanceLauncher.cs`:** `.NET Framework 4.x` WinExe compiled via `build-launcher.ps1`. Launches `node.exe bin/launch-owner-console.js` with hidden console, enforces a bounded 30s startup handshake (`GOVERNANCE_LAUNCHER_READY`), bounded 10s cancellation (`GOVERNANCE_LAUNCHER_CANCEL`), and strict two-phase backend identity verification before fallback termination.
-- **`implementation/owner-console/bin/launch-owner-console.js`:** Enforces cross-process single-instance coordination via `.launcher.coord.lock` and `.launcher.lock` (recording `launcherPid`, `serverPid`, `serverPort`, `pipePath`, `browserPid`, `startedAt`). Launches Microsoft Edge App Mode (`msedge.exe --app=http://127.0.0.1:5762 --window-size=1280,840`).
-  - **Window-focus limitation observed:** `defaultFocusWindow(browserPid)` (`lines 305–336`) looks up `Get-Process -Id $browserPid` and checks `MainWindowHandle`. When Edge already has a running browser process, `msedge.exe --app=...` commonly delegates to the existing Edge process and exits immediately, leaving `browserPid` stale/windowless. Phase 2 should supplement `browserPid` lookup with Win32 `EnumWindows` matching the `"Governance — Owner Control"` window title / loopback app window class.
-- **`implementation/owner-console/src/server.js` & `auth.js`:** Loopback-only (`127.0.0.1:5762`) HTTP BFF with `Host`/`Origin` checks, `HttpOnly; SameSite=Strict` `gov_session` cookie, in-memory CSRF token (`X-Governance-CSRF`), strict CSP (`default-src 'self'`), and CurrentUser+SYSTEM ACL Named Pipe (`arm_launch_unlock`, `issue_bootstrap`). Supports `exitOnQuit: true` (`POST /api/lifecycle/quit` `{ confirm: true }`) which shuts down Owner Console + coordinator while leaving Broker running.
-- **`implementation/owner-console/src/broker-supervisor.js` & `windows-inspect.js` & `implementation/extension-host/src/dpapi.js`:**
-  - **Root cause of the ~1-minute Owner Console navigation delay:**
-    1. `app.js::switchView()` calls `refreshCurrentView()`, which executes `Promise.all([/api/overview, /api/lifecycle/components, /api/edge/native-messaging/status])`, then `/api/credentials/status`, and then view-specific calls (`/api/broker/status`, `/api/connections`, `/api/pet/status`, `/api/tasks`, `/api/events`).
-    2. On **every** `/api/overview`, `/api/lifecycle/components`, `/api/broker/status`, `/api/pet/status`, and `/api/credentials/status` call, `supervisor.getStatus()` calls `reconcileState()` → `verifyBrokerIdentity()` → `inspectWindowsProcess()` (**1 `powershell.exe` CIM spawn**) + `getCurrentUserSid()` (cached after 1st call) + `getOwnerTokenForHealth()` → `dpapiUnprotect()` (**1 `powershell.exe` DPAPI spawn** if cache invalidated) + `getCredentialsStatus()` → `verifyRestrictiveAcl()` × 3 roles (**3 `powershell.exe` spawns**) — and `fetchOverview()` calls `getCredentialsStatus()` again (**+3 `powershell.exe` spawns**), while `app.js` also calls `/api/credentials/status` (**+3 `powershell.exe` spawns**) and `/api/pet/status` calls `getComponentsStatus()` + `getCredentialsStatus()` (**+4–5 `powershell.exe` spawns**).
-    3. Result: **15–21 `powershell.exe` process spawns per page switch**, each paying .NET/PowerShell cold-start (~1.5–3s), totaling **30–60+ seconds** per navigation!
-- **`implementation/broker/src/broker.js` & `store.js`:** Loopback-only (`127.0.0.1:5761`) central authorization plane. Rejects `Origin` headers (`403`). Enforces `owner`, `worker`, `pet` Bearer tokens. Manages 8 task states (`AWAITING_APPROVAL`, `QUEUED`, `RUNNING`, `CANCELLING`, `INTERRUPTED`, `COMPLETED`, `CANCELLED`, `FAILED`), Event Foundation v2 (`tasks.json`), and persisted `policy.json` (`petEnabled: true` by default).
-- **`implementation/extension-host/src/host.js` & `implementation/browser-extension/src/background.js`:** `host.js` is strictly read-only (`health`, `tasks.list`, `tasks.get`, `events.list`) using `pet-token.dpapi.json`. Edge Extension is browser-managed (`extensionConnected: null` / `UNKNOWN`).
-- **`implementation/owner-console/packaging/install-governance.ps1` & `build-launcher.ps1`:** Compiles `GovernanceLauncher.exe` and installs app files + Desktop/Start Menu `Governance.lnk` shortcuts to `%LOCALAPPDATA%\Governance\App` without touching `%LOCALAPPDATA%\Governance\credentials\` or Edge HKCU registry.
+- **`implementation/owner-console/packaging/GovernanceLauncher.cs`:** `.NET Framework 4.x` WinExe compiled via `build-launcher.ps1`. Launches `node.exe bin/launch-owner-console.js` with hidden console, enforces bounded 30s startup handshake (`GOVERNANCE_LAUNCHER_READY`), bounded 10s cancellation (`GOVERNANCE_LAUNCHER_CANCEL`), and strict two-phase backend identity verification before fallback termination.
+- **`implementation/owner-console/bin/launch-owner-console.js`:** Enforces single-instance `.launcher.coord.lock` and `.launcher.lock` (`launcherPid`, `serverPid`, `serverPort`, `pipePath`, `browserPid`, `startedAt`).
+  - **Current Browser Dependency (To Be Removed):** Calls `discoverEdgeExecutable()` (`lines 171–214`) as a **fatal startup gate** (`EDGE_NOT_FOUND`) and opens `msedge.exe --app=http://127.0.0.1:5762 --window-size=1280,840`.
+  - **Window-Focus Limitation:** `defaultFocusWindow(browserPid)` (`lines 305–336`) relies on `Get-Process -Id $browserPid` `MainWindowHandle`, which fails when Edge delegates to an already-running browser process. Replacing Edge App Mode with a Native Owner Console eliminates this browser-process merge issue entirely.
+- **`implementation/owner-console/src/server.js` & `auth.js`:** Loopback-only (`127.0.0.1:5762`) HTTP BFF with `Host`/`Origin` checks, `HttpOnly; SameSite=Strict` `gov_session` cookie, in-memory CSRF token (`X-Governance-CSRF`), strict CSP (`default-src 'self'`), and CurrentUser+SYSTEM ACL Named Pipe (`arm_launch_unlock`, `issue_bootstrap`). `POST /api/lifecycle/quit` (`{ confirm: true }`) shuts down Owner Console + coordinator while preserving Broker.
+- **`implementation/owner-console/src/broker-supervisor.js`, `windows-inspect.js`, and `implementation/extension-host/src/dpapi.js`:**
+  - **Root cause of the ~1-minute Owner Console navigation delay:** `switchView()` blocks on `/api/overview`, `/api/lifecycle/components`, `/api/edge/native-messaging/status`, `/api/credentials/status`, `/api/broker/status`, and `/api/pet/status`, triggering **15–21 `powershell.exe` cold-start spawns per click** (~30–60s).
+- **`implementation/broker/src/broker.js` & `store.js`:** Loopback-only (`127.0.0.1:5761`) central authorization plane (`owner`, `worker`, `pet` Bearer tokens), 8 task states (`AWAITING_APPROVAL`, `QUEUED`, `RUNNING`, `CANCELLING`, `INTERRUPTED`, `COMPLETED`, `CANCELLED`, `FAILED`), Event Foundation v2 (`tasks.json`), and persisted `policy.json` (`petEnabled: true`).
+- **`implementation/extension-host/src/host.js`, `manifests/*.json`, and `implementation/browser-extension/src/background.js`:** `host.js` is strictly read-only (`health`, `tasks.list`, `tasks.get`, `events.list`) using `pet-token.dpapi.json`. Repo already contains manifest templates for both Edge (`com.governance.broker_bridge.edge.json`) and Chrome (`com.governance.broker_bridge.chrome.json`).
+- **`implementation/owner-console/packaging/install-governance.ps1` & `build-launcher.ps1`:** Compiles `GovernanceLauncher.exe` and installs to `%LOCALAPPDATA%\Governance\App` without modifying `%LOCALAPPDATA%\Governance\credentials\` or browser registries.
 
 ---
 
-## 3. Technology Comparison & Justified Selection
+## 3. Pure Native Windows UI Technology Comparison & Selection
 
-Verified host toolchain: `Microsoft.WindowsDesktop.App 8.0.26 / 9.0.20 / 10.0.12` and `.NET Framework 4.0.30319 WPF` (`PresentationFramework.dll`) are installed on the machine; Rust (`cargo`) is **not** installed.
+Under the **Mandatory Browser-Independence Principle**, any technology requiring a browser or WebView2 runtime is **disqualified** as a permanent architecture:
+- **Disqualified:** Edge App Mode, Microsoft WebView2, **Tauri 2** (relies on Edge WebView2 on Windows), and **Electron** (bundles Chromium).
 
-| Criterion | **WPF (.NET 8/9 WindowsDesktop)** *(Recommended)* | **WPF (.NET Framework 4.x)** *(Fallback)* | **Tauri 2 (Rust + WebView2)** | **Electron (Chromium + Node)** |
-|---|---|---|---|---|
-| **Idle Memory (Overlay)** | **~30–60 MB** | ~30–55 MB | ~40–80 MB | ~150–300+ MB |
-| **Binary / Installer Footprint** | **< 5 MB** framework-dependent (~60 MB self-contained) | **< 1 MB** (built into Windows) | ~3–10 MB | ~100–150+ MB |
-| **Host Toolchain Ready** | **Yes** (`dotnet` 9/10 SDK + WindowsDesktop 8/9/10) | **Yes** (`csc.exe` v4.x, same as `GovernanceLauncher.cs`) | **No** (`cargo` not installed) | Requires bundling Chromium/Node |
-| **Transparent Always-On-Top & Click-Through** | **Native DirectX MIL** (`AllowsTransparency`, `WS_EX_TRANSPARENT`), zero DWM flicker | Native (`AllowsTransparency`, `WS_EX_TRANSPARENT`) | Known WebView2 `set_ignore_cursor_events` DWM flicker quirks | Chromium layered window, higher GPU overhead |
-| **Per-Monitor V2 DPI & Multi-Monitor** | **First-class** (`PerMonitorV2` manifest + `VisualTreeHelper.GetDpi`) | Requires manual P/Invoke scaling | WebView2 reflow quirks on mixed DPI | Fractional scaling border artifacts |
-| **Win32 Hotkey & Window Focus** | **Direct P/Invoke** (`RegisterHotKey`, `EnumWindows`, `SetForegroundWindow`, `NotifyIcon`) | Direct P/Invoke | Requires Rust Win32 crate glue | Requires native C++ addon or external PS |
-| **Migration Path to Native Desktop App** | **Direct foundation** for future Edge-independent Native App | Legacy .NET Fx ceiling | Separate Rust stack | Heavy runtime |
+| Criterion | **WPF (.NET 8/9 WindowsDesktop)** *(Recommended)* | **WPF (.NET Framework 4.x)** *(Fallback)* | **WinUI 3 (Windows App SDK)** | **Avalonia UI (Skia)** | **WinForms (.NET)** |
+|---|---|---|---|---|---|
+| **Browser / WebView2 Dependency** | **None** (DirectX MIL) | **None** (DirectX MIL) | **None** (DirectComposition) | **None** (Skia GPU/CPU) | **None** (GDI+) |
+| **Idle RAM (Console / Companion)** | **~40–65 MB / ~30–55 MB** | ~35–55 MB / ~28–45 MB | ~70–120+ MB | ~30–50 MB | ~25–40 MB |
+| **Packaging Size** | **< 5 MB** framework-dependent (~45–65 MB self-contained) | **< 1 MB** (inbox Windows) | ~80–150+ MB (WASDK + MSIX overhead) | ~35–55 MB self-contained | < 5 MB |
+| **Host Toolchain Ready** | **Yes** (`Microsoft.WindowsDesktop.App 8/9/10` + `dotnet 9/10`) | **Yes** (`csc.exe` v4.x) | Requires Windows App SDK nuget/runtime | Requires Avalonia NuGet stack | Yes |
+| **Layered Transparency & Overlay** | **First-class** (`AllowsTransparency`, `WS_EX_TRANSPARENT`) | First-class | Limited transparent window support | Supported via Skia | Poor anti-aliased transparency |
+| **Per-Monitor V2 DPI & Modern Styling** | **Native** (`.NET 9` Fluent theme + `PerMonitorV2`) | Manual DPI P/Invoke | Native Fluent | Custom XAML styling | Weak high-DPI vector scaling |
 
-**Selection:** **WPF (C# / .NET 8 or .NET 9 WindowsDesktop)** is selected for `GovernanceCompanion.exe`. It delivers the lowest idle footprint (~30–60 MB), rock-solid Per-Monitor V2 DPI and `AllowsTransparency` rendering, native Win32 `RegisterHotKey`/`EnumWindows`/`NotifyIcon` integration, zero new external frameworks, and aligns directly with Governance's long-term Native Desktop App direction.
+**Selected Stack:** **WPF (.NET 8/9 WindowsDesktop)** for both **Native Owner Console** and **Native Desktop Companion**. It has zero browser/WebView2 dependency, low RAM (~30–60 MB), native `.NET 9` Fluent styling, Per-Monitor V2 DPI scaling, seamless `AllowsTransparency` overlay support, and direct Win32 `RegisterHotKey` / `NotifyIcon` / `SetForegroundWindow` control.
 
 ---
 
-## 4. Component Architecture Diagram
+## 4. Native Owner Console Migration Design
+
+- **Architecture:** A dedicated WPF desktop application (`GovernanceConsole.exe`) implementing the 5 approved sections (`Overview`, `Services & Integrations`, `Activity`, `Security & Credentials`, `Diagnostics & Recovery`), `Ctrl+K` Command Palette, Light/Dark theme, and accessible in-app confirmation dialogs — communicating exclusively with the local Owner Console BFF (`127.0.0.1:5762`) over authenticated loopback HTTP.
+- **Independent Lifecycle:** Starts and runs with **zero browsers installed or open**. Closing or minimizing the Native Owner Console hides/closes only the window (or minimizes to tray/companion) without stopping Broker, `server.js`, or `GovernanceCompanion.exe`.
+- **Preserved Security & Ownership:** Authenticates via CurrentUser+SYSTEM Named Pipe (`arm_launch_unlock` → `POST /api/auth/launcher-exchange`), storing `gov_session` and `X-Governance-CSRF` strictly in memory. Preserves single Supervisor ownership (`broker-supervisor.js`) and Broker-Central RBAC.
+- **Temporary Migration Bridge:** During Phase 3 migration, `launch-owner-console.js` prefers `GovernanceConsole.exe` when present and only falls back to Edge App Mode if explicitly invoked in legacy mode; once Phase 3 completes, Edge App Mode is no longer required at startup.
+
+---
+
+## 5. Multi-Browser Extension Architecture (Optional External Clients)
+
+Browser Extensions are **strictly optional external clients**. Governance Core must never assume any browser is installed.
+
+### 5.1 Multi-Browser Feasibility & Registry Contract
+
+| Browser | Official Native Messaging Registry Path (HKCU) | Repo / Verification Status | Feasibility & Constraints |
+|---|---|---|---|
+| **Microsoft Edge** | `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` | `com.governance.broker_bridge.edge.json` in repo; verified on host | **Supported (Verified).** Official docs: `https://learn.microsoft.com/en-us/microsoft-edge/extensions-chromium/developer-guide/native-messaging` |
+| **Google Chrome** | `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.governance.broker_bridge` | `com.governance.broker_bridge.chrome.json` template already in repo | **Supported (Design Ready).** Official docs: `https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging`. Requires Chrome-specific `allowed_origins` Extension ID & runtime verification |
+| **Opera / Opera GX** | No dedicated vendor registry path officially documented (`https://dev.opera.com/extensions/`); Chromium builds commonly probe `HKCU\Software\Google\Chrome\NativeMessagingHosts\` or `HKCU\Software\Opera Software\NativeMessagingHosts\` | Not yet verified on Opera GX runtime | **Experimental / `[REQUIRES EXTERNAL VERIFICATION]`.** Do not claim out-of-the-box Opera GX compatibility until verified on a real Opera GX installation |
+| **Other Chromium (Brave, Vivaldi)** | Vendor-specific or Chrome fallback (`Google\Chrome` / `BraveSoftware\Brave-Browser` / `Vivaldi`) | Not verified | **Opt-in adapter only; `[REQUIRES EXTERNAL VERIFICATION]`** |
+
+### 5.2 Multi-Browser Isolation & Honesty Guarantees
+- **Per-Browser Adapters:** Each browser adapter independently reports `NOT_INSTALLED` (browser binary absent), `INSTALLED_NOT_REGISTERED` (browser present, Governance NM key not registered — normal for optional client), `VERIFIED_OK` (manifest, launcher, and browser-specific `allowed_origins` valid), or specific mismatch error.
+- **Strict Isolation:** Each browser has its own manifest JSON (e.g., `com.governance.broker_bridge.edge.json`, `com.governance.broker_bridge.chrome.json`, `com.governance.broker_bridge.opera.json`) and browser-specific Extension IDs. When a browser invokes `connectNative`, Chromium spawns an independent `host.js` stdio process; closing, crashing, or uninstalling one browser never affects Governance Core, Desktop Companion, or any other browser.
+- **Least-Privilege Preserved:** All browser extensions remain strictly read-only (`health`, `tasks.list`, `tasks.get`, `events.list`) via the `pet` DPAPI credential.
+
+---
+
+## 6. Revised Component Architecture Diagram
 
 ```mermaid
 flowchart LR
-  User["Owner (Windows Desktop)"]
-  Launcher["GovernanceLauncher.exe (WinExe)"]
-  Coord["launch-owner-console.js (Coordinator)"]
-  Companion["GovernanceCompanion.exe (WPF Overlay + Tray)"]
-  EdgeUI["Edge App Mode UI (Temporary Renderer)"]
-  Console["Owner Console BFF (127.0.0.1:5762)"]
-  Pipe["Named Pipe (CurrentUser + SYSTEM ACL)"]
-  Broker["Governance Broker (127.0.0.1:5761)"]
-  MCP["broker-mcp.js (Worker Role)"]
-  Host["host.js + Edge Extension (Read-Only PET Role)"]
+  subgraph Core["Mandatory Governance Core & Native Platform (Zero Browser Dependency)"]
+    Launcher["GovernanceLauncher.exe"]
+    Coord["Coordinator (launch-owner-console.js)"]
+    BFF["Owner Console BFF (127.0.0.1:5762)"]
+    Pipe["Named Pipe (CurrentUser + SYSTEM ACL)"]
+    Sup["Single Broker Supervisor"]
+    Broker["Governance Broker (127.0.0.1:5761)"]
+    NativeUI["Native Owner Console (WPF .NET 9)"]
+    Companion["Native Desktop Companion (WPF .NET 9)"]
 
-  User -->|Double-click / Hotkey| Companion
-  User -->|Desktop Shortcut| Launcher
-  Launcher -->|Spawns & monitors| Coord
-  Coord -->|Starts| Console
-  Coord -->|Launches| Companion
-  Coord -->|Opens --app| EdgeUI
-  Companion <-->|arm_launch_unlock| Pipe
-  EdgeUI <-->|Session + CSRF| Console
-  Companion <-->|Session + CSRF| Console
-  Pipe -.-> Console
-  Console <-->|Owner Bearer Token| Broker
-  MCP <-->|Worker Bearer Token| Broker
-  Host <-->|Read-only PET Token| Broker
+    Launcher --> Coord
+    Coord --> BFF
+    Coord --> NativeUI
+    Coord --> Companion
+    BFF --- Pipe
+    BFF --> Sup
+    Sup --> Broker
+    NativeUI <-->|Named Pipe + Loopback HTTP/CSRF| BFF
+    Companion <-->|Named Pipe + Loopback HTTP/CSRF| BFF
+  end
+
+  subgraph Optional["Optional External Clients (Never Required by Core)"]
+    MCP["broker-mcp.js (Worker Role)"]
+    Antigravity["Antigravity Desktop (External)"]
+    HostEdge["host.js (Edge NM)"]
+    HostChrome["host.js (Chrome NM)"]
+    HostOpera["host.js (Opera GX NM - Experimental)"]
+    EdgeExt["Microsoft Edge Extension"]
+    ChromeExt["Google Chrome Extension"]
+    OperaExt["Opera GX Extension"]
+
+    Antigravity <--> MCP
+    MCP <-->|Worker Bearer| Broker
+    EdgeExt <--> HostEdge
+    ChromeExt <--> HostChrome
+    OperaExt <--> HostOpera
+    HostEdge <-->|Read-only PET Bearer| Broker
+    HostChrome <-->|Read-only PET Bearer| Broker
+    HostOpera <-->|Read-only PET Bearer| Broker
+  end
 ```
 
 ---
 
-## 5. Process & Window Lifecycle Diagrams
+## 7. Revised Process & Window Lifecycle Diagrams
 
-### 5.1 Startup, Hide/Restore & Quit Lifecycle
+### 7.1 Browserless Startup, Window Restore & Browser Isolation
 
 ```mermaid
 sequenceDiagram
   participant O as Owner
   participant L as GovernanceLauncher.exe
-  participant C as Coordinator (launch-owner-console.js)
-  participant S as Owner Console (server.js)
-  participant P as Companion (GovernanceCompanion.exe)
-  participant E as Edge App Mode
-  participant B as Governance Broker
+  participant BFF as Owner Console BFF (5762)
+  participant BR as Broker (5761)
+  participant NC as Native Owner Console (WPF)
+  participant DC as Desktop Companion (WPF)
+  participant EX as Optional Browser (Edge/Chrome/Opera)
 
-  O->>L: Launch Governance
-  L->>C: Start Coordinator
-  C->>S: Spawn server.js (Auto-start Broker)
-  S->>B: Supervise / Adopt Broker (127.0.0.1:5761)
-  C->>P: Launch GovernanceCompanion.exe
-  P->>S: Named Pipe arm -> POST /api/auth/launcher-exchange
-  C->>E: Open Edge App Mode (127.0.0.1:5762)
-  L-->>O: Exit 0 after READY
+  Note over O,EX: Scenario A: Zero browsers installed or running
+  O->>L: Launch Governance Shortcut
+  L->>BFF: Start Coordinator + BFF -> Auto-start Broker
+  BFF->>BR: Start / Adopt Supervised Broker
+  L->>NC: Launch Native Owner Console (WPF)
+  L->>DC: Launch Native Desktop Companion (WPF)
+  NC->>BFF: Named Pipe arm -> launcher-exchange (in-memory CSRF)
+  DC->>BFF: Named Pipe arm -> launcher-exchange (in-memory CSRF)
+  L-->>O: Exit 0 (Core + Native UI + Companion running; 0 browsers needed)
 
-  Note over O,B: Owner minimizes or closes Edge App Mode window
-  O->>E: Close / Minimize Window
-  Note over S,B: Broker, server.js, and Companion stay alive
+  Note over O,EX: Scenario B: Minimize/Hide Native Console & Restore via PET
+  O->>NC: Minimize / Close to Tray
+  Note over BR,DC: Broker, BFF, and Companion stay alive
+  O->>DC: Double-click PET
+  DC->>NC: Activate / Restore Native Owner Console window directly
 
-  O->>P: Double-click PET
-  P->>E: Focus/Restore via Win32 EnumWindows (or re-launch via Launcher if closed)
-
-  O->>S: Explicit Quit Governance (POST /api/lifecycle/quit)
-  S->>C: Exit Coordinator & server.js
-  P->>P: Observe quit / exit cleanly
-  Note over B: Governance Broker continues running independently
+  Note over O,EX: Scenario C: Optional Browser Closed or Removed
+  O->>EX: Close / Crash / Uninstall Browser
+  Note over BFF,DC: Core, Native Console, Companion, and other browsers stay unaffected
 ```
 
-### 5.2 Companion Visibility vs. Broker Authorization
+### 7.2 Companion Visibility vs. Broker Authorization
 
 ```mermaid
 flowchart TD
-  A["Owner clicks Hide PET (or Tray Toggle)"] --> B["Companion sets visible=false in prefs.json"]
-  B --> C["Companion hides WPF floating window; Tray icon remains"]
-  C --> D["Broker petEnabled remains TRUE; pet-token.dpapi.json & Edge NM untouched"]
-  E["Owner clicks Show PET / Win+Alt+G"] --> F["Companion clamps saved coords to active monitor rcWork & shows window"]
+  A["Owner clicks Hide PET (or Tray Toggle)"] --> B["Companion updates visible=false in prefs.json & hides WPF window"]
+  B --> C["Tray NotifyIcon remains; Broker petEnabled stays TRUE; pet-token.dpapi.json & browser NM untouched"]
+  D["Owner clicks Show PET / Win+Alt+G"] --> E["Companion clamps saved coords to active monitor rcWork & shows overlay"]
 ```
 
 ---
 
-## 6. PET Interaction Specification
-
-### 6.1 ChatGPT Desktop Pets vs. Governance Desktop Companion
+## 8. PET Interaction Specification
 
 Reference: `https://learn.chatgpt.com/docs/pets`
 
 | Feature | Documented ChatGPT Desktop Pets Behavior | Proposed Governance Desktop Companion Behavior |
 |---|---|---|
-| **Floating Overlay** | Animated companion floating above windows | Always-on-top WPF transparent overlay (`Topmost`, `WS_EX_TOOLWINDOW`, `ShowInTaskbar=False`) |
-| **Show / Hide** | Settings, `/pet`, right-click menu | Right-click `Hide PET`, System Tray `NotifyIcon` toggle, global hotkey; persisted in `prefs.json` |
-| **Mini Mode** | Strips character sprite, keeps compact controls/progress | Compact pill mode showing status dot, active task count, Quick Command & Open Governance buttons |
-| **Quick Chat / Command** | Floating prompt input (`@` context, `$` skills) | `Quick Command` popup submitting real `POST /api/tasks` via Owner Console BFF (Phase 4) |
-| **Voice** | Built-in Voice chat from overlay | **Future extension slot** (`IVoiceInputAdapter` interface; not active in Phases 2–3) |
-| **Activity Tray** | Progress ring / bell for `Running`, `Needs input`, `Ready`, `Blocked` | Clickable Activity Tray popover mapping Governance's 8 Broker task states truthfully |
+| **Floating Overlay** | Animated companion above other windows | Always-on-top WPF transparent overlay (`Topmost`, `WS_EX_TOOLWINDOW`, `ShowInTaskbar=False`) |
+| **Show / Hide** | Settings, `/pet`, right-click menu | Right-click `Hide PET`, System Tray `NotifyIcon`, configurable hotkey; persisted in `prefs.json` |
+| **Mini Mode** | Compact controls/progress without sprite | Compact pill showing status dot, active task count, Quick Command & Open Governance |
+| **Quick Chat / Command** | Floating prompt input (`@` context, `$` skills) | `Quick Command` submitting `POST /api/tasks` via Owner Console BFF (Phase 6) |
+| **Voice** | Built-in Voice chat from overlay | **Future extension slot** (`IVoiceInputAdapter`; inactive initially) |
+| **Activity Tray** | Progress ring / bell (`Running`, `Needs input`, `Ready`, `Blocked`) | Clickable Activity Tray popover mapping Governance's 8 Broker task states |
 | **Global Shortcut** | `Win + Alt + P` on Windows | Configurable; **`Win + Alt + G`** default (avoids colliding with ChatGPT's `Win + Alt + P`) |
-| **Custom Artwork / Appshots** | `Create pet` / Windows Appshots | **Future extension slot** for static local PNG/SVG/XAML artwork packs (no executable code); no Appshots |
+| **Custom Artwork** | `Create pet` / Windows Appshots | **Future extension slot** for static local PNG/SVG/XAML packs (no code-behind); no Appshots |
 
-### 6.2 Windows-Specific Interaction Details
-- **Drag & Double-Click:** Left-button drag moves the overlay smoothly using Win32 `DragMove()` / pointer delta with a 4px drag threshold so double-click reliably opens/restores the Owner Console window without accidental jitter.
-- **Right-Click Context Menu:** Native WPF `ContextMenu` (`Open Governance`, `Quick Command`, `Activity Tray`, `Toggle Mini Mode`, `Hide PET`, `Preferences`, `Quit Governance`).
-- **Multi-Monitor & Display Scaling:** Stores `{ monitorDeviceId, relX, relY, dpiScale }` in `%LOCALAPPDATA%\Governance\companion\prefs.json`. On startup and `WM_DISPLAYCHANGE`, clamps coordinates inside `MonitorFromPoint` → `MONITORINFO.rcWork` so the companion never spawns off-screen or covers the Windows Taskbar / notification area.
-- **Reduced Motion:** Checks `SystemParameters.ClientAreaAnimation` (`SPI_GETCLIENTAREAANIMATION`) and a user `reducedMotion` preference to disable idle pulse/bob animations automatically.
+- **Drag & Double-Click:** Left-button drag with 4px threshold moves smoothly via Win32 pointer delta; double-click restores/activates the Native Owner Console directly via IPC/window handle (no browser needed).
+- **Multi-Monitor & DPI:** Persists `{ monitorDeviceId, relX, relY, dpiScale }` in `%LOCALAPPDATA%\Governance\companion\prefs.json` and clamps inside `MonitorFromPoint` → `MONITORINFO.rcWork` on startup and `WM_DISPLAYCHANGE` so the taskbar/tray are never covered.
+- **Reduced Motion:** Honors `SystemParameters.ClientAreaAnimation` (`SPI_GETCLIENTAREAANIMATION`) and user `reducedMotion` setting.
 
 ---
 
-## 7. Quick Command Integration Design
+## 9. Quick Command Integration Design
 
-Quick Command must never be a fake input box:
-1. Companion authenticates to Owner Console (`127.0.0.1:5762`) via the CurrentUser+SYSTEM Named Pipe (`arm_launch_unlock` → `POST /api/auth/launcher-exchange`), holding `gov_session` and `X-Governance-CSRF` strictly in process memory.
-2. Submitting a command calls `POST /api/tasks` on Owner Console (`{ summary, requestId, idempotencyKey }`), which proxies via `broker-client.js` (Owner role) to Broker `POST /tasks`, creating a real `AWAITING_APPROVAL` task.
-3. Because `AWAITING_APPROVAL` requires Owner authorization, Quick Command displays the created task ID with an explicit `Approve & Queue` button (`POST /api/tasks/:id/approve` → Broker `POST /tasks/:id/approve`) so no task executes without explicit Owner confirmation.
-4. PET credentials (`pet-token.dpapi.json`) are **never** used for Quick Command (PET remains strictly read-only).
+1. Companion authenticates to Owner Console BFF (`127.0.0.1:5762`) via Named Pipe (`arm_launch_unlock` → `POST /api/auth/launcher-exchange`), keeping `gov_session` and `X-Governance-CSRF` strictly in memory.
+2. Submitting a command calls `POST /api/tasks` (`{ summary, requestId, idempotencyKey }`) → Broker `POST /tasks` (Owner role), creating an `AWAITING_APPROVAL` task.
+3. Quick Command shows the created task ID with an explicit `Approve & Queue` button (`POST /api/tasks/:id/approve` → Broker `POST /tasks/:id/approve`) so no task executes without explicit Owner confirmation.
+4. `pet-token.dpapi.json` is **never** used for Quick Command.
 
 ---
 
-## 8. Activity Tray & Task-State Mapping
+## 10. Activity Tray & Task-State Mapping
 
 | Companion Indicator | Governance Broker Source (`store.js` & `broker-supervisor.js`) | Visual Meaning & Notes |
 |---|---|---|
-| **`RUNNING`** | Tasks in `RUNNING`, `CANCELLING`, or `QUEUED` | Active execution or queued work (displays `Running` vs. `Queued` sub-label; never infers from `/health` alone) |
-| **`NEEDS_INPUT`** | Tasks in `AWAITING_APPROVAL` or `INTERRUPTED` | Requires Owner action (approve, abort, or inspect interrupted task after Broker restart) |
-| **`READY`** | Tasks in `COMPLETED` (with `CANCELLED` shown as archived/completed history) and healthy Broker | Work finished cleanly; ready for next command |
-| **`BLOCKED`** | Unacknowledged `FAILED` tasks (`ack-failure` pending) OR Broker system fault (`STOPPED`, `ERROR`, `PORT_CONFLICT`, `CREDENTIAL_ERROR`, `paused: true`) | Explicitly distinguishes **Task Failure** from **System/Broker Blocked** |
+| **`RUNNING`** | Tasks in `RUNNING`, `CANCELLING`, or `QUEUED` | Active or queued work (`Running` vs. `Queued` sub-label; never inferred from `/health`) |
+| **`NEEDS_INPUT`** | Tasks in `AWAITING_APPROVAL` or `INTERRUPTED` | Requires Owner approval, abort, or restart recovery inspection |
+| **`READY`** | Tasks in `COMPLETED` (with `CANCELLED` in archived history) and healthy Broker | Work finished cleanly; ready for next command |
+| **`BLOCKED`** | Unacknowledged `FAILED` tasks OR Broker system fault (`STOPPED`, `ERROR`, `PORT_CONFLICT`, `CREDENTIAL_ERROR`, `paused: true`) | Explicitly separates **Task Failure** from **System/Broker Blocked** |
 
-**Documented Gap:** Governance Broker's current 8-state machine does not have a mid-execution `WAITING_FOR_USER_INPUT` state for interactive worker clarification. Until P3 Runner introduces such a state, `NEEDS_INPUT` maps strictly to `AWAITING_APPROVAL` and `INTERRUPTED`.
+**Missing State Note:** Governance Broker does not yet have a mid-execution `WAITING_FOR_USER_INPUT` state for worker clarification; until P3 Runner adds one, `NEEDS_INPUT` maps strictly to `AWAITING_APPROVAL` and `INTERRUPTED`.
 
 ---
 
-## 9. Broker & Owner Console API Changes Required
+## 11. Minimal Backend & UI Changes Required
 
-- **Broker (`implementation/broker/src/`):** **Zero mandatory changes for Phases 2–3.** Keep `policy.json` (`petEnabled: true`) intact; do not weaken `pet` read-only RBAC.
+- **Broker (`implementation/broker/src/`):** Zero mandatory changes for Phases 2–5. Keep `policy.json` (`petEnabled: true`) intact and `pet` strictly read-only.
 - **Owner Console BFF (`implementation/owner-console/src/`):**
-  1. **Performance Caching (Phase 2):**
-     - `dpapi.js` / `broker-supervisor.js`: Batch NTFS ACL verification for `owner`, `worker`, `pet` + `credentials` dir into **1 single `powershell.exe` invocation** with a **30s TTL** (bypassed on `forceRefresh=1`).
-     - `windows-inspect.js`: Cache `inspectEdgeNativeMessaging()` for **30s TTL**; add **2s TTL + single-flight coalescing** on `supervisor.getStatus()` (`reconcileState()`).
-     - `server.js`: Reuse `getCredentialsStatus()` inside `fetchOverview()` or pass cached snapshot instead of calling PowerShell 3× per page load.
-  2. **UI Changes (Phase 2):**
-     - `app.js`: Instant render from `stateCache` on `switchView()`, async background refresh, remove `Enable PET` / `Disable PET` policy buttons, collapse `Bridge Readiness Probe Telemetry` inside `<details>` with `max-height: 350px; overflow: auto` + `Copy Telemetry`.
-  3. **Companion Endpoints (Phases 2–4):**
-     - `GET /api/companion/summary`: Lightweight `< 20 ms` JSON endpoint returning Broker state, mapped Activity Tray counts (`running`, `needsInput`, `ready`, `blocked`), top active/pending tasks, and unread attention count without spawning PowerShell.
-     - `POST /api/tasks` & `POST /api/tasks/:id/approve` (Phase 4): Authenticated, CSRF-protected Owner BFF proxies for Quick Command.
-  4. **Launcher Window Restore (Phase 2):** Upgrade `defaultFocusWindow()` to fall back to `EnumWindows` matching `"Governance — Owner Control"` when `browserPid` merged into an existing Edge process.
+  - **Phase 2 Performance:** Batch NTFS ACL checks (`dpapi.js`) into 1 `powershell.exe` spawn with 30s TTL; cache `inspectEdgeNativeMessaging()` for 30s; add 2s single-flight TTL coalescing on `supervisor.getStatus()`; reuse `getCredentialsStatus()` in `fetchOverview()`; support `forceRefresh=1`.
+  - **Phase 2 UI Cleanup:** Instant cached tab render in `app.js`, collapse `Bridge Readiness Probe Telemetry` inside `<details>` (`max-height: 350px; overflow: auto` + `Copy Telemetry`), and remove the user-facing `Enable PET` / `Disable PET` policy buttons.
+  - **Phases 3–6 Endpoints:** `GET /api/companion/summary` (`< 20 ms`, zero PowerShell spawns), `GET /api/browsers/status` (multi-browser NM inspection), `POST /api/tasks` & `POST /api/tasks/:id/approve` (Owner Quick Command).
 
 ---
 
-## 10. Security & Authorization Analysis
+## 12. Security & Lifecycle Analysis
 
-- **Boundary Separation:** Companion visibility (`Show`/`Hide`) is purely a local presentation preference in `prefs.json`. It never mutates `policy.json`, `pet-token.dpapi.json`, or `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge`.
-- **Zero Secret Storage:** Companion holds `gov_session` cookie and `csrfToken` strictly in process memory after Named Pipe `arm_launch_unlock` + `POST /api/auth/launcher-exchange`. Zero tokens are written to `prefs.json`, CLI arguments, environment variables, or logs.
-- **Custom Artwork Safety (Future):** Artwork packs must be restricted to static image/vector/XAML-resource assets validated without `x:Class` or code-behind; executable plugins/DLLs are prohibited.
-
----
-
-## 11. Windows Installation & Startup Design
-
-- **Build & Install:** `build-companion.ps1` compiles `GovernanceCompanion.exe` into `implementation/owner-console/packaging/dist/GovernanceCompanion.exe`; `install-governance.ps1` copies it to `%LOCALAPPDATA%\Governance\App\GovernanceCompanion.exe` (preserving existing credentials and Edge HKCU registration).
-- **Preferences Path:** `%LOCALAPPDATA%\Governance\companion\prefs.json` (non-secret UI state: `visible`, `miniMode`, `monitorDeviceId`, `relX`, `relY`, `hotkey`, `reducedMotion`).
-- **Startup Coordination:** `launch-owner-console.js` spawns `GovernanceCompanion.exe` alongside Edge App Mode (or focuses existing Companion via single-instance mutex/IPC). **No automatic Windows login startup (`HKCU\...\Run`) is added** unless explicitly authorized in a later phase.
+1. **Core Startup Without Any Browser:** `GovernanceLauncher.exe` + `launch-owner-console.js` start `server.js`, Broker Supervisor, Native Owner Console, and Native Desktop Companion with zero browser executables or WebView2 checks required.
+2. **Core Behavior When All Browsers Are Closed:** Closing Edge, Chrome, or Opera GX closes only those browser processes (and their optional `host.js` stdio pipes); Broker, `server.js`, Native Owner Console, and Desktop Companion continue running uninterrupted.
+3. **Companion Lifecycle Independent of Browsers:** `GovernanceCompanion.exe` communicates solely with `127.0.0.1:5762` and Named Pipe; hiding/showing it never modifies `petEnabled`, DPAPI credentials, or browser registries.
+4. **Native Owner Console & Companion Authentication:** Both acquire `gov_session` (`HttpOnly`) + `X-Governance-CSRF` via the CurrentUser+SYSTEM Named Pipe (`arm_launch_unlock` → `POST /api/auth/launcher-exchange`) held strictly in memory; zero secrets on disk, CLI args, or env vars.
+5. **Extension Client Authorization & Multi-Browser Isolation:** Browser extensions use per-browser manifests/Extension IDs and independent `host.js` processes authenticated only with read-only `pet` DPAPI token. One browser client failing, disconnecting, or being uninstalled cannot affect Governance Core or sibling browsers.
+6. **Explicit `Quit Governance`:** `POST /api/lifecycle/quit` (`{ confirm: true }`) cleanly shuts down `server.js`, coordinator, Native Owner Console, and Native Desktop Companion while leaving Governance Broker running independently.
+7. **Recovery After Individual Client Failure:** If Native Console or Companion crashes, Broker and the surviving UI component keep running; the Launcher/Tray can restart the crashed UI process and re-authenticate via Named Pipe.
 
 ---
 
-## 12. Resource Usage & Performance Considerations
+## 13. Windows Installation, Resource Usage & Performance
 
-- **Companion Budget:** ~30–60 MB working set idle, `< 1%` CPU idle, adaptive `GET /api/companion/summary` polling (3s when `RUNNING` tasks exist, 10s when idle/hidden).
-- **Owner Console Navigation Performance Remediation:**
-
-| Bottleneck | Current Cost (Per Tab Click) | Phase 2 Fix | Target Cost |
-|---|---|---|---|
-| `switchView()` clears & blocks on network | 30–60s blank/stale wait | Render `stateCache` immediately + async delta fetch | **`< 16 ms` render** |
-| `getCredentialsStatus()` × 2–3 calls × 3 `powershell.exe` | 6–9 `powershell.exe` spawns (~12–25s) | Single batched PS ACL check + 30s TTL + single-flight | **0 spawns (cache hit)** |
-| `supervisor.getStatus()` × 3–4 calls | 3–8 `powershell.exe` spawns (~6–20s) | 2s single-flight TTL coalescing in `reconcileState()` | **0–1 spawns** |
-| `inspectEdgeNativeMessaging()` | `reg.exe` spawn every click | 30s TTL cache (`forceRefresh=1` on Diagnostics) | **0 spawns (cache hit)** |
+- **Installation (`install-governance.ps1`):** Installs `GovernanceLauncher.exe`, `GovernanceConsole.exe`, `GovernanceCompanion.exe`, and Node core runtime files into `%LOCALAPPDATA%\Governance\App`. Browser Native Messaging manifests live in `%LOCALAPPDATA%\Governance\native-messaging\` and are registered **opt-in** only for browsers the Owner chooses to integrate.
+- **Companion Preferences:** `%LOCALAPPDATA%\Governance\companion\prefs.json` (non-secret UI state only).
+- **Resource Targets:** Native Owner Console ~40–65 MB RAM; Native Companion ~30–55 MB RAM; `< 1%` idle CPU; **tab switch UI render `< 16 ms`** (down from 30–60s).
 
 ---
 
-## 13. Failure Recovery & Restart Behavior
+## 14. Revised Implementation Roadmap
 
-- **Companion Crash:** Isolated from Broker and Owner Console (`server.js`); Owner can relaunch Companion from Owner Console or Desktop shortcut without interrupting running tasks.
-- **Owner Console Restart / Session Expiry:** Companion detects `ECONNREFUSED` or `401`, displays a quiet `Reconnecting` status in its tooltip/tray, and re-authenticates via Named Pipe once `.launcher.lock` reports a verified backend.
-- **Display / DPI Change:** `WM_DISPLAYCHANGE` and startup clamping ensure the overlay stays inside visible `rcWork` bounds across monitor disconnects.
-- **Quit Governance:** Companion listens for backend shutdown / `GOVERNANCE_QUIT_REQUESTED` (or `ECONNREFUSED` after explicit quit flag) and exits cleanly while Broker continues running independently.
-
----
-
-## 14. Implementation Breakdown for Phases 2–4
-
-- **Phase 2 — Owner Console Performance, Diagnostics & UI Alignment:**
-  - Implement backend TTL + single-flight inspection caching and batched ACL verification (`dpapi.js`, `broker-supervisor.js`, `windows-inspect.js`, `server.js`).
-  - Implement instant cached tab rendering in `app.js`, collapse `Bridge Readiness Probe Telemetry` (`max-height: 350px; overflow: auto` + `Copy Telemetry`), and remove the PET Enable/Disable policy toggle from the UI.
-  - Add `GET /api/companion/summary` and upgrade `defaultFocusWindow()` with `EnumWindows` fallback.
-- **Phase 3 — Standalone WPF Desktop Companion (`GovernanceCompanion.exe`):**
-  - Implement floating transparent always-on-top overlay, drag/double-click restore, right-click context menu, System Tray `NotifyIcon` Show/Hide, Mini Mode, multi-monitor/DPI `prefs.json` persistence, reduced-motion support, read-only Activity Tray, and `install-governance.ps1` packaging.
-- **Phase 4 — Quick Command, Global Hotkey & Extensibility:**
-  - Add `POST /api/tasks` & `POST /api/tasks/:id/approve` BFF routes, Quick Command UI with explicit approval step, configurable global shortcut (`Win+Alt+G`), and extension interfaces for future Voice input and static custom PET artwork packs.
+1. **Phase 2 — Owner Console Performance Remediation & PET Policy UI Cleanup:**
+   - Eliminate 15–21 `powershell.exe` spawns/click via batched ACL + 30s/2s TTL single-flight caching; instant cached tab rendering in `app.js`; collapse `Bridge Readiness Probe Telemetry` (`~350px` scrollable + `Copy Telemetry`); remove user-facing PET Enable/Disable policy toggle; add `GET /api/companion/summary`.
+2. **Phase 3 — Native Owner Console Architecture & Migration:**
+   - Build pure WPF (`.NET 9`) `GovernanceConsole.exe` (zero Edge/WebView2), wire Named Pipe + loopback HTTP/CSRF auth, migrate all 5 views + `Ctrl+K` Command Palette + accessible confirmation dialogs, remove `EDGE_NOT_FOUND` startup gate from `launch-owner-console.js` (keeping Edge App Mode only as an optional legacy fallback during transition).
+3. **Phase 4 — Native Desktop Companion:**
+   - Build pure WPF (`.NET 9`) `GovernanceCompanion.exe` (floating transparent always-on-top PET overlay, drag, double-click activating `GovernanceConsole.exe`, right-click context menu, Show/Hide + System Tray `NotifyIcon`, Mini Mode, multi-monitor/DPI `rcWork` persistence, reduced motion, Activity Tray).
+4. **Phase 5 — Multi-Browser Extension Integration & Compatibility Expansion:**
+   - Add per-browser optional Native Messaging adapters (`Microsoft Edge`, `Google Chrome`, experimental `Opera GX` pending runtime verification), `GET /api/browsers/status`, isolated manifests/Extension IDs, and honest per-browser status display.
+5. **Phase 6 — Quick Command, Global Hotkey & Future Capabilities:**
+   - Add `POST /api/tasks` & `POST /api/tasks/:id/approve`, Quick Command UI with explicit approval, configurable global hotkey (`Win+Alt+G`), and extension interfaces for future Voice capture and static custom PET artwork packs.
 
 ---
 
 ## 15. Test Strategy & Acceptance Criteria
 
-- **Performance Tests:** Assert `switchView()` renders cached content in `< 50 ms`, repeated `/api/overview` + `/api/lifecycle/components` calls within TTL trigger `<= 1` `powershell.exe` spawn, and `GET /api/companion/summary` completes in `< 50 ms`.
-- **Security & Boundary Tests:** Verify Companion Show/Hide never alters `policy.json` (`petEnabled`), `pet-token.dpapi.json`, or Edge HKCU registration; verify Quick Command enforces session cookie, CSRF, Origin, and Owner approval; verify zero secrets in `prefs.json`.
-- **Companion Tests:** Unit tests for `StrictJsonParser`, multi-monitor/DPI `rcWork` clamping, `prefs.json` corruption recovery, single-instance mutex, and integration tests against live `server.js` Named Pipe auth.
-- **Owner Manual Windows GUI Acceptance:** Visual verification of floating PET over other windows, drag across mixed-DPI monitors, double-click restoring minimized/hidden Edge App Mode window, Show/Hide independence, `< 1s` Owner Console tab switching, and collapsible 350px Diagnostics telemetry.
+- **Browser-Independence Tests:** Verify Core, Native Owner Console, and Desktop Companion start, authenticate, supervise Broker, and execute tasks with **no browser executable configured or running** (`EDGE_NOT_FOUND` no longer blocks).
+- **Performance Benchmarks:** Tab switches render in `< 50 ms`; repeated status polls within TTL trigger `<= 1` `powershell.exe` spawn; `GET /api/companion/summary` responds in `< 50 ms`.
+- **Multi-Browser Isolation Tests:** Verify Edge, Chrome, and experimental Opera GX manifests/registries are independent; missing/unregistered/crashed browser A never degrades Core or browser B; `pet` remains strictly read-only.
+- **Security & Lifecycle Tests:** Verify Show/Hide Companion never alters `petEnabled`, `pet-token.dpapi.json`, or browser registries; Named Pipe ACL + CSRF enforced; `Quit Governance` exits UI/Companion cleanly while Broker remains alive.
 
 ---
 
 ## 16. Risks, Limitations & Unresolved Decisions
 
-1. **Decision 1 — WPF Target Runtime:** Target `.NET 8/9 WindowsDesktop` (verified installed on host; best Per-Monitor V2 DPI support) vs. `.NET Framework 4.x WPF` (zero extra runtime prerequisite on clean Windows machines).
-2. **Decision 2 — Default Global Hotkey:** Use `Win+Alt+G` by default (recommended to avoid colliding with ChatGPT Desktop's `Win+Alt+P`) vs. `Win+Alt+P` (both configurable in `prefs.json`).
-3. **Decision 3 — `Quit Governance` vs. Companion Lifetime:** Confirm whether `Quit Governance` should close both Owner Console and Desktop Companion (recommended clean UI exit while Broker stays alive) or keep Companion running until explicitly exited from the system tray.
-4. **Decision 4 — Quick Command Approval Flow:** Confirm creating `AWAITING_APPROVAL` with an explicit `Approve & Queue` button in Quick Command (recommended fail-safe default) vs. a single-step Create+Approve confirmation.
-5. **Decision 5 — Windows Login Auto-start (`HKCU\...\Run`):** Deferred by default; not added in Phases 2–3 unless explicitly requested by the Owner.
+1. **Decision 1 — WPF Target Runtime:** `.NET 8/9 WindowsDesktop` (verified installed on host; native `.NET 9` Fluent styling + Per-Monitor V2 DPI) vs. `.NET Framework 4.x WPF`.
+2. **Decision 2 — Single vs. Dual WPF Executables:** Separate `GovernanceConsole.exe` and `GovernanceCompanion.exe` sharing `Governance.Client.dll` (recommended for crash/process isolation) vs. single multi-window process.
+3. **Decision 3 — Default Global Hotkey:** `Win+Alt+G` (avoids colliding with ChatGPT Desktop's `Win+Alt+P`) vs. `Win+Alt+P`.
+4. **Decision 4 — `Quit Governance` vs. Companion Lifetime:** Close both Native Console and Companion on `Quit Governance` (while keeping Broker running) vs. keeping Companion in tray.
+5. **Decision 5 — Opera GX Runtime Verification:** Opera GX Native Messaging registry resolution must be empirically verified on a real Opera GX installation (`[REQUIRES EXTERNAL VERIFICATION]`) before claiming full Opera GX support.
+6. **Decision 6 — Quick Command Approval Mode:** Always create `AWAITING_APPROVAL` with explicit `Approve & Queue` confirmation vs. optional one-step Create+Approve.
