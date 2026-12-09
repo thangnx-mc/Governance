@@ -813,6 +813,7 @@ async function launchOwnerConsole(options = {}) {
       BROKER_PORT: String(brokerPort),
     };
     if (options.stateDir) env.BROKER_STATE_DIR = options.stateDir;
+    if (options.autoStart === false) env.GOVERNANCE_AUTOSTART = '0';
     delete env.BROKER_OWNER_TOKEN;
     delete env.BROKER_API_TOKEN;
     delete env.BROKER_PET_TOKEN;

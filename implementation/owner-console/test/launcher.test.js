@@ -267,6 +267,7 @@ test('GOV-P2-3.4: Single-Instance Launch, Concurrent Double-Click, Focus Existin
       brokerPort,
       stateDir: brokerStateDir,
       runtimeDir,
+      autoStart: false,
       edgeExecutable: process.execPath,
       openBrowser: async (url) => ({ mode: 'edge-app', pid: 55557, url }),
       showDialog: async () => ({ pid: 66668 }),

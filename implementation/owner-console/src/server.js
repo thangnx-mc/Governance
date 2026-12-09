@@ -9,6 +9,7 @@ const { createBrokerClient } = require('./broker-client');
 const { sanitizeTask, sanitizeEvent, sanitizeSubscription, redactString } = require('./sanitize');
 const { createAuthManager } = require('./auth');
 const { createBrokerSupervisor } = require('./broker-supervisor');
+const { createAutostartCoordinator } = require('./autostart-coordinator');
 const { inspectEdgeNativeMessaging } = require('./windows-inspect');
 
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
@@ -138,6 +139,10 @@ function createOwnerConsoleServer(options = {}) {
   if (typeof client.setAsyncTokenResolver === 'function') {
     client.setAsyncTokenResolver(() => supervisor.getOwnerTokenForHealth());
   }
+  const autoStartOnLaunch = options.autoStartOnLaunch !== undefined
+    ? options.autoStartOnLaunch === true
+    : process.env.GOVERNANCE_AUTOSTART !== '0';
+  const coordinator = options.autostartCoordinator || createAutostartCoordinator({ supervisor });
   const inspectEdgeNmFn = typeof options.inspectEdgeNativeMessagingFn === 'function'
     ? options.inspectEdgeNativeMessagingFn
     : () => inspectEdgeNativeMessaging(options.edgeInspectOptions);
@@ -760,6 +765,21 @@ function createOwnerConsoleServer(options = {}) {
           sendJson(res, 200, await inspectEdgeNmFn());
           return;
         }
+        if (req.method === 'GET' && p === '/api/lifecycle/components') {
+          sendJson(res, 200, await coordinator.getComponentsStatus());
+          return;
+        }
+        if (req.method === 'POST' && p === '/api/lifecycle/autostart') {
+          try {
+            await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          const autoRes = await coordinator.runAutostart();
+          sendJson(res, autoRes.statusCode || (autoRes.ok ? 200 : 409), autoRes);
+          return;
+        }
         if (
           req.method === 'POST' &&
           (
@@ -779,15 +799,15 @@ function createOwnerConsoleServer(options = {}) {
           }
           let result;
           if (p === '/api/broker/start') {
-            result = await supervisor.startBrokerProcess({ confirm: body.confirm });
+            result = await coordinator.runBrokerAction('start', () => supervisor.startBrokerProcess({ confirm: body.confirm }));
           } else if (p === '/api/broker/stop') {
-            result = await supervisor.stopBrokerProcess({
+            result = await coordinator.runBrokerAction('stop', () => supervisor.stopBrokerProcess({
               confirm: body.confirm,
               allowExternalStop: body.allowExternalStop === true,
               forceAfterTimeout: body.forceAfterTimeout === true,
-            });
+            }));
           } else if (p === '/api/broker/restart') {
-            result = await supervisor.restartBrokerProcess({ confirm: body.confirm });
+            result = await coordinator.runBrokerAction('restart', () => supervisor.restartBrokerProcess({ confirm: body.confirm }));
           } else if (p === '/api/broker/adopt') {
             result = await supervisor.adoptExternalBroker();
           } else {
@@ -811,6 +831,10 @@ function createOwnerConsoleServer(options = {}) {
         const actualPort = server.address().port;
         try {
           const bootstrapPipePath = await auth.startBootstrapPipe();
+          if (autoStartOnLaunch) {
+            // Non-blocking Auto-start All so HTTP readiness and launcher handshake remain immediate.
+            void coordinator.runAutostart().catch(() => {});
+          }
           resolve({
             host,
             port: actualPort,
@@ -818,7 +842,9 @@ function createOwnerConsoleServer(options = {}) {
             bootstrapPipePath,
             auth,
             supervisor,
+            coordinator,
             close: async () => {
+              await coordinator.waitForIdle();
               await auth.stopBootstrapPipe();
               await new Promise((resClose) => server.close(() => resClose()));
             },
@@ -830,7 +856,7 @@ function createOwnerConsoleServer(options = {}) {
     });
   }
 
-  return { server, auth, supervisor, start };
+  return { server, auth, supervisor, coordinator, start };
 }
 
 if (require.main === module) {

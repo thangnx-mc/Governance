@@ -125,6 +125,7 @@ test('GOV-P2-3.3: Real Windows DPAPI + Supervised Start, Concurrent Start Preven
     credentialDir: credDir,
     startTimeoutMs: 12000,
     shutdownTimeoutMs: 5000,
+    autoStartOnLaunch: false,
   }).start();
 
   try {
