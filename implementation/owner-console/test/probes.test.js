@@ -1275,3 +1275,168 @@ test('GOV-P2-4.3-C1-R5: Atomic two-phase resume handoff, exact control validatio
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-4.3-C1-R6: Recoverable ownership transfer when OWNERSHIP_COMMITTED is lost or rejected', async () => {
+  const tmpRoot = makeTempDir('gov-p2-4-3-c1-r6-');
+  const activeToCleanup = [];
+  try {
+    const hangScript = path.join(tmpRoot, 'hang.js');
+    fs.writeFileSync(hangScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+
+    // 1. Normal successful ownership handoff.
+    const normalRes = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+    });
+    assert.equal(normalRes.ok, true);
+    assert.ok(Number.isInteger(normalRes.pid) && normalRes.pid > 0);
+    activeToCleanup.push(normalRes.pid);
+    assert.equal((await inspectWindowsProcess(normalRes.pid)).status, 'FOUND');
+    await terminateProcessByPid(normalRes.pid);
+    assert.equal((await inspectWindowsProcess(normalRes.pid)).status, 'NOT_FOUND');
+
+    // 2. Lost OWNERSHIP_COMMITTED after helper transferred ownership -> JS recovers cleanup via verified handle.
+    const droppedCommitted = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'DROP_COMMITTED_ACK',
+    });
+    assert.equal(droppedCommitted.ok, false);
+    assert.equal(droppedCommitted.code, 'SPAWN_PIPE_DISCONNECTED');
+    assert.equal(droppedCommitted.cleanup.ok, true);
+    assert.equal(droppedCommitted.cleanup.recoveryUsed, true);
+    assert.equal(droppedCommitted.cleanup.status, 'RECOVERED_HANDLE_TERMINATED');
+    assert.equal(droppedCommitted.cleanup.helperExited, true);
+    assert.ok(Number.isInteger(droppedCommitted.cleanup.targetPid) && droppedCommitted.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(droppedCommitted.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 3. Rejected/wrong-PID OWNERSHIP_COMMITTED after helper transferred ownership -> JS recovers cleanup (and MCP/Host parity).
+    const wrongCommitted = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'SEND_WRONG_COMMITTED_ACK',
+    });
+    assert.equal(wrongCommitted.ok, false);
+    assert.equal(wrongCommitted.code, 'SPAWN_COMMIT_INVALID');
+    assert.equal(wrongCommitted.cleanup.ok, true);
+    assert.equal(wrongCommitted.cleanup.recoveryUsed, true);
+    assert.equal(wrongCommitted.cleanup.status, 'RECOVERED_HANDLE_TERMINATED');
+    assert.equal(wrongCommitted.cleanup.helperExited, true);
+    assert.ok(Number.isInteger(wrongCommitted.cleanup.targetPid) && wrongCommitted.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(wrongCommitted.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    for (const kind of ['mcp', 'host']) {
+      const probes = createBridgeProbes({
+        mcpEntryScript: hangScript,
+        hostEntryScript: hangScript,
+        probeTimeoutMs: 5000,
+        cleanupTimeoutMs: 4000,
+        loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
+        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
+          ...opts,
+          _testFaultStage: 'DROP_COMMITTED_ACK',
+        }),
+      });
+      const out = kind === 'mcp'
+        ? await probes.probeMcpBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } })
+        : await probes.probeExtensionBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } });
+      assert.equal(out.ok, false);
+      assert.equal(out.code, 'SPAWN_PIPE_DISCONNECTED');
+      assert.equal(out.cleanup.ok, true);
+      assert.equal(out.cleanup.recoveryUsed, true);
+      assert.equal(out.cleanup.status, 'RECOVERED_HANDLE_TERMINATED');
+      assert.ok(Number.isInteger(out.cleanup.targetPid) && out.cleanup.targetPid > 0);
+      assert.equal((await inspectWindowsProcess(out.cleanup.targetPid)).status, 'NOT_FOUND');
+    }
+
+    // 4. Identity mismatch during recovery: cleanup refuses to terminate unrelated/mismatched process.
+    let mismatchTermCalls = 0;
+    const mismatchRecovery = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'DROP_COMMITTED_ACK',
+      openProcessHandleFn: async (pid) => ({
+        status: 'OPENED',
+        async queryIdentity() {
+          return {
+            status: 'FOUND',
+            exists: true,
+            pid,
+            executablePath: 'C:\\other\\unrelated.exe',
+            commandLine: 'unrelated.exe',
+            ownerSid: 'S-1-5-21-1000-2000-3000-1001',
+            creationDate: new Date().toISOString(),
+          };
+        },
+        async terminateAndWait() {
+          mismatchTermCalls += 1;
+          return { ok: true };
+        },
+        async close() {},
+      }),
+    });
+    assert.equal(mismatchRecovery.ok, false);
+    assert.equal(mismatchRecovery.code, 'SPAWN_ANCHOR_CLEANUP_UNVERIFIED');
+    assert.equal(mismatchRecovery.cleanup.ok, false);
+    assert.equal(mismatchRecovery.cleanup.recoveryUsed, true);
+    assert.equal(mismatchRecovery.cleanup.code, 'PROCESS_IDENTITY_MISMATCH');
+    assert.equal(mismatchTermCalls, 0);
+    assert.ok(Number.isInteger(mismatchRecovery.cleanup.targetPid) && mismatchRecovery.cleanup.targetPid > 0);
+    activeToCleanup.push(mismatchRecovery.cleanup.targetPid);
+    assert.equal((await inspectWindowsProcess(mismatchRecovery.cleanup.targetPid)).status, 'FOUND');
+    await terminateProcessByPid(mismatchRecovery.cleanup.targetPid);
+    assert.equal((await inspectWindowsProcess(mismatchRecovery.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 5. Cleanup failure during recovery is reported honestly, never as success.
+    const failedRecovery = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'DROP_COMMITTED_ACK',
+      openProcessHandleFn: async (pid) => ({
+        status: 'OPENED',
+        async queryIdentity() {
+          return inspectWindowsProcess(pid);
+        },
+        async terminateAndWait() {
+          return {
+            ok: false,
+            status: 'CLEANUP_TIMEOUT',
+            code: 'PROBE_CLEANUP_TIMEOUT',
+            error: 'Simulated handle wait timeout during ownership recovery',
+          };
+        },
+        async close() {},
+      }),
+    });
+    assert.equal(failedRecovery.ok, false);
+    assert.equal(failedRecovery.code, 'SPAWN_ANCHOR_CLEANUP_UNVERIFIED');
+    assert.equal(failedRecovery.cleanup.ok, false);
+    assert.equal(failedRecovery.cleanup.recoveryUsed, true);
+    assert.equal(failedRecovery.cleanup.status, 'CLEANUP_TIMEOUT');
+    assert.equal(failedRecovery.cleanup.code, 'PROBE_CLEANUP_TIMEOUT');
+    assert.ok(Number.isInteger(failedRecovery.cleanup.targetPid) && failedRecovery.cleanup.targetPid > 0);
+    activeToCleanup.push(failedRecovery.cleanup.targetPid);
+    assert.equal((await inspectWindowsProcess(failedRecovery.cleanup.targetPid)).status, 'FOUND');
+    await terminateProcessByPid(failedRecovery.cleanup.targetPid);
+    assert.equal((await inspectWindowsProcess(failedRecovery.cleanup.targetPid)).status, 'NOT_FOUND');
+  } finally {
+    for (const pid of activeToCleanup) {
+      if (Number.isInteger(pid) && pid > 0) {
+        try { await terminateProcessByPid(pid); } catch {}
+      }
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

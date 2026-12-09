@@ -697,13 +697,22 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '          CleanupTarget(pi.hProcess, pid, true, "Ownership commit rejected or timed out: " + (commitCmd ?? "EOF"));',
     '          return 122;',
     '        }',
-    '        byte[] committedMsg = Encoding.UTF8.GetBytes("OWNERSHIP_COMMITTED|" + pid + "\\n");',
-    '        client.Write(committedMsg, 0, committedMsg.Length);',
-    '        if (faultStage == "SEND_DUPLICATE_COMMITTED") {',
+    '        if (faultStage == "DROP_COMMITTED_ACK") {',
+    '          handedOff = true;',
+    '        } else if (faultStage == "SEND_WRONG_COMMITTED_ACK") {',
+    '          byte[] wrongMsg = Encoding.UTF8.GetBytes("OWNERSHIP_COMMITTED|" + (pid + 99999) + "\\n");',
+    '          client.Write(wrongMsg, 0, wrongMsg.Length);',
+    '          client.Flush();',
+    '          handedOff = true;',
+    '        } else {',
+    '          byte[] committedMsg = Encoding.UTF8.GetBytes("OWNERSHIP_COMMITTED|" + pid + "\\n");',
     '          client.Write(committedMsg, 0, committedMsg.Length);',
+    '          if (faultStage == "SEND_DUPLICATE_COMMITTED") {',
+    '            client.Write(committedMsg, 0, committedMsg.Length);',
+    '          }',
+    '          client.Flush();',
+    '          handedOff = true;',
     '        }',
-    '        client.Flush();',
-    '        handedOff = true;',
     '      }',
     '      CloseHandle(pi.hThread); pi.hThread = IntPtr.Zero;',
     '      WaitForSingleObject(pi.hProcess, 0xFFFFFFFFu);',
@@ -730,6 +739,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     let settled = false;
     let cleanupDone = false;
     let state = 'AWAITING_ANCHOR';
+    let commitSent = false;
     let acceptedData = null;
     let cancelling = false;
     let wrapper = null;
@@ -798,23 +808,120 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
       }
       closePipeServer();
 
+      const canRecoverOwnership =
+        previousState === 'AWAITING_COMMIT_ACK' &&
+        commitSent &&
+        Boolean(acceptedData && acceptedData.pid && acceptedData.initialCreationDate);
+
       if (wrapper && !wrapperExited && wrapper.exitCode === null && wrapper.signalCode === null) {
         if (previousState === 'AWAITING_ANCHOR') {
           try {
             if (wrapper.stdin && !wrapper.stdin.destroyed) wrapper.stdin.end();
           } catch {}
         }
-        await waitForNaturalExit(wrapper, cleanupTimeoutMs);
+        const initialWaitMs = canRecoverOwnership ? Math.min(cleanupTimeoutMs, 600) : cleanupTimeoutMs;
+        await waitForNaturalExit(wrapper, initialWaitMs);
       }
-      await drainChildStreams(wrapper, 150);
-      cleanupDone = true;
 
-      const helperStillAlive = Boolean(wrapper && wrapper.exitCode === null && wrapper.signalCode === null);
-      const parsed = parseHelperCleanup();
+      let helperStillAlive = Boolean(wrapper && wrapper.exitCode === null && wrapper.signalCode === null);
+      let parsed = parseHelperCleanup();
       const targetPidMatches = parsed.pid && acceptedData ? parsed.pid === acceptedData.pid : Boolean(parsed.pid);
-      const targetCleanupVerified = !helperStillAlive &&
+      const helperConfirmedCleanup = !helperStillAlive &&
         parsed.found &&
         (parsed.status === 'NO_TARGET' || (parsed.status === 'TARGET_TERMINATED' && targetPidMatches));
+
+      if (!helperConfirmedCleanup && canRecoverOwnership) {
+        let resolvedOwnerSid = typeof spawnOptions.expectedOwnerSid === 'string'
+          ? spawnOptions.expectedOwnerSid
+          : null;
+        if (resolvedOwnerSid === null && spawnOptions.expectedOwnerSid === undefined) {
+          try {
+            const sid = await winInspect.getCurrentUserSid();
+            resolvedOwnerSid = typeof sid === 'string' && sid.trim() ? sid.trim() : null;
+          } catch {
+            resolvedOwnerSid = null;
+          }
+        }
+        const recoveryIdentityRecord = {
+          pid: acceptedData.pid,
+          expectedExecutablePath: resolvedExe,
+          expectedScriptPath: scriptArgs[0] ? path.resolve(String(scriptArgs[0])) : '',
+          expectedOwnerSid: resolvedOwnerSid || null,
+          spawnedAtMs: acceptedData.spawnedAtMs,
+          initialCreationDate: acceptedData.initialCreationDate,
+        };
+        const recoveryRes = await cleanupProbeChild(
+          { exitCode: null, signalCode: null, stdout: null, stderr: null },
+          recoveryIdentityRecord,
+          {
+            openProcessHandleFn: typeof spawnOptions.openProcessHandleFn === 'function'
+              ? spawnOptions.openProcessHandleFn
+              : null,
+            cleanupTimeoutMs,
+          }
+        );
+
+        if (recoveryRes && recoveryRes.ok === true && wrapper && !wrapperExited && wrapper.exitCode === null && wrapper.signalCode === null) {
+          await waitForNaturalExit(wrapper, Math.min(cleanupTimeoutMs, 2000));
+        }
+        await drainChildStreams(wrapper, 150);
+        cleanupDone = true;
+        helperStillAlive = Boolean(wrapper && wrapper.exitCode === null && wrapper.signalCode === null);
+
+        if (recoveryRes && recoveryRes.ok === true && !helperStillAlive) {
+          const recStatus = recoveryRes.status === 'NOT_FOUND'
+            ? 'RECOVERED_TARGET_NOT_FOUND'
+            : 'RECOVERED_HANDLE_TERMINATED';
+          resolve({
+            ok: false,
+            code,
+            error: redactString(reason || 'Failed to capture spawn-bound Win32 process anchor.'),
+            cleanup: {
+              ok: true,
+              status: recStatus,
+              recoveryUsed: true,
+              targetPid: acceptedData.pid,
+              helperExited: true,
+              helperExitCode: wrapper ? (wrapper.exitCode ?? wrapperExitCode) : null,
+              detail: redactString('Recovered ownership via handle-bound verified cleanup.'),
+            },
+            rejectedAttempts: rejectedAttempts.slice(),
+          });
+          return;
+        }
+
+        const failStatus = (recoveryRes && recoveryRes.ok)
+          ? 'HELPER_CLEANUP_TIMEOUT'
+          : ((recoveryRes && recoveryRes.status) || 'RECOVERY_CLEANUP_FAILED');
+        const failCode = (recoveryRes && recoveryRes.ok)
+          ? 'HELPER_CLEANUP_TIMEOUT'
+          : ((recoveryRes && recoveryRes.code) || 'RECOVERY_CLEANUP_FAILED');
+        resolve({
+          ok: false,
+          code: 'SPAWN_ANCHOR_CLEANUP_UNVERIFIED',
+          error: redactString(reason || 'Failed to capture spawn-bound Win32 process anchor.'),
+          cleanup: {
+            ok: false,
+            status: failStatus,
+            code: failCode,
+            recoveryUsed: true,
+            targetPid: acceptedData.pid,
+            helperExited: !helperStillAlive,
+            helperExitCode: wrapper ? (wrapper.exitCode ?? wrapperExitCode) : null,
+            detail: redactString((recoveryRes && recoveryRes.error) || 'Ownership recovery cleanup failed or could not be verified.'),
+          },
+          rejectedAttempts: rejectedAttempts.slice(),
+        });
+        return;
+      }
+
+      await drainChildStreams(wrapper, 150);
+      cleanupDone = true;
+      helperStillAlive = Boolean(wrapper && wrapper.exitCode === null && wrapper.signalCode === null);
+      parsed = parseHelperCleanup();
+      const targetCleanupVerified = !helperStillAlive &&
+        parsed.found &&
+        (parsed.status === 'NO_TARGET' || (parsed.status === 'TARGET_TERMINATED' && (parsed.pid && acceptedData ? parsed.pid === acceptedData.pid : Boolean(parsed.pid))));
 
       resolve({
         ok: false,
@@ -893,7 +1000,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
 
             clientAuthenticated = true;
             state = 'AWAITING_RESUMED';
-            acceptedData = { pid: targetPid, initialCreationDate: parsedCt };
+            acceptedData = { pid: targetPid, initialCreationDate: parsedCt, spawnedAtMs: Date.now() };
             activeHelperSocket = socket;
             try {
               socket.write(`RESUME|${targetPid}\n`);
@@ -931,6 +1038,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
                 return;
               }
               try {
+                commitSent = true;
                 socket.write(`COMMIT_OWNERSHIP|${acceptedData.pid}|${authToken}\n`);
                 if (spawnOptions._testSendDuplicateCommit) {
                   socket.write(`COMMIT_OWNERSHIP|${acceptedData.pid}|${authToken}\n`);
@@ -1164,6 +1272,9 @@ function createBridgeProbes(options = {}) {
       cwd: path.dirname(mcpEntryScript),
       env,
       anchorTimeoutMs: Math.max(probeTimeoutMs, 8000),
+      expectedOwnerSid: expectedOwnerSid || null,
+      openProcessHandleFn,
+      cleanupTimeoutMs,
     });
     if (!spawnRes || !spawnRes.ok || !spawnRes.child) {
       return {
@@ -1363,6 +1474,9 @@ function createBridgeProbes(options = {}) {
       cwd: path.dirname(hostEntryScript),
       env,
       anchorTimeoutMs: Math.max(probeTimeoutMs, 8000),
+      expectedOwnerSid: expectedOwnerSid || null,
+      openProcessHandleFn,
+      cleanupTimeoutMs,
     });
     if (!spawnRes || !spawnRes.ok || !spawnRes.child) {
       return {
