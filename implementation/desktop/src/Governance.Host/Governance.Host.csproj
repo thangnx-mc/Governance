@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>GovernanceHost</AssemblyName>
+    <RootNamespace>Governance.Host</RootNamespace>
+    <ApplicationIcon>..\..\..\owner-console\packaging\governance.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Governance.Client\Governance.Client.csproj" />
+  </ItemGroup>
+</Project>

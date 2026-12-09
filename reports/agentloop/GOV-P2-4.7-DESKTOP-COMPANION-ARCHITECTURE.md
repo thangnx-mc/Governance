@@ -382,8 +382,8 @@ Reference: `https://learn.chatgpt.com/docs/pets`
 
 1. **Phase 2 — Owner Console Performance Remediation, PET UI Cleanup & Companion Summary API:** *(Specified in Section 14; awaiting authorization)*
    - Batched ACL + 30s/2s TTL single-flight caching; instant cached tab rendering; collapsed `Bridge Readiness Probe Telemetry` (`max-height: 350px` + `Copy Telemetry`); remove user-facing PET Enable/Disable toggle; implement `GET /api/companion/summary`.
-2. **Phase 3 — Native Owner Console Architecture & Migration:**
-   - Build pure WPF (`.NET 10 LTS`, `net10.0-windows`) `GovernanceConsole.exe` + `Governance.Client.dll` (zero Edge/WebView2), wire Named Pipe + loopback HTTP/CSRF auth per Section 4, migrate all 5 views + `Ctrl+K` Command Palette + accessible confirmation dialogs, remove `EDGE_NOT_FOUND` startup gate from `launch-owner-console.js` (keeping Edge App Mode only as an optional legacy fallback during transition).
+2. **Phase 3 — Native Owner Console Architecture & Migration:** *(Implemented — `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`; see [GOV-P2-4.7-PHASE3-DESKTOP-APP.md](file:///C:/PROJECT/Governance/reports/agentloop/GOV-P2-4.7-PHASE3-DESKTOP-APP.md))*
+   - Built pure WPF (`.NET 10 LTS`, `net10.0-windows`) `GovernanceHost.exe`, `GovernanceConsole.exe`, and `Governance.Client.dll` (zero Edge/WebView2), wired Named Pipe + loopback HTTP/CSRF auth per Section 4, migrated all 5 views + `Ctrl+K` Command Palette + accessible confirmation dialogs, and deployed to `%LOCALAPPDATA%\Governance\Desktop` while preserving `%LOCALAPPDATA%\Governance\App` as temporary rollback.
 3. **Phase 4 — Native Desktop Companion:**
    - Build pure WPF (`.NET 10 LTS`, `net10.0-windows`) `GovernanceCompanion.exe` (floating transparent always-on-top PET overlay, drag, double-click activating `GovernanceConsole.exe`, right-click context menu, Show/Hide + System Tray `NotifyIcon`, Mini Mode, multi-monitor/DPI `rcWork` persistence, reduced motion, Activity Tray).
 4. **Phase 5 — Multi-Browser Extension Integration & Compatibility Expansion:**

@@ -865,6 +865,7 @@ function createBrokerSupervisor(options = {}) {
     const child = spawnFn(nodeExecutable, [brokerEntryScript], {
       cwd: brokerCwd,
       env: childEnv,
+      detached: true,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
