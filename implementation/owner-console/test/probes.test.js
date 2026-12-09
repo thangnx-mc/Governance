@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { provisionRoleCredential, readAndDecryptRoleFile } = require('../../extension-host/src/dpapi');
-const { createBridgeProbes, cleanupProbeChild } = require('../src/bridge-probes');
+const { createBridgeProbes, cleanupProbeChild, spawnWithWin32Anchor } = require('../src/bridge-probes');
 const { createAutostartCoordinator } = require('../src/autostart-coordinator');
 const { createOwnerConsoleServer } = require('../src/server');
 const { LIFECYCLE_STATES } = require('../src/broker-supervisor');
@@ -777,6 +777,125 @@ test('GOV-P2-4.3-C1-R2: Mandatory original process creationDate anchor prevents 
   } finally {
     if (liveProc && liveProc.pid) {
       try { await terminateProcessByPid(liveProc.pid); } catch {}
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('GOV-P2-4.3-C1-R3: Spawn-bound Win32 CreateProcessW anchor prevents PID-reuse-before-capture across MCP and Host', async () => {
+  const tmpRoot = makeTempDir('gov-p2-4-3-c1-r3-');
+  let replacementProc = null;
+  try {
+    const hangScript = path.join(tmpRoot, 'hang.js');
+    fs.writeFileSync(hangScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+
+    // Start a real replacement process with identical exe, script, owner SID, and creation time within the spawn window.
+    replacementProc = spawn(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    assert.ok(Number.isInteger(replacementProc.pid) && replacementProc.pid > 0);
+    const replacementInspect = await inspectWindowsProcess(replacementProc.pid);
+    assert.equal(replacementInspect.status, 'FOUND');
+
+    // Helper fake child whose PID collides with replacementProc.pid and has no spawn-bound anchor,
+    // even if a post-spawn PID lookup (inspectProcessFn) returns FOUND for replacementProc.
+    const makeCollidingChild = () => {
+      const { EventEmitter } = require('node:events');
+      const fake = new EventEmitter();
+      fake.pid = replacementProc.pid;
+      fake.exitCode = null;
+      fake.signalCode = null;
+      fake.stdin = { write() {}, end() {} };
+      fake.stdout = new EventEmitter();
+      fake.stderr = new EventEmitter();
+      return fake;
+    };
+
+    // 1 & 2 & 3. PID reused before initial identity capture: same exe, script, SID, within +/-10s window ->
+    // replacement must NEVER be adopted via PID inspection or terminated (MCP + Extension Host).
+    for (const kind of ['mcp', 'host']) {
+      let postSpawnLookupCalled = 0;
+      const probes = createBridgeProbes({
+        mcpEntryScript: hangScript,
+        hostEntryScript: hangScript,
+        probeTimeoutMs: 100,
+        loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
+        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        inspectProcessFn: async () => {
+          postSpawnLookupCalled += 1;
+          return replacementInspect;
+        },
+        spawnFn: () => makeCollidingChild(),
+      });
+      const out = kind === 'mcp'
+        ? await probes.probeMcpBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } })
+        : await probes.probeExtensionBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } });
+      assert.equal(out.ok, false);
+      assert.ok(out.cleanup, `${kind} should include cleanup result`);
+      assert.equal(out.cleanup.ok, false);
+      assert.equal(out.cleanup.code, 'PROCESS_IDENTITY_UNVERIFIED');
+      assert.equal(postSpawnLookupCalled, 0, 'Must never call post-spawn PID inspection to anchor original identity');
+      assert.equal((await inspectWindowsProcess(replacementProc.pid)).status, 'FOUND', 'Replacement process must remain untouched');
+    }
+
+    // 4. Missing or failed spawn-bound identity capture fails closed (MCP + Extension Host).
+    for (const kind of ['mcp', 'host']) {
+      const probesFailAnchor = createBridgeProbes({
+        mcpEntryScript: hangScript,
+        hostEntryScript: hangScript,
+        probeTimeoutMs: 100,
+        loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
+        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        spawnAnchoredProbeFn: async () => ({
+          ok: false,
+          code: 'SPAWN_ANCHOR_FAILED',
+          error: 'Simulated CreateProcessW anchor failure',
+        }),
+      });
+      const out = kind === 'mcp'
+        ? await probesFailAnchor.probeMcpBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } })
+        : await probesFailAnchor.probeExtensionBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } });
+      assert.equal(out.ok, false);
+      assert.equal(out.code, 'SPAWN_ANCHOR_FAILED');
+      assert.equal(out.cleanup.ok, false);
+      assert.equal(out.cleanup.code, 'PROCESS_IDENTITY_UNVERIFIED');
+    }
+
+    // 5 & 6. Genuine Windows spawnWithWin32Anchor captures CreateProcessW hProcess creation timestamp
+    // and permits handle-bound cleanup on timeout for BOTH MCP and Extension Host.
+    for (const kind of ['mcp', 'host']) {
+      let observedAnchor = null;
+      const probesRealAnchor = createBridgeProbes({
+        mcpEntryScript: hangScript,
+        hostEntryScript: hangScript,
+        probeTimeoutMs: 150,
+        cleanupTimeoutMs: 3000,
+        loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
+        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        spawnAnchoredProbeFn: async (exe, args, opts) => {
+          const res = await spawnWithWin32Anchor(exe, args, opts);
+          observedAnchor = res;
+          return res;
+        },
+      });
+      const out = kind === 'mcp'
+        ? await probesRealAnchor.probeMcpBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } })
+        : await probesRealAnchor.probeExtensionBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } });
+      assert.equal(out.ok, false);
+      assert.equal(out.code, kind === 'mcp' ? 'MCP_PROBE_TIMEOUT' : 'HOST_PROBE_TIMEOUT');
+      assert.ok(observedAnchor && observedAnchor.ok === true, `${kind} spawnWithWin32Anchor should succeed`);
+      assert.ok(Number.isInteger(observedAnchor.pid) && observedAnchor.pid > 0);
+      assert.ok(typeof observedAnchor.initialCreationDate === 'string' && !Number.isNaN(Date.parse(observedAnchor.initialCreationDate)));
+      assert.equal((await inspectWindowsProcess(observedAnchor.pid)).status, 'NOT_FOUND', `${kind} child must be terminated and verified NOT_FOUND`);
+    }
+  } finally {
+    if (replacementProc && replacementProc.pid) {
+      try { await terminateProcessByPid(replacementProc.pid); } catch {}
     }
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

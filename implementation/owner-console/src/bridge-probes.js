@@ -4,7 +4,9 @@
 // and never claims external Antigravity/Edge attachment.
 
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 
 const {
@@ -496,6 +498,213 @@ async function cleanupProbeChild(child, identityRecord, deps = {}) {
   return res;
 }
 
+function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
+  const anchorTimeoutMs = Number.isInteger(spawnOptions.anchorTimeoutMs) && spawnOptions.anchorTimeoutMs > 0
+    ? spawnOptions.anchorTimeoutMs
+    : 5000;
+  const resolvedExe = path.resolve(exePath);
+  const scriptArgs = Array.isArray(args) ? args : [];
+  const cmdLine = [`"${resolvedExe}"`, ...scriptArgs.map((a) => `"${String(a).replace(/"/g, '\\"')}"`)].join(' ');
+  const cwd = spawnOptions.cwd ? path.resolve(spawnOptions.cwd) : path.dirname(resolvedExe);
+
+  const pipeShortName = `gov-probe-anchor-${process.pid}-${crypto.randomUUID()}`;
+  const pipePath = `\\\\.\\pipe\\${pipeShortName}`;
+
+  const pipeB64 = Buffer.from(pipeShortName, 'utf8').toString('base64');
+  const exeB64 = Buffer.from(resolvedExe, 'utf8').toString('base64');
+  const cmdB64 = Buffer.from(cmdLine, 'utf8').toString('base64');
+  const cwdB64 = Buffer.from(cwd, 'utf8').toString('base64');
+
+  const psScript = [
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.IO;',
+    'using System.IO.Pipes;',
+    'using System.Runtime.InteropServices;',
+    'using System.Text;',
+    'public class GovSpawnAnchor {',
+    '  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]',
+    '  public struct STARTUPINFO {',
+    '    public int cb;',
+    '    public string lpReserved;',
+    '    public string lpDesktop;',
+    '    public string lpTitle;',
+    '    public int dwX; public int dwY; public int dwXSize; public int dwYSize;',
+    '    public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute;',
+    '    public int dwFlags;',
+    '    public short wShowWindow; public short cbReserved2;',
+    '    public IntPtr lpReserved2; public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;',
+    '  }',
+    '  [StructLayout(LayoutKind.Sequential)]',
+    '  public struct PROCESS_INFORMATION {',
+    '    public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId;',
+    '  }',
+    '  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]',
+    '  public static extern bool CreateProcessW(string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string cwd, ref STARTUPINFO si, out PROCESS_INFORMATION pi);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr GetStdHandle(int nStdHandle);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern int GetProcessId(IntPtr h);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetProcessTimes(IntPtr h, out long ct, out long et, out long kt, out long ut);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern uint ResumeThread(IntPtr hThread);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern uint WaitForSingleObject(IntPtr h, uint ms);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetExitCodeProcess(IntPtr h, out int code);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool TerminateProcess(IntPtr h, uint code);',
+    '  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);',
+    '  public static int Run(string pipeName, string exe, string cmdLine, string cwd) {',
+    '    var si = new STARTUPINFO();',
+    '    si.cb = Marshal.SizeOf(typeof(STARTUPINFO));',
+    '    si.dwFlags = 0x00000100;',
+    '    si.hStdInput = GetStdHandle(-10);',
+    '    si.hStdOutput = GetStdHandle(-11);',
+    '    si.hStdError = GetStdHandle(-12);',
+    '    PROCESS_INFORMATION pi;',
+    '    var sbCmd = new StringBuilder(cmdLine);',
+    '    if (!CreateProcessW(exe, sbCmd, IntPtr.Zero, IntPtr.Zero, true, 0x00000004u | 0x08000000u, IntPtr.Zero, cwd, ref si, out pi)) {',
+    '      Console.Error.WriteLine("CreateProcessW failed: " + Marshal.GetLastWin32Error());',
+    '      return 127;',
+    '    }',
+    '    try {',
+    '      int pid = GetProcessId(pi.hProcess);',
+    '      long ct, et, kt, ut;',
+    '      if (pid <= 0 || !GetProcessTimes(pi.hProcess, out ct, out et, out kt, out ut)) {',
+    '        TerminateProcess(pi.hProcess, 1);',
+    '        Console.Error.WriteLine("GetProcessTimes failed: " + Marshal.GetLastWin32Error());',
+    '        return 126;',
+    '      }',
+    '      string ctIso = DateTime.FromFileTimeUtc(ct).ToString("o");',
+    '      using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out)) {',
+    '        client.Connect(3000);',
+    '        byte[] msg = Encoding.UTF8.GetBytes("ANCHOR|" + pid + "|" + ctIso + "\\n");',
+    '        client.Write(msg, 0, msg.Length);',
+    '        client.Flush();',
+    '      }',
+    '      if (ResumeThread(pi.hThread) == 0xFFFFFFFFu) {',
+    '        TerminateProcess(pi.hProcess, 1);',
+    '        Console.Error.WriteLine("ResumeThread failed: " + Marshal.GetLastWin32Error());',
+    '        return 125;',
+    '      }',
+    '      CloseHandle(pi.hThread); pi.hThread = IntPtr.Zero;',
+    '      WaitForSingleObject(pi.hProcess, 0xFFFFFFFFu);',
+    '      int code = 0;',
+    '      GetExitCodeProcess(pi.hProcess, out code);',
+    '      return code;',
+    '    } catch (Exception ex) {',
+    '      try { TerminateProcess(pi.hProcess, 1); } catch {}',
+    '      Console.Error.WriteLine(ex.Message);',
+    '      return 124;',
+    '    } finally {',
+    '      if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);',
+    '      if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);',
+    '    }',
+    '  }',
+    '}',
+    '"@',
+    `$pipe = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${pipeB64}'))`,
+    `$exe = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${exeB64}'))`,
+    `$cmd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cmdB64}'))`,
+    `$cwd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cwdB64}'))`,
+    '$ec = [GovSpawnAnchor]::Run($pipe, $exe, $cmd, $cwd)',
+    'exit $ec',
+  ].join('\n');
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let wrapper = null;
+    let pipeServer = null;
+    let anchorErr = '';
+
+    const cleanupPipe = () => {
+      if (pipeServer) {
+        try { pipeServer.close(); } catch {}
+        pipeServer = null;
+      }
+    };
+
+    const fail = (errMsg) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupPipe();
+      if (wrapper && wrapper.exitCode === null && wrapper.signalCode === null) {
+        try { wrapper.kill('SIGKILL'); } catch {}
+      }
+      resolve({
+        ok: false,
+        code: 'SPAWN_ANCHOR_FAILED',
+        error: redactString(errMsg || 'Failed to capture spawn-bound Win32 process anchor.'),
+      });
+    };
+
+    const timer = setTimeout(() => {
+      fail(`Win32 spawn-bound anchor timed out after ${anchorTimeoutMs} ms.`);
+    }, anchorTimeoutMs);
+
+    pipeServer = net.createServer((socket) => {
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl === -1) return;
+        const line = buf.slice(0, nl).trim();
+        try { socket.destroy(); } catch {}
+        const parts = line.split('|');
+        const parsedPid = Number.parseInt(parts[1] || '', 10);
+        const parsedCt = parts[2] || '';
+        if (parts[0] !== 'ANCHOR' || !Number.isInteger(parsedPid) || parsedPid <= 0 || !parsedCt || Number.isNaN(Date.parse(parsedCt))) {
+          fail('Malformed Win32 spawn-bound anchor payload.');
+          return;
+        }
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupPipe();
+        resolve({
+          ok: true,
+          child: wrapper,
+          pid: parsedPid,
+          initialCreationDate: parsedCt,
+          spawnedAtMs: Date.now(),
+        });
+      });
+      socket.on('error', () => {});
+    });
+
+    pipeServer.on('error', (err) => {
+      fail(err.message || 'Anchor Named Pipe error.');
+    });
+
+    pipeServer.listen(pipePath, () => {
+      try {
+        wrapper = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
+          cwd,
+          env: spawnOptions.env,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      } catch (spawnErr) {
+        fail(spawnErr.message || 'Failed to launch Win32 anchor wrapper.');
+        return;
+      }
+
+      if (wrapper.stderr) {
+        wrapper.stderr.on('data', (d) => {
+          if (!settled && anchorErr.length < 1024) {
+            anchorErr += d.toString('utf8');
+          }
+        });
+      }
+      wrapper.on('error', (err) => {
+        fail(err.message || 'Win32 anchor wrapper process error.');
+      });
+      wrapper.on('exit', (code) => {
+        if (!settled) {
+          fail(anchorErr.trim() || `Win32 anchor wrapper exited with code ${code} before delivering spawn anchor.`);
+        }
+      });
+    });
+  });
+}
+
 function createBridgeProbes(options = {}) {
   const brokerPort = Number.isInteger(options.brokerPort)
     ? options.brokerPort
@@ -530,10 +739,42 @@ function createBridgeProbes(options = {}) {
   const inspectEdgeNmFn = typeof options.inspectEdgeNativeMessagingFn === 'function'
     ? options.inspectEdgeNativeMessagingFn
     : () => winInspect.inspectEdgeNativeMessaging(options.edgeInspectOptions);
-  const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
-  const inspectProcessFn = typeof options.inspectProcessFn === 'function'
-    ? options.inspectProcessFn
-    : winInspect.inspectWindowsProcess;
+  const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : null;
+  const spawnAnchoredProbeFn = typeof options.spawnAnchoredProbeFn === 'function'
+    ? options.spawnAnchoredProbeFn
+    : (spawnFn
+      ? async (exe, args, opts) => {
+          const ch = spawnFn(exe, args, {
+            cwd: opts.cwd,
+            env: opts.env,
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          return {
+            ok: Boolean(ch),
+            child: ch,
+            pid: ch && ch.pid,
+            initialCreationDate: null,
+            spawnedAtMs: Date.now(),
+          };
+        }
+      : (process.platform === 'win32'
+        ? spawnWithWin32Anchor
+        : async (exe, args, opts) => {
+            const ch = spawn(exe, args, {
+              cwd: opts.cwd,
+              env: opts.env,
+              windowsHide: true,
+              stdio: ['pipe', 'pipe', 'pipe'],
+            });
+            return {
+              ok: Boolean(ch),
+              child: ch,
+              pid: ch && ch.pid,
+              initialCreationDate: null,
+              spawnedAtMs: Date.now(),
+            };
+          }));
   const getCurrentUserSidFn = typeof options.getCurrentUserSidFn === 'function'
     ? options.getCurrentUserSidFn
     : winInspect.getCurrentUserSid;
@@ -551,21 +792,6 @@ function createBridgeProbes(options = {}) {
       cachedOwnerSid = '';
     }
     return cachedOwnerSid;
-  }
-
-  async function captureInitialIdentity(identityRecord) {
-    if (!identityRecord || !Number.isInteger(identityRecord.pid) || identityRecord.pid <= 0) return;
-    try {
-      const proc = await inspectProcessFn(identityRecord.pid);
-      if (proc && proc.status === 'FOUND' && proc.exists === true && typeof proc.creationDate === 'string' && proc.creationDate) {
-        // Verify exe/script/SID/spawn-window before recording the original process instance anchor.
-        const probeRec = { ...identityRecord, initialCreationDate: proc.creationDate };
-        const verified = verifyProbeProcessIdentity(proc, probeRec);
-        if (verified.ok) {
-          identityRecord.initialCreationDate = proc.creationDate;
-        }
-      }
-    } catch {}
   }
 
   async function loadValidatedRoleToken(role) {
@@ -602,22 +828,37 @@ function createBridgeProbes(options = {}) {
     const env = buildBaseChildEnv(brokerPort);
     env.BROKER_API_TOKEN = workerToken;
 
-    const child = spawnFn(nodeExecutable, [mcpEntryScript], {
+    const spawnRes = await spawnAnchoredProbeFn(nodeExecutable, [mcpEntryScript], {
       cwd: path.dirname(mcpEntryScript),
       env,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      anchorTimeoutMs: Math.max(probeTimeoutMs, 8000),
     });
+    if (!spawnRes || !spawnRes.ok || !spawnRes.child) {
+      return {
+        ok: false,
+        state: 'ERROR',
+        code: (spawnRes && spawnRes.code) || 'SPAWN_ANCHOR_FAILED',
+        error: redactString((spawnRes && spawnRes.error) || 'Failed to capture spawn-bound MCP process anchor.'),
+        cleanup: {
+          ok: false,
+          status: 'IDENTITY_UNVERIFIED',
+          code: 'PROCESS_IDENTITY_UNVERIFIED',
+          error: redactString((spawnRes && spawnRes.error) || 'Spawn-bound anchor unavailable.'),
+        },
+      };
+    }
 
+    const child = spawnRes.child;
     const identityRecord = {
-      pid: child.pid,
+      pid: Number.isInteger(spawnRes.pid) ? spawnRes.pid : child.pid,
       expectedExecutablePath: nodeExecutable,
       expectedScriptPath: mcpEntryScript,
       expectedOwnerSid: expectedOwnerSid || null,
-      spawnedAtMs: Date.now(),
-      initialCreationDate: null,
+      spawnedAtMs: Number(spawnRes.spawnedAtMs) || Date.now(),
+      initialCreationDate: typeof spawnRes.initialCreationDate === 'string' && spawnRes.initialCreationDate
+        ? spawnRes.initialCreationDate
+        : null,
     };
-    const initialInspectPromise = captureInitialIdentity(identityRecord);
 
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -759,7 +1000,6 @@ function createBridgeProbes(options = {}) {
       })();
     });
 
-    await initialInspectPromise;
     if (probeResult.ok) {
       await waitForNaturalExit(child, 200);
     }
@@ -787,22 +1027,37 @@ function createBridgeProbes(options = {}) {
     const env = buildBaseChildEnv(brokerPort);
     env.LOCALAPPDATA = resolveHostLocalAppData(credentialDir);
 
-    const child = spawnFn(nodeExecutable, [hostEntryScript], {
+    const spawnRes = await spawnAnchoredProbeFn(nodeExecutable, [hostEntryScript], {
       cwd: path.dirname(hostEntryScript),
       env,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      anchorTimeoutMs: Math.max(probeTimeoutMs, 8000),
     });
+    if (!spawnRes || !spawnRes.ok || !spawnRes.child) {
+      return {
+        ok: false,
+        state: 'ERROR',
+        code: (spawnRes && spawnRes.code) || 'SPAWN_ANCHOR_FAILED',
+        error: redactString((spawnRes && spawnRes.error) || 'Failed to capture spawn-bound Host process anchor.'),
+        cleanup: {
+          ok: false,
+          status: 'IDENTITY_UNVERIFIED',
+          code: 'PROCESS_IDENTITY_UNVERIFIED',
+          error: redactString((spawnRes && spawnRes.error) || 'Spawn-bound anchor unavailable.'),
+        },
+      };
+    }
 
+    const child = spawnRes.child;
     const identityRecord = {
-      pid: child.pid,
+      pid: Number.isInteger(spawnRes.pid) ? spawnRes.pid : child.pid,
       expectedExecutablePath: nodeExecutable,
       expectedScriptPath: hostEntryScript,
       expectedOwnerSid: expectedOwnerSid || null,
-      spawnedAtMs: Date.now(),
-      initialCreationDate: null,
+      spawnedAtMs: Number(spawnRes.spawnedAtMs) || Date.now(),
+      initialCreationDate: typeof spawnRes.initialCreationDate === 'string' && spawnRes.initialCreationDate
+        ? spawnRes.initialCreationDate
+        : null,
     };
-    const initialInspectPromise = captureInitialIdentity(identityRecord);
 
     const decoder = createFrameDecoder({ maxInboundBytes: maxCaptureBytes });
     let stderrBuf = '';
@@ -903,7 +1158,6 @@ function createBridgeProbes(options = {}) {
       }
     });
 
-    await initialInspectPromise;
     if (probeResult.ok) {
       await waitForNaturalExit(child, 200);
     }
@@ -1034,4 +1288,5 @@ module.exports = {
   createBridgeProbes,
   cleanupProbeChild,
   verifyProbeProcessIdentity,
+  spawnWithWin32Anchor,
 };

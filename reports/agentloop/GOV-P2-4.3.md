@@ -121,7 +121,7 @@
 - **Finding:** `captureInitialIdentity()` could fail silently and leave `identityRecord.initialCreationDate === null`, allowing `defaultHandleVerifyAndTerminateWindows()` and `verifyProbeProcessIdentity()` to fall back to the `±10s` spawn window alone.
 - **Final Process-Instance Identity Contract:**
   - `initialCreationDate` is now a **mandatory** original process instance anchor in both `verifyProbeProcessIdentity()` and `defaultHandleVerifyAndTerminateWindows()`.
-  - `captureInitialIdentity()` verifies `pid`, `executablePath`, `commandLine`, `ownerSid`, and `±10s` spawn window before recording `identityRecord.initialCreationDate`.
+  - *(Superseded in C1-R3)* Previously, `captureInitialIdentity()` queried `inspectProcessFn(pid)` post-spawn before recording `identityRecord.initialCreationDate`. In `C1-R3`, post-spawn PID lookup was removed entirely and replaced by a spawn-bound Win32 `CreateProcessW` anchor (`spawnWithWin32Anchor()`).
   - If `initialCreationDate` is missing, null, empty, or unparseable, cleanup fails closed immediately with `PROCESS_IDENTITY_UNVERIFIED` and never calls `TerminateProcess` or any PID-only fallback.
   - When present, the retained-handle `GetProcessTimes` creation timestamp must match `initialCreationDate` within `±5ms` rounding tolerance as well as the `±10s` spawn window.
 - **Regression Coverage & Windows Evidence (`GOV-P2-4.3-C1-R2` in `probes.test.js`):**
@@ -129,4 +129,31 @@
   - Verified exact original anchor permits handle-bound termination (`TERMINATED_VERIFIED`, `termCalls === 1`, handle closed).
   - Verified `defaultHandleVerifyAndTerminateWindows()` refuses `initialCreationDate: null` against a real live Node process (`PROCESS_IDENTITY_UNVERIFIED`, process remains `FOUND` until explicit test cleanup).
   - Verified both MCP and Extension Host probes fail closed with `PROCESS_IDENTITY_UNVERIFIED` when initial anchor capture fails.
-- **Remaining Limitations:** Because Node.js `child_process.spawn` does not return a retained Win32 process handle directly, `captureInitialIdentity()` queries the initial anchor immediately after `spawn()`; if that initial query fails or the process exits before it completes, termination is intentionally refused fail-closed (`PROCESS_IDENTITY_UNVERIFIED`).
+- **Remaining Limitations (C1-R2 — resolved in C1-R3):** Post-spawn `captureInitialIdentity()` could be raced if the child exited and its PID was reused before `inspectProcessFn(pid)` ran. See Section 9 (`GOV-P2-4.3-C1-R3`) for the final spawn-bound `CreateProcessW` anchor contract.
+
+## 9. GOV-P2-4.3-C1-R3 — Spawn-Bound Original Process Identity Anchor
+
+- **Finding:** `captureInitialIdentity()` queried `inspectProcessFn(pid)` *after* `spawn()`. A PID-inspected timestamp does not prove original process provenance: if the spawned child exited immediately and a replacement process reused the PID with the same Node executable, script, owner SID, and creation time within the `±10s` spawn window, the post-spawn PID lookup could adopt the replacement's `creationDate` as `initialCreationDate`.
+- **Difference Between PID-Inspected Timestamp and Spawn-Bound Anchor:**
+  - A **PID-inspected timestamp** looks up a numeric PID after `spawn()`, which is inherently vulnerable to exit + PID reuse between `spawn()` and the lookup.
+  - A **spawn-bound process-instance anchor** captures the creation timestamp directly from the kernel `PROCESS_INFORMATION.hProcess` handle returned by Win32 `CreateProcessW` while the primary thread is `CREATE_SUSPENDED` and `hProcess` is held open (preventing child exit and PID reuse).
+- **Final Spawn-Bound Contract (`spawnWithWin32Anchor` in `implementation/owner-console/src/bridge-probes.js`):**
+  - Both `runDefaultMcpStdioProbe()` and `runDefaultHostStdioProbe()` spawn via `spawnWithWin32Anchor()` on Windows (never `captureInitialIdentity()` / `inspectProcessFn(pid)`).
+  - `spawnWithWin32Anchor()` creates a single-use local Named Pipe (`\\.\pipe\gov-probe-anchor-<pid>-<uuid>`) and launches a hidden helper that calls `CreateProcessW` with `bInheritHandles = true` (inheriting `stdin`/`stdout`/`stderr` directly with zero byte-relay or secret env/CLI exposure) and `CREATE_SUSPENDED | CREATE_NO_WINDOW`.
+  - While `pi.hThread` is suspended and `pi.hProcess` is open, the helper calls `GetProcessId(pi.hProcess)` and `GetProcessTimes(pi.hProcess)` directly on the kernel process handle, writes `ANCHOR|<pid>|<creationIso>` to the Named Pipe, calls `ResumeThread(pi.hThread)`, and waits on `WaitForSingleObject(pi.hProcess, INFINITE)` before exiting with the child's exit code.
+  - `createBridgeProbes()` records `{ pid, initialCreationDate, spawnedAtMs }` strictly from this spawn-bound anchor. If anchor capture fails or is missing/invalid, cleanup fails closed (`PROCESS_IDENTITY_UNVERIFIED`) with zero PID-only termination, `taskkill`, or unverified `child.kill()`.
+  - Handle-bound cleanup (`defaultHandleVerifyAndTerminateWindows`) continues to open `pid`, verify `GetProcessId`, `QueryFullProcessImageNameW`, `GetProcessTimes` (`±5ms` match against `initialCreationDate` and `±10s` spawn window), `OpenProcessToken` SID, and `NtQueryInformationProcess(60)` `CommandLine` through the same retained Win32 `HANDLE`, then calls `TerminateProcess(h, 1)` and `WaitForSingleObject(h, timeoutMs)`.
+- **Limitations:** On Windows, `spawnWithWin32Anchor()` relies on `powershell.exe` + `Add-Type` P/Invoke to invoke `CreateProcessW` with `CREATE_SUSPENDED`; if that helper cannot start or deliver the Named Pipe anchor within its bounded timeout (`anchorTimeoutMs`), the probe fails closed (`SPAWN_ANCHOR_FAILED` / `PROCESS_IDENTITY_UNVERIFIED`).
+- **C1-R3 Regression Coverage (`probes.test.js`):**
+  - `GOV-P2-4.3-C1-R3` verifies across both MCP and Extension Host probes: (1) PID reuse before capture with identical executable, script, owner SID, and `±10s` window never calls post-spawn `inspectProcessFn` and never adopts or terminates the live replacement process (`PROCESS_IDENTITY_UNVERIFIED`, replacement stays `FOUND`); (2) failed spawn-bound anchor (`SPAWN_ANCHOR_FAILED`) fails closed (`PROCESS_IDENTITY_UNVERIFIED`); and (3) real Windows `spawnWithWin32Anchor()` captures `CreateProcessW` `GetProcessTimes` `initialCreationDate` and permits handle-bound termination to `NOT_FOUND` on timeout.
+- **Sequential Windows Verification Results (R3-04):**
+  - `implementation/owner-console/test/probes.test.js`: 6/6 pass (exit 0)
+  - `implementation/owner-console/test/autostart.test.js`: 3/3 pass (exit 0)
+  - `implementation/owner-console/test/owner-console.test.js`: 7/7 pass (exit 0)
+  - `implementation/owner-console/test/launcher.test.js`: 11/11 pass (exit 0)
+  - `implementation/owner-console/test/lifecycle.test.js`: 5/5 pass (exit 0)
+  - `implementation/extension-host/test/host.test.js`: 19/19 pass (exit 0)
+  - `implementation/browser-extension/test/extension.test.js`: 10/10 pass (exit 0)
+  - `implementation/broker/test/ef51.test.js`: 7/7 pass (exit 0)
+  - `implementation/broker/test/phase1.test.js`: 1/1 pass (exit 0)
+  - Port `5762`: no listening socket (`TimeWait` only); production `pet-token.dpapi.json` (`556` bytes) and `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` untouched.
