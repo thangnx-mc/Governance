@@ -79,3 +79,22 @@
   - `implementation/owner-console/test/probes.test.js`: 9/9 pass (exit 0)
   - `implementation/owner-console/test/lifecycle.test.js`: 5/5 pass (exit 0)
   - `implementation/owner-console/test/launcher.test.js`: 11/11 pass (exit 0)
+
+## 9. Final Deployment Synchronization (`GOV-P2-4.5-C1`)
+
+- **Pre-install check & graceful shutdown:** Checked port `5762` and `%LOCALAPPDATA%\Governance\owner-console\.launcher.lock` prior to installation; no Owner Console listener or `.launcher.lock` was active (`PRE_PORT_5762_LISTENERS=` empty, `PRE_LOCK_EXISTS=false`), so no live instance required `POST /api/lifecycle/quit`.
+- **Build & Install:** `implementation/owner-console/packaging/dist/GovernanceLauncher.exe` was already newer than `GovernanceLauncher.cs` (`LAUNCHER_REBUILD_NEEDED=False`). Ran `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\implementation\owner-console\packaging\install-governance.ps1` (exit 0), installing to `C:\Users\nguye\AppData\Local\Governance\App`.
+- **SHA256 Parity (Repo vs. `%LOCALAPPDATA%\Governance\App`):**
+  - `public/app.js`: `9285B7B3D5FAA623F645682ADACE36B1C44B5A2579E9FFA665C2A25D04F96521` (match: `True`)
+  - `public/index.html`: `4F5F03749C05A49D2BD90C0CFDB0BAD7B4710324743B6123EC82C870E645D777` (match: `True`)
+  - `GovernanceLauncher.exe`: `8D66D8E9673D917D697E4634898477A927A9B627ED01AAA2710849374E82AD04` (match: `True`)
+- **Shortcuts Verified:**
+  - Desktop: `C:\Users\nguye\OneDrive\Desktop\Governance.lnk` -> `C:\Users\nguye\AppData\Local\Governance\App\GovernanceLauncher.exe` (WorkDir `C:\Users\nguye\AppData\Local\Governance\App`, Icon `C:\Users\nguye\AppData\Local\Governance\App\governance.ico,0`)
+  - Start Menu: `C:\Users\nguye\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Governance\Governance.lnk` -> `C:\Users\nguye\AppData\Local\Governance\App\GovernanceLauncher.exe` (WorkDir `C:\Users\nguye\AppData\Local\Governance\App`, Icon `C:\Users\nguye\AppData\Local\Governance\App\governance.ico,0`)
+- **Production Safety Preserved:**
+  - PET DPAPI credential untouched (`C:\Users\nguye\AppData\Local\Governance\credentials\pet-token.dpapi.json`, `556` bytes, SHA256 `A4FA9B560E0BDF2F3B417E28165695717336706FDF9294BD143D8667D2860321`).
+  - Edge Native Messaging registration untouched (`HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` -> `C:\Users\nguye\AppData\Local\Governance\native-messaging\com.governance.broker_bridge.edge.json`).
+  - No credentials provisioned or rotated; no source code or architecture changes.
+- **Installed Launch & Process Survival Check:**
+  - Launching `C:\Users\nguye\AppData\Local\Governance\App\GovernanceLauncher.exe` succeeded within the launch command's process context: wrapper PID `19888` exited with code `0`, `.launcher.lock` recorded `launcherPid: 29544`, `serverPid: 19376`, `browserPid: 5888`, `url: http://127.0.0.1:5762`, and port `5762` was listening on PID `19376`.
+  - In a separate subsequent command outside the launch command's process context, PIDs `29544`, `19376`, and `5888` were all terminated (`ALIVE=false`), port `5762` had no listener, and `http://127.0.0.1:5762/` returned `Unable to connect to the remote server` (leaving `.launcher.lock` on disk). This execution environment terminates background child processes when the spawning `run_command` session exits, so persistent background survival outside the command context requires launching directly from the Windows Desktop or Start Menu shortcut.
