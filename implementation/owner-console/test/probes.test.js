@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { provisionRoleCredential, readAndDecryptRoleFile } = require('../../extension-host/src/dpapi');
-const { createBridgeProbes } = require('../src/bridge-probes');
+const { createBridgeProbes, cleanupProbeChild } = require('../src/bridge-probes');
 const { createAutostartCoordinator } = require('../src/autostart-coordinator');
 const { createOwnerConsoleServer } = require('../src/server');
 const { LIFECYCLE_STATES } = require('../src/broker-supervisor');
@@ -365,6 +365,153 @@ test('GOV-P2-4.3-WIN: Real Windows DPAPI + real broker.js + real broker-mcp.js +
     if (spawnedBrokerPid) {
       try { await terminateProcessByPid(spawnedBrokerPid); } catch {}
     }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('GOV-P2-4.3-C1: Verified probe process identity and fail-closed cleanup guarantees', async () => {
+  const EventEmitter = require('node:events');
+  const scriptPath = path.resolve(__dirname, '..', '..', 'broker', 'src', 'broker-mcp.js');
+  const nowIso = new Date().toISOString();
+  const baseIdentity = {
+    pid: 55123,
+    expectedExecutablePath: process.execPath,
+    expectedScriptPath: scriptPath,
+    expectedOwnerSid: 'S-1-5-21-1000-2000-3000-1001',
+    spawnedAtMs: Date.now(),
+    initialCreationDate: nowIso,
+  };
+  const validProc = {
+    status: 'FOUND',
+    exists: true,
+    pid: 55123,
+    executablePath: process.execPath,
+    commandLine: `"${process.execPath}" "${scriptPath}"`,
+    ownerSid: 'S-1-5-21-1000-2000-3000-1001',
+    creationDate: nowIso,
+  };
+
+  function makeFakeChild(exitCode = null) {
+    const child = new EventEmitter();
+    child.pid = 55123;
+    child.exitCode = exitCode;
+    child.signalCode = null;
+    child.stdout = null;
+    child.stderr = null;
+    return child;
+  }
+
+  // 1. Exact process identity matches -> termination called once and exit confirmed
+  let termCalls1 = 0;
+  let inspectCount1 = 0;
+  const c1 = makeFakeChild(null);
+  const res1 = await cleanupProbeChild(c1, baseIdentity, {
+    inspectProcessFn: async () => {
+      inspectCount1 += 1;
+      return inspectCount1 === 1 ? validProc : { status: 'NOT_FOUND', exists: false };
+    },
+    terminatePidFn: async (pid) => {
+      termCalls1 += 1;
+      assert.equal(pid, 55123);
+      c1.exitCode = 1;
+    },
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.status, 'TERMINATED_VERIFIED');
+  assert.equal(termCalls1, 1);
+
+  // 2. PID now identifies a different executable -> NO termination
+  let termCalls2 = 0;
+  const res2 = await cleanupProbeChild(makeFakeChild(null), baseIdentity, {
+    inspectProcessFn: async () => ({ ...validProc, executablePath: 'C:\\Windows\\System32\\notepad.exe' }),
+    terminatePidFn: async () => { termCalls2 += 1; },
+  });
+  assert.equal(res2.ok, false);
+  assert.equal(res2.code, 'PROCESS_IDENTITY_MISMATCH');
+  assert.equal(termCalls2, 0);
+
+  // 3. PID now identifies a different creation time -> NO termination
+  let termCalls3 = 0;
+  const res3 = await cleanupProbeChild(makeFakeChild(null), baseIdentity, {
+    inspectProcessFn: async () => ({ ...validProc, creationDate: new Date(Date.now() - 60000).toISOString() }),
+    terminatePidFn: async () => { termCalls3 += 1; },
+  });
+  assert.equal(res3.ok, false);
+  assert.equal(res3.code, 'PROCESS_IDENTITY_MISMATCH');
+  assert.equal(termCalls3, 0);
+
+  // 4. Process inspection returns INSPECTION_FAILED -> fail closed, NO PID-only termination
+  let termCalls4 = 0;
+  const res4 = await cleanupProbeChild(makeFakeChild(null), baseIdentity, {
+    inspectProcessFn: async () => ({ status: 'INSPECTION_FAILED', exists: false, error: 'CIM failure' }),
+    terminatePidFn: async () => { termCalls4 += 1; },
+  });
+  assert.equal(res4.ok, false);
+  assert.equal(res4.code, 'PROCESS_INSPECTION_FAILED');
+  assert.equal(termCalls4, 0);
+
+  // 5. Child exits naturally immediately before cleanup -> NO termination
+  let termCalls5 = 0;
+  const res5 = await cleanupProbeChild(makeFakeChild(0), baseIdentity, {
+    inspectProcessFn: async () => { throw new Error('Should not need inspection if child already exited'); },
+    terminatePidFn: async () => { termCalls5 += 1; },
+  });
+  assert.equal(res5.ok, true);
+  assert.equal(res5.status, 'EXITED_NATURALLY');
+  assert.equal(termCalls5, 0);
+
+  // 6. Termination succeeds but child does not exit within deadline -> cleanup reports failure
+  let termCalls6 = 0;
+  const res6 = await cleanupProbeChild(makeFakeChild(null), baseIdentity, {
+    cleanupTimeoutMs: 150,
+    inspectProcessFn: async () => validProc,
+    terminatePidFn: async () => { termCalls6 += 1; },
+  });
+  assert.equal(res6.ok, false);
+  assert.equal(res6.code, 'PROBE_CLEANUP_TIMEOUT');
+  assert.equal(termCalls6, 1);
+
+  // 7. Integration through createBridgeProbes timeout path: refuses termination on identity mismatch
+  const tmpRoot = makeTempDir('gov-p2-4-3-c1-');
+  try {
+    const hangScript = path.join(tmpRoot, 'hang.js');
+    fs.writeFileSync(hangScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+    let termCallsInt = 0;
+    let realHangPid = null;
+    const probesReal = createBridgeProbes({
+      mcpEntryScript: hangScript,
+      probeTimeoutMs: 150,
+      loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
+      getCurrentUserSidFn: async () => 'S-1-5-21-1000-2000-3000-1001',
+      spawnFn: (exe, args, opts) => {
+        const ch = spawn(exe, args, opts);
+        realHangPid = ch.pid;
+        return ch;
+      },
+      inspectProcessFn: async (pid) => ({
+        status: 'FOUND',
+        exists: true,
+        pid,
+        executablePath: 'C:\\other\\unrelated.exe',
+        commandLine: 'unrelated.exe',
+        ownerSid: 'S-1-5-21-1000-2000-3000-1001',
+        creationDate: new Date().toISOString(),
+      }),
+      terminatePidFn: async () => { termCallsInt += 1; },
+    });
+    const probeOut = await probesReal.probeMcpBridge({
+      brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } },
+    });
+    assert.equal(probeOut.ok, false);
+    assert.equal(probeOut.code, 'MCP_PROBE_TIMEOUT');
+    assert.ok(probeOut.cleanup && probeOut.cleanup.ok === false);
+    assert.equal(probeOut.cleanup.code, 'PROCESS_IDENTITY_MISMATCH');
+    assert.equal(termCallsInt, 0);
+    if (realHangPid) {
+      await terminateProcessByPid(realHangPid);
+      assert.equal((await inspectWindowsProcess(realHangPid)).status, 'NOT_FOUND');
+    }
+  } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

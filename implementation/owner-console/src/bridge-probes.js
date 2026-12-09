@@ -1,9 +1,12 @@
 // Bounded, short-lived, read-only stdio readiness probes for Broker MCP Server (worker DPAPI)
-// and Extension Native Messaging Host (pet DPAPI) — GOV-P2-4.3.
-// Never persists processes, never exposes secrets, and never claims external client/extension attachment.
+// and Extension Native Messaging Host (pet DPAPI) — GOV-P2-4.3 & GOV-P2-4.3-C1.
+// Never persists processes, never exposes secrets, never terminates unverified/mismatched PIDs,
+// and never claims external Antigravity/Edge attachment.
 
-const { spawn } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
+const { promisify } = require('node:util');
 
 const {
   getDefaultCredentialDir,
@@ -16,8 +19,12 @@ const { encodeMessage, createFrameDecoder } = require('../../extension-host/src/
 const { redactString } = require('./sanitize');
 const winInspect = require('./windows-inspect');
 
+const execFileAsync = promisify(execFile);
+
 const DEFAULT_PROBE_TIMEOUT_MS = 5000;
+const DEFAULT_CLEANUP_TIMEOUT_MS = 2500;
 const DEFAULT_MAX_CAPTURE_BYTES = 64 * 1024;
+const DEFAULT_CREATION_TOLERANCE_MS = 10000;
 const ALLOWED_CHILD_ENV_KEYS = ['SystemRoot', 'ComSpec', 'PATH', 'Path'];
 
 function buildBaseChildEnv(brokerPort) {
@@ -52,14 +59,299 @@ function isBrokerHealthy(brokerStatus) {
   );
 }
 
-async function cleanupProbeChild(child, terminatePidFn) {
-  if (!child || !Number.isInteger(child.pid) || child.pid <= 0) return;
-  if (child.exitCode !== null || child.signalCode !== null) return;
+function canonicalizePath(targetPath) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return '';
+  let resolved = path.resolve(targetPath.trim());
   try {
-    await terminatePidFn(child.pid);
-  } catch {
-    try { child.kill('SIGKILL'); } catch {}
+    resolved = fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+  } catch {}
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function commandLineMatchesScript(commandLine, expectedScriptPath) {
+  if (typeof commandLine !== 'string' || !commandLine.trim()) return false;
+  if (typeof expectedScriptPath !== 'string' || !expectedScriptPath.trim()) return false;
+  const cmdNorm = process.platform === 'win32' ? commandLine.toLowerCase() : commandLine;
+  const scriptNorm = canonicalizePath(expectedScriptPath);
+  const resolvedNorm = process.platform === 'win32'
+    ? path.resolve(expectedScriptPath).toLowerCase()
+    : path.resolve(expectedScriptPath);
+  return cmdNorm.includes(scriptNorm) || cmdNorm.includes(resolvedNorm);
+}
+
+function verifyProbeProcessIdentity(proc, identityRecord) {
+  if (!proc || proc.status !== 'FOUND' || proc.exists !== true) {
+    return {
+      ok: false,
+      code: 'PROCESS_INSPECTION_FAILED',
+      reason: 'Process existence could not be confirmed for probe cleanup.',
+    };
   }
+  if (!Number.isInteger(proc.pid) || proc.pid !== identityRecord.pid) {
+    return {
+      ok: false,
+      code: 'PROCESS_IDENTITY_MISMATCH',
+      reason: `Inspected PID (${proc.pid}) did not match expected probe PID (${identityRecord.pid}).`,
+    };
+  }
+
+  const actualExe = canonicalizePath(proc.executablePath);
+  const expectedExe = canonicalizePath(identityRecord.expectedExecutablePath);
+  if (!actualExe || !expectedExe || actualExe !== expectedExe) {
+    return {
+      ok: false,
+      code: 'PROCESS_IDENTITY_MISMATCH',
+      reason: 'Probe executablePath is missing or does not match expected Node binary.',
+    };
+  }
+
+  if (!commandLineMatchesScript(proc.commandLine, identityRecord.expectedScriptPath)) {
+    return {
+      ok: false,
+      code: 'PROCESS_IDENTITY_MISMATCH',
+      reason: 'Probe commandLine is missing or does not match expected probe script.',
+    };
+  }
+
+  if (identityRecord.expectedOwnerSid) {
+    if (!proc.ownerSid || proc.ownerSid !== identityRecord.expectedOwnerSid) {
+      return {
+        ok: false,
+        code: 'PROCESS_IDENTITY_MISMATCH',
+        reason: 'Probe ownerSid is missing or does not match current user SID.',
+      };
+    }
+  }
+
+  const creationMs = typeof proc.creationDate === 'string' ? Date.parse(proc.creationDate) : NaN;
+  if (!Number.isFinite(creationMs)) {
+    return {
+      ok: false,
+      code: 'PROCESS_IDENTITY_UNVERIFIED',
+      reason: 'Probe process creationDate is missing or invalid.',
+    };
+  }
+
+  if (identityRecord.initialCreationDate && proc.creationDate !== identityRecord.initialCreationDate) {
+    return {
+      ok: false,
+      code: 'PROCESS_IDENTITY_MISMATCH',
+      reason: 'Probe creationDate changed between spawn and cleanup (possible PID reuse).',
+    };
+  }
+
+  const toleranceMs = Number.isInteger(identityRecord.creationToleranceMs)
+    ? identityRecord.creationToleranceMs
+    : DEFAULT_CREATION_TOLERANCE_MS;
+  if (Math.abs(creationMs - identityRecord.spawnedAtMs) > toleranceMs) {
+    return {
+      ok: false,
+      code: 'PROCESS_IDENTITY_MISMATCH',
+      reason: 'Probe creationDate falls outside expected spawn window (possible PID reuse).',
+    };
+  }
+
+  return { ok: true };
+}
+
+async function defaultTerminateSingleProbePid(pid, timeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS) {
+  const numericPid = Number(pid);
+  if (!Number.isInteger(numericPid) || numericPid <= 0) {
+    throw new Error('Invalid PID for probe termination.');
+  }
+  if (process.platform !== 'win32') {
+    process.kill(numericPid, 'SIGKILL');
+    return true;
+  }
+  const boundedTimeout = Math.min(8000, Math.max(500, timeoutMs));
+  try {
+    // Terminate ONLY the exact probe PID (no /T arbitrary process tree kill).
+    await execFileAsync('taskkill.exe', ['/PID', String(numericPid), '/F'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: boundedTimeout,
+    });
+  } catch (err) {
+    const check = await winInspect.inspectWindowsProcess(numericPid);
+    if (check.status !== 'NOT_FOUND') {
+      throw err;
+    }
+  }
+  return true;
+}
+
+async function drainChildStreams(child, maxWaitMs = 250) {
+  if (!child) return;
+  const streams = [child.stdout, child.stderr].filter(Boolean);
+  if (streams.length === 0) return;
+
+  await Promise.race([
+    Promise.all(streams.map((s) => new Promise((resolve) => {
+      if (s.destroyed || s.readableEnded) {
+        resolve();
+        return;
+      }
+      const done = () => resolve();
+      s.once('end', done);
+      s.once('close', done);
+      s.once('error', done);
+      try { s.resume(); } catch { resolve(); }
+    }))),
+    new Promise((resolve) => setTimeout(resolve, maxWaitMs)),
+  ]);
+
+  for (const s of streams) {
+    try {
+      if (!s.destroyed) s.destroy();
+    } catch {}
+  }
+}
+
+async function waitForNaturalExit(child, waitMs = 150) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return true;
+  return new Promise((resolve) => {
+    const t = setTimeout(() => {
+      child.removeListener('exit', onExit);
+      resolve(child.exitCode !== null || child.signalCode !== null);
+    }, waitMs);
+    function onExit() {
+      clearTimeout(t);
+      resolve(true);
+    }
+    child.once('exit', onExit);
+  });
+}
+
+async function waitForConfirmedExit(child, pid, inspectProcessFn, timeoutMs = DEFAULT_CLEANUP_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+
+  if (child && (child.exitCode !== null || child.signalCode !== null)) {
+    return { ok: true };
+  }
+
+  let exitFired = false;
+  const onExit = () => { exitFired = true; };
+  if (child && typeof child.once === 'function') {
+    child.once('exit', onExit);
+  }
+
+  try {
+    while (Date.now() < deadline) {
+      if (exitFired || (child && (child.exitCode !== null || child.signalCode !== null))) {
+        return { ok: true };
+      }
+      const check = await inspectProcessFn(pid);
+      if (check && check.status === 'NOT_FOUND') {
+        return { ok: true };
+      }
+      await new Promise((r) => setTimeout(r, 60));
+    }
+
+    if (exitFired || (child && (child.exitCode !== null || child.signalCode !== null))) {
+      return { ok: true };
+    }
+    const finalCheck = await inspectProcessFn(pid);
+    if (finalCheck && finalCheck.status === 'NOT_FOUND') {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      code: 'PROBE_CLEANUP_TIMEOUT',
+      error: `Probe PID ${pid} did not exit within ${timeoutMs} ms cleanup deadline.`,
+    };
+  } finally {
+    if (child && typeof child.removeListener === 'function') {
+      child.removeListener('exit', onExit);
+    }
+  }
+}
+
+async function cleanupProbeChild(child, identityRecord, deps = {}) {
+  const inspectProcessFn = typeof deps.inspectProcessFn === 'function'
+    ? deps.inspectProcessFn
+    : winInspect.inspectWindowsProcess;
+  const terminatePidFn = typeof deps.terminatePidFn === 'function'
+    ? deps.terminatePidFn
+    : defaultTerminateSingleProbePid;
+  const cleanupTimeoutMs = Number.isInteger(deps.cleanupTimeoutMs) && deps.cleanupTimeoutMs > 0
+    ? deps.cleanupTimeoutMs
+    : DEFAULT_CLEANUP_TIMEOUT_MS;
+
+  if (!child || !identityRecord || !Number.isInteger(identityRecord.pid) || identityRecord.pid <= 0) {
+    await drainChildStreams(child, 100);
+    return { ok: true, status: 'NO_PID' };
+  }
+
+  // If ChildProcess handle already reported exit, never call OS-level PID termination (prevents PID reuse targeting).
+  if (child.exitCode !== null || child.signalCode !== null) {
+    await drainChildStreams(child, 150);
+    return { ok: true, status: 'EXITED_NATURALLY' };
+  }
+
+  // Independently inspect live process identity before any OS-level termination.
+  let proc;
+  try {
+    proc = await inspectProcessFn(identityRecord.pid);
+  } catch (err) {
+    await drainChildStreams(child, 100);
+    return {
+      ok: false,
+      status: 'UNVERIFIED',
+      code: 'PROCESS_INSPECTION_FAILED',
+      error: redactString((err && err.message) || 'Probe process inspection threw unexpectedly.'),
+    };
+  }
+
+  if (proc && proc.status === 'NOT_FOUND') {
+    await drainChildStreams(child, 150);
+    return { ok: true, status: 'NOT_FOUND' };
+  }
+
+  if (!proc || proc.status !== 'FOUND') {
+    await drainChildStreams(child, 100);
+    return {
+      ok: false,
+      status: 'UNVERIFIED',
+      code: 'PROCESS_INSPECTION_FAILED',
+      error: redactString((proc && proc.error) || 'Probe process inspection failed; refusing PID-only termination.'),
+    };
+  }
+
+  const verified = verifyProbeProcessIdentity(proc, identityRecord);
+  if (!verified.ok) {
+    await drainChildStreams(child, 100);
+    return {
+      ok: false,
+      status: 'IDENTITY_MISMATCH',
+      code: verified.code,
+      error: verified.reason,
+    };
+  }
+
+  try {
+    await terminatePidFn(identityRecord.pid, cleanupTimeoutMs);
+  } catch (err) {
+    await drainChildStreams(child, 100);
+    return {
+      ok: false,
+      status: 'TERMINATE_FAILED',
+      code: 'PROBE_TERMINATE_FAILED',
+      error: redactString((err && err.message) || `Failed to terminate verified probe PID ${identityRecord.pid}.`),
+    };
+  }
+
+  const exitWait = await waitForConfirmedExit(child, identityRecord.pid, inspectProcessFn, cleanupTimeoutMs);
+  await drainChildStreams(child, 200);
+  if (!exitWait.ok) {
+    return {
+      ok: false,
+      status: 'CLEANUP_TIMEOUT',
+      code: exitWait.code,
+      error: exitWait.error,
+    };
+  }
+
+  return { ok: true, status: 'TERMINATED_VERIFIED' };
 }
 
 function createBridgeProbes(options = {}) {
@@ -79,6 +371,9 @@ function createBridgeProbes(options = {}) {
   const probeTimeoutMs = Number.isInteger(options.probeTimeoutMs) && options.probeTimeoutMs > 0
     ? options.probeTimeoutMs
     : DEFAULT_PROBE_TIMEOUT_MS;
+  const cleanupTimeoutMs = Number.isInteger(options.cleanupTimeoutMs) && options.cleanupTimeoutMs > 0
+    ? options.cleanupTimeoutMs
+    : DEFAULT_CLEANUP_TIMEOUT_MS;
   const maxCaptureBytes = Number.isInteger(options.maxCaptureBytes) && options.maxCaptureBytes > 0
     ? options.maxCaptureBytes
     : DEFAULT_MAX_CAPTURE_BYTES;
@@ -94,9 +389,40 @@ function createBridgeProbes(options = {}) {
     ? options.inspectEdgeNativeMessagingFn
     : () => winInspect.inspectEdgeNativeMessaging(options.edgeInspectOptions);
   const spawnFn = typeof options.spawnFn === 'function' ? options.spawnFn : spawn;
+  const inspectProcessFn = typeof options.inspectProcessFn === 'function'
+    ? options.inspectProcessFn
+    : winInspect.inspectWindowsProcess;
+  const getCurrentUserSidFn = typeof options.getCurrentUserSidFn === 'function'
+    ? options.getCurrentUserSidFn
+    : winInspect.getCurrentUserSid;
   const terminatePidFn = typeof options.terminatePidFn === 'function'
     ? options.terminatePidFn
-    : winInspect.terminateProcessByPid;
+    : defaultTerminateSingleProbePid;
+
+  let cachedOwnerSid = null;
+  async function resolveOwnerSid() {
+    if (cachedOwnerSid !== null) return cachedOwnerSid;
+    try {
+      const sid = await getCurrentUserSidFn();
+      cachedOwnerSid = typeof sid === 'string' && sid.trim() ? sid.trim() : '';
+    } catch {
+      cachedOwnerSid = '';
+    }
+    return cachedOwnerSid;
+  }
+
+  async function captureInitialIdentity(identityRecord) {
+    if (!identityRecord || !Number.isInteger(identityRecord.pid) || identityRecord.pid <= 0) return;
+    try {
+      const proc = await inspectProcessFn(identityRecord.pid);
+      if (proc && proc.status === 'FOUND' && proc.exists === true && typeof proc.creationDate === 'string' && proc.creationDate) {
+        const verified = verifyProbeProcessIdentity(proc, identityRecord);
+        if (verified.ok) {
+          identityRecord.initialCreationDate = proc.creationDate;
+        }
+      }
+    } catch {}
+  }
 
   async function loadValidatedRoleToken(role) {
     const filePath = getRoleCredentialPath(role, credentialDir);
@@ -128,6 +454,7 @@ function createBridgeProbes(options = {}) {
   }
 
   async function runDefaultMcpStdioProbe(workerToken) {
+    const expectedOwnerSid = await resolveOwnerSid();
     const env = buildBaseChildEnv(brokerPort);
     env.BROKER_API_TOKEN = workerToken;
 
@@ -137,6 +464,16 @@ function createBridgeProbes(options = {}) {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+
+    const identityRecord = {
+      pid: child.pid,
+      expectedExecutablePath: nodeExecutable,
+      expectedScriptPath: mcpEntryScript,
+      expectedOwnerSid: expectedOwnerSid || null,
+      spawnedAtMs: Date.now(),
+      initialCreationDate: null,
+    };
+    const initialInspectPromise = captureInitialIdentity(identityRecord);
 
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -262,7 +599,6 @@ function createBridgeProbes(options = {}) {
         }
 
         clearTimeout(timer);
-        try { child.stdin.end(); } catch {}
         finish(resolve, {
           ok: true,
           state: 'READY',
@@ -275,14 +611,36 @@ function createBridgeProbes(options = {}) {
             brokerTaskStateOk: true,
           },
         });
+        try { child.stdin.end(); } catch {}
       })();
     });
 
-    await cleanupProbeChild(child, terminatePidFn);
+    await initialInspectPromise;
+    if (probeResult.ok) {
+      await waitForNaturalExit(child, 200);
+    }
+    const cleanup = await cleanupProbeChild(child, identityRecord, {
+      inspectProcessFn,
+      terminatePidFn,
+      cleanupTimeoutMs,
+    });
+    if (!cleanup.ok) {
+      if (probeResult.ok) {
+        return {
+          ok: false,
+          state: 'ERROR',
+          code: cleanup.code || 'PROBE_CLEANUP_FAILED',
+          error: redactString(cleanup.error || 'MCP probe cleanup verification failed.'),
+          cleanup,
+        };
+      }
+      return { ...probeResult, cleanup };
+    }
     return probeResult;
   }
 
   async function runDefaultHostStdioProbe() {
+    const expectedOwnerSid = await resolveOwnerSid();
     const env = buildBaseChildEnv(brokerPort);
     env.LOCALAPPDATA = resolveHostLocalAppData(credentialDir);
 
@@ -292,6 +650,16 @@ function createBridgeProbes(options = {}) {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+
+    const identityRecord = {
+      pid: child.pid,
+      expectedExecutablePath: nodeExecutable,
+      expectedScriptPath: hostEntryScript,
+      expectedOwnerSid: expectedOwnerSid || null,
+      spawnedAtMs: Date.now(),
+      initialCreationDate: null,
+    };
+    const initialInspectPromise = captureInitialIdentity(identityRecord);
 
     const decoder = createFrameDecoder({ maxInboundBytes: maxCaptureBytes });
     let stderrBuf = '';
@@ -354,7 +722,6 @@ function createBridgeProbes(options = {}) {
               return;
             }
             clearTimeout(timer);
-            try { child.stdin.end(); } catch {}
             finish(resolve, {
               ok: true,
               state: 'READY',
@@ -366,6 +733,7 @@ function createBridgeProbes(options = {}) {
                 paused: Boolean(msg.data.paused),
               },
             });
+            try { child.stdin.end(); } catch {}
             return;
           }
         });
@@ -392,7 +760,27 @@ function createBridgeProbes(options = {}) {
       }
     });
 
-    await cleanupProbeChild(child, terminatePidFn);
+    await initialInspectPromise;
+    if (probeResult.ok) {
+      await waitForNaturalExit(child, 200);
+    }
+    const cleanup = await cleanupProbeChild(child, identityRecord, {
+      inspectProcessFn,
+      terminatePidFn,
+      cleanupTimeoutMs,
+    });
+    if (!cleanup.ok) {
+      if (probeResult.ok) {
+        return {
+          ok: false,
+          state: 'ERROR',
+          code: cleanup.code || 'PROBE_CLEANUP_FAILED',
+          error: redactString(cleanup.error || 'Extension Host probe cleanup verification failed.'),
+          cleanup,
+        };
+      }
+      return { ...probeResult, cleanup };
+    }
     return probeResult;
   }
 
@@ -500,4 +888,8 @@ function createBridgeProbes(options = {}) {
   };
 }
 
-module.exports = { createBridgeProbes };
+module.exports = {
+  createBridgeProbes,
+  cleanupProbeChild,
+  verifyProbeProcessIdentity,
+};

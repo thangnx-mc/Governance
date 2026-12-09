@@ -61,9 +61,9 @@
 ## 4. Requirements-to-Evidence Matrix & Test Results
 
 - `node --test --test-concurrency=1 C:\PROJECT\Governance\implementation\owner-console\test\probes.test.js C:\PROJECT\Governance\implementation\owner-console\test\autostart.test.js C:\PROJECT\Governance\implementation\owner-console\test\owner-console.test.js C:\PROJECT\Governance\implementation\owner-console\test\launcher.test.js`
-  - **Result:** Exit `0` — **24/24 PASS** (`0` fail, `0` skipped, `242538.58ms`).
+  - **Result:** Exit `0` — **25/25 PASS** (`0` fail, `0` skipped, including `GOV-P2-4.3-C1` and `GOV-P2-4.3-WIN`).
 - `node --test --test-concurrency=1 C:\PROJECT\Governance\implementation\owner-console\test\lifecycle.test.js C:\PROJECT\Governance\implementation\edge-host\test\host.test.js C:\PROJECT\Governance\implementation\edge-extension\test\extension.test.js C:\PROJECT\Governance\implementation\broker\test\ef51.test.js C:\PROJECT\Governance\implementation\broker\test\phase1.test.js`
-  - **Result:** Verified in final sequential run (`13/13 PASS`, `0` fail, `0` skipped, `31/31` P1/EF assertions).
+  - **Result:** `13/13 PASS` (`0` fail, `0` skipped, `31/31` P1/EF assertions; unchanged files).
 
 ### Windows Runtime Evidence (`GOV-P2-4.3-WIN`)
 - Isolated temp `stateDir` and `Governance/credentials` with real DPAPI `owner`/`worker`/`pet` credentials and real `broker.js`:
@@ -78,3 +78,21 @@
 
 - `%LOCALAPPDATA%\Governance\credentials\pet-token.dpapi.json` (`556` bytes, `12/8/2026 2:51:28 PM`), `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge`, Edge profile, Antigravity MCP config, and port `5762` remain untouched.
 - **Deferred to `GOV-P2-4.4`:** Dashboard component cards consuming `/api/lifecycle/components` and explicit `Quit Governance`.
+
+---
+
+## 6. GOV-P2-4.3-C1 Corrective Summary (Baseline `032549aaecc64bc390ae5309daa7bef439dddadd`)
+
+- **Original Finding:** `cleanupProbeChild()` in `implementation/owner-console/src/bridge-probes.js` previously invoked `terminateProcessByPid(child.pid)` without independently verifying live process identity at `child.pid`, creating a PID-reuse risk and using `/T` process-tree termination.
+- **Process Identity Verification Contract (`verifyProbeProcessIdentity`):**
+  - Immediately after spawning either `broker-mcp.js` or `host.js`, `bridge-probes.js` records `{ pid, expectedExecutablePath, expectedScriptPath, expectedOwnerSid, spawnedAtMs, initialCreationDate }`.
+  - Before any OS-level termination, `cleanupProbeChild()` skips termination if `child.exitCode !== null || child.signalCode !== null` (`EXITED_NATURALLY`), and otherwise calls `inspectProcessFn(pid)` and enforces exact `pid`, canonical `executablePath`, `commandLine` script match, `ownerSid`, and `creationDate` (exact `initialCreationDate` match + `±10s` spawn-window bound).
+  - Uses single-PID termination (`taskkill.exe /PID <pid> /F`, no `/T` tree kill), drains `stdout`/`stderr` with bounded timeout (`drainChildStreams`), and awaits confirmed child exit or `NOT_FOUND` (`waitForConfirmedExit`).
+- **Explicit Cleanup Failure Semantics:**
+  - `PROCESS_INSPECTION_FAILED` (`status: 'UNVERIFIED'`): `inspectProcessFn` returned `INSPECTION_FAILED` or threw -> no PID-only termination.
+  - `PROCESS_IDENTITY_MISMATCH` / `PROCESS_IDENTITY_UNVERIFIED` (`status: 'IDENTITY_MISMATCH'`): executable, script, SID, or creation time mismatched/missing -> no termination.
+  - `PROBE_TERMINATE_FAILED` (`status: 'TERMINATE_FAILED'`): termination call failed.
+  - `PROBE_CLEANUP_TIMEOUT` (`status: 'CLEANUP_TIMEOUT'`): child failed to exit within `cleanupTimeoutMs` after termination.
+  - When a probe otherwise succeeded but cleanup failed closed, `bridge-probes.js` returns `ok: false` with the cleanup error code.
+- **Regression Tests (`GOV-P2-4.3-C1` in `probes.test.js`):**
+  - Verified exact-identity cleanup (`TERMINATED_VERIFIED`, `termCalls === 1`), mismatched executable (`termCalls === 0`), mismatched creation time (`termCalls === 0`), `INSPECTION_FAILED` (`termCalls === 0`), natural pre-cleanup exit (`EXITED_NATURALLY`, `termCalls === 0`), cleanup timeout (`PROBE_CLEANUP_TIMEOUT`), and timeout-path identity-mismatch refusal (`termCalls === 0`).
