@@ -1008,8 +1008,66 @@ test('GOV-P2-4.1: Launcher-mediated one-click unlock, single-use/TTL/concurrency
     // 8. Browser app.js automatically invokes POST /api/auth/launcher-exchange on 401 without localStorage/sessionStorage
     const appJs = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
     assert.ok(appJs.includes('/api/auth/launcher-exchange'));
+    assert.ok(appJs.includes('/api/auth/request-bootstrap-dialog'));
     assert.equal(appJs.includes('localStorage'), false);
     assert.equal(appJs.includes('sessionStorage'), false);
+    const indexHtml = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
+    assert.ok(indexHtml.includes('id="request-bootstrap-btn"'));
+
+    // 9. GOV-P2-4.1-C1: Delayed Named Pipe command (> 80ms threshold, e.g. 250ms) is still recognized on real Windows Named Pipe
+    const delayedArm = await new Promise((resolve, reject) => {
+      const sock = net.createConnection(info.bootstrapPipePath);
+      let raw = '';
+      sock.setEncoding('utf8');
+      sock.on('connect', () => {
+        setTimeout(() => {
+          sock.write(JSON.stringify({ action: 'arm_launch_unlock' }) + '\n');
+        }, 250);
+      });
+      sock.on('data', (c) => { raw += c; if (raw.includes('\n')) sock.end(); });
+      sock.on('end', () => resolve(JSON.parse(raw.trim())));
+      sock.on('error', reject);
+    });
+    assert.equal(delayedArm.ok, true);
+    assert.equal(delayedArm.armed, true);
+    const delayedExch = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/launcher-exchange',
+      { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' },
+      {}
+    );
+    assert.equal(delayedExch.statusCode, 200);
+    assert.ok(delayedExch.json.csrfToken);
+
+    // 10. GOV-P2-4.1-C1: POST /api/auth/request-bootstrap-dialog enforces security boundaries and never returns secrets
+    const dlgNoFetch = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/request-bootstrap-dialog',
+      { origin: `http://127.0.0.1:${consolePort}` },
+      {}
+    );
+    assert.equal(dlgNoFetch.statusCode, 403);
+    const dlgOk = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/request-bootstrap-dialog',
+      { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' },
+      {}
+    );
+    assert.equal(dlgOk.statusCode, 200);
+    assert.equal(dlgOk.json.ok, true);
+    assert.equal(dlgOk.json.requested, true);
+    assert.equal(dlgOk.json.code, undefined);
+    const dlgRate = await httpRequest(
+      consolePort,
+      'POST',
+      '/api/auth/request-bootstrap-dialog',
+      { origin: `http://127.0.0.1:${consolePort}`, 'sec-fetch-site': 'same-origin' },
+      {}
+    );
+    assert.equal(dlgRate.statusCode, 429);
   } finally {
     await info.close();
   }

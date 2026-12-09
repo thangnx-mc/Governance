@@ -14,6 +14,7 @@ const SESSION_COOKIE_NAME = 'gov_session';
 const DEFAULT_SESSION_TTL_MS = 60 * 60 * 1000;
 const DEFAULT_BOOTSTRAP_TTL_MS = 60 * 1000;
 const DEFAULT_LAUNCH_ARM_TTL_MS = 15 * 1000;
+const DEFAULT_PIPE_COMMAND_WAIT_MS = 750;
 const DEFAULT_MAX_BOOTSTRAP_ATTEMPTS = 3;
 const DEFAULT_RATE_LIMIT_MAX = 10;
 const DEFAULT_RATE_LIMIT_WINDOW_MS = 60 * 1000;
@@ -110,6 +111,9 @@ function createAuthManager(options = {}) {
   const launchArmTtlMs = Number.isInteger(options.launchArmTtlMs) && options.launchArmTtlMs > 0
     ? options.launchArmTtlMs
     : DEFAULT_LAUNCH_ARM_TTL_MS;
+  const pipeCommandWaitMs = Number.isInteger(options.pipeCommandWaitMs) && options.pipeCommandWaitMs >= 100 && options.pipeCommandWaitMs <= 2500
+    ? options.pipeCommandWaitMs
+    : DEFAULT_PIPE_COMMAND_WAIT_MS;
   const maxBootstrapAttempts = Number.isInteger(options.maxBootstrapAttempts) && options.maxBootstrapAttempts > 0
     ? options.maxBootstrapAttempts
     : DEFAULT_MAX_BOOTSTRAP_ATTEMPTS;
@@ -352,7 +356,7 @@ function createAuthManager(options = {}) {
       '    $srv.WaitForConnection()',
       '    $buf = New-Object byte[] 4096',
       '    $rt = $srv.ReadAsync($buf, 0, $buf.Length)',
-      '    if ($rt.Wait(80) -and $rt.Result -gt 0) {',
+      `    if ($rt.Wait(${pipeCommandWaitMs}) -and $rt.Result -gt 0) {`,
       '      $rawCmd = [System.Text.Encoding]::UTF8.GetString($buf, 0, $rt.Result)',
       '      $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($rawCmd))',
       '      [Console]::Out.WriteLine("PIPE_CMD:" + $b64)',
@@ -450,7 +454,7 @@ function createAuthManager(options = {}) {
         } catch {
           try { socket.destroy(); } catch {}
         }
-      }, 80);
+      }, pipeCommandWaitMs);
       function onData(chunk) {
         if (handled) return;
         buf += chunk.toString('utf8');
@@ -519,6 +523,7 @@ module.exports = {
   DEFAULT_SESSION_TTL_MS,
   DEFAULT_BOOTSTRAP_TTL_MS,
   DEFAULT_LAUNCH_ARM_TTL_MS,
+  DEFAULT_PIPE_COMMAND_WAIT_MS,
   DEFAULT_MAX_BOOTSTRAP_ATTEMPTS,
   inspectWindowsPipeSddl,
   createAuthManager,

@@ -646,6 +646,30 @@
     });
   }
 
+  const requestBootstrapBtn = document.getElementById('request-bootstrap-btn');
+  if (requestBootstrapBtn) {
+    requestBootstrapBtn.addEventListener('click', async () => {
+      const msgEl = document.getElementById('auth-fallback-msg');
+      try {
+        const res = await fetch('/api/auth/request-bootstrap-dialog', {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (msgEl) msgEl.textContent = data.error || `Request failed (${res.status}).`;
+          return;
+        }
+        if (msgEl) msgEl.textContent = 'A local Bootstrap code dialog has been requested on your desktop.';
+      } catch (err) {
+        if (msgEl) msgEl.textContent = `Request failed: ${err.message || 'Network error'}`;
+      }
+    });
+  }
+
   const logoutBtn = document.getElementById('logout-btn');
   if (logoutBtn) {
     logoutBtn.addEventListener('click', async () => {

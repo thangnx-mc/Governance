@@ -761,11 +761,26 @@ async function launchOwnerConsole(options = {}) {
     if (existing.active) {
       const focused = await focusWindow(existing.lock.browserPid);
       let browserLaunch = null;
+      let fallbackUsed = false;
       if (!focused) {
-        if (existing.lock.pipePath && !manualBootstrapDialog) {
-          try { await armPipeFn(existing.lock.pipePath); } catch {}
+        if (!existing.lock.pipePath) {
+          throw new Error('Existing Owner Console lock is missing Named Pipe path.');
         }
-        browserLaunch = await openBrowser(existing.lock.url, edgeCheck.edgeExecutable);
+        let armed = false;
+        if (!manualBootstrapDialog) {
+          try {
+            await armPipeFn(existing.lock.pipePath);
+            armed = true;
+          } catch {}
+        }
+        if (armed) {
+          browserLaunch = await openBrowser(existing.lock.url, edgeCheck.edgeExecutable);
+        } else {
+          const boot = await readPipeFn(existing.lock.pipePath);
+          fallbackUsed = true;
+          browserLaunch = await openBrowser(existing.lock.url, edgeCheck.edgeExecutable);
+          await showDialog(boot.code, existing.lock.url);
+        }
         try {
           const updated = { ...existing.lock, browserPid: browserLaunch?.pid || existing.lock.browserPid };
           fs.writeFileSync(path.join(runtimeDir, LAUNCHER_LOCK_FILE), JSON.stringify(updated, null, 2) + '\n', 'utf8');
@@ -774,6 +789,7 @@ async function launchOwnerConsole(options = {}) {
       return {
         ok: true,
         mode: 'focused_existing',
+        authMode: fallbackUsed ? 'manual_bootstrap_fallback' : (focused ? 'existing_window' : 'launcher_armed'),
         focusedWindow: focused,
         url: existing.lock.url,
         pipePath: existing.lock.pipePath,
@@ -886,20 +902,56 @@ async function launchOwnerConsole(options = {}) {
       let expiresAt = null;
       let browserLaunch = null;
       let dialogProc = null;
-      if (manualBootstrapDialog) {
+      let fallbackUsed = false;
+
+      const useManualFallback = async () => {
         const boot = await readPipeFn(info.pipePath);
         expiresAt = boot.expiresAt;
+        fallbackUsed = true;
         throwIfAborted(signal);
         browserLaunch = await openBrowser(info.url, edgeCheck.edgeExecutable);
         throwIfAborted(signal);
         dialogProc = await showDialog(boot.code, info.url);
+      };
+
+      if (manualBootstrapDialog) {
+        await useManualFallback();
       } else {
-        const armed = await armPipeFn(info.pipePath);
-        expiresAt = armed.expiresAt;
-        throwIfAborted(signal);
-        browserLaunch = await openBrowser(info.url, edgeCheck.edgeExecutable);
+        let armed = null;
+        try {
+          armed = await armPipeFn(info.pipePath);
+        } catch {
+          armed = null;
+        }
+        if (armed && armed.ok === true && armed.armed === true) {
+          expiresAt = armed.expiresAt;
+          throwIfAborted(signal);
+          browserLaunch = await openBrowser(info.url, edgeCheck.edgeExecutable);
+        } else {
+          await useManualFallback();
+        }
       }
       throwIfAborted(signal);
+
+      let postLaunchOutBuf = '';
+      let dialogRequestInFlight = false;
+      if (serverProc && serverProc.stdout && typeof serverProc.stdout.on === 'function') {
+        serverProc.stdout.on('data', (chunk) => {
+          postLaunchOutBuf += chunk.toString('utf8');
+          const lines = postLaunchOutBuf.split(/\r?\n/);
+          postLaunchOutBuf = lines.pop() || '';
+          for (const line of lines) {
+            if (line.trim() === 'GOVERNANCE_REQUEST_BOOTSTRAP_DIALOG' && !dialogRequestInFlight) {
+              dialogRequestInFlight = true;
+              Promise.resolve()
+                .then(() => readPipeFn(info.pipePath))
+                .then((boot) => showDialog(boot.code, info.url))
+                .catch(() => {})
+                .finally(() => { dialogRequestInFlight = false; });
+            }
+          }
+        });
+      }
 
       const lockMeta = {
         lockVersion: 1,
@@ -923,6 +975,7 @@ async function launchOwnerConsole(options = {}) {
       return {
         ok: true,
         mode: 'launched_new',
+        authMode: fallbackUsed ? 'manual_bootstrap_fallback' : 'launcher_armed',
         url: info.url,
         pipePath: info.pipePath,
         expiresAt,

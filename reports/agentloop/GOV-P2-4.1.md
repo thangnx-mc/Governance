@@ -44,12 +44,25 @@
 ## 2. Verification Results
 
 All 7 repository regression suites passed on Windows (`0` failures, `0` skipped):
-- `implementation/owner-console/test/owner-console.test.js` + `implementation/owner-console/test/launcher.test.js`: **15/15 PASS** (including compiled `GovernanceLauncher.exe` handshake + `POST /api/auth/launcher-exchange` + replay `401` + Named Pipe command validation + concurrency/TTL/security boundary checks + manual bootstrap fallback).
+- `implementation/owner-console/test/owner-console.test.js` + `implementation/owner-console/test/launcher.test.js`: **17/17 PASS** (`--test-concurrency=1`, including compiled `GovernanceLauncher.exe` handshake + `POST /api/auth/launcher-exchange`, delayed `250ms` Named Pipe command recognition, `arm_launch_unlock` failure -> `readBootstrapFromPipe` fallback, existing-instance re-launch fallback, post-launch `POST /api/auth/request-bootstrap-dialog` recovery, fail-closed dual failure cleanup `NOT_FOUND`, and `GOV-P2-4.1-CLEANUP`).
 - `implementation/owner-console/test/lifecycle.test.js`: **PASS**
 - `implementation/edge-host/test/host.test.js`: **PASS**
 - `implementation/edge-extension/test/extension.test.js`: **PASS**
 - `implementation/broker/test/ef51.test.js`: **PASS**
 - `implementation/broker/test/phase1.test.js`: **PASS** (31/31 P1 & EF assertions PASS).
+  *(Sequential batch of `lifecycle.test.js` + `host.test.js` + `extension.test.js` + `ef51.test.js` + `phase1.test.js`: **13/13 PASS**, `0` failed, `0` skipped.)*
 
 ### Production Safety Verification
 - `%LOCALAPPDATA%\Governance\credentials\pet-token.dpapi.json` untouched (`556` bytes, `12/8/2026 2:51:28 PM`).
+- `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` untouched.
+- Zero processes listening on port `5762` after test completion.
+
+---
+
+## 3. GOV-P2-4.1-C1 Corrective Summary (Baseline `a1ffe77fdc31e56710fe2c72e26010a0601507e8`)
+
+1. **Operational Manual Bootstrap Fallback (`launch-owner-console.js`, `server.js`, `index.html`, `app.js`):**
+   - If `armLaunchUnlockOnPipe()` fails on `launched_new` or `existing.active && !focused`, the launcher falls back to `readBootstrapFromPipe()`, opens Edge App Mode, and launches `showDialog(boot.code, url)` without killing a usable backend. If both fail on `launched_new`, it fails closed and cleans up (`NOT_FOUND`).
+   - Added `POST /api/auth/request-bootstrap-dialog` (exact `Host`, `Origin`, `Sec-Fetch-Site: same-origin`, `application/json`, `2000ms` rate limit, zero secrets in HTTP response) wired to `#request-bootstrap-btn` in `#auth-panel` and `serverProc.stdout` in `launch-owner-console.js` so post-launch exchange failures still let the Owner obtain a local Bootstrap code dialog.
+2. **Named Pipe Command Reliability (`auth.js`):**
+   - Replaced the `80ms` command-peek heuristic with `DEFAULT_PIPE_COMMAND_WAIT_MS = 750` (clamped `100..2500` ms) in `startWindowsHardenedPipe()` and `startBootstrapPipe()`, preserving `CurrentUser` + `S-1-5-18` ACL, strict `handlePipeCommand()` validation, and legacy `readBootstrapFromPipe()` compatibility.

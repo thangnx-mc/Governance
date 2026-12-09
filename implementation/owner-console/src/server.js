@@ -103,6 +103,10 @@ function sendStatic(res, filePath, ext) {
 
 function createOwnerConsoleServer(options = {}) {
   const host = '127.0.0.1';
+  const onBootstrapDialogRequest = typeof options.onBootstrapDialogRequest === 'function'
+    ? options.onBootstrapDialogRequest
+    : null;
+  let lastBootstrapDialogRequestMs = 0;
   const port = Number.isInteger(options.port) ? options.port : Number(process.env.OWNER_CONSOLE_PORT || 5762);
   const staleThresholdMs = Number.isInteger(options.staleThresholdMs) ? options.staleThresholdMs : 15000;
   const client = options.brokerClient || createBrokerClient(options);
@@ -624,6 +628,41 @@ function createOwnerConsoleServer(options = {}) {
           },
           { 'set-cookie': exchange.session.setCookieHeader }
         );
+        return;
+      }
+
+      if (p === '/api/auth/request-bootstrap-dialog') {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { error: 'Method not allowed.' });
+          return;
+        }
+        if (url.search) {
+          sendJson(res, 400, { error: 'Bootstrap dialog requests must not use query strings.' });
+          return;
+        }
+        const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
+        if (secFetchSite !== 'same-origin') {
+          sendJson(res, 403, { error: 'Forbidden fetch site.' });
+          return;
+        }
+        try {
+          await readJsonBody(req);
+        } catch (bodyErr) {
+          sendJson(res, bodyErr.statusCode || 400, { error: bodyErr.message || 'Invalid request body.' });
+          return;
+        }
+        const nowMs = Date.now();
+        if (nowMs - lastBootstrapDialogRequestMs < 2000) {
+          sendJson(res, 429, { error: 'Bootstrap dialog requested too recently. Wait a moment and retry.' });
+          return;
+        }
+        lastBootstrapDialogRequestMs = nowMs;
+        if (onBootstrapDialogRequest) {
+          await onBootstrapDialogRequest({ pipePath: auth.bootstrapPipePath, port: boundPort });
+        } else {
+          process.stdout.write('GOVERNANCE_REQUEST_BOOTSTRAP_DIALOG\n');
+        }
+        sendJson(res, 200, { ok: true, requested: true });
         return;
       }
 

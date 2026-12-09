@@ -1567,3 +1567,157 @@ test('GOV-P2-3.4-C1-R5: Output Drain Completion Enforcement & Fail-Closed No-Orp
     }
   }
 });
+
+test('GOV-P2-4.1-C1: Operational Manual Bootstrap Fallback, Existing-Instance Fallback, Fail-Closed Dual Failure, and Post-Launch Exchange Recovery', async () => {
+  const tmpRoot = makeTempDir('gov-p2-4-1-c1-');
+  const runtimeDir1 = path.join(tmpRoot, 'rt1');
+  const runtimeDir2 = path.join(tmpRoot, 'rt2');
+  fs.mkdirSync(runtimeDir1, { recursive: true });
+  fs.mkdirSync(runtimeDir2, { recursive: true });
+  const deadBrokerPort = await getFreePort();
+  const unrelatedNode = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+
+  const postJson = (port, reqPath, bodyObj = {}) => new Promise((resolve, reject) => {
+    const payload = JSON.stringify(bodyObj);
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: reqPath,
+      method: 'POST',
+      headers: {
+        host: `127.0.0.1:${port}`,
+        origin: `http://127.0.0.1:${port}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(payload)),
+      },
+    }, (res) => {
+      let raw = '';
+      res.on('data', (c) => { raw += c; });
+      res.on('end', () => resolve({ statusCode: res.statusCode, body: JSON.parse(raw || '{}') }));
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+
+  let res1 = null;
+  let res3 = null;
+  try {
+    // 1 & 2. Arm fails -> legacy readBootstrapFromPipe succeeds -> Edge opens, dialog appears, backend stays alive, /api/auth/bootstrap works
+    const port1 = await getFreePort();
+    let dlgCode1 = null;
+    let openedUrl1 = null;
+    res1 = await launchOwnerConsole({
+      port: port1,
+      brokerPort: deadBrokerPort,
+      runtimeDir: runtimeDir1,
+      edgeExecutable: process.execPath,
+      armLaunchUnlockOnPipe: async () => { throw new Error('Simulated arm failure'); },
+      openBrowser: async (url) => { openedUrl1 = url; return { mode: 'edge-app', pid: 77771, url }; },
+      showDialog: async (code) => { dlgCode1 = code; return { pid: 77772 }; },
+    });
+    assert.equal(res1.mode, 'launched_new');
+    assert.equal(res1.authMode, 'manual_bootstrap_fallback');
+    assert.equal(openedUrl1, `http://127.0.0.1:${port1}`);
+    assert.ok(typeof dlgCode1 === 'string' && dlgCode1.length >= 16);
+    assert.equal((await inspectWindowsProcess(res1.ownership.serverPid)).status, 'FOUND');
+
+    const bootAuth1 = await postJson(port1, '/api/auth/bootstrap', { code: dlgCode1 });
+    assert.equal(bootAuth1.statusCode, 200);
+    assert.ok(bootAuth1.body.csrfToken);
+
+    // 4. Existing-instance re-launch (focusWindow returns false) -> arm failure triggers usable manual fallback
+    let dlgCode2 = null;
+    const res2 = await launchOwnerConsole({
+      port: port1,
+      brokerPort: deadBrokerPort,
+      runtimeDir: runtimeDir1,
+      edgeExecutable: process.execPath,
+      armLaunchUnlockOnPipe: async () => { throw new Error('Simulated re-arm failure'); },
+      focusWindow: async () => false,
+      openBrowser: async (url) => ({ mode: 'edge-app', pid: 77773, url }),
+      showDialog: async (code) => { dlgCode2 = code; return { pid: 77774 }; },
+    });
+    assert.equal(res2.mode, 'focused_existing');
+    assert.equal(res2.authMode, 'manual_bootstrap_fallback');
+    assert.ok(typeof dlgCode2 === 'string' && dlgCode2.length >= 16);
+    const bootAuth2 = await postJson(port1, '/api/auth/bootstrap', { code: dlgCode2 });
+    assert.equal(bootAuth2.statusCode, 200);
+
+    // Clean up res1 before next test
+    await terminateProcessByPid(res1.ownership.serverPid);
+    assert.equal((await inspectWindowsProcess(res1.ownership.serverPid)).status, 'NOT_FOUND');
+    res1 = null;
+
+    // 5. Post-launch exchange failure recovery: normal arm succeeds (no initial dialog), then UI requests Bootstrap dialog
+    const port3 = await getFreePort();
+    let postLaunchCode = null;
+    let dialogEvents = 0;
+    res3 = await launchOwnerConsole({
+      port: port3,
+      brokerPort: deadBrokerPort,
+      runtimeDir: runtimeDir2,
+      edgeExecutable: process.execPath,
+      openBrowser: async (url) => ({ mode: 'edge-app', pid: 77775, url }),
+      showDialog: async (code) => { dialogEvents += 1; postLaunchCode = code; return { pid: 77776 }; },
+    });
+    assert.equal(res3.authMode, 'launcher_armed');
+    assert.equal(dialogEvents, 0);
+
+    const reqDlg = await postJson(port3, '/api/auth/request-bootstrap-dialog', {});
+    assert.equal(reqDlg.statusCode, 200);
+    assert.equal(reqDlg.body.ok, true);
+    assert.equal(reqDlg.body.code, undefined);
+    for (let i = 0; i < 20 && !postLaunchCode; i += 1) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(typeof postLaunchCode === 'string' && postLaunchCode.length >= 16);
+    const bootAuth3 = await postJson(port3, '/api/auth/bootstrap', { code: postLaunchCode });
+    assert.equal(bootAuth3.statusCode, 200);
+    assert.ok(bootAuth3.body.csrfToken);
+
+    await terminateProcessByPid(res3.ownership.serverPid);
+    assert.equal((await inspectWindowsProcess(res3.ownership.serverPid)).status, 'NOT_FOUND');
+    res3 = null;
+
+    // 3. Both arming and legacy Bootstrap issuance fail -> fail closed & spawned backend verified NOT_FOUND
+    const runtimeDir3 = path.join(tmpRoot, 'rt3');
+    fs.mkdirSync(runtimeDir3, { recursive: true });
+    const port4 = await getFreePort();
+    let dualErr = null;
+    try {
+      await launchOwnerConsole({
+        port: port4,
+        brokerPort: deadBrokerPort,
+        runtimeDir: runtimeDir3,
+        edgeExecutable: process.execPath,
+        armLaunchUnlockOnPipe: async () => { throw new Error('Simulated arm failure'); },
+        readBootstrapFromPipe: async () => { throw new Error('Simulated pipe bootstrap failure'); },
+        openBrowser: async () => { throw new Error('Should not open browser when both fail'); },
+      });
+    } catch (err) {
+      dualErr = err;
+    }
+    assert.ok(dualErr && /Simulated pipe bootstrap failure/.test(dualErr.message));
+    assert.ok(dualErr.cleanupResult && dualErr.cleanupResult.ok === true);
+    assert.equal((await inspectWindowsProcess(dualErr.cleanupResult.serverPid)).status, 'NOT_FOUND');
+
+    // 9. Unrelated process remains untouched
+    assert.equal((await inspectWindowsProcess(unrelatedNode.pid)).status, 'FOUND');
+  } finally {
+    if (res1 && res1.ownership && res1.ownership.serverPid) {
+      try { await terminateProcessByPid(res1.ownership.serverPid); } catch {}
+    }
+    if (res3 && res3.ownership && res3.ownership.serverPid) {
+      try { await terminateProcessByPid(res3.ownership.serverPid); } catch {}
+    }
+    if (unrelatedNode && unrelatedNode.pid) {
+      try { await terminateProcessByPid(unrelatedNode.pid); } catch {}
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
