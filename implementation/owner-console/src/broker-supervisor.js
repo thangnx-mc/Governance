@@ -15,6 +15,7 @@ const {
   readAndDecryptRoleFile,
   inspectRoleCredential,
   verifyRestrictiveAcl,
+  verifyRestrictiveAclsBatch,
   validateRoleTokenFormat,
   assertPairwiseDistinctTokens,
 } = require('../../extension-host/src/dpapi');
@@ -114,7 +115,18 @@ function createBrokerSupervisor(options = {}) {
   const shutdownTimeoutMs = Number.isInteger(options.shutdownTimeoutMs) ? options.shutdownTimeoutMs : 4000;
 
   const unprotectFn = typeof options.unprotectFn === 'function' ? options.unprotectFn : dpapiUnprotect;
-  const verifyAclFn = typeof options.verifyAclFn === 'function' ? options.verifyAclFn : verifyRestrictiveAcl;
+  const hasCustomVerifyAcl = typeof options.verifyAclFn === 'function';
+  const verifyAclFn = hasCustomVerifyAcl ? options.verifyAclFn : verifyRestrictiveAcl;
+  const verifyAclsBatchFn = typeof options.verifyAclsBatchFn === 'function'
+    ? options.verifyAclsBatchFn
+    : (hasCustomVerifyAcl ? null : verifyRestrictiveAclsBatch);
+  const credentialsCacheTtlMs = Number.isInteger(options.credentialsCacheTtlMs) && options.credentialsCacheTtlMs >= 0
+    ? options.credentialsCacheTtlMs
+    : 30000;
+  const statusCacheTtlMs = Number.isInteger(options.statusCacheTtlMs) && options.statusCacheTtlMs >= 0
+    ? options.statusCacheTtlMs
+    : 2000;
+  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
   const inspectProcessFn = typeof options.inspectProcessFn === 'function'
     ? options.inspectProcessFn
     : winInspect.inspectWindowsProcess;
@@ -139,7 +151,20 @@ function createBrokerSupervisor(options = {}) {
   let lastOperation = null;
   let lastError = null;
   let cachedOwnerToken = null;
+  let cachedOwnerTokenMeta = null;
+  let ownerTokenInFlight = null;
+  let credsCache = { value: null, fingerprint: null, expiresAt: 0 };
+  let credsInFlight = null;
+  let statusCache = { value: null, expiresAt: 0 };
+  let statusInFlight = null;
   const operationalEvents = [];
+
+  function invalidateStatusCache({ includeCreds = false } = {}) {
+    statusCache = { value: null, expiresAt: 0 };
+    if (includeCreds) {
+      credsCache = { value: null, fingerprint: null, expiresAt: 0 };
+    }
+  }
 
   // Exclusive operation lock to prevent concurrent start/stop/restart races.
   let opChain = Promise.resolve();
@@ -209,42 +234,112 @@ function createBrokerSupervisor(options = {}) {
     }
   }
 
-  async function getCredentialsStatus() {
+  async function computeCredentialsFingerprint() {
     const roles = ['owner', 'worker', 'pet'];
-    const entries = await Promise.all(roles.map(async (role) => {
+    const parts = await Promise.all(roles.map(async (role) => {
       const filePath = getRoleCredentialPath(role, credentialDir);
-      const info = await inspectRoleCredential(role, { filePath });
-      let status = info.ok ? 'PROVISIONED' : (info.status || 'CREDENTIAL_CORRUPT');
-      let aclOk = false;
-      let ok = Boolean(info.ok);
-      if (info.ok) {
-        try {
-          await verifyAclFn(filePath);
-          aclOk = true;
-        } catch {
-          aclOk = false;
-          ok = false;
-          status = 'CREDENTIAL_ACL_INVALID';
+      try {
+        const st = await fs.promises.stat(filePath);
+        return `${role}:1:${st.mtimeMs}:${st.size}`;
+      } catch {
+        return `${role}:0:0:0`;
+      }
+    }));
+    return parts.join('|');
+  }
+
+  async function getCredentialsStatus({ forceRefresh = false } = {}) {
+    const fp = await computeCredentialsFingerprint();
+    if (
+      !forceRefresh &&
+      credentialsCacheTtlMs > 0 &&
+      credsCache.value &&
+      credsCache.fingerprint === fp &&
+      nowFn() < credsCache.expiresAt
+    ) {
+      return credsCache.value;
+    }
+    if (!forceRefresh && credsInFlight) {
+      return credsInFlight;
+    }
+
+    const run = async () => {
+      const roles = ['owner', 'worker', 'pet'];
+      const inspected = await Promise.all(roles.map(async (role) => {
+        const filePath = getRoleCredentialPath(role, credentialDir);
+        const info = await inspectRoleCredential(role, { filePath });
+        return { role, filePath, info };
+      }));
+
+      const provisionedPaths = inspected.filter((item) => item.info.ok).map((item) => item.filePath);
+      const aclResults = {};
+      if (provisionedPaths.length > 0) {
+        if (verifyAclsBatchFn) {
+          const batchRes = await verifyAclsBatchFn(provisionedPaths);
+          for (const p of provisionedPaths) {
+            aclResults[p] = Boolean(batchRes && batchRes[p] && batchRes[p].ok === true);
+          }
+        } else {
+          await Promise.all(provisionedPaths.map(async (p) => {
+            try {
+              await verifyAclFn(p);
+              aclResults[p] = true;
+            } catch {
+              aclResults[p] = false;
+            }
+          }));
         }
       }
-      return [role, {
-        role,
-        status,
-        ok,
-        keyId: info.keyId || null,
-        createdAt: info.createdAt || null,
-        aclOk,
-        fileName: path.basename(filePath),
-        recovery: ok ? null : getRecoveryMessage(status),
-      }];
-    }));
-    const results = Object.fromEntries(entries);
-    const allOk = roles.every((r) => results[r].ok);
-    return {
-      ok: allOk,
-      credentialDir,
-      roles: results,
+
+      const entries = inspected.map(({ role, filePath, info }) => {
+        let status = info.ok ? 'PROVISIONED' : (info.status || 'CREDENTIAL_CORRUPT');
+        let aclOk = false;
+        let ok = Boolean(info.ok);
+        if (info.ok) {
+          if (aclResults[filePath]) {
+            aclOk = true;
+          } else {
+            aclOk = false;
+            ok = false;
+            status = 'CREDENTIAL_ACL_INVALID';
+          }
+        }
+        return [role, {
+          role,
+          status,
+          ok,
+          keyId: info.keyId || null,
+          createdAt: info.createdAt || null,
+          aclOk,
+          fileName: path.basename(filePath),
+          recovery: ok ? null : getRecoveryMessage(status),
+        }];
+      });
+
+      const results = Object.fromEntries(entries);
+      const allOk = roles.every((r) => results[r].ok);
+      const summary = {
+        ok: allOk,
+        credentialDir,
+        roles: results,
+      };
+      if (credentialsCacheTtlMs > 0) {
+        credsCache = {
+          value: summary,
+          fingerprint: fp,
+          expiresAt: nowFn() + credentialsCacheTtlMs,
+        };
+      }
+      return summary;
     };
+
+    if (forceRefresh) {
+      return run();
+    }
+    credsInFlight = run().finally(() => {
+      credsInFlight = null;
+    });
+    return credsInFlight;
   }
 
   async function loadAndValidateAllCredentials() {
@@ -276,15 +371,34 @@ function createBrokerSupervisor(options = {}) {
       const staticTok = options.getStaticOwnerToken();
       if (staticTok) return staticTok;
     }
+    const filePath = getRoleCredentialPath('owner', credentialDir);
+    let meta = null;
     try {
-      const filePath = getRoleCredentialPath('owner', credentialDir);
-      const tok = await readAndDecryptRoleFile('owner', filePath, unprotectFn, { verifyAclFn });
-      validateRoleTokenFormat('owner', tok);
-      cachedOwnerToken = tok;
-      return tok;
+      const st = await fs.promises.stat(filePath);
+      meta = `${st.mtimeMs}:${st.size}`;
     } catch {
-      return cachedOwnerToken || null;
+      meta = null;
     }
+    if (cachedOwnerToken && meta && cachedOwnerTokenMeta === meta) {
+      return cachedOwnerToken;
+    }
+    if (ownerTokenInFlight) {
+      return ownerTokenInFlight;
+    }
+    ownerTokenInFlight = (async () => {
+      try {
+        const tok = await readAndDecryptRoleFile('owner', filePath, unprotectFn, { verifyAclFn });
+        validateRoleTokenFormat('owner', tok);
+        cachedOwnerToken = tok;
+        cachedOwnerTokenMeta = meta;
+        return tok;
+      } catch {
+        return cachedOwnerToken || null;
+      }
+    })().finally(() => {
+      ownerTokenInFlight = null;
+    });
+    return ownerTokenInFlight;
   }
 
   function normalizeProcessResult(rawProc) {
@@ -534,7 +648,7 @@ function createBrokerSupervisor(options = {}) {
     };
   }
 
-  async function reconcileState() {
+  async function reconcileState({ forceRefresh = false } = {}) {
     if (supervisedChild) {
       const exited = supervisedChild.child.exitCode !== null || supervisedChild.child.signalCode !== null;
       if (exited) {
@@ -638,7 +752,7 @@ function createBrokerSupervisor(options = {}) {
       };
     }
 
-    const credStatus = await getCredentialsStatus();
+    const credStatus = await getCredentialsStatus({ forceRefresh });
     if (!credStatus.ok) {
       currentState = LIFECYCLE_STATES.CREDENTIAL_ERROR;
       return { state: currentState, ownership: 'NONE', identity: null, lockMeta, credStatus };
@@ -648,38 +762,85 @@ function createBrokerSupervisor(options = {}) {
     return { state: currentState, ownership: 'NONE', identity: null, lockMeta, credStatus };
   }
 
-  async function getStatus() {
-    const rec = await reconcileState();
-    const credStatus = rec.credStatus || await getCredentialsStatus();
-    const health = rec.identity && rec.identity.health ? rec.identity.health : null;
+  async function getStatus({ forceRefresh = false } = {}) {
+    if (supervisedChild && (supervisedChild.child.exitCode !== null || supervisedChild.child.signalCode !== null)) {
+      invalidateStatusCache();
+    }
+    if (
+      !forceRefresh &&
+      statusCacheTtlMs > 0 &&
+      statusCache.value &&
+      nowFn() < statusCache.expiresAt
+    ) {
+      return statusCache.value;
+    }
+    if (!forceRefresh && statusInFlight) {
+      return statusInFlight;
+    }
+
+    const run = async () => {
+      const rec = await reconcileState({ forceRefresh });
+      const credStatus = rec.credStatus || await getCredentialsStatus({ forceRefresh });
+      const health = rec.identity && rec.identity.health ? rec.identity.health : null;
+      const result = {
+        checkedAt: new Date().toISOString(),
+        state: rec.state,
+        ownership: rec.ownership,
+        port: brokerPort,
+        host: brokerHost,
+        stateDir,
+        pid: rec.identity ? rec.identity.pid : null,
+        processIdentity: rec.identity ? {
+          pid: rec.identity.pid,
+          executablePath: rec.identity.executablePath,
+          commandLine: rec.identity.commandLine,
+          ownerSid: rec.identity.ownerSid,
+          lockStartedAt: rec.identity.lockStartedAt,
+          stateDir: rec.identity.stateDir,
+        } : null,
+        health: health ? {
+          ok: health.ok,
+          paused: health.paused,
+          taskCount: health.count,
+        } : null,
+        staleLock: rec.staleLock || null,
+        portConflict: rec.portConflict || null,
+        credentialsOk: credStatus.ok,
+        lastOperation,
+        lastError,
+        recoveryGuidance: lastError ? lastError.recovery : (rec.staleLock ? getRecoveryMessage('STALE_LOCK_DETECTED') : (rec.portConflict ? getRecoveryMessage('PORT_CONFLICT') : null)),
+        operationalEvents: operationalEvents.slice(0, 15),
+      };
+      if (statusCacheTtlMs > 0) {
+        statusCache = {
+          value: result,
+          expiresAt: nowFn() + statusCacheTtlMs,
+        };
+      }
+      return result;
+    };
+
+    if (forceRefresh) {
+      return run();
+    }
+    statusInFlight = run().finally(() => {
+      statusInFlight = null;
+    });
+    return statusInFlight;
+  }
+
+  function getCachedStatusSnapshot() {
+    const cached = statusCache.value;
     return {
-      checkedAt: new Date().toISOString(),
-      state: rec.state,
-      ownership: rec.ownership,
+      state: currentState,
+      ownership: supervisedChild ? 'SUPERVISED' : (attachedExternal ? 'ATTACHED_EXTERNAL' : (cached?.ownership || 'NONE')),
+      pid: supervisedChild ? supervisedChild.pid : (attachedExternal ? attachedExternal.pid : (cached?.pid || null)),
       port: brokerPort,
       host: brokerHost,
-      stateDir,
-      pid: rec.identity ? rec.identity.pid : null,
-      processIdentity: rec.identity ? {
-        pid: rec.identity.pid,
-        executablePath: rec.identity.executablePath,
-        commandLine: rec.identity.commandLine,
-        ownerSid: rec.identity.ownerSid,
-        lockStartedAt: rec.identity.lockStartedAt,
-        stateDir: rec.identity.stateDir,
-      } : null,
-      health: health ? {
-        ok: health.ok,
-        paused: health.paused,
-        taskCount: health.count,
-      } : null,
-      staleLock: rec.staleLock || null,
-      portConflict: rec.portConflict || null,
-      credentialsOk: credStatus.ok,
-      lastOperation,
       lastError,
-      recoveryGuidance: lastError ? lastError.recovery : (rec.staleLock ? getRecoveryMessage('STALE_LOCK_DETECTED') : (rec.portConflict ? getRecoveryMessage('PORT_CONFLICT') : null)),
-      operationalEvents: operationalEvents.slice(0, 15),
+      staleLock: cached?.staleLock || null,
+      portConflict: cached?.portConflict || null,
+      checkedAt: cached?.checkedAt || null,
     };
   }
 
@@ -723,6 +884,7 @@ function createBrokerSupervisor(options = {}) {
     let earlyExit = null;
     child.once('exit', (code, signal) => {
       earlyExit = { code, signal };
+      invalidateStatusCache();
     });
 
     const deadline = Date.now() + startTimeoutMs;
@@ -773,6 +935,7 @@ function createBrokerSupervisor(options = {}) {
       return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit confirmation ({ confirm: true }) is required.' };
     }
     return withOperationLock(async () => {
+      invalidateStatusCache();
       const rec = await reconcileState();
       if (rec.state === LIFECYCLE_STATES.RUNNING_SUPERVISED) {
         return { ok: false, statusCode: 409, code: 'ALREADY_RUNNING_SUPERVISED', error: 'Broker is already running under Owner Console supervision.' };
@@ -814,7 +977,8 @@ function createBrokerSupervisor(options = {}) {
       }
       setLastOperation('start', 'SUCCESS', `Started supervised Broker PID ${spawnRes.identity.pid}`);
       recordEvent('broker_started', `Started supervised Broker PID ${spawnRes.identity.pid} on ${brokerHost}:${brokerPort}`);
-      return { ok: true, statusCode: 200, status: await getStatus() };
+      invalidateStatusCache();
+      return { ok: true, statusCode: 200, status: await getStatus({ forceRefresh: true }) };
     });
   }
 
@@ -900,6 +1064,7 @@ function createBrokerSupervisor(options = {}) {
       return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit confirmation ({ confirm: true }) is required.' };
     }
     return withOperationLock(async () => {
+      invalidateStatusCache();
       const rec = await reconcileState();
       if (rec.state === LIFECYCLE_STATES.ATTACHED_EXTERNAL) {
         if (allowExternalStop !== true) {
@@ -918,7 +1083,8 @@ function createBrokerSupervisor(options = {}) {
         setLastOperation('stop_external', res.ok ? 'SUCCESS' : 'FAILED', res.ok ? `Stopped external PID ${rec.identity.pid}` : res.code);
         if (res.ok) {
           recordEvent('external_broker_stopped', `Stopped external Broker PID ${rec.identity.pid}`);
-          return { ok: true, statusCode: 200, usedFallbackTermination: Boolean(res.usedFallbackTermination), status: await getStatus() };
+          invalidateStatusCache();
+          return { ok: true, statusCode: 200, usedFallbackTermination: Boolean(res.usedFallbackTermination), status: await getStatus({ forceRefresh: true }) };
         }
         return res;
       }
@@ -938,7 +1104,8 @@ function createBrokerSupervisor(options = {}) {
       setLastOperation('stop', res.ok ? 'SUCCESS' : 'FAILED', res.ok ? `Stopped PID ${targetPid}` : res.code);
       if (res.ok) {
         recordEvent('broker_stopped', `Stopped supervised Broker PID ${targetPid}`);
-        return { ok: true, statusCode: 200, usedFallbackTermination: Boolean(res.usedFallbackTermination), status: await getStatus() };
+        invalidateStatusCache();
+        return { ok: true, statusCode: 200, usedFallbackTermination: Boolean(res.usedFallbackTermination), status: await getStatus({ forceRefresh: true }) };
       }
       return res;
     });
@@ -949,6 +1116,7 @@ function createBrokerSupervisor(options = {}) {
       return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit confirmation ({ confirm: true }) is required.' };
     }
     return withOperationLock(async () => {
+      invalidateStatusCache();
       const rec = await reconcileState();
       if (rec.state === LIFECYCLE_STATES.ATTACHED_EXTERNAL) {
         return { ok: false, statusCode: 403, code: 'EXTERNAL_BROKER_RESTART_REFUSED', error: 'Cannot restart an externally owned Broker.' };
@@ -984,12 +1152,14 @@ function createBrokerSupervisor(options = {}) {
 
       setLastOperation('restart', 'SUCCESS', `Restarted PID ${oldPid} -> PID ${spawnRes.identity.pid}`);
       recordEvent('broker_restarted', `Restarted supervised Broker PID ${oldPid} -> PID ${spawnRes.identity.pid}`);
-      return { ok: true, statusCode: 200, status: await getStatus() };
+      invalidateStatusCache();
+      return { ok: true, statusCode: 200, status: await getStatus({ forceRefresh: true }) };
     });
   }
 
   async function adoptExternalBroker() {
     return withOperationLock(async () => {
+      invalidateStatusCache();
       if (supervisedChild && supervisedChild.child.exitCode === null && supervisedChild.child.signalCode === null) {
         return { ok: false, statusCode: 409, code: 'ALREADY_RUNNING_SUPERVISED', error: 'Broker is already supervised by this Owner Console.' };
       }
@@ -1020,7 +1190,8 @@ function createBrokerSupervisor(options = {}) {
       clearLastError();
       setLastOperation('adopt', 'SUCCESS', `Adopted external Broker PID ${identity.pid}`);
       recordEvent('external_broker_adopted', `Adopted external Broker PID ${identity.pid} (read-only ownership boundary)`);
-      return { ok: true, statusCode: 200, status: await getStatus() };
+      invalidateStatusCache();
+      return { ok: true, statusCode: 200, status: await getStatus({ forceRefresh: true }) };
     });
   }
 
@@ -1113,7 +1284,8 @@ function createBrokerSupervisor(options = {}) {
         clearLastError();
         setLastOperation('recover_stale_lock', 'SUCCESS', `Archived stale lock to ${evidenceName}`);
         recordEvent('stale_lock_recovered', `Archived stale .broker.lock (pid=${lockMeta.pid ?? 'unknown'}) to ${evidenceName}`);
-        return { ok: true, statusCode: 200, evidenceFile: evidenceName, status: await getStatus() };
+        invalidateStatusCache();
+        return { ok: true, statusCode: 200, evidenceFile: evidenceName, status: await getStatus({ forceRefresh: true }) };
       } finally {
         try { fs.unlinkSync(recoveryLockPath); } catch {}
       }
@@ -1123,6 +1295,7 @@ function createBrokerSupervisor(options = {}) {
   return {
     LIFECYCLE_STATES,
     getStatus,
+    getCachedStatusSnapshot,
     getCredentialsStatus,
     getOwnerTokenForHealth,
     startBrokerProcess,

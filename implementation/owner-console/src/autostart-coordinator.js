@@ -234,10 +234,10 @@ function createAutostartCoordinator(options = {}) {
     return next;
   }
 
-  async function getComponentsStatus() {
+  async function getComponentsStatus({ forceRefresh = false } = {}) {
     let brokerStatus;
     try {
-      brokerStatus = await supervisor.getStatus();
+      brokerStatus = await supervisor.getStatus({ forceRefresh });
     } catch (err) {
       brokerStatus = {
         state: LIFECYCLE_STATES.ERROR,

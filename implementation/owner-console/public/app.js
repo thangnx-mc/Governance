@@ -35,7 +35,6 @@
 
   const inFlightOps = {
     broker: false,
-    pet: false,
     mcp: false,
     extension: false,
     autostart: false,
@@ -174,7 +173,7 @@
       { id: 'nav-activity', label: 'Go to Activity (Tasks & Events)', hint: 'View', run: () => switchView('activity') },
       { id: 'nav-security', label: 'Go to Security & Credentials', hint: 'View', run: () => switchView('security') },
       { id: 'nav-diagnostics', label: 'Go to Diagnostics & Recovery', hint: 'View', run: () => switchView('diagnostics') },
-      { id: 'act-refresh', label: 'Refresh All Status', hint: 'Action', run: () => refreshCurrentView() },
+      { id: 'act-refresh', label: 'Refresh All Status', hint: 'Action', run: () => refreshCurrentView({ forceRefresh: true }) },
       { id: 'act-autostart', label: 'Run Auto-start All', hint: 'Lifecycle', run: () => runLifecycleAction('/api/lifecycle/autostart', {}, 'autostart', 'Auto-start All completed.') },
       { id: 'act-probe-mcp', label: 'Probe MCP Bridge', hint: 'Probe', run: () => runLifecycleAction('/api/mcp/probe', {}, 'mcp', 'MCP Bridge probe completed.') },
       { id: 'act-probe-ext', label: 'Probe Extension Host (PET)', hint: 'Probe', run: () => runLifecycleAction('/api/extension/probe', {}, 'extension', 'Extension Host probe completed.') },
@@ -791,30 +790,6 @@
     ]);
 
     const petActions = el('div', { className: 'btn-row' });
-    const enablePetBtn = el('button', { id: 'btn-pet-enable', className: 'btn btn-primary btn-sm', type: 'button', text: 'Enable PET' });
-    enablePetBtn.disabled = inFlightOps.pet || !broker.healthVerified || petEnabled === true;
-    enablePetBtn.addEventListener('click', async () => {
-      const ok = await openConfirmDialog({
-        title: 'Enable PET Access Policy?',
-        body: 'Allow Governance Broker to accept authenticated read-only requests from the PET Native Messaging Host.',
-        meta: 'Preserves existing pet-token.dpapi.json and Edge Native Messaging registration.',
-        confirmLabel: 'Enable PET',
-      });
-      if (ok) void runLifecycleAction('/api/pet/enable', { confirm: true }, 'pet', 'PET access enabled on Broker.');
-    });
-
-    const disablePetBtn = el('button', { id: 'btn-pet-disable', className: 'btn btn-danger btn-sm', type: 'button', text: 'Disable PET' });
-    disablePetBtn.disabled = inFlightOps.pet || !broker.healthVerified || petEnabled === false;
-    disablePetBtn.addEventListener('click', async () => {
-      const ok = await openConfirmDialog({
-        title: 'Disable PET Access Policy?',
-        body: 'Broker will immediately reject all PET role requests with 403 PET_DISABLED, persisting across Broker restarts.',
-        meta: 'Reversible: Yes. Does NOT revoke or delete pet-token.dpapi.json or modify Edge registration.',
-        confirmLabel: 'Disable PET',
-        danger: true,
-      });
-      if (ok) void runLifecycleAction('/api/pet/disable', { confirm: true }, 'pet', 'PET access disabled on Broker.');
-    });
 
     const extProbeBtn = el('button', { id: 'btn-ext-probe', className: 'btn btn-secondary btn-sm', type: 'button', text: 'Probe Host' });
     extProbeBtn.disabled = inFlightOps.extension;
@@ -832,8 +807,6 @@
       if (ok) void runLifecycleAction('/api/extension/stop', { confirm: true }, 'extension', 'Extension monitoring paused.');
     });
 
-    petActions.appendChild(enablePetBtn);
-    petActions.appendChild(disablePetBtn);
     petActions.appendChild(extProbeBtn);
     petActions.appendChild(extPauseBtn);
     petCard.appendChild(petActions);
@@ -1236,17 +1209,48 @@
       ]),
     ]));
 
-    // 3. Detailed MCP & Extension Probe Telemetry
+    // 3. Detailed MCP & Extension Probe Telemetry (collapsed by default)
     const mcp = componentsData?.components?.mcp;
     const ext = componentsData?.components?.extension;
-    root.appendChild(el('div', { className: 'panel', id: 'diagnostics-probes-section' }, [
-      el('div', { className: 'panel-head' }, [
-        el('h2', { className: 'panel-title', text: '3. Bridge Readiness Probe Telemetry' }),
+    const telemetryJson = JSON.stringify({ mcp, extension: ext, missingInterfaces: overview?.missingInterfaces || [] }, null, 2);
+    const copyTelemetryBtn = el('button', {
+      id: 'btn-copy-telemetry',
+      className: 'btn btn-secondary btn-sm',
+      type: 'button',
+      text: 'Copy Telemetry',
+    });
+    copyTelemetryBtn.addEventListener('click', async () => {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(telemetryJson);
+        }
+        copyTelemetryBtn.textContent = 'Copied';
+        pushToast('Bridge telemetry copied to clipboard.');
+        setTimeout(() => {
+          copyTelemetryBtn.textContent = 'Copy Telemetry';
+        }, 1800);
+      } catch (err) {
+        pushToast((err && err.message) || 'Failed to copy telemetry.', true);
+      }
+    });
+
+    const telemetryBadgeLabel = (mcp?.state === 'READY' && ext?.state === 'READY')
+      ? 'READY'
+      : (ext?.state || mcp?.state || 'UNKNOWN');
+
+    root.appendChild(el('details', { className: 'diag-group', id: 'diagnostics-probes-section' }, [
+      el('summary', { className: 'diag-summary', id: 'diagnostics-probes-summary' }, [
+        el('span', { text: '3. Bridge Readiness Probe Telemetry' }),
+        badge(telemetryBadgeLabel),
       ]),
-      el('pre', {
-        className: 'code-block',
-        text: JSON.stringify({ mcp, extension: ext, missingInterfaces: overview?.missingInterfaces || [] }, null, 2),
-      }),
+      el('div', { style: 'margin-top:10px;' }, [
+        el('div', { className: 'btn-row', style: 'justify-content:flex-end;' }, [copyTelemetryBtn]),
+        el('pre', {
+          id: 'diagnostics-probes-pre',
+          className: 'code-block telemetry-pre',
+          text: telemetryJson,
+        }),
+      ]),
     ]));
   }
 
@@ -1319,18 +1323,19 @@
     }
   }
 
-  async function refreshCurrentView() {
+  async function refreshCurrentView({ forceRefresh = false } = {}) {
     if (hasQuit) return;
     const seq = ++refreshSeq;
+    const q = forceRefresh ? '?forceRefresh=1' : '';
     try {
       const [overview, componentsData, edgeStatus] = await Promise.all([
-        apiFetch('/api/overview'),
-        apiFetch('/api/lifecycle/components'),
-        apiFetch('/api/edge/native-messaging/status'),
+        apiFetch(`/api/overview${q}`),
+        apiFetch(`/api/lifecycle/components${q}`),
+        apiFetch(`/api/edge/native-messaging/status${q}`),
       ]);
       if (seq !== refreshSeq) return;
 
-      const credsStatus = await apiFetch('/api/credentials/status').catch(() => stateCache.credsStatus);
+      const credsStatus = await apiFetch(`/api/credentials/status${q}`).catch(() => stateCache.credsStatus);
       if (seq !== refreshSeq) return;
 
       showMain();
@@ -1353,9 +1358,9 @@
         renderOverview(overview, componentsData, edgeStatus, tasksSnap, eventsSnap);
       } else if (activeView === 'services') {
         const [brokerStatus, connData, petStatus] = await Promise.all([
-          apiFetch('/api/broker/status'),
+          apiFetch(`/api/broker/status${q}`),
           apiFetch('/api/connections'),
-          apiFetch('/api/pet/status').catch(() => stateCache.petStatus),
+          apiFetch(`/api/pet/status${q}`).catch(() => stateCache.petStatus),
         ]);
         if (seq !== refreshSeq) return;
         renderServices(componentsData, brokerStatus, edgeStatus, connData, petStatus);
@@ -1369,7 +1374,7 @@
       } else if (activeView === 'security') {
         renderSecurity(credsStatus);
       } else if (activeView === 'diagnostics') {
-        const brokerStatus = await apiFetch('/api/broker/status');
+        const brokerStatus = await apiFetch(`/api/broker/status${q}`);
         if (seq !== refreshSeq) return;
         renderDiagnostics(overview, brokerStatus, edgeStatus, componentsData, latestDiagnostics);
       }
@@ -1377,6 +1382,20 @@
       if (err && err.statusCode !== 401) {
         setBanner(err.message || 'Failed to refresh Owner Console.', true);
       }
+    }
+  }
+
+  function renderActiveViewFromCache(view) {
+    if (view === 'overview' && stateCache.overview && stateCache.componentsData) {
+      renderOverview(stateCache.overview, stateCache.componentsData, stateCache.edgeStatus, stateCache.tasks, stateCache.events);
+    } else if (view === 'services' && stateCache.componentsData) {
+      renderServices(stateCache.componentsData, stateCache.brokerStatus, stateCache.edgeStatus, stateCache.connData, stateCache.petStatus);
+    } else if (view === 'activity' && (stateCache.tasks || stateCache.events)) {
+      renderActivity(stateCache.tasks, stateCache.events);
+    } else if (view === 'security' && stateCache.credsStatus) {
+      renderSecurity(stateCache.credsStatus);
+    } else if (view === 'diagnostics' && (stateCache.overview || stateCache.componentsData)) {
+      renderDiagnostics(stateCache.overview, stateCache.brokerStatus, stateCache.edgeStatus, stateCache.componentsData, latestDiagnostics);
     }
   }
 
@@ -1395,14 +1414,15 @@
     document.getElementById('view-title').textContent = VIEW_META[view].title;
     const subEl = document.getElementById('view-subtitle');
     if (subEl) subEl.textContent = VIEW_META[view].subtitle;
-    void refreshCurrentView();
+    renderActiveViewFromCache(view);
+    void refreshCurrentView({ forceRefresh: false });
   }
 
   async function init() {
     for (const btn of document.querySelectorAll('.nav-btn')) {
       btn.addEventListener('click', () => switchView(btn.dataset.view));
     }
-    document.getElementById('refresh-btn').addEventListener('click', () => { void refreshCurrentView(); });
+    document.getElementById('refresh-btn').addEventListener('click', () => { void refreshCurrentView({ forceRefresh: true }); });
     document.getElementById('quit-governance-btn').addEventListener('click', () => { void handleQuitGovernance(); });
     document.getElementById('theme-toggle-btn')?.addEventListener('click', () => toggleTheme());
     document.getElementById('cmd-palette-btn')?.addEventListener('click', () => openCommandPalette());

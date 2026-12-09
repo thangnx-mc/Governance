@@ -312,6 +312,7 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
   assert.ok(indexHtml.includes('id="confirm-modal"'));
   assert.ok(indexHtml.includes('id="cmd-modal"'));
   assert.equal(indexHtml.includes('id="logout-btn"'), false, 'Logout button must not be exposed in normal UI');
+  assert.equal(indexHtml.includes('Disable PET'), false, 'User-facing PET policy toggle must not be advertised in UI');
   assert.equal(appSource.includes('window.confirm'), false, 'Must use accessible in-app confirmation modal');
   assert.equal(appSource.includes('localStorage'), false);
   assert.equal(appSource.includes('sessionStorage'), false);
@@ -418,14 +419,15 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
 
   let slowProbeGate = null;
   const fetchHandler = async (url, init = {}) => {
+    const cleanUrl = String(url).split('?')[0];
     const method = (init.method || 'GET').toUpperCase();
     const body = init.body ? JSON.parse(init.body) : null;
-    calls.push({ url, method, headers: init.headers || {}, body });
+    calls.push({ url, cleanUrl, method, headers: init.headers || {}, body });
     const jsonRes = (status, obj) => ({ ok: status >= 200 && status < 300, status, json: async () => obj });
 
-    if (url === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_test_123' });
-    if (url === '/api/auth/launcher-exchange') return jsonRes(200, { ok: true, csrfToken: 'csrf_recovered_456' });
-    if (url === '/api/overview') {
+    if (cleanUrl === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_test_123' });
+    if (cleanUrl === '/api/auth/launcher-exchange') return jsonRes(200, { ok: true, csrfToken: 'csrf_recovered_456' });
+    if (cleanUrl === '/api/overview') {
       if (slowOverviewGate) {
         const gate = slowOverviewGate;
         slowOverviewGate = null;
@@ -434,14 +436,14 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
       }
       return jsonRes(200, makeOverviewPayload(currentScenario === 'degraded_paused' ? '2026-12-09T14:05:00.000Z' : '2026-12-09T14:00:00.000Z'));
     }
-    if (url === '/api/broker/status') {
+    if (cleanUrl === '/api/broker/status') {
       if (forceNextBrokerStatus401) {
         forceNextBrokerStatus401 = false;
         return jsonRes(401, { error: 'Authentication required.' });
       }
       return jsonRes(200, makeBrokerStatusPayload());
     }
-    if (url === '/api/credentials/status') {
+    if (cleanUrl === '/api/credentials/status') {
       return jsonRes(200, {
         roles: {
           owner: { ok: true, status: 'PROVISIONED', keyId: 'own-key-1', createdAt: '2026-12-09T10:00:00Z', aclOk: true },
@@ -450,7 +452,7 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
         },
       });
     }
-    if (url === '/api/edge/native-messaging/status') {
+    if (cleanUrl === '/api/edge/native-messaging/status') {
       return jsonRes(200, {
         status: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'VERIFIED_OK',
         registryStatus: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'REGISTERED',
@@ -461,23 +463,15 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
         detail: 'Edge Native Messaging check.',
       });
     }
-    if (url === '/api/lifecycle/components') return jsonRes(200, makeComponentsPayload());
-    if (url === '/api/pet/status') {
+    if (cleanUrl === '/api/lifecycle/components') return jsonRes(200, makeComponentsPayload());
+    if (cleanUrl === '/api/pet/status') {
       return jsonRes(200, {
         ok: true,
         policy: { petEnabled: petEnabledState, authoritative: true, updatedAt: '2026-12-09T14:00:00.000Z' },
         extensionConnected: null,
       });
     }
-    if (url === '/api/pet/disable') {
-      petEnabledState = false;
-      return jsonRes(200, { ok: true, policy: { petEnabled: false, authoritative: true } });
-    }
-    if (url === '/api/pet/enable') {
-      petEnabledState = true;
-      return jsonRes(200, { ok: true, policy: { petEnabled: true, authoritative: true } });
-    }
-    if (url === '/api/connections') {
+    if (cleanUrl === '/api/connections') {
       return jsonRes(200, {
         connections: [
           { component: 'Governance Broker HTTP API', endpointIdentity: 'http://127.0.0.1:5761', verifiedState: 'VERIFIED_OK' },
@@ -485,7 +479,7 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
         ],
       });
     }
-    if (url === '/api/tasks') {
+    if (cleanUrl === '/api/tasks') {
       return jsonRes(200, {
         ok: true,
         tasks: [
@@ -494,7 +488,7 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
         ],
       });
     }
-    if (url.startsWith('/api/events')) {
+    if (cleanUrl.startsWith('/api/events')) {
       return jsonRes(200, {
         ok: true,
         events: [
@@ -503,17 +497,17 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
         ],
       });
     }
-    if (url === '/api/diagnostics/run') {
+    if (cleanUrl === '/api/diagnostics/run') {
       return jsonRes(200, { checks: [{ name: 'Broker Health Check', status: 'PASS', latencyMs: 4, detail: 'ok=true' }] });
     }
-    if (url === '/api/mcp/probe' && slowProbeGate) {
+    if (cleanUrl === '/api/mcp/probe' && slowProbeGate) {
       await slowProbeGate.promise;
       return jsonRes(200, { ok: true });
     }
-    if (url.startsWith('/api/broker/') || url.startsWith('/api/mcp/') || url.startsWith('/api/extension/') || url === '/api/lifecycle/autostart') {
+    if (cleanUrl.startsWith('/api/broker/') || cleanUrl.startsWith('/api/mcp/') || cleanUrl.startsWith('/api/extension/') || cleanUrl === '/api/lifecycle/autostart') {
       return jsonRes(200, { ok: true });
     }
-    if (url === '/api/lifecycle/quit') {
+    if (cleanUrl === '/api/lifecycle/quit') {
       return jsonRes(200, { ok: true, quitting: true, brokerStopped: false, message: 'Owner Console stopped; Broker remains running.' });
     }
     return jsonRes(404, { error: 'Not found' });
@@ -556,24 +550,9 @@ test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management
   const stopCall = calls.find((c) => c.url === '/api/broker/stop');
   assert.ok(stopCall && stopCall.body.confirm === true);
 
-  // Disable PET -> modal -> POST /api/pet/disable -> UI reflects DISABLED_BY_OWNER and Overview degrades honestly.
-  const disablePetP = ui.getElementById('btn-pet-disable').click();
-  await flushMicrotasks(10);
-  assert.ok(ui.getElementById('confirm-modal-body').textContent.includes('PET_DISABLED'));
-  await ui.acceptConfirm();
-  await disablePetP;
-  await flushMicrotasks(25);
-  assert.ok(calls.some((c) => c.url === '/api/pet/disable' && c.body.confirm === true));
-  assert.ok(ui.getElementById('pet-management-card').textContent.includes('DISABLED_BY_OWNER'));
-
-  // Enable PET -> modal -> POST /api/pet/enable -> UI reflects READY.
-  const enablePetP = ui.getElementById('btn-pet-enable').click();
-  await flushMicrotasks(10);
-  await ui.acceptConfirm();
-  await enablePetP;
-  await flushMicrotasks(25);
-  assert.ok(calls.some((c) => c.url === '/api/pet/enable' && c.body.confirm === true));
-  assert.ok(ui.getElementById('pet-management-card').textContent.includes('READY'));
+  // User-facing PET enable/disable toggles are removed per GOV-P2-4.7 Phase 2 (PET stays enabled).
+  assert.equal(ui.getElementById('btn-pet-enable'), null);
+  assert.equal(ui.getElementById('btn-pet-disable'), null);
 
   // Duplicate guard on MCP probe.
   let releaseProbe;
@@ -922,13 +901,14 @@ test('GOV-P2-4.4-WIN: Real coordinator + server.js Quit Governance exits backend
 test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or Extension monitoring is paused', async () => {
   let mode = 'both_ready';
   const fetchHandler = async (url) => {
+    const cleanUrl = String(url).split('?')[0];
     const jsonRes = (status, obj) => ({
       ok: status >= 200 && status < 300,
       status,
       json: async () => obj,
     });
-    if (url === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_c1' });
-    if (url === '/api/overview') {
+    if (cleanUrl === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_c1' });
+    if (cleanUrl === '/api/overview') {
       return jsonRes(200, {
         checkedAt: '2026-12-09T17:00:00Z',
         brokerTarget: 'http://127.0.0.1:5761',
@@ -937,13 +917,13 @@ test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or E
         missingInterfaces: [],
       });
     }
-    if (url === '/api/edge/native-messaging/status') {
+    if (cleanUrl === '/api/edge/native-messaging/status') {
       return jsonRes(200, { status: 'VERIFIED_OK', registryStatus: 'REGISTERED', manifestExists: true, launcherExists: true, extensionIdConsistent: true });
     }
-    if (url.startsWith('/api/events')) return jsonRes(200, { ok: true, events: [] });
-    if (url === '/api/tasks') return jsonRes(200, { ok: true, tasks: [] });
-    if (url === '/api/connections') return jsonRes(200, { connections: [] });
-    if (url === '/api/lifecycle/components') {
+    if (cleanUrl.startsWith('/api/events')) return jsonRes(200, { ok: true, events: [] });
+    if (cleanUrl === '/api/tasks') return jsonRes(200, { ok: true, tasks: [] });
+    if (cleanUrl === '/api/connections') return jsonRes(200, { connections: [] });
+    if (cleanUrl === '/api/lifecycle/components') {
       const mcpPaused = mode === 'mcp_paused' || mode === 'both_paused';
       const extPaused = mode === 'ext_paused' || mode === 'both_paused';
       return jsonRes(200, {
@@ -1004,13 +984,14 @@ test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or E
 test('GOV-P2-4.5-C2: Diagnostics Edge NM group stays collapsed for VERIFIED_OK and expands on NOT_REGISTERED', async () => {
   let edgeNmStatus = 'VERIFIED_OK';
   const fetchHandler = async (url) => {
+    const cleanUrl = String(url).split('?')[0];
     const jsonRes = (status, obj) => ({
       ok: status >= 200 && status < 300,
       status,
       json: async () => obj,
     });
-    if (url === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_c2' });
-    if (url === '/api/overview') {
+    if (cleanUrl === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_c2' });
+    if (cleanUrl === '/api/overview') {
       return jsonRes(200, {
         checkedAt: '2026-12-09T17:30:00Z',
         brokerTarget: 'http://127.0.0.1:5761',
@@ -1019,10 +1000,10 @@ test('GOV-P2-4.5-C2: Diagnostics Edge NM group stays collapsed for VERIFIED_OK a
         missingInterfaces: [],
       });
     }
-    if (url === '/api/broker/status') {
+    if (cleanUrl === '/api/broker/status') {
       return jsonRes(200, { state: 'RUNNING_SUPERVISED', ownership: 'SUPERVISED', pid: 1111, port: 5761, health: { ok: true, paused: false, taskCount: 0 } });
     }
-    if (url === '/api/edge/native-messaging/status') {
+    if (cleanUrl === '/api/edge/native-messaging/status') {
       return jsonRes(200, {
         status: edgeNmStatus,
         registryStatus: edgeNmStatus === 'VERIFIED_OK' ? 'REGISTERED' : 'NOT_REGISTERED',
@@ -1031,7 +1012,7 @@ test('GOV-P2-4.5-C2: Diagnostics Edge NM group stays collapsed for VERIFIED_OK a
         extensionIdConsistent: edgeNmStatus === 'VERIFIED_OK',
       });
     }
-    if (url === '/api/lifecycle/components') {
+    if (cleanUrl === '/api/lifecycle/components') {
       return jsonRes(200, {
         checkedAt: '2026-12-09T17:30:00Z',
         manualStopFlags: { broker: false, mcp: false, extension: false },

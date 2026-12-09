@@ -1,10 +1,10 @@
 # GOV-P2-4.7 — Governance Desktop Companion & Browser-Independent Platform: Technical Research & Architecture (Revision R2 — Finalized)
 
-**Phase:** 1 — Research & Architecture Finalization R2  
-**Status:** `FINALIZED — ARCHITECT REVIEW PASS SUBJECT TO R2 CORRECTIONS; AWAITING PHASE 2 AUTHORIZATION`  
+**Phase:** 2 — Owner Console Performance Remediation, PET UI Cleanup & Companion Summary API  
+**Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`  
 **Repository:** `thangnx-mc/Governance`  
-**Baseline:** `dbf980fa289091c8b27e34ab226c4707ab8b41ae` (`GOV-P2-4.7` Revision R1)  
-**Implementation Status:** NOT AUTHORIZED (strictly Phase 1 architecture finalization; zero application source files modified)
+**Phase 2 Baseline:** `edd896fd31d4c029fc10bdd7d1a3cfb9c11206ad` (`GOV-P2-4.7` Revision R2)  
+**Implementation Status:** Phase 2 implemented & deployed; Phase 3+ NOT started (awaiting independent Architect review)
 
 ---
 
@@ -407,3 +407,66 @@ Reference: `https://learn.chatgpt.com/docs/pets`
 All Phase 1 architectural and product decisions are now locked (Section 13). Only the following external-runtime / future-phase items remain open:
 1. **Opera GX Native Messaging Runtime Verification (`[REQUIRES EXTERNAL VERIFICATION]`):** Opera GX Native Messaging registry resolution must be empirically verified on a real Opera GX installation before claiming full Opera GX support.
 2. **Mid-Execution Worker Clarification State:** Governance Broker currently has 8 task states and no `WAITING_FOR_USER_INPUT` state; until P3 Runner adds one, `NEEDS_INPUT` in the Companion Activity Tray maps strictly to `AWAITING_APPROVAL` and `INTERRUPTED`.
+
+---
+
+## 18. Phase 2 Implementation Evidence & Verification
+
+### 18.1 Modified & Created Files
+- `implementation/extension-host/src/dpapi.js` — Added `verifyRestrictiveAclsBatch(targetPaths)` to verify multiple DPAPI credential file ACLs in a single `powershell.exe` process while keeping `verifyRestrictiveAcl()` intact.
+- `implementation/owner-console/src/broker-supervisor.js` — Added batched ACL verification + 30s TTL/single-flight caching (with `fs.promises.stat` fingerprint invalidation) in `getCredentialsStatus()`, `mtimeMs:size` DPAPI decrypt caching in `getOwnerTokenForHealth()`, 2s single-flight TTL coalescing in `getStatus()` with immediate invalidation on Broker mutations and supervised child exit, `forceRefresh` support, and zero-I/O `getCachedStatusSnapshot()`.
+- `implementation/owner-console/src/autostart-coordinator.js` — Passed `{ forceRefresh }` from `getComponentsStatus()` to `supervisor.getStatus()`.
+- `implementation/owner-console/src/server.js` — Added 30s TTL + single-flight caching for `inspectEdgeNativeMessaging()`, `forceRefresh=1` query support across status/overview endpoints, and authenticated `GET /api/companion/summary` (`Host` + `gov_session` protected, zero PowerShell spawns, strict 8-state → 4-bucket + `ARCHIVED` mapping and Broker fault separation).
+- `implementation/owner-console/public/index.html` — Updated `#cmd-search` placeholder to remove `Disable PET`.
+- `implementation/owner-console/public/styles.css` — Added `.telemetry-pre { max-height: 350px; overflow: auto; }`.
+- `implementation/owner-console/public/app.js` — Removed `#btn-pet-enable` and `#btn-pet-disable` toggles, wrapped `3. Bridge Readiness Probe Telemetry` in collapsed-by-default `<details id="diagnostics-probes-section">` with `#btn-copy-telemetry` and `.telemetry-pre`, added synchronous `renderActiveViewFromCache(view)` in `switchView()`, and wired manual Refresh / Command Palette refresh to `?forceRefresh=1`.
+- `implementation/owner-console/test/dashboard.test.js` — Normalized `?forceRefresh=1` query parsing in mock fetch handlers and updated `GOV-P2-4.6` UI assertions to verify PET toggle removal.
+- `implementation/owner-console/test/phase2.test.js` — Added automated acceptance tests for `verifyRestrictiveAclsBatch`, Supervisor TTL/single-flight/mutation invalidation/token caching, Edge NM TTL/`forceRefresh=1`, `GET /api/companion/summary` security/schema/8-state mapping/fault separation/latency, and UI cached tab rendering + collapsed telemetry + Copy button.
+
+### 18.2 Automated Test & Regression Results
+All test runs were executed after the final source edits on Windows (`node --test`):
+
+| Suite Command | Result | Pass / Fail / Skip | Duration |
+|---|---|---|---|
+| `node --test implementation/owner-console/test/phase2.test.js` | **PASS** | `4 / 0 / 0` | `20,432.66 ms` |
+| `node --test implementation/owner-console/test/phase2.test.js implementation/owner-console/test/dashboard.test.js` | **PASS** | `9 / 0 / 0` | `20,607.74 ms` |
+| `node --test implementation/owner-console/test/autostart.test.js` | **PASS** | `3 / 0 / 0` | `41,883.35 ms` |
+| `node --test implementation/owner-console/test/probes.test.js implementation/owner-console/test/launcher.test.js` | **PASS** | `22 / 0 / 0` | `114,291.90 ms` |
+| `node --test implementation/broker/test/ef51.test.js implementation/broker/test/pet-policy.test.js` | **PASS** | `9 / 0 / 0` | `1,884.84 ms` |
+| `node --test implementation/extension-host/test/host.test.js` | **PASS** | `20 / 0 / 0` | `80,684.82 ms` |
+| `node --test implementation/owner-console/test/owner-console.test.js implementation/owner-console/test/lifecycle.test.js` *(within `task-6615`)* | **PASS** | `11 / 0 / 0` *(within 14/15 run where `autostart.test.js` `GOV-P2-4.2-WIN` failed once under parallel CPU contention with `host.test.js`, then passed `3/3` standalone)* | `85,667.20 ms` |
+
+- *Note on `implementation/broker/test/phase1.test.js`:* `phase1.test.js` is a standalone non-`node:test` script that targets `127.0.0.1:5761`, which is occupied by the running production Broker (`PID 13680`); it is excluded from `node --test` isolated runs.
+- *Orphaned Process Check:* Post-test `Win32_Process` inspection confirmed zero orphaned test `server.js`, `broker.js`, `broker-mcp.js`, or `host.js` processes.
+
+### 18.3 Measured Performance & Caching Evidence
+- **Batched ACL & 30s TTL (`phase2.test.js`):** 3 provisioned DPAPI credential files verified in **1** batched call (`verifyRestrictiveAclsBatch`), concurrent calls coalesced to **1** call, repeated calls within 30s TTL triggered **0** additional ACL calls, and `forceRefresh: true` bypassed TTL cleanly.
+- **Supervisor `getStatus()` 2s Single-Flight TTL (`phase2.test.js`):** 3 concurrent `getStatus()` calls coalesced to **1** `checkTcpPortFn` call; subsequent poll within 2s triggered **0** calls; `adoptExternalBroker()` mutation immediately invalidated the cache within TTL.
+- **Owner Token DPAPI Cache (`phase2.test.js`):** Repeated `getOwnerTokenForHealth()` calls triggered **1** `dpapiUnprotect` call until `rotateRoleCredential('owner')` changed file `mtimeMs:size`.
+- **Edge NM 30s TTL (`phase2.test.js`):** Repeated `GET /api/edge/native-messaging/status` triggered **1** inspection; `?forceRefresh=1` triggered fresh inspection.
+- **`GET /api/companion/summary` (`phase2.test.js`):** Completed in `< 50 ms` with **0** `supervisor.getStatus()` / PowerShell spawns (`401` when unauthenticated, `403` on invalid `Host`).
+
+### 18.4 Official Deployment, SHA256 Parity & Production Safety
+- **Pre-Deployment Graceful Quit:** Authenticated `POST /api/lifecycle/quit` (`{ confirm: true }`) cleanly exited installed Owner Console (`PID 30652` + `PID 17152`) with `brokerStopped: false`.
+- **Installer Execution:** `powershell -ExecutionPolicy Bypass -File implementation\owner-console\packaging\install-governance.ps1` exited `0` (`Installed Governance to C:\Users\nguye\AppData\Local\Governance\App`).
+- **SHA256 Parity (Repo vs. `%LOCALAPPDATA%\Governance\App`):** All 8 verified artifacts matched (`match=True`):
+  - `implementation\owner-console\public\app.js`: `179BBDA6D0CCC100434FDC2DF421E02DB4FF895B1D9803164A1151481D303967`
+  - `implementation\owner-console\public\index.html`: `B7FE3920324C36E984361EDD609C8599D183803430E7072F4BC2B90843214C4B`
+  - `implementation\owner-console\public\styles.css`: `60867E452BCA2A85C1F7F6E9FD9CB954F2E2DA6AB7545CD4A6D3A3BA8FBC2589`
+  - `implementation\owner-console\src\server.js`: `7185C6FE308B4DF9CE5B35F720BF201C7B3BE5047C25C0698C245779A2E8E9CD`
+  - `implementation\owner-console\src\broker-supervisor.js`: `6A24F4B9AB85D683CAC402875C23D9DEDB849D43754F91C2A0EE61562D0D1F27`
+  - `implementation\owner-console\src\autostart-coordinator.js`: `409F043FEA792821ECCA96A920DF4B36B1F7384707E6222C7D31C870D4642B65`
+  - `implementation\extension-host\src\dpapi.js`: `73F306A4D04EA5D679F6277AB86EDEB81E77C2960F6E08AE1DE587435F0CDF1D`
+  - `GovernanceLauncher.exe`: `8D66D8E9673D917D697E4634898477A927A9B627ED01AAA2710849374E82AD04`
+- **Shortcuts Verified:** Desktop (`Governance.lnk`) and Start Menu (`Governance\Governance.lnk`) both target `C:\Users\nguye\AppData\Local\Governance\App\GovernanceLauncher.exe`.
+- **Production Safety Status (Pre == Post Unchanged):**
+  - `owner-token.dpapi.json`: `4B4A322AA767541DC32B4BBE17703A6FD6DE8653A27CB17264E95688BEF04DCF` (unchanged)
+  - `worker-token.dpapi.json`: `B4A2CAC3140AF60B1AD6F1B8387558CC4E4FC767072763491B3A92DD6473CEE0` (unchanged)
+  - `pet-token.dpapi.json`: `A4FA9B560E0BDF2F3B417E28165695717336706FDF9294BD143D8667D2860321` (unchanged)
+  - Edge HKCU Native Messaging: `C:\Users\nguye\AppData\Local\Governance\native-messaging\com.governance.broker_bridge.edge.json` (unchanged)
+  - Broker `petEnabled: true` policy preserved; zero weakened auth/CSRF/Origin/Host/Named Pipe controls.
+- **Runtime Artifacts Note:** Pre-existing untracked runtime directory `implementation/broker/state/` remains untouched and unstaged.
+- **Owner Manual Verification Checklist:**
+  1. Launch Governance from Desktop `Governance.lnk` and verify instant tab switching across `Overview`, `Services & Integrations`, `Activity`, `Security & Credentials`, and `Diagnostics & Recovery`.
+  2. Verify `Services & Integrations` no longer displays `Enable PET` / `Disable PET` buttons while PET Extension Bridge remains `READY`.
+  3. Verify `Diagnostics & Recovery` → `3. Bridge Readiness Probe Telemetry` is collapsed by default and expands into a bounded scrollable view with `Copy Telemetry`.

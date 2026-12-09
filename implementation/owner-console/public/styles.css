@@ -719,6 +719,11 @@ body {
   font-weight: 600;
 }
 
+.telemetry-pre {
+  max-height: 350px;
+  overflow: auto;
+}
+
 /* Modals & Command Palette */
 .modal-backdrop {
   position: fixed;

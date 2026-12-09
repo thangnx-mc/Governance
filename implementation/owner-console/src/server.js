@@ -146,6 +146,38 @@ function createOwnerConsoleServer(options = {}) {
   const inspectEdgeNmFn = typeof options.inspectEdgeNativeMessagingFn === 'function'
     ? options.inspectEdgeNativeMessagingFn
     : () => inspectEdgeNativeMessaging(options.edgeInspectOptions);
+  const edgeNmCacheTtlMs = Number.isInteger(options.edgeNmCacheTtlMs) && options.edgeNmCacheTtlMs >= 0
+    ? options.edgeNmCacheTtlMs
+    : 30000;
+  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+  let edgeNmCache = { value: null, expiresAt: 0 };
+  let edgeNmInFlight = null;
+
+  async function getEdgeNativeMessagingStatus({ forceRefresh = false } = {}) {
+    if (!forceRefresh && edgeNmCacheTtlMs > 0 && edgeNmCache.value && nowFn() < edgeNmCache.expiresAt) {
+      return edgeNmCache.value;
+    }
+    if (!forceRefresh && edgeNmInFlight) {
+      return edgeNmInFlight;
+    }
+    const run = async () => {
+      const res = await inspectEdgeNmFn();
+      if (edgeNmCacheTtlMs > 0) {
+        edgeNmCache = {
+          value: res,
+          expiresAt: nowFn() + edgeNmCacheTtlMs,
+        };
+      }
+      return res;
+    };
+    if (forceRefresh) {
+      return run();
+    }
+    edgeNmInFlight = run().finally(() => {
+      edgeNmInFlight = null;
+    });
+    return edgeNmInFlight;
+  }
   const bridgeProbes = options.bridgeProbes !== undefined
     ? options.bridgeProbes
     : createBridgeProbes({
@@ -212,7 +244,7 @@ function createOwnerConsoleServer(options = {}) {
     };
   }
 
-  async function fetchOverview() {
+  async function fetchOverview({ forceRefresh = false } = {}) {
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
     const healthRes = await client.getHealth();
@@ -232,7 +264,7 @@ function createOwnerConsoleServer(options = {}) {
     }
 
     const warnings = [];
-    const credSummary = await supervisor.getCredentialsStatus();
+    const credSummary = await supervisor.getCredentialsStatus({ forceRefresh });
     if (!client.hasTokenConfigured() && !credSummary.roles.owner.ok) {
       warnings.push('Owner credential is not provisioned in DPAPI store and BROKER_OWNER_TOKEN is not set; authenticated Broker endpoints will return 401.');
     }
@@ -587,6 +619,90 @@ function createOwnerConsoleServer(options = {}) {
     return { executedAt: startedAt, checks };
   }
 
+  function mapTaskStateToCompanionBucket(state) {
+    if (state === 'RUNNING' || state === 'CANCELLING' || state === 'QUEUED') return 'RUNNING';
+    if (state === 'AWAITING_APPROVAL' || state === 'INTERRUPTED') return 'NEEDS_INPUT';
+    if (state === 'COMPLETED') return 'READY';
+    if (state === 'FAILED') return 'BLOCKED';
+    if (state === 'CANCELLED') return 'ARCHIVED';
+    return 'BLOCKED';
+  }
+
+  async function fetchCompanionSummary() {
+    const generatedAt = new Date(nowFn()).toISOString();
+    const snap = typeof supervisor.getCachedStatusSnapshot === 'function'
+      ? supervisor.getCachedStatusSnapshot()
+      : null;
+    const healthRes = await client.getHealth();
+    const healthy = Boolean(healthRes && healthRes.ok && healthRes.data && healthRes.data.ok === true);
+    const paused = Boolean(healthRes && healthRes.ok && healthRes.data && healthRes.data.paused === true);
+
+    const tasksRes = healthy ? await client.getTasks() : null;
+    const rawTasks = tasksRes && tasksRes.ok && Array.isArray(tasksRes.data?.tasks)
+      ? tasksRes.data.tasks
+      : [];
+
+    const counts = {
+      running: 0,
+      needsInput: 0,
+      ready: 0,
+      blocked: 0,
+      unreadAttention: 0,
+    };
+
+    const mappedTasks = [];
+    for (const raw of rawTasks) {
+      const s = sanitizeTask(raw);
+      if (!s) continue;
+      const bucket = mapTaskStateToCompanionBucket(s.state);
+      if (bucket === 'RUNNING') counts.running += 1;
+      else if (bucket === 'NEEDS_INPUT') counts.needsInput += 1;
+      else if (bucket === 'READY') counts.ready += 1;
+      else if (bucket === 'BLOCKED') counts.blocked += 1;
+
+      if (mappedTasks.length < 25) {
+        mappedTasks.push({
+          id: s.id,
+          title: s.summary || s.resultSummary || s.id,
+          state: s.state,
+          companionBucket: bucket,
+          updatedAt: s.updatedAt || s.createdAt || null,
+        });
+      }
+    }
+
+    const snapState = snap && snap.state ? snap.state : null;
+    const state = healthy
+      ? (snapState === 'RUNNING_SUPERVISED' || snapState === 'ATTACHED_EXTERNAL' ? snapState : 'ATTACHED_EXTERNAL')
+      : (snapState && snapState !== 'RUNNING_SUPERVISED' && snapState !== 'ATTACHED_EXTERNAL' ? snapState : 'UNREACHABLE');
+    const fault = !healthy || paused || ['ERROR', 'PORT_CONFLICT', 'CREDENTIAL_ERROR', 'STALE_LOCK_DETECTED', 'STOPPED'].includes(state);
+
+    const warnings = [];
+    if (!healthy) {
+      warnings.push(`Broker health check failed: ${redactString((healthRes && healthRes.error) || 'Broker unavailable')}`);
+    } else if (paused) {
+      warnings.push('Broker queue is currently PAUSED.');
+    }
+    if (snap && snap.lastError && snap.lastError.message) {
+      warnings.push(redactString(snap.lastError.message));
+    }
+
+    counts.unreadAttention = counts.needsInput + counts.blocked + (fault ? 1 : 0);
+
+    return {
+      generatedAt,
+      broker: {
+        state,
+        healthy,
+        paused,
+        fault,
+      },
+      counts,
+      tasks: mappedTasks,
+      warnings,
+    };
+  }
+
   const server = http.createServer(async (req, res) => {
     const boundPort = server.address() ? server.address().port : port;
     const isMutation = req.method !== 'GET' && req.method !== 'HEAD';
@@ -746,8 +862,14 @@ function createOwnerConsoleServer(options = {}) {
           sendJson(res, 200, { ok: true }, { 'set-cookie': auth.formatClearSessionCookie() });
           return;
         }
+        const forceRefresh = url.searchParams.get('forceRefresh') === '1';
+
         if (req.method === 'GET' && p === '/api/overview') {
-          sendJson(res, 200, await fetchOverview());
+          sendJson(res, 200, await fetchOverview({ forceRefresh }));
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/companion/summary') {
+          sendJson(res, 200, await fetchCompanionSummary());
           return;
         }
         if (req.method === 'GET' && p === '/api/connections') {
@@ -769,19 +891,19 @@ function createOwnerConsoleServer(options = {}) {
           return;
         }
         if (req.method === 'GET' && p === '/api/broker/status') {
-          sendJson(res, 200, await supervisor.getStatus());
+          sendJson(res, 200, await supervisor.getStatus({ forceRefresh }));
           return;
         }
         if (req.method === 'GET' && p === '/api/credentials/status') {
-          sendJson(res, 200, await supervisor.getCredentialsStatus());
+          sendJson(res, 200, await supervisor.getCredentialsStatus({ forceRefresh }));
           return;
         }
         if (req.method === 'GET' && p === '/api/edge/native-messaging/status') {
-          sendJson(res, 200, await inspectEdgeNmFn());
+          sendJson(res, 200, await getEdgeNativeMessagingStatus({ forceRefresh }));
           return;
         }
         if (req.method === 'GET' && p === '/api/lifecycle/components') {
-          sendJson(res, 200, await coordinator.getComponentsStatus());
+          sendJson(res, 200, await coordinator.getComponentsStatus({ forceRefresh }));
           return;
         }
         if (req.method === 'POST' && p === '/api/lifecycle/autostart') {
@@ -898,9 +1020,9 @@ function createOwnerConsoleServer(options = {}) {
         }
         if (req.method === 'GET' && p === '/api/pet/status') {
           const [comp, creds, edgeNm] = await Promise.all([
-            coordinator.getComponentsStatus(),
-            supervisor.getCredentialsStatus(),
-            inspectEdgeNmFn(),
+            coordinator.getComponentsStatus({ forceRefresh }),
+            supervisor.getCredentialsStatus({ forceRefresh }),
+            getEdgeNativeMessagingStatus({ forceRefresh }),
           ]);
           const policy = typeof coordinator.getPetPolicySnapshot === 'function'
             ? coordinator.getPetPolicySnapshot()

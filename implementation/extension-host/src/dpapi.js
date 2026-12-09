@@ -295,6 +295,73 @@ async function verifyRestrictiveAcl(targetPath) {
   return result;
 }
 
+async function verifyRestrictiveAclsBatch(targetPaths) {
+  if (!Array.isArray(targetPaths) || targetPaths.length === 0) {
+    return {};
+  }
+  const uniquePaths = Array.from(new Set(targetPaths.filter((p) => typeof p === 'string' && p.trim())));
+  if (uniquePaths.length === 0) {
+    return {};
+  }
+
+  const script = [
+    '$ErrorActionPreference = "Stop"',
+    '$raw = [Console]::In.ReadToEnd()',
+    '$inputObj = $raw | ConvertFrom-Json',
+    '$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
+    '$sysSid = "S-1-5-18"',
+    '$fullRight = [System.Security.AccessControl.FileSystemRights]::FullControl',
+    '$results = @{}',
+    'foreach ($p in @($inputObj.paths)) {',
+    '  if ([string]::IsNullOrWhiteSpace($p)) { continue }',
+    '  try {',
+    '    $acl = (Get-Item -LiteralPath $p -Force).GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)',
+    '    $sids = @()',
+    '    $bad = @()',
+    '    foreach ($r in $acl.Access) {',
+    '      $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value',
+    '      if ($r.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { $bad += "NonAllow:$sid" }',
+    '      elseif ($sid -ne $userSid -and $sid -ne $sysSid) { $bad += "UnexpectedSid:$sid" }',
+    '      elseif ($r.FileSystemRights -ne $fullRight) { $bad += "UnexpectedRights:$sid" }',
+    '      elseif ($sids -contains $sid) { $bad += "DuplicateRule:$sid" }',
+    '      else { $sids += $sid }',
+    '    }',
+    '    $ok = $acl.AreAccessRulesProtected -and ($bad.Count -eq 0) -and ($sids.Count -eq 2) -and ($sids -contains $userSid) -and ($sids -contains $sysSid)',
+    '    $results[$p] = @{ ok = $ok; protected = $acl.AreAccessRulesProtected; allowedSids = @($sids | Select-Object -Unique); bad = $bad }',
+    '  } catch {',
+    '    $results[$p] = @{ ok = $false; error = $_.Exception.Message }',
+    '  }',
+    '}',
+    '$results | ConvertTo-Json -Compress -Depth 4',
+  ].join('\n');
+
+  const out = {};
+  try {
+    const raw = await runPowerShellStdin(script, JSON.stringify({ paths: uniquePaths }));
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Unexpected batch ACL verification output.');
+    }
+    for (const p of uniquePaths) {
+      const entry = Object.prototype.hasOwnProperty.call(parsed, p) ? parsed[p] : null;
+      if (entry && entry.ok === true) {
+        out[p] = entry;
+      } else {
+        out[p] = {
+          ok: false,
+          error: (entry && entry.error) || `NTFS ACL policy check failed on ${p}.`,
+        };
+      }
+    }
+  } catch (err) {
+    const msg = err && err.message ? err.message : 'Batch ACL verification failed.';
+    for (const p of uniquePaths) {
+      out[p] = { ok: false, error: msg };
+    }
+  }
+  return out;
+}
+
 function validateEnvelope(parsed, expectedEntropyTag = DPAPI_ENTROPY_TAG) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new CredentialProviderError('CREDENTIAL_CORRUPT', 'Credential envelope must be a JSON object.');
@@ -617,6 +684,7 @@ module.exports = {
   dpapiUnprotect,
   applyRestrictiveAcl,
   verifyRestrictiveAcl,
+  verifyRestrictiveAclsBatch,
   validateEnvelope,
   readAndDecryptRoleFile,
   provisionRoleCredential,
