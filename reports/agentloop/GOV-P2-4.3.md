@@ -186,3 +186,29 @@
   - `implementation/broker/test/ef51.test.js`: 7/7 pass (exit 0)
   - `implementation/broker/test/phase1.test.js`: 1/1 pass (exit 0)
   - Port `5762`: no listening socket; production `pet-token.dpapi.json` (`556` bytes) and `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` untouched.
+
+## 11. GOV-P2-4.3-C1-R5 — Atomic Two-Phase Resume Handoff & Post-Resume Failure Cleanup
+
+- **Finding Resolved:** In `C1-R4`, the helper set `handedOff = true` and exited the control pipe immediately after sending `RESUMED|<pid>`, leaving a window where JavaScript timeout, socket disconnect, or parse failure could fail `abortAndWaitForCleanup()` while the helper remained indefinitely in `WaitForSingleObject(pi.hProcess, INFINITE)` with a live probe process.
+- **Two-Phase Ownership Handoff Protocol (`spawnWithWin32Anchor` in `implementation/owner-console/src/bridge-probes.js`):**
+  1. `AWAITING_ANCHOR`: Helper creates target suspended (`CREATE_SUSPENDED | CREATE_NO_WINDOW`), captures `pid` + `GetProcessTimes(pi.hProcess)`, sends `ANCHOR|<helperPid>|<authToken>|<pid>|<ctIso>`, and awaits exact `RESUME|<pid>`. Helper retains full target cleanup ownership.
+  2. `AWAITING_RESUMED`: JavaScript validates `helperPid === wrapper.pid`, constant-time `authToken`, positive integer `pid`, and parseable `ctIso`, then sends `RESUME|<pid>`. Helper calls `ResumeThread(pi.hThread)` (`resumed = true`, **`handedOff` remains `false`**) and sends exact `RESUMED|<pid>` (or `RESUME_FAILED|<pid>` after `CleanupTarget` on failure).
+  3. `AWAITING_COMMIT_ACK`: JavaScript validates exact `RESUMED|<pid>` via `parseExactPidMessage()` (rejecting wrong PID, extra fields, and out-of-order `OWNERSHIP_COMMITTED`) and sends `COMMIT_OWNERSHIP|<pid>|<authToken>`. Helper waits up to `commitTimeoutMs` (default `2000`ms, bounded `[200..5000]`) on the authenticated pipe.
+  4. `COMMITTED`: Only after receiving exact `COMMIT_OWNERSHIP|<pid>|<authToken>`, helper writes `OWNERSHIP_COMMITTED|<pid>`, sets `handedOff = true`, closes the control pipe, and enters `WaitForSingleObject(pi.hProcess, INFINITE)`. JavaScript validates exact `OWNERSHIP_COMMITTED|<pid>` before resolving `{ ok: true }`. Any duplicate/replayed commit messages are rejected and ignored (`DUPLICATE_COMMIT_ACK`, `DUPLICATE_OR_LATE_ANCHOR`).
+- **Failure Paths & Bounded Cleanup:**
+  - Any failure before `COMMITTED` — pre-resume (`FAIL_BEFORE_CREATE_PROCESS`, `FAIL_AFTER_CREATE_PROCESS_BEFORE_CONNECT`, `FAIL_AFTER_CONNECT_BEFORE_ANCHOR`, `FAIL_RESUME_THREAD`) or post-resume (`DELAY_AFTER_RESUME_MS` timeout, `DISCONNECT_AFTER_RESUME` socket close/error, lost/dropped `COMMIT_OWNERSHIP`, malformed/wrong-PID `RESUMED`, out-of-order `OWNERSHIP_COMMITTED`, or `ABORT` during commit wait) — triggers `CleanupTarget(pi.hProcess, pid, resumed, reason)` in the helper, calling `TerminateProcess(pi.hProcess, 1)` + `WaitForSingleObject(pi.hProcess, 3500)` and emitting `ANCHOR_CLEANUP|TARGET_TERMINATED|<pid>|Post-resume: ...` (or `TARGET_CLEANUP_FAILED|<pid>|...` if wait fails).
+  - JavaScript `abortAndWaitForCleanup()` never relies on closing `stdin` to stop a resumed target, never calls `wrapper.kill('SIGKILL')`, waits up to `cleanupTimeoutMs`, and requires `!helperStillAlive` + `ANCHOR_CLEANUP|NO_TARGET` or `ANCHOR_CLEANUP|TARGET_TERMINATED|<matchingPid>`; otherwise it fails closed with `SPAWN_ANCHOR_CLEANUP_UNVERIFIED`.
+- **Limitations:** If `OWNERSHIP_COMMITTED|<pid>` is lost in transit *after* the helper sets `handedOff = true`, or if an external party forcibly kills the helper before it emits `ANCHOR_CLEANUP|...`, JavaScript cannot confirm target exit via the helper ack and fails closed with `SPAWN_ANCHOR_CLEANUP_UNVERIFIED` (`cleanup.ok = false`).
+- **C1-R5 Regression Coverage (`probes.test.js`):**
+  - `GOV-P2-4.3-C1-R5` (`implementation/owner-console/test/probes.test.js`) exercises real Windows processes and independent `inspectWindowsProcess()` verification for all 10 scenarios: (1) normal two-phase handoff -> `FOUND` -> terminated -> `NOT_FOUND`; (2) JS timeout after `ResumeThread` before `RESUMED` (`SPAWN_ANCHOR_TIMEOUT`, `Post-resume`, `TARGET_TERMINATED`, `NOT_FOUND`); (3) lost `COMMIT_OWNERSHIP` ack (`SPAWN_PIPE_DISCONNECTED`, `Post-resume`, `TARGET_TERMINATED`, `NOT_FOUND`); (4) socket disconnect immediately after `ResumeThread` (`SPAWN_PIPE_DISCONNECTED`, `Post-resume`, `TARGET_TERMINATED`, `NOT_FOUND`); (5) wrong-PID and malformed `RESUMED` (`SPAWN_RESUMED_INVALID`, `TARGET_TERMINATED`, `NOT_FOUND`); (6) out-of-order `OWNERSHIP_COMMITTED` (`SPAWN_CONTROL_OUT_OF_ORDER`, `NOT_FOUND`) + duplicate `COMMIT_OWNERSHIP`/`OWNERSHIP_COMMITTED` + rogue replay rejected (`NOT_FOUND`); (7) `ABORT` while helper awaits commit (`SPAWN_COMMIT_ABORTED`, `Post-resume`, `TARGET_TERMINATED`, `NOT_FOUND`); (8) `SIMULATE_TARGET_CLEANUP_TIMEOUT` -> explicit `SPAWN_ANCHOR_CLEANUP_UNVERIFIED` / `TARGET_CLEANUP_FAILED`; (9 & 10) MCP & Extension Host post-resume abort parity with zero leaked targets.
+- **Sequential Windows Verification Results (R5-06):**
+  - `implementation/owner-console/test/probes.test.js`: 8/8 pass (exit 0)
+  - `implementation/owner-console/test/autostart.test.js`: 3/3 pass (exit 0)
+  - `implementation/owner-console/test/owner-console.test.js`: 7/7 pass (exit 0)
+  - `implementation/owner-console/test/launcher.test.js`: 11/11 pass (exit 0)
+  - `implementation/owner-console/test/lifecycle.test.js`: 5/5 pass (exit 0)
+  - `implementation/extension-host/test/host.test.js`: 19/19 pass (exit 0)
+  - `implementation/browser-extension/test/extension.test.js`: 10/10 pass (exit 0)
+  - `implementation/broker/test/ef51.test.js`: 7/7 pass (exit 0)
+  - `implementation/broker/test/phase1.test.js`: 1/1 pass (exit 0)
+  - Port `5762`: no listening socket; production `pet-token.dpapi.json` (`556` bytes, `12/8/2026 2:51:28 PM`) and `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge` untouched.

@@ -498,6 +498,15 @@ async function cleanupProbeChild(child, identityRecord, deps = {}) {
   return res;
 }
 
+function parseExactPidMessage(line, expectedType, expectedPid) {
+  if (typeof line !== 'string') return false;
+  const parts = line.split('|');
+  if (parts.length !== 2) return false;
+  if (parts[0] !== expectedType) return false;
+  if (!/^\d+$/.test(parts[1])) return false;
+  return Number(parts[1]) === expectedPid;
+}
+
 function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
   const anchorTimeoutMs = Number.isInteger(spawnOptions.anchorTimeoutMs) && spawnOptions.anchorTimeoutMs > 0
     ? spawnOptions.anchorTimeoutMs
@@ -505,6 +514,10 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
   const cleanupTimeoutMs = Number.isInteger(spawnOptions.cleanupTimeoutMs) && spawnOptions.cleanupTimeoutMs > 0
     ? spawnOptions.cleanupTimeoutMs
     : 4000;
+  const rawCommitTimeout = Number.isInteger(spawnOptions.commitTimeoutMs) && spawnOptions.commitTimeoutMs > 0
+    ? spawnOptions.commitTimeoutMs
+    : 2000;
+  const commitTimeoutMs = Math.max(200, Math.min(5000, rawCommitTimeout));
   const resolvedExe = path.resolve(exePath);
   const scriptArgs = Array.isArray(args) ? args : [];
   const cmdLine = [`"${resolvedExe}"`, ...scriptArgs.map((a) => `"${String(a).replace(/"/g, '\\"')}"`)].join(' ');
@@ -515,7 +528,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
   const pipePath = `\\\\.\\pipe\\${pipeShortName}`;
   const authToken = crypto.randomBytes(32).toString('hex');
 
-  // Pipe name and per-invocation authToken are passed strictly via private stdin pipe, never CLI/env/logs.
+  // Pipe name, authToken, and commitTimeoutMs are passed strictly via private stdin pipe, never CLI/env/logs.
   const psScript = [
     '$ErrorActionPreference = "Stop"',
     '$cfgLine = [Console]::In.ReadLine()',
@@ -569,26 +582,33 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '      char c = (char)buf[0];',
     '      if (c == \'\\n\') return sb.ToString().Trim();',
     '      if (c != \'\\r\') sb.Append(c);',
-    '      if (sb.Length > 256) return null;',
+    '      if (sb.Length > 512) return null;',
     '    }',
     '    return null;',
     '  }',
-    '  private static void CleanupSuspendedTarget(IntPtr hProcess, int pid, string reason) {',
+    '  private static void CleanupTarget(IntPtr hProcess, int pid, bool resumed, string reason, bool simulateWaitTimeout = false) {',
+    '    string prefix = resumed ? "Post-resume: " : "Pre-resume: ";',
     '    if (hProcess == IntPtr.Zero) {',
-    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|" + reason);',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|" + prefix + reason);',
     '      return;',
     '    }',
-    '    try { TerminateProcess(hProcess, 1); } catch {}',
+    '    if (simulateWaitTimeout) {',
+    '      uint sw = WaitForSingleObject(hProcess, 50);',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|TARGET_CLEANUP_FAILED|" + pid + "|TermOk=False;WaitResult=" + sw + ";" + prefix + reason);',
+    '      return;',
+    '    }',
+    '    bool termOk = false;',
+    '    try { termOk = TerminateProcess(hProcess, 1); } catch {}',
     '    uint w = WaitForSingleObject(hProcess, 3500);',
     '    if (w == 0) {',
-    '      Console.Error.WriteLine("ANCHOR_CLEANUP|TARGET_TERMINATED|" + pid + "|" + reason);',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|TARGET_TERMINATED|" + pid + "|" + prefix + reason);',
     '    } else {',
-    '      Console.Error.WriteLine("ANCHOR_CLEANUP|TARGET_CLEANUP_FAILED|" + pid + "|WaitResult=" + w + ";" + reason);',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|TARGET_CLEANUP_FAILED|" + pid + "|TermOk=" + termOk + ";WaitResult=" + w + ";" + prefix + reason);',
     '    }',
     '  }',
-    '  public static int Run(string pipeName, string authToken, string exe, string cmdLine, string cwd, string faultStage) {',
+    '  public static int Run(string pipeName, string authToken, string exe, string cmdLine, string cwd, string faultStage, int commitTimeoutMs) {',
     '    if (faultStage == "FAIL_BEFORE_CREATE_PROCESS") {',
-    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|Injected failure before CreateProcessW");',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|Pre-resume: Injected failure before CreateProcessW");',
     '      return 128;',
     '    }',
     '    if (faultStage == "UNEXPECTED_EXIT_WITHOUT_ACK") {',
@@ -603,15 +623,16 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '    PROCESS_INFORMATION pi;',
     '    var sbCmd = new StringBuilder(cmdLine);',
     '    if (!CreateProcessW(exe, sbCmd, IntPtr.Zero, IntPtr.Zero, true, 0x00000004u | 0x08000000u, IntPtr.Zero, cwd, ref si, out pi)) {',
-    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|CreateProcessW failed: " + Marshal.GetLastWin32Error());',
+    '      Console.Error.WriteLine("ANCHOR_CLEANUP|NO_TARGET|0|Pre-resume: CreateProcessW failed: " + Marshal.GetLastWin32Error());',
     '      return 127;',
     '    }',
+    '    bool resumed = false;',
     '    bool handedOff = false;',
     '    int pid = 0;',
     '    try {',
     '      pid = GetProcessId(pi.hProcess);',
     '      if (faultStage == "FAIL_AFTER_CREATE_PROCESS_BEFORE_CONNECT") {',
-    '        CleanupSuspendedTarget(pi.hProcess, pid, "Injected failure after CreateProcessW");',
+    '        CleanupTarget(pi.hProcess, pid, false, "Injected failure after CreateProcessW");',
     '        return 126;',
     '      }',
     '      if (!string.IsNullOrEmpty(faultStage) && faultStage.StartsWith("DELAY_BEFORE_CONNECT_MS:")) {',
@@ -621,7 +642,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '      }',
     '      long ct, et, kt, ut;',
     '      if (pid <= 0 || !GetProcessTimes(pi.hProcess, out ct, out et, out kt, out ut)) {',
-    '        CleanupSuspendedTarget(pi.hProcess, pid, "GetProcessTimes failed: " + Marshal.GetLastWin32Error());',
+    '        CleanupTarget(pi.hProcess, pid, false, "GetProcessTimes failed: " + Marshal.GetLastWin32Error());',
     '        return 126;',
     '      }',
     '      string ctIso = DateTime.FromFileTimeUtc(ct).ToString("o");',
@@ -629,28 +650,61 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '      using (var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous)) {',
     '        client.Connect(800);',
     '        if (faultStage == "FAIL_AFTER_CONNECT_BEFORE_ANCHOR") {',
-    '          CleanupSuspendedTarget(pi.hProcess, pid, "Injected failure before anchor write");',
+    '          CleanupTarget(pi.hProcess, pid, false, "Injected failure before anchor write");',
     '          return 125;',
     '        }',
     '        byte[] msg = Encoding.UTF8.GetBytes("ANCHOR|" + helperPid + "|" + authToken + "|" + pid + "|" + ctIso + "\\n");',
     '        client.Write(msg, 0, msg.Length);',
     '        client.Flush();',
     '        string cmd = ReadPipeLine(client, 3000);',
-    '        if (cmd != "RESUME") {',
-    '          CleanupSuspendedTarget(pi.hProcess, pid, "Host aborted or timed out: " + (cmd ?? "EOF"));',
+    '        if (cmd != ("RESUME|" + pid)) {',
+    '          CleanupTarget(pi.hProcess, pid, false, "Host aborted or unexpected resume cmd: " + (cmd ?? "EOF"));',
     '          return 124;',
     '        }',
     '        if (faultStage == "FAIL_RESUME_THREAD" || ResumeThread(pi.hThread) == 0xFFFFFFFFu) {',
-    '          CleanupSuspendedTarget(pi.hProcess, pid, "ResumeThread failed");',
+    '          CleanupTarget(pi.hProcess, pid, false, "ResumeThread failed");',
     '          byte[] failMsg = Encoding.UTF8.GetBytes("RESUME_FAILED|" + pid + "\\n");',
     '          try { client.Write(failMsg, 0, failMsg.Length); client.Flush(); } catch {}',
     '          return 125;',
     '        }',
-    '        byte[] okMsg = Encoding.UTF8.GetBytes("RESUMED|" + pid + "\\n");',
+    '        resumed = true;',
+    '        if (!string.IsNullOrEmpty(faultStage) && faultStage.StartsWith("DELAY_AFTER_RESUME_MS:")) {',
+    '          int delayMs = 0;',
+    '          int.TryParse(faultStage.Substring("DELAY_AFTER_RESUME_MS:".Length), out delayMs);',
+    '          if (delayMs > 0) Thread.Sleep(delayMs);',
+    '        }',
+    '        if (faultStage == "DISCONNECT_AFTER_RESUME") {',
+    '          CleanupTarget(pi.hProcess, pid, true, "Pipe disconnected after ResumeThread");',
+    '          return 122;',
+    '        }',
+    '        if (faultStage == "SIMULATE_TARGET_CLEANUP_TIMEOUT") {',
+    '          CleanupTarget(pi.hProcess, pid, true, "Simulated cleanup wait timeout", true);',
+    '          return 121;',
+    '        }',
+    '        string resumedPayload = "RESUMED|" + pid + "\\n";',
+    '        if (faultStage == "SEND_PREMATURE_COMMITTED") {',
+    '          resumedPayload = "OWNERSHIP_COMMITTED|" + pid + "\\n";',
+    '        } else if (faultStage == "SEND_WRONG_PID_RESUMED") {',
+    '          resumedPayload = "RESUMED|" + (pid + 99999) + "\\n";',
+    '        } else if (faultStage == "SEND_MALFORMED_RESUMED") {',
+    '          resumedPayload = "RESUMED|" + pid + "|EXTRA\\n";',
+    '        }',
+    '        byte[] okMsg = Encoding.UTF8.GetBytes(resumedPayload);',
     '        client.Write(okMsg, 0, okMsg.Length);',
     '        client.Flush();',
+    '        string commitCmd = ReadPipeLine(client, commitTimeoutMs);',
+    '        if (commitCmd != ("COMMIT_OWNERSHIP|" + pid + "|" + authToken)) {',
+    '          CleanupTarget(pi.hProcess, pid, true, "Ownership commit rejected or timed out: " + (commitCmd ?? "EOF"));',
+    '          return 122;',
+    '        }',
+    '        byte[] committedMsg = Encoding.UTF8.GetBytes("OWNERSHIP_COMMITTED|" + pid + "\\n");',
+    '        client.Write(committedMsg, 0, committedMsg.Length);',
+    '        if (faultStage == "SEND_DUPLICATE_COMMITTED") {',
+    '          client.Write(committedMsg, 0, committedMsg.Length);',
+    '        }',
+    '        client.Flush();',
+    '        handedOff = true;',
     '      }',
-    '      handedOff = true;',
     '      CloseHandle(pi.hThread); pi.hThread = IntPtr.Zero;',
     '      WaitForSingleObject(pi.hProcess, 0xFFFFFFFFu);',
     '      int code = 0;',
@@ -658,7 +712,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '      return code;',
     '    } catch (Exception ex) {',
     '      if (!handedOff) {',
-    '        CleanupSuspendedTarget(pi.hProcess, pid, ex.Message);',
+    '        CleanupTarget(pi.hProcess, pid, resumed, ex.Message);',
     '      }',
     '      return 123;',
     '    } finally {',
@@ -668,14 +722,14 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     '  }',
     '}',
     '"@',
-    '$ec = [GovSpawnAnchor]::Run([string]$cfg.pipeName, [string]$cfg.authToken, [string]$cfg.exe, [string]$cfg.cmd, [string]$cfg.cwd, [string]$cfg.faultStage)',
+    '$ec = [GovSpawnAnchor]::Run([string]$cfg.pipeName, [string]$cfg.authToken, [string]$cfg.exe, [string]$cfg.cmd, [string]$cfg.cwd, [string]$cfg.faultStage, [int]$cfg.commitTimeoutMs)',
     'exit $ec',
   ].join('\n');
 
   return new Promise((resolve) => {
     let settled = false;
     let cleanupDone = false;
-    let anchorAccepted = false;
+    let state = 'AWAITING_ANCHOR';
     let acceptedData = null;
     let cancelling = false;
     let wrapper = null;
@@ -715,6 +769,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
     const finishSuccess = (data) => {
       if (settled) return;
       settled = true;
+      state = 'COMMITTED';
       clearTimeout(timer);
       closePipeServer();
       resolve({
@@ -729,7 +784,9 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
 
     const abortAndWaitForCleanup = async (reason, code = 'SPAWN_ANCHOR_FAILED') => {
       if (settled) return;
+      const previousState = state;
       settled = true;
+      state = 'ABORTING';
       cancelling = true;
       clearTimeout(timer);
 
@@ -742,9 +799,11 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
       closePipeServer();
 
       if (wrapper && !wrapperExited && wrapper.exitCode === null && wrapper.signalCode === null) {
-        try {
-          if (wrapper.stdin && !wrapper.stdin.destroyed) wrapper.stdin.end();
-        } catch {}
+        if (previousState === 'AWAITING_ANCHOR') {
+          try {
+            if (wrapper.stdin && !wrapper.stdin.destroyed) wrapper.stdin.end();
+          } catch {}
+        }
         await waitForNaturalExit(wrapper, cleanupTimeoutMs);
       }
       await drainChildStreams(wrapper, 150);
@@ -752,9 +811,10 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
 
       const helperStillAlive = Boolean(wrapper && wrapper.exitCode === null && wrapper.signalCode === null);
       const parsed = parseHelperCleanup();
+      const targetPidMatches = parsed.pid && acceptedData ? parsed.pid === acceptedData.pid : Boolean(parsed.pid);
       const targetCleanupVerified = !helperStillAlive &&
         parsed.found &&
-        (parsed.status === 'NO_TARGET' || parsed.status === 'TARGET_TERMINATED');
+        (parsed.status === 'NO_TARGET' || (parsed.status === 'TARGET_TERMINATED' && targetPidMatches));
 
       resolve({
         ok: false,
@@ -794,7 +854,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
           if (!line) continue;
 
           if (!clientAuthenticated) {
-            if (cancelling || settled || anchorAccepted) {
+            if (cancelling || settled || state !== 'AWAITING_ANCHOR') {
               rejectedAttempts.push('DUPLICATE_OR_LATE_ANCHOR');
               try {
                 socket.write('ABORT\n');
@@ -804,10 +864,12 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
             }
             const parts = line.split('|');
             const msgType = parts[0];
-            const helperPid = Number.parseInt(parts[1] || '', 10);
+            const helperPidRaw = parts[1] || '';
             const recvToken = parts[2] || '';
-            const targetPid = Number.parseInt(parts[3] || '', 10);
+            const targetPidRaw = parts[3] || '';
             const parsedCt = parts[4] || '';
+            const helperPid = /^\d+$/.test(helperPidRaw) ? Number(helperPidRaw) : -1;
+            const targetPid = /^\d+$/.test(targetPidRaw) ? Number(targetPidRaw) : -1;
             const tokenMatches = typeof recvToken === 'string' &&
               recvToken.length === authToken.length &&
               crypto.timingSafeEqual(Buffer.from(recvToken, 'utf8'), Buffer.from(authToken, 'utf8'));
@@ -830,33 +892,91 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
             }
 
             clientAuthenticated = true;
-            anchorAccepted = true;
+            state = 'AWAITING_RESUMED';
             acceptedData = { pid: targetPid, initialCreationDate: parsedCt };
             activeHelperSocket = socket;
             try {
-              socket.write('RESUME\n');
+              socket.write(`RESUME|${targetPid}\n`);
             } catch (writeErr) {
               abortAndWaitForCleanup(writeErr.message || 'Failed to send RESUME to helper.');
             }
             return;
           }
 
-          if (line.startsWith('RESUMED|')) {
+          if (socket !== activeHelperSocket) {
+            rejectedAttempts.push('UNEXPECTED_CONTROL_SOCKET');
             try { socket.destroy(); } catch {}
-            finishSuccess(acceptedData);
             return;
           }
-          if (line.startsWith('RESUME_FAILED|')) {
+
+          if (state === 'COMMITTED') {
+            rejectedAttempts.push('DUPLICATE_COMMIT_ACK');
             try { socket.destroy(); } catch {}
-            abortAndWaitForCleanup('Win32 helper ResumeThread failed and cleaned up target.', 'SPAWN_RESUME_FAILED');
             return;
           }
-          rejectedAttempts.push('UNEXPECTED_CONTROL_MESSAGE');
-          try { socket.destroy(); } catch {}
-          return;
+
+          if (state === 'ABORTING' || cancelling || settled) {
+            try { socket.destroy(); } catch {}
+            return;
+          }
+
+          if (state === 'AWAITING_RESUMED') {
+            if (parseExactPidMessage(line, 'RESUMED', acceptedData.pid)) {
+              if (spawnOptions._testAbortOnResumed) {
+                abortAndWaitForCleanup('Aborted while helper awaited final ownership commit.', 'SPAWN_COMMIT_ABORTED');
+                return;
+              }
+              state = 'AWAITING_COMMIT_ACK';
+              if (spawnOptions._testDropCommitAck) {
+                return;
+              }
+              try {
+                socket.write(`COMMIT_OWNERSHIP|${acceptedData.pid}|${authToken}\n`);
+                if (spawnOptions._testSendDuplicateCommit) {
+                  socket.write(`COMMIT_OWNERSHIP|${acceptedData.pid}|${authToken}\n`);
+                }
+              } catch (writeErr) {
+                abortAndWaitForCleanup(writeErr.message || 'Failed to send COMMIT_OWNERSHIP to helper.');
+              }
+              return;
+            }
+            if (parseExactPidMessage(line, 'RESUME_FAILED', acceptedData.pid)) {
+              try { socket.destroy(); } catch {}
+              abortAndWaitForCleanup('Win32 helper ResumeThread failed and cleaned up target.', 'SPAWN_RESUME_FAILED');
+              return;
+            }
+            if (line.startsWith('OWNERSHIP_COMMITTED|')) {
+              rejectedAttempts.push('OUT_OF_ORDER_CONTROL_MESSAGE');
+              abortAndWaitForCleanup('Received out-of-order OWNERSHIP_COMMITTED before RESUMED.', 'SPAWN_CONTROL_OUT_OF_ORDER');
+              return;
+            }
+            rejectedAttempts.push(line.startsWith('RESUMED|') ? 'WRONG_OR_MALFORMED_RESUMED' : 'UNEXPECTED_CONTROL_MESSAGE');
+            abortAndWaitForCleanup('Rejected malformed or wrong-PID control message while awaiting RESUMED.', 'SPAWN_RESUMED_INVALID');
+            return;
+          }
+
+          if (state === 'AWAITING_COMMIT_ACK') {
+            if (parseExactPidMessage(line, 'OWNERSHIP_COMMITTED', acceptedData.pid)) {
+              finishSuccess(acceptedData);
+              try { socket.destroy(); } catch {}
+              return;
+            }
+            rejectedAttempts.push('UNEXPECTED_CONTROL_MESSAGE');
+            abortAndWaitForCleanup('Invalid or unexpected control message while awaiting OWNERSHIP_COMMITTED.', 'SPAWN_COMMIT_INVALID');
+            return;
+          }
         }
       });
-      socket.on('error', () => {});
+      socket.on('close', () => {
+        if (socket === activeHelperSocket && (state === 'AWAITING_RESUMED' || state === 'AWAITING_COMMIT_ACK')) {
+          abortAndWaitForCleanup('Authenticated helper pipe closed unexpectedly before ownership commit.', 'SPAWN_PIPE_DISCONNECTED');
+        }
+      });
+      socket.on('error', () => {
+        if (socket === activeHelperSocket && (state === 'AWAITING_RESUMED' || state === 'AWAITING_COMMIT_ACK')) {
+          abortAndWaitForCleanup('Authenticated helper pipe errored before ownership commit.', 'SPAWN_PIPE_DISCONNECTED');
+        }
+      });
     });
 
     pipeServer.on('error', (err) => {
@@ -907,6 +1027,7 @@ function spawnWithWin32Anchor(exePath, args = [], spawnOptions = {}) {
           cmd: cmdLine,
           cwd,
           faultStage,
+          commitTimeoutMs,
         });
         wrapper.stdin.write(`${cfgPayload}\n`);
       } catch (stdinErr) {

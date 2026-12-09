@@ -1076,3 +1076,202 @@ test('GOV-P2-4.3-C1-R4: Fail-safe Win32 spawn helper ownership, authenticated an
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-4.3-C1-R5: Atomic two-phase resume handoff, exact control validation, and post-resume failure cleanup', async () => {
+  const tmpRoot = makeTempDir('gov-p2-4-3-c1-r5-');
+  const activeToCleanup = [];
+  try {
+    const hangScript = path.join(tmpRoot, 'hang.js');
+    fs.writeFileSync(hangScript, 'setInterval(() => {}, 1000);\n', 'utf8');
+
+    // 1. Normal successful two-phase handoff -> live target FOUND -> terminated -> NOT_FOUND.
+    const normalRes = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+    });
+    assert.equal(normalRes.ok, true);
+    assert.ok(Number.isInteger(normalRes.pid) && normalRes.pid > 0);
+    activeToCleanup.push(normalRes.pid);
+    assert.equal((await inspectWindowsProcess(normalRes.pid)).status, 'FOUND');
+    await terminateProcessByPid(normalRes.pid);
+    assert.equal((await inspectWindowsProcess(normalRes.pid)).status, 'NOT_FOUND');
+
+    // 2. JS timeout after ResumeThread before RESUMED -> post-resume target terminated & confirmed NOT_FOUND.
+    const postResumeTimeout = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 2000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 6000,
+      _testFaultStage: 'DELAY_AFTER_RESUME_MS:2600',
+    });
+    assert.equal(postResumeTimeout.ok, false);
+    assert.equal(postResumeTimeout.code, 'SPAWN_ANCHOR_TIMEOUT');
+    assert.equal(postResumeTimeout.cleanup.ok, true);
+    assert.equal(postResumeTimeout.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(postResumeTimeout.cleanup.detail.includes('Post-resume'));
+    assert.ok(Number.isInteger(postResumeTimeout.cleanup.targetPid) && postResumeTimeout.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(postResumeTimeout.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 3. JS receives RESUMED but final commit acknowledgement is lost -> helper times out & cleans up target.
+    const droppedCommit = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 5000,
+      commitTimeoutMs: 500,
+      cleanupTimeoutMs: 5000,
+      _testDropCommitAck: true,
+    });
+    assert.equal(droppedCommit.ok, false);
+    assert.equal(droppedCommit.code, 'SPAWN_PIPE_DISCONNECTED');
+    assert.equal(droppedCommit.cleanup.ok, true);
+    assert.equal(droppedCommit.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(droppedCommit.cleanup.detail.includes('Post-resume'));
+    assert.ok(Number.isInteger(droppedCommit.cleanup.targetPid) && droppedCommit.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(droppedCommit.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 4. Socket disconnect immediately after ResumeThread -> post-resume target terminated & NOT_FOUND.
+    const disconnectAfterResume = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'DISCONNECT_AFTER_RESUME',
+    });
+    assert.equal(disconnectAfterResume.ok, false);
+    assert.equal(disconnectAfterResume.code, 'SPAWN_PIPE_DISCONNECTED');
+    assert.equal(disconnectAfterResume.cleanup.ok, true);
+    assert.equal(disconnectAfterResume.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(disconnectAfterResume.cleanup.detail.includes('Post-resume'));
+    assert.ok(Number.isInteger(disconnectAfterResume.cleanup.targetPid) && disconnectAfterResume.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(disconnectAfterResume.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 5. Malformed or wrong-PID RESUMED -> rejected & target terminated -> NOT_FOUND.
+    for (const stage of ['SEND_WRONG_PID_RESUMED', 'SEND_MALFORMED_RESUMED']) {
+      const invalidResumed = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+        cwd: tmpRoot,
+        anchorTimeoutMs: 6000,
+        commitTimeoutMs: 2000,
+        cleanupTimeoutMs: 4000,
+        _testFaultStage: stage,
+      });
+      assert.equal(invalidResumed.ok, false);
+      assert.equal(invalidResumed.code, 'SPAWN_RESUMED_INVALID');
+      assert.equal(invalidResumed.cleanup.ok, true);
+      assert.equal(invalidResumed.cleanup.status, 'TARGET_TERMINATED');
+      assert.ok(invalidResumed.rejectedAttempts.includes('WRONG_OR_MALFORMED_RESUMED'));
+      assert.ok(Number.isInteger(invalidResumed.cleanup.targetPid) && invalidResumed.cleanup.targetPid > 0);
+      assert.equal((await inspectWindowsProcess(invalidResumed.cleanup.targetPid)).status, 'NOT_FOUND');
+    }
+
+    // 6. Out-of-order OWNERSHIP_COMMITTED before RESUMED & duplicate/replayed commit acknowledgements.
+    const outOfOrder = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'SEND_PREMATURE_COMMITTED',
+    });
+    assert.equal(outOfOrder.ok, false);
+    assert.equal(outOfOrder.code, 'SPAWN_CONTROL_OUT_OF_ORDER');
+    assert.equal(outOfOrder.cleanup.ok, true);
+    assert.equal(outOfOrder.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(outOfOrder.rejectedAttempts.includes('OUT_OF_ORDER_CONTROL_MESSAGE'));
+    assert.ok(Number.isInteger(outOfOrder.cleanup.targetPid) && outOfOrder.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(outOfOrder.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    let replayPipePath = null;
+    let replayToken = null;
+    const dupCommit = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+      _testSendDuplicateCommit: true,
+      _testFaultStage: 'SEND_DUPLICATE_COMMITTED',
+      _onPipeListening: ({ pipePath, authToken }) => {
+        replayPipePath = pipePath;
+        replayToken = authToken;
+      },
+    });
+    assert.equal(dupCommit.ok, true);
+    activeToCleanup.push(dupCommit.pid);
+    // Attempt rogue second pipe connection replaying COMMIT_OWNERSHIP after commit
+    const replayClosed = await new Promise((resolve) => {
+      const sock = net.connect(replayPipePath, () => {
+        sock.write(`COMMIT_OWNERSHIP|${dupCommit.pid}|${replayToken}\n`);
+      });
+      sock.on('error', () => resolve(true));
+      sock.on('close', () => resolve(true));
+      setTimeout(() => resolve(true), 250);
+    });
+    assert.equal(replayClosed, true);
+    await terminateProcessByPid(dupCommit.pid);
+    assert.equal((await inspectWindowsProcess(dupCommit.pid)).status, 'NOT_FOUND');
+
+    // 7. Helper receives ABORT while awaiting final ownership commit -> post-resume target terminated -> NOT_FOUND.
+    const abortOnResumed = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+      _testAbortOnResumed: true,
+    });
+    assert.equal(abortOnResumed.ok, false);
+    assert.equal(abortOnResumed.code, 'SPAWN_COMMIT_ABORTED');
+    assert.equal(abortOnResumed.cleanup.ok, true);
+    assert.equal(abortOnResumed.cleanup.status, 'TARGET_TERMINATED');
+    assert.ok(abortOnResumed.cleanup.detail.includes('Post-resume'));
+    assert.ok(Number.isInteger(abortOnResumed.cleanup.targetPid) && abortOnResumed.cleanup.targetPid > 0);
+    assert.equal((await inspectWindowsProcess(abortOnResumed.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 8. Helper cleanup timeout and explicit TARGET_CLEANUP_FAILED -> SPAWN_ANCHOR_CLEANUP_UNVERIFIED.
+    const cleanupFailed = await spawnWithWin32Anchor(process.execPath, [hangScript], {
+      cwd: tmpRoot,
+      anchorTimeoutMs: 6000,
+      commitTimeoutMs: 2000,
+      cleanupTimeoutMs: 4000,
+      _testFaultStage: 'SIMULATE_TARGET_CLEANUP_TIMEOUT',
+    });
+    assert.equal(cleanupFailed.ok, false);
+    assert.equal(cleanupFailed.code, 'SPAWN_ANCHOR_CLEANUP_UNVERIFIED');
+    assert.equal(cleanupFailed.cleanup.ok, false);
+    assert.equal(cleanupFailed.cleanup.status, 'TARGET_CLEANUP_FAILED');
+    assert.ok(Number.isInteger(cleanupFailed.cleanup.targetPid) && cleanupFailed.cleanup.targetPid > 0);
+    activeToCleanup.push(cleanupFailed.cleanup.targetPid);
+    assert.equal((await inspectWindowsProcess(cleanupFailed.cleanup.targetPid)).status, 'FOUND');
+    await terminateProcessByPid(cleanupFailed.cleanup.targetPid);
+    assert.equal((await inspectWindowsProcess(cleanupFailed.cleanup.targetPid)).status, 'NOT_FOUND');
+
+    // 9 & 10. Both MCP and Extension Host probe paths enforce post-resume abort cleanup & zero leaked targets.
+    for (const kind of ['mcp', 'host']) {
+      const probes = createBridgeProbes({
+        mcpEntryScript: hangScript,
+        hostEntryScript: hangScript,
+        probeTimeoutMs: 5000,
+        loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
+        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
+          ...opts,
+          _testAbortOnResumed: true,
+        }),
+      });
+      const out = kind === 'mcp'
+        ? await probes.probeMcpBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } })
+        : await probes.probeExtensionBridge({ brokerStatus: { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } } });
+      assert.equal(out.ok, false);
+      assert.equal(out.code, 'SPAWN_COMMIT_ABORTED');
+      assert.equal(out.cleanup.ok, true);
+      assert.equal(out.cleanup.status, 'TARGET_TERMINATED');
+      assert.ok(Number.isInteger(out.cleanup.targetPid) && out.cleanup.targetPid > 0);
+      assert.equal((await inspectWindowsProcess(out.cleanup.targetPid)).status, 'NOT_FOUND');
+    }
+  } finally {
+    for (const pid of activeToCleanup) {
+      if (Number.isInteger(pid) && pid > 0) {
+        try { await terminateProcessByPid(pid); } catch {}
+      }
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
