@@ -1046,18 +1046,23 @@ if (require.main === module) {
       process.stdout.write(`${READY_SIGNAL_PREFIX}${JSON.stringify(payload)}\n`);
 
       // Keep coordinator alive while it owns the newly spawned Owner Console backend.
-      if (res.mode === 'launched_new' && res.serverProc && res.serverProc.exitCode === null) {
+      if (res.mode === 'launched_new' && res.serverProc) {
         const cleanupLockIfOwned = () => {
           try {
             const lockPath = path.join(res.ownership.runtimeDir, LAUNCHER_LOCK_FILE);
             if (fs.existsSync(lockPath)) {
               const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-              if (parsed && parsed.serverPid === res.ownership.serverPid) {
+              if (parsed && parsed.serverPid === res.ownership.serverPid && parsed.launcherPid === process.pid) {
                 fs.unlinkSync(lockPath);
               }
             }
           } catch {}
         };
+        if (res.serverProc.exitCode !== null || res.serverProc.signalCode !== null) {
+          cleanupLockIfOwned();
+          process.exit(0);
+          return;
+        }
         res.serverProc.once('exit', () => {
           cleanupLockIfOwned();
           process.exit(0);

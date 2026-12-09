@@ -156,6 +156,11 @@ function createOwnerConsoleServer(options = {}) {
         ...(options.probeOptions || {}),
       });
   const coordinator = options.autostartCoordinator || createAutostartCoordinator({ supervisor, bridgeProbes });
+  const exitOnQuit = options.exitOnQuit === true;
+  const quitIdleWaitMs = Number.isInteger(options.quitIdleWaitMs) && options.quitIdleWaitMs > 0
+    ? options.quitIdleWaitMs
+    : 3000;
+  let quitInProgress = false;
 
   const tracker = {
     lastSuccessfulAt: null,
@@ -790,6 +795,76 @@ function createOwnerConsoleServer(options = {}) {
           sendJson(res, autoRes.statusCode || (autoRes.ok ? 200 : 409), autoRes);
           return;
         }
+        if (req.method === 'POST' && p === '/api/lifecycle/quit') {
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          if (body.confirm !== true) {
+            sendJson(res, 400, { error: 'Explicit confirm=true is required to quit Governance.' });
+            return;
+          }
+          if (quitInProgress) {
+            sendJson(res, 200, {
+              ok: true,
+              quitting: true,
+              alreadyInProgress: true,
+              brokerStopped: false,
+              message: 'Governance Owner Console shutdown already in progress. Governance Broker remains running.',
+            });
+            return;
+          }
+          quitInProgress = true;
+          auth.revokeSession(session);
+
+          let triggered = false;
+          const runTeardown = async () => {
+            if (triggered) return;
+            triggered = true;
+            try {
+              if (typeof options.onQuitRequest === 'function') {
+                await options.onQuitRequest({ port: boundPort });
+              }
+              await Promise.race([
+                coordinator.waitForIdle(),
+                new Promise((r) => setTimeout(r, quitIdleWaitMs)),
+              ]);
+              await auth.stopBootstrapPipe();
+              await new Promise((resClose) => {
+                const closeTimer = setTimeout(resClose, 1000);
+                server.close(() => {
+                  clearTimeout(closeTimer);
+                  resClose();
+                });
+                if (typeof server.closeAllConnections === 'function') {
+                  server.closeAllConnections();
+                }
+              });
+            } catch {}
+            if (exitOnQuit) {
+              try { process.stdout.write('GOVERNANCE_QUIT_REQUESTED\n'); } catch {}
+              process.exit(0);
+            }
+          };
+
+          res.once('finish', () => { setImmediate(runTeardown); });
+          setTimeout(runTeardown, 200);
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              quitting: true,
+              brokerStopped: false,
+              message: 'Governance Owner Console is shutting down. Governance Broker remains running.',
+            },
+            { 'set-cookie': auth.formatClearSessionCookie() }
+          );
+          return;
+        }
         if (req.method === 'GET' && p === '/api/mcp/status') {
           const comp = await coordinator.getComponentsStatus();
           sendJson(res, 200, comp.components.mcp);
@@ -932,7 +1007,7 @@ function createOwnerConsoleServer(options = {}) {
 }
 
 if (require.main === module) {
-  const instance = createOwnerConsoleServer();
+  const instance = createOwnerConsoleServer({ exitOnQuit: true });
   instance.start().then((info) => {
     console.log(`Owner Console listening on ${info.url} (Broker target: http://127.0.0.1:${process.env.BROKER_PORT || 5761}; pipe: ${info.bootstrapPipePath})`);
   }).catch((err) => {

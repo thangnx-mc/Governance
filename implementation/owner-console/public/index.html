@@ -36,6 +36,7 @@
           <span id="last-poll" class="mono muted">Not yet polled</span>
           <button id="refresh-btn" class="btn" type="button">Refresh</button>
           <button id="logout-btn" class="btn hidden" type="button">Logout</button>
+          <button id="quit-governance-btn" class="btn btn-danger hidden" type="button">Quit Governance</button>
         </div>
       </header>
 
@@ -50,6 +51,11 @@
           <button id="request-bootstrap-btn" class="btn" type="button">Request Bootstrap Code</button>
         </form>
         <p id="auth-fallback-msg" class="muted"></p>
+      </section>
+
+      <section id="quit-screen" class="panel quit-screen hidden" aria-label="Governance Stopped">
+        <h2>Governance Owner Console Exited</h2>
+        <p id="quit-screen-msg" class="muted">The Owner Console backend and launcher coordinator have shut down cleanly. Governance Broker (if running) continues running independently. You may close this window.</p>
       </section>
 
       <main id="main-views" class="content">
