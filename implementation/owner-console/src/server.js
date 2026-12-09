@@ -155,7 +155,7 @@ function createOwnerConsoleServer(options = {}) {
         inspectEdgeNativeMessagingFn: inspectEdgeNmFn,
         ...(options.probeOptions || {}),
       });
-  const coordinator = options.autostartCoordinator || createAutostartCoordinator({ supervisor, bridgeProbes });
+  const coordinator = options.autostartCoordinator || createAutostartCoordinator({ supervisor, bridgeProbes, brokerClient: client });
   const exitOnQuit = options.exitOnQuit === true;
   const quitIdleWaitMs = Number.isInteger(options.quitIdleWaitMs) && options.quitIdleWaitMs > 0
     ? options.quitIdleWaitMs
@@ -894,6 +894,50 @@ function createOwnerConsoleServer(options = {}) {
             return;
           }
           sendJson(res, 200, coordinator.pauseMcpMonitoring());
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/pet/status') {
+          const [comp, creds, edgeNm] = await Promise.all([
+            coordinator.getComponentsStatus(),
+            supervisor.getCredentialsStatus(),
+            inspectEdgeNmFn(),
+          ]);
+          const policy = typeof coordinator.getPetPolicySnapshot === 'function'
+            ? coordinator.getPetPolicySnapshot()
+            : {
+                petEnabled: comp.components?.extension?.petEnabled ?? null,
+                updatedAt: comp.components?.extension?.petPolicyUpdatedAt ?? null,
+                authoritative: Boolean(comp.components?.extension?.petPolicyAuthoritative),
+                error: comp.components?.extension?.petPolicyError ?? null,
+              };
+          sendJson(res, 200, {
+            ok: true,
+            checkedAt: comp.checkedAt,
+            policy,
+            credential: creds?.roles?.pet || null,
+            nativeMessaging: edgeNm,
+            extension: comp.components?.extension || null,
+            extensionConnected: null,
+          });
+          return;
+        }
+        if (req.method === 'POST' && (p === '/api/pet/enable' || p === '/api/pet/disable')) {
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          if (body.confirm !== true) {
+            sendJson(res, 400, { error: 'Explicit confirm=true is required to change PET access policy.' });
+            return;
+          }
+          const targetEnabled = p === '/api/pet/enable';
+          const petRes = typeof coordinator.setPetEnabled === 'function'
+            ? await coordinator.setPetEnabled(targetEnabled)
+            : { ok: false, statusCode: 501, code: 'PET_POLICY_UNSUPPORTED', error: 'PET policy control unsupported.' };
+          sendJson(res, petRes.statusCode || (petRes.ok ? 200 : 409), petRes);
           return;
         }
         if (req.method === 'GET' && p === '/api/extension/status') {

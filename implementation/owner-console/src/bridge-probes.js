@@ -1559,6 +1559,22 @@ function createBridgeProbes(options = {}) {
               return;
             }
             if (msg.ok !== true || !msg.data || msg.data.ok !== true) {
+              if (msg.error && msg.error.code === 'PET_DISABLED') {
+                clearTimeout(timer);
+                finish(resolve, {
+                  ok: false,
+                  state: 'DISABLED_BY_OWNER',
+                  code: 'PET_DISABLED',
+                  error: redactString(msg.error.message || 'PET access is disabled by Owner policy.'),
+                  details: {
+                    op: 'health',
+                    brokerOk: true,
+                    petEnabled: false,
+                  },
+                });
+                try { child.stdin.end(); } catch {}
+                return;
+              }
               fail(
                 msg.error?.code || 'HOST_HEALTH_FAILED',
                 msg.error?.message || 'Extension Host health operation failed.'

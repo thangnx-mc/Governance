@@ -133,6 +133,8 @@ function createBrokerClient(options = {}) {
     getEvents: (sinceSeq = 0, limit = 100, overrideToken) =>
       requestBroker('GET', `/events?sinceSeq=${Number(sinceSeq) || 0}&limit=${Number(limit) || 100}`, overrideToken),
     getSubscriptions: (overrideToken) => requestBroker('GET', '/subscriptions', overrideToken),
+    getPetPolicy: (overrideToken) => requestBroker('GET', '/policy/pet', overrideToken),
+    setPetPolicy: (enabled, overrideToken) => requestBroker('POST', '/policy/pet', overrideToken, { enabled: Boolean(enabled) }),
     postShutdown: (overrideToken) => requestBroker('POST', '/shutdown', overrideToken, {}),
   };
 }

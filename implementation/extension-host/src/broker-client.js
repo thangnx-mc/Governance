@@ -140,7 +140,7 @@ function createBrokerClient(options = {}) {
             const code = res.statusCode === 401
               ? 'UNAUTHORIZED'
               : (res.statusCode === 403
-                ? 'FORBIDDEN'
+                ? (parsed.code === 'PET_DISABLED' ? 'PET_DISABLED' : 'FORBIDDEN')
                 : (res.statusCode === 404 ? 'NOT_FOUND' : 'BROKER_HTTP_ERROR'));
             done(reject, new BrokerClientError(code, res.statusCode, errMsg));
           });

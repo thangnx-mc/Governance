@@ -246,6 +246,11 @@ function startBroker(options = {}) {
       return;
     }
 
+    if (role === 'pet' && !store.isPetEnabled()) {
+      sendJson(res, 403, { error: 'PET access is disabled by Owner policy.', code: 'PET_DISABLED' });
+      return;
+    }
+
     function requireRoles(...allowedRoles) {
       if (!allowedRoles.includes(role)) {
         throw new StoreError(403, 'Forbidden for role.');
@@ -290,6 +295,12 @@ function startBroker(options = {}) {
         const sinceSeq = rawSince === null ? 0 : (/^\d+$/.test(rawSince) ? Number(rawSince) : -1);
         const limit = rawLimit === null ? 100 : (/^\d+$/.test(rawLimit) ? Number(rawLimit) : -1);
         sendJson(res, 200, store.getEvents(sinceSeq, limit));
+        return;
+      }
+
+      if (req.method === 'GET' && p === '/policy/pet') {
+        requireRoles('owner');
+        sendJson(res, 200, { ok: true, ...store.getPetPolicy() });
         return;
       }
 
@@ -417,6 +428,16 @@ function startBroker(options = {}) {
         requireRoles('owner');
         const paused = store.setPaused(body.paused);
         sendJson(res, 200, { paused });
+        return;
+      }
+
+      if (req.method === 'POST' && p === '/policy/pet') {
+        requireRoles('owner');
+        if (typeof body.enabled !== 'boolean') {
+          throw new StoreError(400, 'enabled must be a boolean.');
+        }
+        const policy = store.setPetPolicy(body.enabled, 'owner');
+        sendJson(res, 200, { ok: true, ...policy });
         return;
       }
 

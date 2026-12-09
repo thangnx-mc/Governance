@@ -36,8 +36,8 @@ const LIFECYCLE_STATES = Object.freeze({
 
 const RECOVERY_GUIDANCE = Object.freeze({
   PORT_CONFLICT: 'Another process is listening on the configured Broker port and could not be verified as Governance Broker. Stop the conflicting process or configure a different BROKER_PORT.',
-  CREDENTIAL_NOT_PROVISIONED: 'Provision missing role credentials using implementation/extension-host/bin/manage-credential.js provision --role <owner|worker|pet>.',
-  CREDENTIAL_CORRUPT: 'Re-provision the corrupt credential file using manage-credential.js rotate/provision --role <owner|worker|pet> and restart the Broker.',
+  CREDENTIAL_NOT_PROVISIONED: 'Provision missing role credentials using: node implementation/extension-host/bin/manage-credential.js <owner|worker|pet> provision',
+  CREDENTIAL_CORRUPT: 'Re-provision the corrupt credential file using: node implementation/extension-host/bin/manage-credential.js <owner|worker|pet> rotate (or provision) and restart the Broker.',
   CREDENTIAL_ACL_INVALID: 'Repair NTFS ACLs on the credential directory/file so only CurrentUser and SYSTEM have FullControl, or re-provision the credential.',
   STATE_DIR_LOCKED: 'The Broker state directory is locked by .broker.lock. Inspect whether an active Broker owns it or run Owner-confirmed stale-lock recovery.',
   STALE_LOCK_DETECTED: 'A stale .broker.lock was detected with no active verified Broker. Review the stale-lock details and use Recover Stale Lock with explicit confirmation.',

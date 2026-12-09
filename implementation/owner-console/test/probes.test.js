@@ -1613,3 +1613,133 @@ test('GOV-P2-4.5-C2: probeExtensionBridge aligns with real inspectEdgeNativeMess
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-4.6: Real Broker PET policy Option A integrates with host.js probe and Owner Console /api/pet/* routes', async () => {
+  const { startBroker } = require('../../broker/src/broker');
+  const tmpRoot = makeTempDir('gov-p2-46-pet-oc-');
+  const credDir = path.join(tmpRoot, 'Governance', 'credentials');
+  const stateDir = path.join(tmpRoot, 'broker-state');
+  fs.mkdirSync(credDir, { recursive: true });
+  let broker;
+  let ocInfo;
+
+  try {
+    await provisionRoleCredential('owner', { dir: credDir });
+    await provisionRoleCredential('worker', { dir: credDir });
+    await provisionRoleCredential('pet', { dir: credDir });
+    const ownerTok = await readAndDecryptRoleFile('owner', path.join(credDir, 'owner-token.dpapi.json'));
+    const workerTok = await readAndDecryptRoleFile('worker', path.join(credDir, 'worker-token.dpapi.json'));
+    const petTok = await readAndDecryptRoleFile('pet', path.join(credDir, 'pet-token.dpapi.json'));
+    const petFileBefore = fs.readFileSync(path.join(credDir, 'pet-token.dpapi.json'), 'utf8');
+
+    const brokerPort = await getFreePort();
+    broker = await startBroker({
+      port: brokerPort,
+      stateDir,
+      token: workerTok,
+      ownerToken: ownerTok,
+      petToken: petTok,
+    });
+
+    const ocPort = await getFreePort();
+    const pipePath = `\\\\.\\pipe\\gov-pet-test-${process.pid}-${Date.now()}`;
+    const oc = createOwnerConsoleServer({
+      port: ocPort,
+      brokerPort: broker.port,
+      credentialDir: credDir,
+      ownerToken: ownerTok,
+      bootstrapPipePath: pipePath,
+      autoStartOnLaunch: false,
+      inspectEdgeNativeMessagingFn: async () => ({
+        status: 'VERIFIED_OK',
+        registryStatus: 'REGISTERED',
+        manifestExists: true,
+        launcherExists: true,
+        extensionIdConsistent: true,
+      }),
+      brokerSupervisor: {
+        async getStatus() {
+          return {
+            state: LIFECYCLE_STATES.ATTACHED_EXTERNAL,
+            ownership: 'EXTERNAL',
+            port: broker.port,
+            host: '127.0.0.1',
+            pid: process.pid,
+            credentialsOk: true,
+            health: { ok: true, paused: false, taskCount: 0 },
+          };
+        },
+        async getCredentialsStatus() {
+          return {
+            ok: true,
+            roles: {
+              owner: { role: 'owner', status: 'PROVISIONED', ok: true, aclOk: true },
+              worker: { role: 'worker', status: 'PROVISIONED', ok: true, aclOk: true },
+              pet: { role: 'pet', status: 'PROVISIONED', ok: true, aclOk: true },
+            },
+          };
+        },
+      },
+    });
+    ocInfo = await oc.start();
+
+    // Authenticate via Named Pipe arm -> launcher-exchange
+    const netMod = require('node:net');
+    const armRes = await new Promise((resolve, reject) => {
+      const sock = netMod.connect(ocInfo.bootstrapPipePath, () => {
+        sock.write(JSON.stringify({ action: 'arm_launch_unlock' }) + '\n');
+      });
+      let buf = '';
+      sock.on('data', (c) => {
+        buf += c.toString('utf8');
+        if (buf.includes('\n')) {
+          sock.destroy();
+          resolve(JSON.parse(buf.trim()));
+        }
+      });
+      sock.on('error', reject);
+    });
+    assert.equal(armRes.ok, true);
+
+    const origin = `http://127.0.0.1:${ocInfo.port}`;
+    const ex = await httpRequest(ocInfo.port, 'POST', '/api/auth/launcher-exchange', {
+      origin,
+      'sec-fetch-site': 'same-origin',
+    }, {});
+    assert.equal(ex.statusCode, 200);
+    const cookie = (ex.headers['set-cookie'] || []).map((c) => c.split(';')[0]).join('; ');
+    const csrf = ex.json.csrfToken;
+
+    // 1. Unauthenticated / missing CSRF / missing confirm=true rejected fail-closed.
+    assert.equal((await httpRequest(ocInfo.port, 'GET', '/api/pet/status')).statusCode, 401);
+    assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/pet/disable', { origin, cookie }, { confirm: true })).statusCode, 403);
+    assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/pet/disable', { origin, cookie, 'x-governance-csrf': csrf }, {})).statusCode, 400);
+
+    // 2. Initial state: PET enabled & real host.js probe READY.
+    const st1 = await httpRequest(ocInfo.port, 'GET', '/api/pet/status', { cookie });
+    assert.equal(st1.statusCode, 200);
+    assert.equal(st1.json.policy.petEnabled, true);
+    assert.equal(st1.json.policy.authoritative, true);
+    assert.equal(st1.json.extensionConnected, null);
+
+    // 3. Disable PET -> Broker persists false, real host.js probe reports DISABLED_BY_OWNER, pet-token.dpapi.json untouched.
+    const dis = await httpRequest(ocInfo.port, 'POST', '/api/pet/disable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
+    assert.equal(dis.statusCode, 200);
+    assert.equal(dis.json.ok, true);
+    assert.equal(dis.json.policy.petEnabled, false);
+    assert.equal(dis.json.component.state, 'DISABLED_BY_OWNER');
+    assert.equal(dis.json.component.extensionConnected, null);
+    assert.equal(fs.readFileSync(path.join(credDir, 'pet-token.dpapi.json'), 'utf8'), petFileBefore);
+
+    // 4. Enable PET -> Broker persists true, real host.js probe recovers to READY.
+    const en = await httpRequest(ocInfo.port, 'POST', '/api/pet/enable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
+    assert.equal(en.statusCode, 200);
+    assert.equal(en.json.ok, true);
+    assert.equal(en.json.policy.petEnabled, true);
+    assert.equal(en.json.component.state, 'READY');
+  } finally {
+    if (ocInfo) await ocInfo.close();
+    if (broker) await broker.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

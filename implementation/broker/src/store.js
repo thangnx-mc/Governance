@@ -176,6 +176,7 @@ function createStore(stateDir, options = {}) {
   const tasksPath = path.join(stateDir, 'tasks.json');
   const consumersPath = path.join(stateDir, 'consumers.json');
   const subscriptionsPath = path.join(stateDir, 'subscriptions.json');
+  const policyPath = path.join(stateDir, 'policy.json');
   const logPath = path.join(logsDir, 'broker.log');
   const maxLogBytes = Number.isInteger(options.maxLogBytes) ? options.maxLogBytes : MAX_LOG_BYTES;
   const leaseMs = Number.isInteger(options.leaseMs) ? options.leaseMs : LEASE_MS;
@@ -200,6 +201,12 @@ function createStore(stateDir, options = {}) {
     subscriptions: {},
     tombstones: [],
     unpinTransactions: [],
+  };
+  let policyState = {
+    schemaVersion: 1,
+    petEnabled: true,
+    updatedAt: null,
+    updatedBy: null,
   };
   let lastIssuedSnapshotSeq = null;
   let droppedLogCount = 0;
@@ -308,6 +315,25 @@ function createStore(stateDir, options = {}) {
       fs.writeFileSync(tmp, payload, 'utf8');
       if (persistHook) persistHook({ consumersPath, tmp, payload });
       fs.renameSync(tmp, consumersPath);
+    } finally {
+      if (fs.existsSync(tmp)) {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    }
+  }
+
+  function persistPolicy(nextPolicy) {
+    fs.mkdirSync(stateDir, { recursive: true });
+    const payload = JSON.stringify(nextPolicy, null, 2) + '\n';
+    const temporaryFileBytes = Buffer.byteLength(payload, 'utf8');
+    if (dirSizeBytes(stateDir) + temporaryFileBytes > MAX_STATE_BYTES) {
+      throw new StoreError(429, 'State directory quota exceeded (1 MB) during atomic policy persistence.');
+    }
+    const tmp = path.join(stateDir, `.policy.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+    try {
+      fs.writeFileSync(tmp, payload, 'utf8');
+      if (persistHook) persistHook({ policyPath, tmp, payload });
+      fs.renameSync(tmp, policyPath);
     } finally {
       if (fs.existsSync(tmp)) {
         try { fs.unlinkSync(tmp); } catch {}
@@ -542,7 +568,7 @@ function createStore(stateDir, options = {}) {
     if (!fs.existsSync(stateDir)) return [];
     const removed = [];
     for (const entry of fs.readdirSync(stateDir, { withFileTypes: true })) {
-      if (entry.isFile() && /^\.(tasks|consumers|subscriptions)\.\d+\.[0-9a-f]+\.tmp$/i.test(entry.name)) {
+      if (entry.isFile() && /^\.(tasks|consumers|subscriptions|policy)\.\d+\.[0-9a-f]+\.tmp$/i.test(entry.name)) {
         fs.unlinkSync(path.join(stateDir, entry.name));
         removed.push(entry.name);
       }
@@ -705,6 +731,36 @@ function createStore(stateDir, options = {}) {
     consumers = raw;
   }
 
+  function loadPolicy() {
+    if (!fs.existsSync(policyPath)) {
+      policyState = {
+        schemaVersion: 1,
+        petEnabled: true,
+        updatedAt: null,
+        updatedBy: null,
+      };
+      return;
+    }
+    const raw = JSON.parse(fs.readFileSync(policyPath, 'utf8'));
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      Array.isArray(raw) ||
+      raw.schemaVersion !== 1 ||
+      typeof raw.petEnabled !== 'boolean' ||
+      (raw.updatedAt !== null && typeof raw.updatedAt !== 'string') ||
+      (raw.updatedBy !== null && typeof raw.updatedBy !== 'string')
+    ) {
+      throw new Error('Corrupt policy.json: invalid policy structure.');
+    }
+    policyState = {
+      schemaVersion: 1,
+      petEnabled: raw.petEnabled,
+      updatedAt: raw.updatedAt,
+      updatedBy: raw.updatedBy,
+    };
+  }
+
   function loadAndRecover() {
     const hasTasksFile = fs.existsSync(tasksPath);
     const hasTaskTmps = fs.existsSync(stateDir) && fs.readdirSync(stateDir).some((n) => /^\.tasks\.\d+\.[0-9a-f]+\.tmp$/i.test(n));
@@ -715,6 +771,7 @@ function createStore(stateDir, options = {}) {
         throw new Error('Missing authoritative tasks.json while state artifacts exist; failing closed.');
       }
       persist({ paused: false, lastCommittedSeq: 0, oldestAvailableSeq: 1, tasks: [], events: [], ownerAttention: [] });
+      loadPolicy();
       return;
     }
 
@@ -809,6 +866,7 @@ function createStore(stateDir, options = {}) {
     lastCommittedSeq = state.lastCommittedSeq;
     loadConsumers();
     loadSubscriptions(hasSubTmps);
+    loadPolicy();
 
     if (changed) {
       commitEnvelope(state);
@@ -1381,6 +1439,48 @@ function createStore(stateDir, options = {}) {
     commitEnvelope(nextState);
     writeLog('cancel_confirmed', `taskId=${candidateTask.id} gen=${candidateTask.executionGen}`);
     return candidateTask;
+  }
+
+  function getPetPolicy() {
+    return {
+      petEnabled: policyState.petEnabled === true,
+      updatedAt: policyState.updatedAt,
+      updatedBy: policyState.updatedBy,
+    };
+  }
+
+  function isPetEnabled() {
+    return policyState.petEnabled === true;
+  }
+
+  function setPetPolicy(enabled, updatedBy = 'owner') {
+    if (typeof enabled !== 'boolean') {
+      throw new StoreError(400, 'enabled must be a boolean.');
+    }
+    const actor = typeof updatedBy === 'string' && updatedBy.trim() ? updatedBy.trim() : 'owner';
+    const nowIso = new Date().toISOString();
+    const nextPolicy = {
+      schemaVersion: 1,
+      petEnabled: enabled,
+      updatedAt: nowIso,
+      updatedBy: actor,
+    };
+    persistPolicy(nextPolicy);
+    policyState = nextPolicy;
+    writeLog('pet_policy_set', `enabled=${enabled} by=${actor}`);
+    try {
+      const nextState = appendEvent(currentSnapshot(), {
+        eventKind: 'non_task',
+        eventType: enabled ? 'pet.policy_enabled' : 'pet.policy_disabled',
+        objectId: 'pet',
+        timestamp: nowIso,
+        attentionAction: 'none',
+        severity: enabled ? 'info' : 'warn',
+        payload: { petEnabled: enabled, updatedBy: actor },
+      });
+      commitEnvelope(nextState);
+    } catch {}
+    return getPetPolicy();
   }
 
   function setPaused(value) {
@@ -2490,6 +2590,9 @@ function createStore(stateDir, options = {}) {
     ackCancel,
     confirmCancel,
     setPaused,
+    getPetPolicy,
+    isPetEnabled,
+    setPetPolicy,
     getState,
     getEventFoundationSnapshot,
     registerConsumer,

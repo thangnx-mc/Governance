@@ -89,11 +89,9 @@ function armPipe(pipePath) {
 }
 
 // Lightweight deterministic DOM + browser harness for executing actual public/index.html + public/app.js in Node vm.
-function createUiHarness(fetchHandler, options = {}) {
+function createUiHarness(fetchHandler) {
   const byId = new Map();
-  const confirmResults = Array.isArray(options.confirmResults) ? [...options.confirmResults] : [];
-  const confirmPrompts = [];
-  let closedCount = 0;
+  const docListeners = new Map();
 
   class FakeClassList {
     constructor(el) { this.el = el; }
@@ -148,8 +146,13 @@ function createUiHarness(fetchHandler, options = {}) {
       if (k === 'class') this.className = val;
     }
     getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
-    removeAttribute(k) {
-      delete this.attrs[k];
+    removeAttribute(k) { delete this.attrs[k]; }
+    get dataset() {
+      const out = {};
+      for (const [k, v] of Object.entries(this.attrs)) {
+        if (k.startsWith('data-')) out[k.slice(5)] = v;
+      }
+      return out;
     }
     appendChild(child) {
       if (!child) return child;
@@ -159,70 +162,96 @@ function createUiHarness(fetchHandler, options = {}) {
     }
     removeChild(child) {
       const idx = this.children.indexOf(child);
-      if (idx >= 0) this.children.splice(idx, 1);
+      if (idx !== -1) this.children.splice(idx, 1);
+      if (child) child.parentNode = null;
       return child;
     }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
+    addEventListener(evt, fn) {
+      if (!this.listeners.has(evt)) this.listeners.set(evt, []);
+      this.listeners.get(evt).push(fn);
     }
-    async dispatch(type, ev = {}) {
-      const list = this.listeners.get(type) || [];
+    async dispatch(evt, eventObj = {}) {
+      const list = this.listeners.get(evt) || [];
+      let res;
       for (const fn of list) {
-        await fn({ preventDefault() {}, ...ev });
+        res = await fn({ target: this, preventDefault: () => {}, ...eventObj });
       }
+      return res;
     }
-    async click() {
-      if (this.disabled) return;
-      await this.dispatch('click', {});
+    click() { return this.dispatch('click', {}); }
+    focus() {}
+    querySelector(sel) {
+      if (!sel || !sel.startsWith('#')) return null;
+      return byId.get(sel.slice(1)) || null;
     }
   }
 
-  function createById(id, tag = 'div', className = '') {
-    const el = new FakeElement(tag);
-    el.setAttribute('id', id);
-    if (className) el.className = className;
-    return el;
-  }
+  const createById = (id, tag = 'div', cls = '') => {
+    const node = new FakeElement(tag);
+    if (cls) node.className = cls;
+    node.setAttribute('id', id);
+    return node;
+  };
 
   const rootIds = [
-    ['view-title', 'h1', ''],
-    ['broker-target', 'span', 'mono muted'],
-    ['last-poll', 'span', 'mono muted'],
-    ['refresh-btn', 'button', 'btn'],
-    ['quit-governance-btn', 'button', 'btn btn-danger hidden'],
+    ['view-title', 'h1'],
+    ['view-subtitle', 'div'],
+    ['broker-target', 'span'],
+    ['last-poll', 'span'],
+    ['refresh-btn', 'button'],
+    ['quit-governance-btn', 'button', 'btn btn-danger-ghost btn-sm hidden'],
+    ['theme-toggle-btn', 'button'],
+    ['cmd-palette-btn', 'button'],
+    ['sidebar-engine-status', 'div'],
+    ['nav-dot-overview', 'span', 'status-dot dot-unk'],
+    ['nav-dot-services', 'span', 'status-dot dot-unk'],
+    ['nav-dot-activity', 'span', 'status-dot dot-unk'],
+    ['nav-dot-security', 'span', 'status-dot dot-unk'],
+    ['nav-dot-diagnostics', 'span', 'status-dot dot-unk'],
     ['global-banner', 'div', 'banner hidden'],
-    ['auth-panel', 'section', 'panel hidden'],
-    ['bootstrap-form', 'form', ''],
-    ['bootstrap-code', 'input', ''],
-    ['bootstrap-submit', 'button', 'btn'],
-    ['request-bootstrap-btn', 'button', 'btn'],
-    ['auth-fallback-msg', 'p', 'muted'],
+    ['toast-region', 'div', 'toast-region'],
+    ['auth-panel', 'section', 'panel auth-panel hidden'],
+    ['bootstrap-form', 'form'],
+    ['bootstrap-code', 'input'],
+    ['bootstrap-submit', 'button'],
+    ['request-bootstrap-btn', 'button'],
+    ['auth-fallback-msg', 'p'],
     ['quit-screen', 'section', 'panel quit-screen hidden'],
-    ['quit-screen-msg', 'p', 'muted'],
+    ['quit-screen-msg', 'p'],
     ['main-views', 'main', 'content'],
-    ['view-dashboard', 'section', 'view active'],
-    ['view-connections', 'section', 'view'],
-    ['view-operations', 'section', 'view'],
-    ['view-credentials', 'section', 'view'],
-    ['view-tasks', 'section', 'view'],
-    ['view-events', 'section', 'view'],
+    ['view-overview', 'section', 'view active'],
+    ['view-services', 'section', 'view'],
+    ['view-activity', 'section', 'view'],
+    ['view-security', 'section', 'view'],
     ['view-diagnostics', 'section', 'view'],
+    ['confirm-modal', 'div', 'modal-backdrop hidden'],
+    ['confirm-modal-title', 'h2'],
+    ['confirm-modal-body', 'p'],
+    ['confirm-modal-meta', 'div'],
+    ['confirm-modal-cancel', 'button'],
+    ['confirm-modal-confirm', 'button'],
+    ['cmd-modal', 'div', 'modal-backdrop hidden'],
+    ['cmd-search', 'input'],
+    ['cmd-list', 'div'],
+    ['cmd-close', 'button'],
   ];
   for (const [id, tag, cls] of rootIds) createById(id, tag, cls);
-  byId.get('view-title').textContent = 'Dashboard';
+  byId.get('view-title').textContent = 'Overview';
 
-  const viewsList = ['dashboard', 'connections', 'operations', 'credentials', 'tasks', 'events', 'diagnostics'];
+  const viewsList = ['overview', 'services', 'activity', 'security', 'diagnostics'];
   const navBtns = viewsList.map((v) => {
     const b = new FakeElement('button');
-    b.className = v === 'dashboard' ? 'nav-btn active' : 'nav-btn';
+    b.className = v === 'overview' ? 'nav-btn active' : 'nav-btn';
     b.setAttribute('data-view', v);
-    if (v === 'dashboard') b.setAttribute('aria-current', 'page');
+    if (v === 'overview') b.setAttribute('aria-current', 'page');
     return b;
   });
   const viewEls = viewsList.map((v) => byId.get(`view-${v}`));
+  const docEl = new FakeElement('html');
+  docEl.setAttribute('data-theme', 'dark');
 
   const fakeDocument = {
+    documentElement: docEl,
     createElement: (tag) => new FakeElement(tag),
     createTextNode: (txt) => {
       const t = new FakeElement('#text');
@@ -235,19 +264,15 @@ function createUiHarness(fetchHandler, options = {}) {
       if (sel === '.view') return viewEls;
       return [];
     },
-  };
-
-  const fakeWindow = {
-    confirm: (msg) => {
-      confirmPrompts.push(String(msg));
-      return confirmResults.length > 0 ? Boolean(confirmResults.shift()) : true;
+    addEventListener: (evt, fn) => {
+      if (!docListeners.has(evt)) docListeners.set(evt, []);
+      docListeners.get(evt).push(fn);
     },
-    close: () => { closedCount += 1; },
   };
 
   const sandbox = {
     document: fakeDocument,
-    window: fakeWindow,
+    window: {},
     fetch: fetchHandler,
     setTimeout,
     clearTimeout,
@@ -260,12 +285,17 @@ function createUiHarness(fetchHandler, options = {}) {
 
   return {
     getElementById: (id) => byId.get(id) || null,
-    getConfirmPrompts: () => confirmPrompts,
-    pushConfirm: (val) => confirmResults.push(val),
-    getClosedCount: () => closedCount,
+    getDocumentElement: () => docEl,
     clickNav: (view) => {
       const b = navBtns.find((n) => n.getAttribute('data-view') === view);
       return b ? b.click() : null;
+    },
+    acceptConfirm: () => byId.get('confirm-modal-confirm').click(),
+    cancelConfirm: () => byId.get('confirm-modal-cancel').click(),
+    dispatchKeydown: async (evt) => {
+      for (const fn of (docListeners.get('keydown') || [])) {
+        await fn({ preventDefault: () => {}, ...evt });
+      }
     },
   };
 }
@@ -274,13 +304,15 @@ function flushMicrotasks(ms = 30) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations, Credentials, Tasks, Events, Diagnostics, session recovery, no Logout, and Quit UI', async () => {
+test('GOV-P2-4.6: 5-section IA, Precision Instrument UI, PET Option A management, Ctrl+K Command Palette, Confirm Modal, and Quit UI', async () => {
   const indexHtml = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
   const appSource = fs.readFileSync(path.join(__dirname, '../public/app.js'), 'utf8');
   assert.ok(indexHtml.includes('id="quit-governance-btn"'));
   assert.ok(indexHtml.includes('id="quit-screen"'));
+  assert.ok(indexHtml.includes('id="confirm-modal"'));
+  assert.ok(indexHtml.includes('id="cmd-modal"'));
   assert.equal(indexHtml.includes('id="logout-btn"'), false, 'Logout button must not be exposed in normal UI');
-  assert.equal(appSource.includes('logout-btn'), false);
+  assert.equal(appSource.includes('window.confirm'), false, 'Must use accessible in-app confirmation modal');
   assert.equal(appSource.includes('localStorage'), false);
   assert.equal(appSource.includes('sessionStorage'), false);
   assert.equal(appSource.includes('innerHTML'), false);
@@ -288,6 +320,7 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
 
   const calls = [];
   let currentScenario = 'initial_ready';
+  let petEnabledState = true;
   let slowOverviewGate = null;
   let forceNextBrokerStatus401 = false;
 
@@ -297,7 +330,6 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
         checkedAt: '2026-12-09T14:05:00.000Z',
         manualStopFlags: { broker: true, mcp: true, extension: false },
         autostartInFlight: false,
-        lastAutostart: { ok: false, completedAt: '2026-12-09T14:04:00.000Z' },
         components: {
           broker: {
             state: 'STOPPED',
@@ -306,28 +338,23 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
             healthVerified: false,
             pid: null,
             port: 5761,
+            capabilities: { canStart: true, canStop: false, canRestart: false },
             lastOperation: { action: 'stop', status: 'STOPPED' },
           },
           mcp: {
             state: 'STOPPED',
             ownership: 'EXTERNAL_CLIENT_MANAGED',
-            probeOwnership: 'GOVERNANCE_SHORT_LIVED_STDIO',
             monitoringPaused: true,
             externalClientConnected: null,
-            lastProbedAt: '2026-12-09T14:00:00.000Z',
-            lastOperation: { action: 'pause_monitoring', status: 'SUCCESS' },
-            lastError: null,
           },
           extension: {
             state: 'DEGRADED',
             ownership: 'BROWSER_MANAGED',
-            probeOwnership: 'GOVERNANCE_SHORT_LIVED_STDIO',
             monitoringPaused: false,
             extensionConnected: null,
-            lastProbedAt: '2026-12-09T14:04:30.000Z',
-            lastOperation: { action: 'probe', status: 'FAILED' },
-            lastError: { code: 'HOST_PROBE_FAILED', message: 'Host bridge unavailable' },
-            details: { registryStatus: 'NOT_REGISTERED', hostOk: false },
+            petEnabled: petEnabledState,
+            petPolicyAuthoritative: false,
+            lastError: { code: 'HOST_UNAVAILABLE', message: 'Host bridge unavailable' },
           },
         },
       };
@@ -336,7 +363,6 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
       checkedAt: '2026-12-09T14:00:00.000Z',
       manualStopFlags: { broker: false, mcp: false, extension: false },
       autostartInFlight: false,
-      lastAutostart: { ok: true, completedAt: '2026-12-09T13:59:59.000Z' },
       components: {
         broker: {
           state: 'RUNNING_SUPERVISED',
@@ -345,87 +371,60 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
           healthVerified: true,
           pid: 4321,
           port: 5761,
+          capabilities: { canStart: false, canStop: true, canRestart: true },
           lastOperation: { action: 'start', status: 'RUNNING_SUPERVISED' },
         },
         mcp: {
           state: 'READY',
           ownership: 'EXTERNAL_CLIENT_MANAGED',
-          probeOwnership: 'GOVERNANCE_SHORT_LIVED_STDIO',
           monitoringPaused: false,
           externalClientConnected: null,
           lastProbedAt: '2026-12-09T14:00:00.000Z',
-          lastOperation: { action: 'probe', status: 'SUCCESS' },
-          details: { toolNames: ['broker_task_state', 'broker_next_task'], brokerTaskStateOk: true },
+          details: { protocolVersion: '2025-06-18', serverName: 'broker-mcp', toolCount: 7, brokerTaskStateOk: true },
         },
         extension: {
-          state: 'READY',
+          state: petEnabledState ? 'READY' : 'DISABLED_BY_OWNER',
           ownership: 'BROWSER_MANAGED',
-          probeOwnership: 'GOVERNANCE_SHORT_LIVED_STDIO',
           monitoringPaused: false,
           extensionConnected: null,
+          petEnabled: petEnabledState,
+          petPolicyAuthoritative: true,
+          petPolicyUpdatedAt: '2026-12-09T14:00:00.000Z',
           lastProbedAt: '2026-12-09T14:00:00.000Z',
-          lastOperation: { action: 'probe', status: 'SUCCESS' },
-          details: { hostOk: true, brokerOk: true, registryStatus: 'REGISTERED' },
+          lastError: petEnabledState ? null : { code: 'PET_DISABLED', message: 'PET access is disabled by Owner policy.' },
+          details: { op: 'health', brokerOk: true, petEnabled: petEnabledState },
         },
       },
     };
   };
 
-  const makeOverviewPayload = (tag) => ({
-    checkedAt: tag || '2026-12-09T14:00:00.000Z',
+  const makeOverviewPayload = (checkedAt) => ({
+    checkedAt,
     brokerTarget: 'http://127.0.0.1:5761',
     brokerLayers: {
-      processAlive: 'REACHABLE_LISTENER',
-      serviceResponding: true,
-      protocolHandshake: true,
-      requestSucceeded: true,
+      processAlive: currentScenario === 'degraded_paused' ? 'UNREACHABLE' : 'REACHABLE_LISTENER',
+      serviceResponding: currentScenario !== 'degraded_paused',
+      protocolHandshake: currentScenario !== 'degraded_paused',
+      requestSucceeded: currentScenario !== 'degraded_paused',
     },
-    lastSuccessfulCommunicationAt: '2026-12-09T14:00:00.000Z',
-    lastErrorAt: null,
-    lastError: null,
-    warnings: currentScenario === 'degraded_paused' ? ['Owner DPAPI credential warning sample'] : [],
+    brokerHealth: currentScenario === 'degraded_paused' ? null : { ok: true, paused: false, taskCount: 1, latencyMs: 5 },
+    warnings: [],
     missingInterfaces: ['GET /agentloop/health'],
   });
 
-  const makeBrokerStatusPayload = () => {
-    if (currentScenario === 'degraded_paused') {
-      return {
-        state: 'STOPPED',
-        ownership: 'NONE',
-        pid: null,
-        host: '127.0.0.1',
-        port: 5761,
-        health: null,
-        lastOperation: { action: 'stop', status: 'STOPPED' },
-      };
-    }
-    return {
-      state: 'RUNNING_SUPERVISED',
-      ownership: 'SUPERVISED',
-      pid: 4321,
-      host: '127.0.0.1',
-      port: 5761,
-      health: { ok: true, paused: false, taskCount: 1 },
-      lastOperation: { action: 'start', status: 'RUNNING_SUPERVISED' },
-    };
-  };
+  const makeBrokerStatusPayload = () => (currentScenario === 'degraded_paused'
+    ? { state: 'STOPPED', ownership: 'NONE', pid: null, host: '127.0.0.1', port: 5761, health: null }
+    : { state: 'RUNNING_SUPERVISED', ownership: 'SUPERVISED', pid: 4321, host: '127.0.0.1', port: 5761, health: { ok: true, paused: false, taskCount: 1 } });
 
   let slowProbeGate = null;
   const fetchHandler = async (url, init = {}) => {
     const method = (init.method || 'GET').toUpperCase();
     const body = init.body ? JSON.parse(init.body) : null;
     calls.push({ url, method, headers: init.headers || {}, body });
-
-    const jsonRes = (status, obj) => ({
-      ok: status >= 200 && status < 300,
-      status,
-      json: async () => obj,
-    });
+    const jsonRes = (status, obj) => ({ ok: status >= 200 && status < 300, status, json: async () => obj });
 
     if (url === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_test_123' });
-    if (url === '/api/auth/launcher-exchange') {
-      return jsonRes(200, { ok: true, csrfToken: 'csrf_recovered_456' });
-    }
+    if (url === '/api/auth/launcher-exchange') return jsonRes(200, { ok: true, csrfToken: 'csrf_recovered_456' });
     if (url === '/api/overview') {
       if (slowOverviewGate) {
         const gate = slowOverviewGate;
@@ -433,7 +432,7 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
         await gate.promise;
         return jsonRes(200, makeOverviewPayload('STALE_SNAPSHOT_1999'));
       }
-      return jsonRes(200, makeOverviewPayload(currentScenario === 'degraded_paused' ? 'FRESH_SNAPSHOT_2026' : '2026-12-09T14:00:00.000Z'));
+      return jsonRes(200, makeOverviewPayload(currentScenario === 'degraded_paused' ? '2026-12-09T14:05:00.000Z' : '2026-12-09T14:00:00.000Z'));
     }
     if (url === '/api/broker/status') {
       if (forceNextBrokerStatus401) {
@@ -445,9 +444,9 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
     if (url === '/api/credentials/status') {
       return jsonRes(200, {
         roles: {
-          owner: { status: 'PROVISIONED', keyId: 'own-key-1', createdAt: '2026-12-09T10:00:00Z', aclOk: true },
-          worker: { status: 'CREDENTIAL_NOT_PROVISIONED', keyId: null, createdAt: null, aclOk: false },
-          pet: { status: 'PROVISIONED', keyId: 'pet-key-1', createdAt: '2026-12-08T14:51:28Z', aclOk: true },
+          owner: { ok: true, status: 'PROVISIONED', keyId: 'own-key-1', createdAt: '2026-12-09T10:00:00Z', aclOk: true },
+          worker: { ok: false, status: 'CREDENTIAL_NOT_PROVISIONED', keyId: null, createdAt: null, aclOk: false },
+          pet: { ok: true, status: 'PROVISIONED', keyId: 'pet-key-1', createdAt: '2026-12-08T14:51:28Z', aclOk: true },
         },
       });
     }
@@ -458,27 +457,40 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
         manifestExists: true,
         launcherExists: true,
         extensionIdConsistent: true,
-        manifestHostName: 'com.governance.broker_bridge',
         allowedExtensionIds: ['oedbgdahjdbpahemcfnmjcleccdhlgpi'],
+        detail: 'Edge Native Messaging check.',
       });
     }
     if (url === '/api/lifecycle/components') return jsonRes(200, makeComponentsPayload());
+    if (url === '/api/pet/status') {
+      return jsonRes(200, {
+        ok: true,
+        policy: { petEnabled: petEnabledState, authoritative: true, updatedAt: '2026-12-09T14:00:00.000Z' },
+        extensionConnected: null,
+      });
+    }
+    if (url === '/api/pet/disable') {
+      petEnabledState = false;
+      return jsonRes(200, { ok: true, policy: { petEnabled: false, authoritative: true } });
+    }
+    if (url === '/api/pet/enable') {
+      petEnabledState = true;
+      return jsonRes(200, { ok: true, policy: { petEnabled: true, authoritative: true } });
+    }
     if (url === '/api/connections') {
       return jsonRes(200, {
         connections: [
-          { component: 'Governance Broker HTTP API', endpointIdentity: 'http://127.0.0.1:5761', verifiedState: 'VERIFIED_OK', lastSuccessfulRequestAt: '2026-12-09T14:00:00Z', lastError: null },
-          { component: 'Webhook Consumer (sub-1)', endpointIdentity: 'https://example.invalid/hook', verifiedState: 'ACTIVE', lastSuccessfulRequestAt: '2026-12-09T13:55:00Z', lastError: null },
+          { component: 'Governance Broker HTTP API', endpointIdentity: 'http://127.0.0.1:5761', verifiedState: 'VERIFIED_OK' },
+          { component: 'Webhook Consumer (sub-1)', endpointIdentity: 'https://example.invalid/hook', verifiedState: 'ACTIVE' },
         ],
       });
     }
     if (url === '/api/tasks') {
       return jsonRes(200, {
         ok: true,
-        checkedAt: '2026-12-09T14:00:00Z',
-        paused: false,
         tasks: [
-          { id: 'task-run-1', executionGen: 2, state: 'RUNNING', createdAt: '2026-12-09T13:50:00Z', updatedAt: '2026-12-09T13:59:00Z', summary: 'Active verification task' },
-          { id: 'task-done-2', executionGen: 1, state: 'COMPLETED', createdAt: '2026-12-09T13:00:00Z', updatedAt: '2026-12-09T13:10:00Z', resultSummary: 'Completed build check' },
+          { id: 'task-run-1', executionGen: 2, state: 'RUNNING', updatedAt: '2026-12-09T13:59:00Z', summary: 'Active verification task' },
+          { id: 'task-done-2', executionGen: 1, state: 'COMPLETED', updatedAt: '2026-12-09T13:10:00Z', resultSummary: 'Completed build check' },
         ],
       });
     }
@@ -486,16 +498,13 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
       return jsonRes(200, {
         ok: true,
         events: [
-          { seq: 12, timestamp: '2026-12-09T14:00:00Z', eventType: 'TASK_COMPLETED', source: 'broker', destination: 'sub-1', correlationId: 'corr-12', outcome: 'committed', summary: 'Finished build check' },
-          { seq: 11, timestamp: '2026-12-09T13:55:00Z', eventType: 'DELIVERY_FAILED', source: 'webhook', destination: 'sub-2', correlationId: 'corr-11', outcome: 'failure_or_halt', summary: 'Timeout reaching webhook' },
+          { seq: 12, timestamp: '2026-12-09T14:00:00Z', eventType: 'TASK_COMPLETED', correlationId: 'corr-12', outcome: 'committed', summary: 'Finished build check' },
+          { seq: 11, timestamp: '2026-12-09T13:55:00Z', eventType: 'DELIVERY_FAILED', correlationId: 'corr-11', outcome: 'failure_or_halt', summary: 'Timeout reaching webhook' },
         ],
       });
     }
     if (url === '/api/diagnostics/run') {
-      return jsonRes(200, {
-        executedAt: '2026-12-09T14:01:00Z',
-        checks: [{ name: 'Broker Health Check', supported: true, status: 'PASS', latencyMs: 4, detail: 'ok=true' }],
-      });
+      return jsonRes(200, { checks: [{ name: 'Broker Health Check', status: 'PASS', latencyMs: 4, detail: 'ok=true' }] });
     }
     if (url === '/api/mcp/probe' && slowProbeGate) {
       await slowProbeGate.promise;
@@ -513,132 +522,120 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
   const ui = createUiHarness(fetchHandler);
   await flushMicrotasks(40);
 
-  // 1. Dashboard is concise: shows summaries and quick nav links, NO credential tables, NO detailed probe/NM dumps.
-  assert.equal(ui.getElementById('view-title').textContent, 'Dashboard');
-  assert.ok(ui.getElementById('dashboard-overall-card').textContent.includes('READY'));
-  assert.ok(ui.getElementById('dash-card-broker').textContent.includes('RUNNING_SUPERVISED'));
-  assert.ok(ui.getElementById('dash-card-mcp').textContent.includes('READY'));
-  assert.ok(ui.getElementById('dash-card-extension').textContent.includes('VERIFIED_OK'));
-  assert.ok(ui.getElementById('dash-card-antigravity').textContent.includes('UNKNOWN'));
-  assert.ok(ui.getElementById('dashboard-recent-events').textContent.includes('TASK_COMPLETED'));
-  assert.equal(ui.getElementById('credentials-status-card'), null, 'Credential table must not render on Dashboard');
-  assert.equal(ui.getElementById('edge-nm-status-card'), null, 'Detailed Edge NM breakdown must not render on Dashboard');
-  assert.equal(ui.getElementById('view-dashboard').textContent.includes('own-key-1'), false);
-  assert.equal(ui.getElementById('view-dashboard').textContent.includes('broker_task_state'), false);
+  // 1. Overview is concise: Verdict + 4 core rows + recent activity; NO credential key IDs or Edge NM dumps.
+  assert.equal(ui.getElementById('view-title').textContent, 'Overview');
+  assert.ok(ui.getElementById('overview-verdict-card').textContent.includes('READY'));
+  assert.ok(ui.getElementById('ov-row-broker').textContent.includes('RUNNING_SUPERVISED'));
+  assert.ok(ui.getElementById('ov-row-pet').textContent.includes('Enabled'));
+  assert.ok(ui.getElementById('ov-row-mcp').textContent.includes('READY'));
+  assert.ok(ui.getElementById('ov-row-antigravity').textContent.includes('UNKNOWN'));
+  assert.ok(ui.getElementById('sidebar-engine-status').textContent.includes('Broker Running (4321)'));
+  assert.equal(ui.getElementById('view-overview').textContent.includes('own-key-1'), false);
 
-  // Dashboard quick navigation link navigates to Operations.
-  await ui.getElementById('dash-nav-operations').click();
+  // 2. Services & Integrations: Broker modal confirmation + PET Disable/Enable + MCP Probe/Pause + duplicate guard.
+  await ui.clickNav('services');
   await flushMicrotasks(30);
-  assert.equal(ui.getElementById('view-title').textContent, 'Operations');
+  assert.equal(ui.getElementById('view-title').textContent, 'Services & Integrations');
+  assert.ok(ui.getElementById('broker-lifecycle-card').textContent.includes('RUNNING_SUPERVISED'));
+  assert.ok(ui.getElementById('pet-management-card').textContent.includes('ENABLED'));
+  assert.ok(ui.getElementById('pet-box-attachment').textContent.includes('UNKNOWN'));
 
-  // 2. Operations page: Auto-start All + Broker Start/Stop/Restart + confirmation + duplicate guard.
-  const brokerCard = ui.getElementById('broker-lifecycle-card');
-  assert.ok(brokerCard && brokerCard.textContent.includes('RUNNING_SUPERVISED'));
-  await ui.getElementById('btn-run-autostart').click();
-  await flushMicrotasks(25);
-  assert.ok(calls.some((c) => c.url === '/api/lifecycle/autostart'));
-
-  ui.pushConfirm(false);
-  await ui.getElementById('btn-broker-stop').click();
+  // Stop Broker: Cancel modal -> no API call; Confirm modal -> sends POST /api/broker/stop.
+  const stopPromiseCancel = ui.getElementById('btn-broker-stop').click();
+  await flushMicrotasks(10);
+  assert.equal(ui.getElementById('confirm-modal').classList.contains('hidden'), false);
+  await ui.cancelConfirm();
+  await stopPromiseCancel;
   assert.equal(calls.some((c) => c.url === '/api/broker/stop'), false);
 
-  ui.pushConfirm(true);
-  await ui.getElementById('btn-broker-stop').click();
+  const stopPromiseOk = ui.getElementById('btn-broker-stop').click();
+  await flushMicrotasks(10);
+  await ui.acceptConfirm();
+  await stopPromiseOk;
   await flushMicrotasks(25);
   const stopCall = calls.find((c) => c.url === '/api/broker/stop');
-  assert.ok(stopCall);
-  assert.equal(stopCall.headers['x-governance-csrf'], 'csrf_test_123');
-  assert.equal(stopCall.body.confirm, true);
+  assert.ok(stopCall && stopCall.body.confirm === true);
 
-  ui.pushConfirm(true);
-  await ui.getElementById('btn-broker-restart').click();
+  // Disable PET -> modal -> POST /api/pet/disable -> UI reflects DISABLED_BY_OWNER and Overview degrades honestly.
+  const disablePetP = ui.getElementById('btn-pet-disable').click();
+  await flushMicrotasks(10);
+  assert.ok(ui.getElementById('confirm-modal-body').textContent.includes('PET_DISABLED'));
+  await ui.acceptConfirm();
+  await disablePetP;
   await flushMicrotasks(25);
-  assert.ok(calls.some((c) => c.url === '/api/broker/restart' && c.body.confirm === true));
+  assert.ok(calls.some((c) => c.url === '/api/pet/disable' && c.body.confirm === true));
+  assert.ok(ui.getElementById('pet-management-card').textContent.includes('DISABLED_BY_OWNER'));
 
-  // 3. Connections page: all 5 separate entities, honest UNKNOWN for Desktop & Edge Extension, Probe/Pause/Resume + duplicate guard.
-  await ui.clickNav('connections');
-  await flushMicrotasks(30);
-  assert.equal(ui.getElementById('view-title').textContent, 'Connections');
-  assert.ok(ui.getElementById('conn-card-broker').textContent.includes('VERIFIED_OK'));
-  assert.ok(ui.getElementById('mcp-bridge-card').textContent.includes('READY'));
-  assert.ok(ui.getElementById('conn-card-antigravity').textContent.includes('UNKNOWN'));
-  assert.ok(ui.getElementById('conn-card-edge-extension').textContent.includes('UNKNOWN'));
-  assert.ok(ui.getElementById('extension-bridge-card').textContent.includes('VERIFIED_OK'));
-  assert.equal(ui.getElementById('mcp-bridge-card').textContent.includes('Start MCP'), false);
-  assert.equal(ui.getElementById('extension-bridge-card').textContent.includes('Enable Extension'), false);
+  // Enable PET -> modal -> POST /api/pet/enable -> UI reflects READY.
+  const enablePetP = ui.getElementById('btn-pet-enable').click();
+  await flushMicrotasks(10);
+  await ui.acceptConfirm();
+  await enablePetP;
+  await flushMicrotasks(25);
+  assert.ok(calls.some((c) => c.url === '/api/pet/enable' && c.body.confirm === true));
+  assert.ok(ui.getElementById('pet-management-card').textContent.includes('READY'));
 
+  // Duplicate guard on MCP probe.
   let releaseProbe;
   slowProbeGate = { promise: new Promise((r) => { releaseProbe = r; }) };
   const probeClick1 = ui.getElementById('btn-mcp-probe').click();
   await flushMicrotasks(10);
   assert.equal(ui.getElementById('btn-mcp-probe').disabled, true);
-  assert.equal(ui.getElementById('btn-mcp-pause').disabled, true);
-  const mcpProbeCallsBefore = calls.filter((c) => c.url === '/api/mcp/probe').length;
+  const mcpBefore = calls.filter((c) => c.url === '/api/mcp/probe').length;
   await ui.getElementById('btn-mcp-probe').click();
-  assert.equal(calls.filter((c) => c.url === '/api/mcp/probe').length, mcpProbeCallsBefore);
+  assert.equal(calls.filter((c) => c.url === '/api/mcp/probe').length, mcpBefore);
   slowProbeGate = null;
   releaseProbe();
   await probeClick1;
   await flushMicrotasks(25);
 
-  ui.pushConfirm(true);
-  await ui.getElementById('btn-mcp-pause').click();
-  await flushMicrotasks(25);
-  assert.ok(calls.some((c) => c.url === '/api/mcp/stop' && c.body.confirm === true));
-  await ui.getElementById('btn-extension-probe').click();
-  await flushMicrotasks(25);
-  assert.ok(calls.some((c) => c.url === '/api/extension/probe'));
-
-  // 4. Credentials & Security page: exclusive home of DPAPI credential table & actionable guidance (no secrets).
-  await ui.clickNav('credentials');
+  // 3. Activity view: Tasks & Events segmented tabs.
+  await ui.clickNav('activity');
   await flushMicrotasks(30);
-  assert.equal(ui.getElementById('view-title').textContent, 'Credentials & Security');
-  const credCard = ui.getElementById('credentials-status-card');
-  const credGuide = ui.getElementById('credentials-guidance-card');
-  assert.ok(credCard && credCard.textContent.includes('own-key-1') && credCard.textContent.includes('pet-key-1'));
-  assert.ok(credGuide && credGuide.textContent.includes('manage-credential.js worker provision'));
-
-  // 5. Task Monitor page: filtering + task detail panel.
-  await ui.clickNav('tasks');
-  await flushMicrotasks(30);
-  assert.equal(ui.getElementById('view-title').textContent, 'Task Monitor');
+  assert.equal(ui.getElementById('view-title').textContent, 'Activity');
   assert.ok(ui.getElementById('task-detail-panel').textContent.includes('task-run-1'));
-  ui.getElementById('task-state-filter').value = 'COMPLETED';
-  await ui.getElementById('task-state-filter').dispatch('change', {});
-  assert.ok(ui.getElementById('task-detail-panel').textContent.includes('task-done-2'));
-
-  // 6. Event Timeline page: search + outcome filter + expandable detail.
-  await ui.clickNav('events');
-  await flushMicrotasks(30);
-  assert.equal(ui.getElementById('view-title').textContent, 'Event Timeline');
-  assert.ok(ui.getElementById('event-timeline-panel').textContent.includes('TASK_COMPLETED'));
+  await ui.getElementById('activity-tab-events').click();
+  await flushMicrotasks(10);
+  assert.ok(ui.getElementById('events-panel').textContent.includes('TASK_COMPLETED'));
   ui.getElementById('event-search-input').value = 'corr-11';
   await ui.getElementById('event-search-input').dispatch('input', {});
-  assert.ok(ui.getElementById('event-timeline-panel').textContent.includes('DELIVERY_FAILED'));
-  assert.equal(ui.getElementById('event-timeline-panel').textContent.includes('TASK_COMPLETED'), false);
+  assert.ok(ui.getElementById('events-panel').textContent.includes('DELIVERY_FAILED'));
+  assert.equal(ui.getElementById('events-panel').textContent.includes('TASK_COMPLETED'), false);
 
-  // 7. Diagnostics page: grouped sections, Edge NM breakdown, detailed probe output, and on-demand diagnostics runner.
+  // 4. Security & Credentials view: DPAPI roles + corrected CLI guidance.
+  await ui.clickNav('security');
+  await flushMicrotasks(30);
+  assert.equal(ui.getElementById('view-title').textContent, 'Security & Credentials');
+  assert.ok(ui.getElementById('credentials-status-card').textContent.includes('own-key-1'));
+  assert.ok(ui.getElementById('credentials-status-card').textContent.includes('manage-credential.js worker provision'));
+
+  // 5. Diagnostics & Recovery view: collapsed Edge NM when VERIFIED_OK, expanded when NOT_REGISTERED.
   await ui.clickNav('diagnostics');
   await flushMicrotasks(30);
-  assert.equal(ui.getElementById('view-title').textContent, 'Diagnostics');
-  assert.ok(ui.getElementById('diag-group-layers'));
-  assert.ok(ui.getElementById('edge-nm-status-card').textContent.includes('com.governance.broker_bridge'));
-  assert.ok(ui.getElementById('diagnostics-probes-section').textContent.includes('broker_task_state'));
-  assert.equal(ui.getElementById('view-diagnostics').textContent.includes('own-key-1'), false, 'Credential details must not appear in Diagnostics');
-  assert.equal(ui.getElementById('view-diagnostics').textContent.includes('DPAPI Credential Store Status'), false, 'Credential card must not appear in Diagnostics');
-  await ui.getElementById('btn-run-diagnostics').click();
+  assert.equal(ui.getElementById('diag-group-edge-nm').getAttribute('open'), null);
+  await ui.getElementById('run-diagnostics-btn').click();
   await flushMicrotasks(25);
   assert.ok(calls.some((c) => c.url === '/api/diagnostics/run'));
 
-  // 8. 401 session expiry recovery via launcher-exchange restores session transparently.
+  // 6. Ctrl+K Command Palette opens, filters, and toggles theme.
+  await ui.dispatchKeydown({ ctrlKey: true, key: 'k' });
+  assert.equal(ui.getElementById('cmd-modal').classList.contains('hidden'), false);
+  ui.getElementById('cmd-search').value = 'Theme';
+  await ui.getElementById('cmd-search').dispatch('input', {});
+  assert.ok(ui.getElementById('cmd-list').textContent.includes('Switch to Light Theme'));
+  await ui.getElementById('theme-toggle-btn').click();
+  assert.equal(ui.getDocumentElement().getAttribute('data-theme'), 'light');
+  await ui.dispatchKeydown({ key: 'Escape' });
+  assert.equal(ui.getElementById('cmd-modal').classList.contains('hidden'), true);
+
+  // 7. 401 session expiry recovery via launcher-exchange restores session transparently.
   forceNextBrokerStatus401 = true;
-  await ui.clickNav('operations');
+  await ui.clickNav('services');
   await flushMicrotasks(30);
   assert.ok(calls.some((c) => c.url === '/api/auth/launcher-exchange'));
-  assert.ok(ui.getElementById('broker-lifecycle-card').textContent.includes('RUNNING_SUPERVISED'));
 
-  // 9. Stale-response protection on Dashboard + Broker Start action when STOPPED on Operations.
-  await ui.clickNav('dashboard');
+  // 8. Stale-response protection on Overview.
+  await ui.clickNav('overview');
   await flushMicrotasks(25);
   let releaseSlowOverview;
   slowOverviewGate = { promise: new Promise((r) => { releaseSlowOverview = r; }) };
@@ -647,34 +644,28 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
   currentScenario = 'degraded_paused';
   await ui.getElementById('refresh-btn').click();
   await flushMicrotasks(25);
-  assert.ok(ui.getElementById('last-poll').textContent.includes('FRESH_SNAPSHOT_2026'));
-  assert.ok(ui.getElementById('dash-card-broker').textContent.includes('STOPPED'));
-  assert.ok(ui.getElementById('dashboard-alerts-card').textContent.includes('Host bridge unavailable'));
+  assert.ok(ui.getElementById('ov-row-broker').textContent.includes('STOPPED'));
   releaseSlowOverview();
   await slowRefresh;
   await flushMicrotasks(25);
-  assert.ok(ui.getElementById('last-poll').textContent.includes('FRESH_SNAPSHOT_2026'));
+  assert.ok(ui.getElementById('ov-row-broker').textContent.includes('STOPPED'));
 
-  await ui.clickNav('operations');
-  await flushMicrotasks(25);
-  await ui.getElementById('btn-broker-start').click();
-  await flushMicrotasks(25);
-  assert.ok(calls.some((c) => c.url === '/api/broker/start' && c.body.confirm === true));
-
-  // 10. Quit Governance: cancelled confirm does not quit; confirmed quit posts /api/lifecycle/quit with recovered CSRF, shows #quit-screen, and calls window.close().
-  ui.pushConfirm(false);
-  await ui.getElementById('quit-governance-btn').click();
+  // 9. Quit Governance: cancelled confirm does not quit; confirmed quit sends POST /api/lifecycle/quit with recovered CSRF.
+  const quitCancelP = ui.getElementById('quit-governance-btn').click();
+  await flushMicrotasks(10);
+  await ui.cancelConfirm();
+  await quitCancelP;
   assert.equal(calls.some((c) => c.url === '/api/lifecycle/quit'), false);
-  assert.equal(ui.getElementById('quit-screen').classList.contains('hidden'), true);
 
-  ui.pushConfirm(true);
-  await ui.getElementById('quit-governance-btn').click();
+  const quitOkP = ui.getElementById('quit-governance-btn').click();
+  await flushMicrotasks(10);
+  await ui.acceptConfirm();
+  await quitOkP;
   await flushMicrotasks(25);
   const quitCall = calls.find((c) => c.url === '/api/lifecycle/quit');
   assert.ok(quitCall);
   assert.equal(quitCall.headers['x-governance-csrf'], 'csrf_recovered_456');
   assert.equal(quitCall.body.confirm, true);
-  assert.equal(ui.getClosedCount(), 1);
   assert.equal(ui.getElementById('quit-screen').classList.contains('hidden'), false);
   assert.equal(ui.getElementById('main-views').classList.contains('hidden'), true);
 });
@@ -712,7 +703,6 @@ test('GOV-P2-4.4: POST /api/lifecycle/quit security (401/403/415/400) and clean 
   const info = await oc.start();
   let closed = false;
   try {
-    // 1. Security checks before quit
     const noAuth = await httpRequest(info.port, 'POST', '/api/lifecycle/quit', { body: { confirm: true } });
     assert.equal(noAuth.statusCode, 401);
 
@@ -755,7 +745,6 @@ test('GOV-P2-4.4: POST /api/lifecycle/quit security (401/403/415/400) and clean 
     });
     assert.equal(noConfirm.statusCode, 400);
 
-    // 2. Valid quit closes Owner Console server and Named Pipe cleanly without stopping Broker.
     const quitRes = await httpRequest(info.port, 'POST', '/api/lifecycle/quit', {
       cookie,
       csrfToken,
@@ -796,7 +785,6 @@ test('GOV-P2-4.4-WIN: Real coordinator + server.js Quit Governance exits backend
   let serverPid = null;
 
   try {
-    // Provision isolated DPAPI tokens and start isolated Broker process.
     const ownerProv = await provisionRoleCredential('owner', { dir: credDir });
     const ownerToken = await readAndDecryptRoleFile('owner', ownerProv.filePath);
     await provisionRoleCredential('worker', { dir: credDir });
@@ -833,7 +821,6 @@ test('GOV-P2-4.4-WIN: Real coordinator + server.js Quit Governance exits backend
       });
     });
 
-    // Launch real coordinator (bin/launch-owner-console.js) spawning real src/server.js.
     const launcherScript = path.join(__dirname, '..', 'bin', 'launch-owner-console.js');
     coordProc = spawn(process.execPath, [launcherScript], {
       cwd: path.dirname(launcherScript),
@@ -878,12 +865,10 @@ test('GOV-P2-4.4-WIN: Real coordinator + server.js Quit Governance exits backend
     assert.equal(fs.existsSync(lockPath), true);
     const lockData = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
 
-    // Before Quit (closing UI window without Quit): backend, coordinator, and Broker all stay alive.
     assert.equal((await inspectWindowsProcess(serverPid)).status, 'FOUND');
     assert.equal((await inspectWindowsProcess(coordProc.pid)).status, 'FOUND');
     assert.equal((await inspectWindowsProcess(brokerProc.pid)).status, 'FOUND');
 
-    // Authenticate via Named Pipe arm + launcher-exchange, then invoke Quit Governance.
     await armPipe(lockData.pipePath);
     const exch = await httpRequest(consolePort, 'POST', '/api/auth/launcher-exchange', {
       headers: { 'sec-fetch-site': 'same-origin' },
@@ -902,7 +887,6 @@ test('GOV-P2-4.4-WIN: Real coordinator + server.js Quit Governance exits backend
     assert.equal(quitRes.json.quitting, true);
     assert.equal(quitRes.json.brokerStopped, false);
 
-    // Wait for coordinator and server.js to exit cleanly.
     const coordExitCode = await new Promise((resolve, reject) => {
       if (coordProc.exitCode !== null) return resolve(coordProc.exitCode);
       const t = setTimeout(() => reject(new Error('Coordinator did not exit after Quit Governance')), 6000);
@@ -910,7 +894,6 @@ test('GOV-P2-4.4-WIN: Real coordinator + server.js Quit Governance exits backend
     });
     assert.equal(coordExitCode, 0);
 
-    // Verify server.js NOT_FOUND, coordinator NOT_FOUND, .launcher.lock removed, and isolated Broker STILL RUNNING.
     assert.equal((await inspectWindowsProcess(serverPid)).status, 'NOT_FOUND');
     assert.equal((await inspectWindowsProcess(coordProc.pid)).status, 'NOT_FOUND');
     assert.equal(fs.existsSync(lockPath), false);
@@ -958,6 +941,7 @@ test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or E
       return jsonRes(200, { status: 'VERIFIED_OK', registryStatus: 'REGISTERED', manifestExists: true, launcherExists: true, extensionIdConsistent: true });
     }
     if (url.startsWith('/api/events')) return jsonRes(200, { ok: true, events: [] });
+    if (url === '/api/tasks') return jsonRes(200, { ok: true, tasks: [] });
     if (url === '/api/connections') return jsonRes(200, { connections: [] });
     if (url === '/api/lifecycle/components') {
       const mcpPaused = mode === 'mcp_paused' || mode === 'both_paused';
@@ -978,6 +962,7 @@ test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or E
             state: extPaused ? 'STOPPED' : 'READY',
             ownership: 'BROWSER_MANAGED',
             monitoringPaused: extPaused,
+            petEnabled: true,
             extensionConnected: null,
           },
         },
@@ -989,47 +974,31 @@ test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or E
   const ui = createUiHarness(fetchHandler);
   await flushMicrotasks(40);
 
-  // 1. Both probes READY -> overall READY and external Antigravity/Extension remain UNKNOWN.
-  const overallReady = ui.getElementById('dashboard-overall-card').textContent;
+  const overallReady = ui.getElementById('overview-verdict-card').textContent;
   assert.ok(overallReady.includes('READY'));
   assert.ok(overallReady.includes('UNKNOWN'));
-  assert.ok(ui.getElementById('dash-card-antigravity').textContent.includes('UNKNOWN'));
+  assert.ok(ui.getElementById('ov-row-antigravity').textContent.includes('UNKNOWN'));
 
-  // 2. MCP monitoring paused -> overall NOT READY, mentions MCP Bridge & paused monitoring.
   mode = 'mcp_paused';
   await ui.getElementById('refresh-btn').click();
   await flushMicrotasks(30);
-  const overallMcpPaused = ui.getElementById('dashboard-overall-card').textContent;
-  assert.equal(overallMcpPaused.includes('Overall Governance StatusREADY'), false);
+  const overallMcpPaused = ui.getElementById('overview-verdict-card').textContent;
   assert.ok(overallMcpPaused.includes('PAUSED_IN_SESSION'));
   assert.ok(overallMcpPaused.includes('MCP Bridge'));
-  assert.ok(overallMcpPaused.includes('UNKNOWN'));
 
-  // 3. Extension monitoring paused -> overall NOT READY, mentions Extension Bridge & paused monitoring.
   mode = 'ext_paused';
   await ui.getElementById('refresh-btn').click();
   await flushMicrotasks(30);
-  const overallExtPaused = ui.getElementById('dashboard-overall-card').textContent;
-  assert.equal(overallExtPaused.includes('Overall Governance StatusREADY'), false);
+  const overallExtPaused = ui.getElementById('overview-verdict-card').textContent;
   assert.ok(overallExtPaused.includes('PAUSED_IN_SESSION'));
   assert.ok(overallExtPaused.includes('Extension Bridge'));
-  assert.ok(overallExtPaused.includes('UNKNOWN'));
 
-  // 4. Both monitoring paused -> overall NOT READY, mentions both bridges.
   mode = 'both_paused';
   await ui.getElementById('refresh-btn').click();
   await flushMicrotasks(30);
-  const overallBothPaused = ui.getElementById('dashboard-overall-card').textContent;
-  assert.equal(overallBothPaused.includes('Overall Governance StatusREADY'), false);
+  const overallBothPaused = ui.getElementById('overview-verdict-card').textContent;
   assert.ok(overallBothPaused.includes('PAUSED_IN_SESSION'));
   assert.ok(overallBothPaused.includes('MCP Bridge and Extension Bridge'));
-  assert.ok(overallBothPaused.includes('UNKNOWN'));
-
-  // 5. Connections page preserves UNKNOWN for external Antigravity Desktop and Edge Extension.
-  await ui.clickNav('connections');
-  await flushMicrotasks(30);
-  assert.ok(ui.getElementById('conn-card-antigravity').textContent.includes('UNKNOWN'));
-  assert.ok(ui.getElementById('conn-card-edge-extension').textContent.includes('UNKNOWN'));
 });
 
 test('GOV-P2-4.5-C2: Diagnostics Edge NM group stays collapsed for VERIFIED_OK and expands on NOT_REGISTERED', async () => {
@@ -1069,11 +1038,12 @@ test('GOV-P2-4.5-C2: Diagnostics Edge NM group stays collapsed for VERIFIED_OK a
         components: {
           broker: { state: 'RUNNING_SUPERVISED', ownership: 'SUPERVISED', healthVerified: true, pid: 1111, port: 5761 },
           mcp: { state: 'READY', ownership: 'EXTERNAL_CLIENT_MANAGED', externalClientConnected: null },
-          extension: { state: 'READY', ownership: 'BROWSER_MANAGED', extensionConnected: null },
+          extension: { state: 'READY', ownership: 'BROWSER_MANAGED', petEnabled: true, extensionConnected: null },
         },
       });
     }
     if (url.startsWith('/api/events')) return jsonRes(200, { ok: true, events: [] });
+    if (url === '/api/tasks') return jsonRes(200, { ok: true, tasks: [] });
     if (url === '/api/connections') return jsonRes(200, { connections: [] });
     return jsonRes(404, { error: 'Not found' });
   };

@@ -11,6 +11,7 @@ function createAutostartCoordinator(options = {}) {
     throw new Error('createAutostartCoordinator requires a valid brokerSupervisor instance.');
   }
   const bridgeProbes = options.bridgeProbes || null;
+  const brokerClient = options.brokerClient || null;
 
   // Session-only manual stop flags (never persisted to disk, DPAPI, Registry, env, or Broker state).
   // For mcp & extension, true means session monitoring probes are paused (external client/browser untouched).
@@ -26,7 +27,16 @@ function createAutostartCoordinator(options = {}) {
   let autostartInFlight = null;
   let mcpProbeInFlight = null;
   let extensionProbeInFlight = null;
+  let petPolicyInFlight = Promise.resolve();
   let lastAutostartResult = null;
+
+  const petPolicy = {
+    petEnabled: null,
+    updatedAt: null,
+    updatedBy: null,
+    authoritative: false,
+    error: null,
+  };
 
   const mcpStatus = {
     state: 'STOPPED',
@@ -128,6 +138,10 @@ function createAutostartCoordinator(options = {}) {
       lastOperation: extensionStatus.lastOperation,
       lastError: extensionStatus.lastError,
       details: extensionStatus.details,
+      petEnabled: petPolicy.petEnabled,
+      petPolicyUpdatedAt: petPolicy.updatedAt,
+      petPolicyAuthoritative: petPolicy.authoritative,
+      petPolicyError: petPolicy.error,
       note: 'Probe verifies Edge HKCU Native Messaging + host.js + pet DPAPI + Broker health only; Edge Extension lifecycle is browser-managed.',
       capabilities: {
         canStart: true,
@@ -135,6 +149,89 @@ function createAutostartCoordinator(options = {}) {
         canRestart: true,
       },
     };
+  }
+
+  function getPetPolicySnapshot() {
+    return { ...petPolicy };
+  }
+
+  async function refreshPetPolicy(brokerStatus) {
+    if (!brokerClient || typeof brokerClient.getPetPolicy !== 'function' || !isBrokerHealthyStatus(brokerStatus)) {
+      petPolicy.petEnabled = null;
+      petPolicy.authoritative = false;
+      petPolicy.error = isBrokerHealthyStatus(brokerStatus) ? null : 'Broker is not running and healthy.';
+      return getPetPolicySnapshot();
+    }
+    try {
+      const res = await brokerClient.getPetPolicy();
+      if (res && res.ok && res.data && typeof res.data.petEnabled === 'boolean') {
+        petPolicy.petEnabled = res.data.petEnabled;
+        petPolicy.updatedAt = res.data.updatedAt || null;
+        petPolicy.updatedBy = res.data.updatedBy || null;
+        petPolicy.authoritative = true;
+        petPolicy.error = null;
+      } else {
+        petPolicy.petEnabled = null;
+        petPolicy.authoritative = false;
+        petPolicy.error = redactString((res && res.error) || 'Failed to read PET policy from Broker.');
+      }
+    } catch (err) {
+      petPolicy.petEnabled = null;
+      petPolicy.authoritative = false;
+      petPolicy.error = redactString((err && err.message) || 'Failed to read PET policy from Broker.');
+    }
+    return getPetPolicySnapshot();
+  }
+
+  function setPetEnabled(enabled) {
+    const run = async () => {
+      if (typeof enabled !== 'boolean') {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INVALID_INPUT',
+          error: 'enabled must be a boolean.',
+          policy: getPetPolicySnapshot(),
+        };
+      }
+      if (!brokerClient || typeof brokerClient.setPetPolicy !== 'function') {
+        return {
+          ok: false,
+          statusCode: 501,
+          code: 'PET_POLICY_UNSUPPORTED',
+          error: 'Broker client does not support PET policy updates.',
+          policy: getPetPolicySnapshot(),
+        };
+      }
+      const res = await brokerClient.setPetPolicy(enabled);
+      if (!res || !res.ok || !res.data || typeof res.data.petEnabled !== 'boolean') {
+        return {
+          ok: false,
+          statusCode: (res && res.statusCode) || 502,
+          code: (res && res.data && res.data.code) || (res && res.errorCode) || 'PET_POLICY_UPDATE_FAILED',
+          error: redactString((res && res.error) || 'Failed to persist PET policy on Broker.'),
+          policy: getPetPolicySnapshot(),
+        };
+      }
+      petPolicy.petEnabled = res.data.petEnabled;
+      petPolicy.updatedAt = res.data.updatedAt || null;
+      petPolicy.updatedBy = res.data.updatedBy || null;
+      petPolicy.authoritative = true;
+      petPolicy.error = null;
+
+      if (bridgeProbes && typeof bridgeProbes.probeExtensionBridge === 'function' && !manualStopFlags.extension) {
+        await probeExtension({ clearPause: false });
+      }
+      return {
+        ok: true,
+        statusCode: 200,
+        policy: getPetPolicySnapshot(),
+        component: formatExtensionComponent(),
+      };
+    };
+    const next = petPolicyInFlight.then(run, run);
+    petPolicyInFlight = next.catch(() => {});
+    return next;
   }
 
   async function getComponentsStatus() {
@@ -153,6 +250,8 @@ function createAutostartCoordinator(options = {}) {
         },
       };
     }
+
+    await refreshPetPolicy(brokerStatus);
 
     return {
       checkedAt: new Date().toISOString(),
@@ -192,6 +291,7 @@ function createAutostartCoordinator(options = {}) {
     } catch (err) {
       brokerStatus = { state: LIFECYCLE_STATES.ERROR, health: null, lastError: { message: err.message } };
     }
+    await refreshPetPolicy(brokerStatus);
 
     let res;
     try {
@@ -278,6 +378,7 @@ function createAutostartCoordinator(options = {}) {
     } catch (err) {
       brokerStatus = { state: LIFECYCLE_STATES.ERROR, health: null, lastError: { message: err.message } };
     }
+    await refreshPetPolicy(brokerStatus);
 
     let res;
     try {
@@ -519,7 +620,7 @@ function createAutostartCoordinator(options = {}) {
   }
 
   async function waitForIdle() {
-    for (const p of [autostartInFlight, mcpProbeInFlight, extensionProbeInFlight]) {
+    for (const p of [autostartInFlight, mcpProbeInFlight, extensionProbeInFlight, petPolicyInFlight]) {
       if (p) {
         try { await p; } catch {}
       }
@@ -528,6 +629,8 @@ function createAutostartCoordinator(options = {}) {
 
   return {
     getManualStopFlags,
+    getPetPolicySnapshot,
+    setPetEnabled,
     getComponentsStatus,
     runAutostart,
     runBrokerAction,
