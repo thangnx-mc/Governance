@@ -13,6 +13,7 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_EDGE_NM_REG_KEY = 'HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.governance.broker_bridge';
 const DEFAULT_HOST_NAME = 'com.governance.broker_bridge';
 const DEFAULT_EXPECTED_EXTENSION_ID = 'oedbgdahjdbpahemcfnmjcleccdhlgpi';
+const EDGE_NM_VALID_STATUS = 'VERIFIED_OK';
 
 let cachedCurrentUserSid = null;
 
@@ -350,7 +351,7 @@ async function inspectEdgeNativeMessaging(options = {}) {
     ? allowedExtensionIds.includes(expectedExtensionId.toLowerCase())
     : allowedExtensionIds.length > 0;
 
-  let status = 'VERIFIED_OK';
+  let status = EDGE_NM_VALID_STATUS;
   let detail = 'Edge Native Messaging registration, manifest, launcher, and Extension ID are consistent.';
   if (!hostOk) {
     status = 'HOST_NAME_MISMATCH';
@@ -383,6 +384,7 @@ module.exports = {
   DEFAULT_EDGE_NM_REG_KEY,
   DEFAULT_HOST_NAME,
   DEFAULT_EXPECTED_EXTENSION_ID,
+  EDGE_NM_VALID_STATUS,
   getCurrentUserSid,
   inspectWindowsProcess,
   listWindowsNodeProcesses,

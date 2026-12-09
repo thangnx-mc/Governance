@@ -1475,7 +1475,7 @@
     root.appendChild(layersGroup);
 
     // Group 2: Edge Native Messaging Registration & Manifest Verification
-    const edgeBad = edgeStatus && edgeStatus.status !== 'REGISTERED_VALID';
+    const edgeBad = edgeStatus && edgeStatus.status !== 'VERIFIED_OK';
     const edgeAttrs = { className: 'diag-group', id: 'diag-group-edge-nm' };
     if (edgeBad) edgeAttrs.open = 'open';
     const edgeGroup = el('details', edgeAttrs, [

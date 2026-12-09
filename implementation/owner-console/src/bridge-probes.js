@@ -1680,7 +1680,7 @@ function createBridgeProbes(options = {}) {
       };
     }
 
-    if (nm.status !== 'REGISTERED_VALID') {
+    if (nm.status !== winInspect.EDGE_NM_VALID_STATUS) {
       return {
         ok: false,
         state: 'DEGRADED',

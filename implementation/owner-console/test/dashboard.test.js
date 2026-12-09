@@ -453,7 +453,7 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
     }
     if (url === '/api/edge/native-messaging/status') {
       return jsonRes(200, {
-        status: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'REGISTERED_VALID',
+        status: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'VERIFIED_OK',
         registryStatus: currentScenario === 'degraded_paused' ? 'NOT_REGISTERED' : 'REGISTERED',
         manifestExists: true,
         launcherExists: true,
@@ -518,7 +518,7 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
   assert.ok(ui.getElementById('dashboard-overall-card').textContent.includes('READY'));
   assert.ok(ui.getElementById('dash-card-broker').textContent.includes('RUNNING_SUPERVISED'));
   assert.ok(ui.getElementById('dash-card-mcp').textContent.includes('READY'));
-  assert.ok(ui.getElementById('dash-card-extension').textContent.includes('REGISTERED_VALID'));
+  assert.ok(ui.getElementById('dash-card-extension').textContent.includes('VERIFIED_OK'));
   assert.ok(ui.getElementById('dash-card-antigravity').textContent.includes('UNKNOWN'));
   assert.ok(ui.getElementById('dashboard-recent-events').textContent.includes('TASK_COMPLETED'));
   assert.equal(ui.getElementById('credentials-status-card'), null, 'Credential table must not render on Dashboard');
@@ -563,7 +563,7 @@ test('GOV-P2-4.5: 7-page navigation, concise Dashboard, Connections, Operations,
   assert.ok(ui.getElementById('mcp-bridge-card').textContent.includes('READY'));
   assert.ok(ui.getElementById('conn-card-antigravity').textContent.includes('UNKNOWN'));
   assert.ok(ui.getElementById('conn-card-edge-extension').textContent.includes('UNKNOWN'));
-  assert.ok(ui.getElementById('extension-bridge-card').textContent.includes('REGISTERED_VALID'));
+  assert.ok(ui.getElementById('extension-bridge-card').textContent.includes('VERIFIED_OK'));
   assert.equal(ui.getElementById('mcp-bridge-card').textContent.includes('Start MCP'), false);
   assert.equal(ui.getElementById('extension-bridge-card').textContent.includes('Enable Extension'), false);
 
@@ -955,7 +955,7 @@ test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or E
       });
     }
     if (url === '/api/edge/native-messaging/status') {
-      return jsonRes(200, { status: 'REGISTERED_VALID', registryStatus: 'REGISTERED', manifestExists: true, launcherExists: true, extensionIdConsistent: true });
+      return jsonRes(200, { status: 'VERIFIED_OK', registryStatus: 'REGISTERED', manifestExists: true, launcherExists: true, extensionIdConsistent: true });
     }
     if (url.startsWith('/api/events')) return jsonRes(200, { ok: true, events: [] });
     if (url === '/api/connections') return jsonRes(200, { connections: [] });
@@ -1030,4 +1030,67 @@ test('GOV-P2-4.5-C1: Overall Governance status never reports READY when MCP or E
   await flushMicrotasks(30);
   assert.ok(ui.getElementById('conn-card-antigravity').textContent.includes('UNKNOWN'));
   assert.ok(ui.getElementById('conn-card-edge-extension').textContent.includes('UNKNOWN'));
+});
+
+test('GOV-P2-4.5-C2: Diagnostics Edge NM group stays collapsed for VERIFIED_OK and expands on NOT_REGISTERED', async () => {
+  let edgeNmStatus = 'VERIFIED_OK';
+  const fetchHandler = async (url) => {
+    const jsonRes = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => obj,
+    });
+    if (url === '/api/session') return jsonRes(200, { authenticated: true, csrfToken: 'csrf_c2' });
+    if (url === '/api/overview') {
+      return jsonRes(200, {
+        checkedAt: '2026-12-09T17:30:00Z',
+        brokerTarget: 'http://127.0.0.1:5761',
+        brokerLayers: { processAlive: 'REACHABLE_LISTENER', serviceResponding: true, protocolHandshake: true, requestSucceeded: true },
+        warnings: [],
+        missingInterfaces: [],
+      });
+    }
+    if (url === '/api/broker/status') {
+      return jsonRes(200, { state: 'RUNNING_SUPERVISED', ownership: 'SUPERVISED', pid: 1111, port: 5761, health: { ok: true, paused: false, taskCount: 0 } });
+    }
+    if (url === '/api/edge/native-messaging/status') {
+      return jsonRes(200, {
+        status: edgeNmStatus,
+        registryStatus: edgeNmStatus === 'VERIFIED_OK' ? 'REGISTERED' : 'NOT_REGISTERED',
+        manifestExists: edgeNmStatus === 'VERIFIED_OK',
+        launcherExists: edgeNmStatus === 'VERIFIED_OK',
+        extensionIdConsistent: edgeNmStatus === 'VERIFIED_OK',
+      });
+    }
+    if (url === '/api/lifecycle/components') {
+      return jsonRes(200, {
+        checkedAt: '2026-12-09T17:30:00Z',
+        manualStopFlags: { broker: false, mcp: false, extension: false },
+        components: {
+          broker: { state: 'RUNNING_SUPERVISED', ownership: 'SUPERVISED', healthVerified: true, pid: 1111, port: 5761 },
+          mcp: { state: 'READY', ownership: 'EXTERNAL_CLIENT_MANAGED', externalClientConnected: null },
+          extension: { state: 'READY', ownership: 'BROWSER_MANAGED', extensionConnected: null },
+        },
+      });
+    }
+    if (url.startsWith('/api/events')) return jsonRes(200, { ok: true, events: [] });
+    if (url === '/api/connections') return jsonRes(200, { connections: [] });
+    return jsonRes(404, { error: 'Not found' });
+  };
+
+  const ui = createUiHarness(fetchHandler);
+  await flushMicrotasks(40);
+
+  await ui.clickNav('diagnostics');
+  await flushMicrotasks(30);
+  const edgeGroupOk = ui.getElementById('diag-group-edge-nm');
+  assert.ok(edgeGroupOk);
+  assert.equal(edgeGroupOk.getAttribute('open'), null);
+
+  edgeNmStatus = 'NOT_REGISTERED';
+  await ui.getElementById('refresh-btn').click();
+  await flushMicrotasks(30);
+  const edgeGroupBad = ui.getElementById('diag-group-edge-nm');
+  assert.ok(edgeGroupBad);
+  assert.equal(edgeGroupBad.getAttribute('open'), 'open');
 });

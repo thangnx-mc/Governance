@@ -12,7 +12,7 @@ const { createBridgeProbes, cleanupProbeChild, spawnWithWin32Anchor } = require(
 const { createAutostartCoordinator } = require('../src/autostart-coordinator');
 const { createOwnerConsoleServer } = require('../src/server');
 const { LIFECYCLE_STATES } = require('../src/broker-supervisor');
-const { inspectWindowsProcess, terminateProcessByPid } = require('../src/windows-inspect');
+const { inspectEdgeNativeMessaging, inspectWindowsProcess, terminateProcessByPid, EDGE_NM_VALID_STATUS } = require('../src/windows-inspect');
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -82,7 +82,7 @@ test('GOV-P2-4.3: MCP & Extension probe failure modes, timeout/early-exit cleanu
     // 1. Broker unavailable/unhealthy halts both probes fail-closed
     const probesNoBroker = createBridgeProbes({
       credentialDir: emptyCredDir,
-      inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+      inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
     });
     const mcpNoBroker = await probesNoBroker.probeMcpBridge({ brokerStatus: { state: LIFECYCLE_STATES.STOPPED, health: null } });
     assert.equal(mcpNoBroker.ok, false);
@@ -160,7 +160,7 @@ test('GOV-P2-4.3: MCP & Extension probe failure modes, timeout/early-exit cleanu
     fs.writeFileSync(malformedHostScript, 'process.stdout.write(Buffer.from([5,0,0,0,123,123,123,123,123]));\n', 'utf8');
     const pBadHost = createBridgeProbes({
       hostEntryScript: malformedHostScript,
-      inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+      inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
       loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
     });
     const rBadHost = await pBadHost.probeExtensionBridge({ brokerStatus: healthyBroker });
@@ -172,7 +172,7 @@ test('GOV-P2-4.3: MCP & Extension probe failure modes, timeout/early-exit cleanu
     const pHangHost = createBridgeProbes({
       hostEntryScript: hangHostScript,
       probeTimeoutMs: 250,
-      inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+      inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
       loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
     });
     const rHangHost = await pHangHost.probeExtensionBridge({ brokerStatus: healthyBroker });
@@ -185,7 +185,7 @@ test('GOV-P2-4.3: MCP & Extension probe failure modes, timeout/early-exit cleanu
     fs.writeFileSync(earlyHostScript, 'process.exit(3);\n', 'utf8');
     const pEarlyHost = createBridgeProbes({
       hostEntryScript: earlyHostScript,
-      inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+      inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
       loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
     });
     const rEarlyHost = await pEarlyHost.probeExtensionBridge({ brokerStatus: healthyBroker });
@@ -316,7 +316,7 @@ test('GOV-P2-4.3-WIN: Real Windows DPAPI + real broker.js + real broker-mcp.js +
     stateDir,
     credentialDir: credDir,
     autoStartOnLaunch: true,
-    inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+    inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
   });
   const info = await srv.start();
 
@@ -579,7 +579,7 @@ test('GOV-P2-4.3-C1-R1: Handle-bound verification, PID-reuse TOCTOU prevention, 
     const hostProbes = createBridgeProbes({
       hostEntryScript: hangScript,
       probeTimeoutMs: 150,
-      inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+      inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
       loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
       getCurrentUserSidFn: async () => 'S-1-5-21-1000-2000-3000-1001',
       spawnFn: (exe, args, opts) => {
@@ -755,7 +755,7 @@ test('GOV-P2-4.3-C1-R2: Mandatory original process creationDate anchor prevents 
     const hostProbes = createBridgeProbes({
       hostEntryScript: hangScript,
       probeTimeoutMs: 150,
-      inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+      inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
       loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
       inspectProcessFn: async () => ({ status: 'INSPECTION_FAILED', exists: false }),
       spawnFn: (exe, args, opts) => {
@@ -823,7 +823,7 @@ test('GOV-P2-4.3-C1-R3: Spawn-bound Win32 CreateProcessW anchor prevents PID-reu
         probeTimeoutMs: 100,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
         loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
-        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         inspectProcessFn: async () => {
           postSpawnLookupCalled += 1;
           return replacementInspect;
@@ -849,7 +849,7 @@ test('GOV-P2-4.3-C1-R3: Spawn-bound Win32 CreateProcessW anchor prevents PID-reu
         probeTimeoutMs: 100,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
         loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
-        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: async () => ({
           ok: false,
           code: 'SPAWN_ANCHOR_FAILED',
@@ -876,7 +876,7 @@ test('GOV-P2-4.3-C1-R3: Spawn-bound Win32 CreateProcessW anchor prevents PID-reu
         cleanupTimeoutMs: 3000,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
         loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
-        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: async (exe, args, opts) => {
           const res = await spawnWithWin32Anchor(exe, args, opts);
           observedAnchor = res;
@@ -1051,7 +1051,7 @@ test('GOV-P2-4.3-C1-R4: Fail-safe Win32 spawn helper ownership, authenticated an
         probeTimeoutMs: 5000,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
         loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
-        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
           ...opts,
           _testFaultStage: 'FAIL_AFTER_CREATE_PROCESS_BEFORE_CONNECT',
@@ -1250,7 +1250,7 @@ test('GOV-P2-4.3-C1-R5: Atomic two-phase resume handoff, exact control validatio
         probeTimeoutMs: 5000,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
         loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
-        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
           ...opts,
           _testAbortOnResumed: true,
@@ -1339,7 +1339,7 @@ test('GOV-P2-4.3-C1-R6: Recoverable ownership transfer when OWNERSHIP_COMMITTED 
         cleanupTimeoutMs: 4000,
         loadWorkerTokenFn: async () => ({ ok: true, token: 'wrk_dummy' }),
         loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy' }),
-        inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+        inspectEdgeNativeMessagingFn: async () => ({ status: 'VERIFIED_OK', registryStatus: 'REGISTERED' }),
         spawnAnchoredProbeFn: (exe, args, opts) => spawnWithWin32Anchor(exe, args, {
           ...opts,
           _testFaultStage: 'DROP_COMMITTED_ACK',
@@ -1437,6 +1437,179 @@ test('GOV-P2-4.3-C1-R6: Recoverable ownership transfer when OWNERSHIP_COMMITTED 
         try { await terminateProcessByPid(pid); } catch {}
       }
     }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('GOV-P2-4.5-C2: probeExtensionBridge aligns with real inspectEdgeNativeMessaging VERIFIED_OK contract', async () => {
+  const tmpRoot = makeTempDir('gov-p2-45-c2-');
+  const launcherPath = path.join(tmpRoot, 'host-launcher.cmd');
+  const manifestPath = path.join(tmpRoot, 'com.governance.broker_bridge.edge.json');
+  const expectedExtId = 'oedbgdahjdbpahemcfnmjcleccdhlgpi';
+  fs.writeFileSync(launcherPath, '@echo off\r\n', 'utf8');
+  const writeManifest = (overrides = {}) => {
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        name: 'com.governance.broker_bridge',
+        description: 'Test Native Messaging Host',
+        path: launcherPath,
+        type: 'stdio',
+        allowed_origins: [`chrome-extension://${expectedExtId}/`],
+        ...overrides,
+      }),
+      'utf8'
+    );
+  };
+  writeManifest();
+
+  const healthyBroker = { state: LIFECYCLE_STATES.RUNNING_SUPERVISED, health: { ok: true } };
+
+  try {
+    assert.equal(EDGE_NM_VALID_STATUS, 'VERIFIED_OK');
+
+    // 1. Real inspectEdgeNativeMessaging() -> VERIFIED_OK invokes Host probe and reaches READY;
+    //    autostart-coordinator preserves extensionConnected === null.
+    let hostProbeCalled = 0;
+    const realNmInspector = () => inspectEdgeNativeMessaging({
+      readRegistryFn: async () => ({ status: 'FOUND', value: manifestPath, error: null }),
+    });
+    const probesOk = createBridgeProbes({
+      inspectEdgeNativeMessagingFn: realNmInspector,
+      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      runHostProbeFn: async () => {
+        hostProbeCalled += 1;
+        return { ok: true, state: 'READY', code: null, error: null, details: { op: 'health', brokerOk: true } };
+      },
+    });
+    const okRes = await probesOk.probeExtensionBridge({ brokerStatus: healthyBroker });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.state, 'READY');
+    assert.equal(hostProbeCalled, 1);
+
+    const coordinator = createAutostartCoordinator({
+      supervisor: {
+        async getStatus() {
+          return { ...healthyBroker, ownership: 'SUPERVISED', pid: 1234, port: 5761, credentialsOk: true };
+        },
+      },
+      bridgeProbes: probesOk,
+    });
+    const extCoordRes = await coordinator.probeExtension();
+    assert.equal(extCoordRes.ok, true);
+    assert.equal(extCoordRes.component.state, 'READY');
+    assert.equal(extCoordRes.component.extensionConnected, null);
+
+    // 2. Valid VERIFIED_OK registration still fails closed on Broker unavailable, missing PET, or Host probe failure.
+    const noBrokerRes = await probesOk.probeExtensionBridge({ brokerStatus: { state: LIFECYCLE_STATES.STOPPED, health: null } });
+    assert.equal(noBrokerRes.ok, false);
+    assert.equal(noBrokerRes.state, 'DEGRADED');
+    assert.equal(noBrokerRes.code, 'BROKER_UNAVAILABLE');
+
+    const emptyCredDir = path.join(tmpRoot, 'empty-creds');
+    fs.mkdirSync(emptyCredDir, { recursive: true });
+    const missingPetProbes = createBridgeProbes({
+      credentialDir: emptyCredDir,
+      inspectEdgeNativeMessagingFn: realNmInspector,
+    });
+    const missingPetRes = await missingPetProbes.probeExtensionBridge({ brokerStatus: healthyBroker });
+    assert.equal(missingPetRes.ok, false);
+    assert.equal(missingPetRes.state, 'ERROR');
+
+    const hostFailProbes = createBridgeProbes({
+      inspectEdgeNativeMessagingFn: realNmInspector,
+      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      runHostProbeFn: async () => ({ ok: false, state: 'ERROR', code: 'HOST_HEALTH_FAILED', error: 'Simulated Host failure' }),
+    });
+    const hostFailRes = await hostFailProbes.probeExtensionBridge({ brokerStatus: healthyBroker });
+    assert.equal(hostFailRes.ok, false);
+    assert.equal(hostFailRes.state, 'ERROR');
+    assert.equal(hostFailRes.code, 'HOST_HEALTH_FAILED');
+
+    // 3. Real inspectEdgeNativeMessaging() failure modes fail closed BEFORE invoking runHostProbeFn.
+    const failureScenarios = [
+      {
+        name: 'UNKNOWN registry',
+        regFn: async () => ({ status: 'UNKNOWN', value: null, error: 'Registry unreadable' }),
+        expState: 'UNKNOWN',
+        expCode: 'EDGE_REGISTRY_UNREADABLE',
+      },
+      {
+        name: 'NOT_REGISTERED',
+        regFn: async () => ({ status: 'NOT_REGISTERED', value: null, error: 'Not found' }),
+        expState: 'DEGRADED',
+        expCode: 'NOT_REGISTERED',
+      },
+      {
+        name: 'MANIFEST_MISSING',
+        regFn: async () => ({ status: 'FOUND', value: path.join(tmpRoot, 'missing.json'), error: null }),
+        expState: 'DEGRADED',
+        expCode: 'MANIFEST_MISSING',
+      },
+      {
+        name: 'MANIFEST_INVALID',
+        setup: () => fs.writeFileSync(manifestPath, '{bad-json', 'utf8'),
+        regFn: async () => ({ status: 'FOUND', value: manifestPath, error: null }),
+        expState: 'DEGRADED',
+        expCode: 'MANIFEST_INVALID',
+      },
+      {
+        name: 'HOST_NAME_MISMATCH',
+        setup: () => writeManifest({ name: 'wrong.host.name' }),
+        regFn: async () => ({ status: 'FOUND', value: manifestPath, error: null }),
+        expState: 'DEGRADED',
+        expCode: 'HOST_NAME_MISMATCH',
+      },
+      {
+        name: 'LAUNCHER_MISSING',
+        setup: () => writeManifest({ path: path.join(tmpRoot, 'missing-launcher.cmd') }),
+        regFn: async () => ({ status: 'FOUND', value: manifestPath, error: null }),
+        expState: 'DEGRADED',
+        expCode: 'LAUNCHER_MISSING',
+      },
+      {
+        name: 'EXTENSION_ID_MISMATCH',
+        setup: () => writeManifest({ allowed_origins: ['chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/'] }),
+        regFn: async () => ({ status: 'FOUND', value: manifestPath, error: null }),
+        expState: 'DEGRADED',
+        expCode: 'EXTENSION_ID_MISMATCH',
+      },
+    ];
+
+    for (const sc of failureScenarios) {
+      if (sc.setup) sc.setup();
+      let called = false;
+      const pFail = createBridgeProbes({
+        inspectEdgeNativeMessagingFn: () => inspectEdgeNativeMessaging({ readRegistryFn: sc.regFn }),
+        loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+        runHostProbeFn: async () => {
+          called = true;
+          return { ok: true, state: 'READY' };
+        },
+      });
+      const rFail = await pFail.probeExtensionBridge({ brokerStatus: healthyBroker });
+      assert.equal(called, false, `${sc.name} must not invoke Host probe`);
+      assert.equal(rFail.ok, false, `${sc.name} must fail closed`);
+      assert.equal(rFail.state, sc.expState, `${sc.name} state`);
+      assert.equal(rFail.code, sc.expCode, `${sc.name} code`);
+    }
+
+    // 4. Stale mismatched status 'REGISTERED_VALID' is rejected fail-closed without invoking Host probe.
+    let staleCalled = false;
+    const pStale = createBridgeProbes({
+      inspectEdgeNativeMessagingFn: async () => ({ status: 'REGISTERED_VALID', registryStatus: 'REGISTERED' }),
+      loadPetTokenFn: async () => ({ ok: true, token: 'pet_dummy_test_token' }),
+      runHostProbeFn: async () => {
+        staleCalled = true;
+        return { ok: true, state: 'READY' };
+      },
+    });
+    const rStale = await pStale.probeExtensionBridge({ brokerStatus: healthyBroker });
+    assert.equal(staleCalled, false);
+    assert.equal(rStale.ok, false);
+    assert.equal(rStale.state, 'DEGRADED');
+    assert.equal(rStale.code, 'REGISTERED_VALID');
+  } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
