@@ -10,6 +10,7 @@ const { sanitizeTask, sanitizeEvent, sanitizeSubscription, redactString } = requ
 const { createAuthManager } = require('./auth');
 const { createBrokerSupervisor } = require('./broker-supervisor');
 const { createAutostartCoordinator } = require('./autostart-coordinator');
+const { createBridgeProbes } = require('./bridge-probes');
 const { inspectEdgeNativeMessaging } = require('./windows-inspect');
 
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
@@ -142,10 +143,19 @@ function createOwnerConsoleServer(options = {}) {
   const autoStartOnLaunch = options.autoStartOnLaunch !== undefined
     ? options.autoStartOnLaunch === true
     : process.env.GOVERNANCE_AUTOSTART !== '0';
-  const coordinator = options.autostartCoordinator || createAutostartCoordinator({ supervisor });
   const inspectEdgeNmFn = typeof options.inspectEdgeNativeMessagingFn === 'function'
     ? options.inspectEdgeNativeMessagingFn
     : () => inspectEdgeNativeMessaging(options.edgeInspectOptions);
+  const bridgeProbes = options.bridgeProbes !== undefined
+    ? options.bridgeProbes
+    : createBridgeProbes({
+        brokerPort: options.brokerPort,
+        credentialDir: options.credentialDir,
+        nodeExecutable: options.nodeExecutable,
+        inspectEdgeNativeMessagingFn: inspectEdgeNmFn,
+        ...(options.probeOptions || {}),
+      });
+  const coordinator = options.autostartCoordinator || createAutostartCoordinator({ supervisor, bridgeProbes });
 
   const tracker = {
     lastSuccessfulAt: null,
@@ -778,6 +788,68 @@ function createOwnerConsoleServer(options = {}) {
           }
           const autoRes = await coordinator.runAutostart();
           sendJson(res, autoRes.statusCode || (autoRes.ok ? 200 : 409), autoRes);
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/mcp/status') {
+          const comp = await coordinator.getComponentsStatus();
+          sendJson(res, 200, comp.components.mcp);
+          return;
+        }
+        if (req.method === 'POST' && p === '/api/mcp/probe') {
+          try {
+            await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          const mcpRes = await coordinator.probeMcp({ clearPause: true });
+          sendJson(res, mcpRes.statusCode || (mcpRes.ok ? 200 : 409), mcpRes);
+          return;
+        }
+        if (req.method === 'POST' && p === '/api/mcp/stop') {
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          if (body.confirm !== true) {
+            sendJson(res, 400, { error: 'Explicit confirm=true is required to pause MCP monitoring.' });
+            return;
+          }
+          sendJson(res, 200, coordinator.pauseMcpMonitoring());
+          return;
+        }
+        if (req.method === 'GET' && p === '/api/extension/status') {
+          const comp = await coordinator.getComponentsStatus();
+          sendJson(res, 200, comp.components.extension);
+          return;
+        }
+        if (req.method === 'POST' && p === '/api/extension/probe') {
+          try {
+            await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          const extRes = await coordinator.probeExtension({ clearPause: true });
+          sendJson(res, extRes.statusCode || (extRes.ok ? 200 : 409), extRes);
+          return;
+        }
+        if (req.method === 'POST' && p === '/api/extension/stop') {
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          if (body.confirm !== true) {
+            sendJson(res, 400, { error: 'Explicit confirm=true is required to pause Extension monitoring.' });
+            return;
+          }
+          sendJson(res, 200, coordinator.pauseExtensionMonitoring());
           return;
         }
         if (

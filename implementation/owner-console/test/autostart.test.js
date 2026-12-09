@@ -181,9 +181,9 @@ test('GOV-P2-4.2: Coordinator state, single-flight autostart, reuse, fail-closed
   const coord1 = createAutostartCoordinator({ supervisor: sup1 });
   assert.deepEqual(coord1.getManualStopFlags(), { broker: false, mcp: false, extension: false });
   const initialComp = await coord1.getComponentsStatus();
-  assert.equal(initialComp.components.mcp.state, 'UNKNOWN');
+  assert.equal(initialComp.components.mcp.state, 'STOPPED');
   assert.equal(initialComp.components.mcp.healthVerified, false);
-  assert.equal(initialComp.components.extension.state, 'UNKNOWN');
+  assert.equal(initialComp.components.extension.state, 'STOPPED');
   assert.equal(initialComp.components.extension.healthVerified, false);
 
   // 2 & 3. Auto-start from STOPPED invokes Supervisor start once; concurrent autostart deduplicates
@@ -321,6 +321,7 @@ test('GOV-P2-4.2: Lifecycle API security (401/403), route integration, UI close/
     port: port1,
     brokerPort: await getFreePort(),
     brokerSupervisor: sup1,
+    bridgeProbes: null,
     autoStartOnLaunch: true,
     useLegacyNodePipeForTest: true,
   });
@@ -343,8 +344,8 @@ test('GOV-P2-4.2: Lifecycle API security (401/403), route integration, UI close/
     assert.equal(comp1.json.components.broker.state, LIFECYCLE_STATES.RUNNING_SUPERVISED);
     assert.equal(comp1.json.components.broker.healthVerified, true);
     assert.deepEqual(comp1.json.components.broker.capabilities, { canStart: false, canStop: true, canRestart: true });
-    assert.equal(comp1.json.components.mcp.state, 'UNKNOWN');
-    assert.equal(comp1.json.components.extension.state, 'UNKNOWN');
+    assert.equal(comp1.json.components.mcp.state, 'STOPPED');
+    assert.equal(comp1.json.components.extension.state, 'STOPPED');
 
     // Manual Stop via API sets manualStopFlags.broker = true
     const stopRes = await httpRequest(

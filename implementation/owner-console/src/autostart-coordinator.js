@@ -1,5 +1,5 @@
-// Auto-start All Coordinator & Session manualStopFlags (GOV-P2-4.2).
-// Reuses the single approved createBrokerSupervisor() instance without duplicating supervision.
+// Auto-start All Coordinator & Session manualStopFlags (GOV-P2-4.2 & GOV-P2-4.3).
+// Reuses the single approved createBrokerSupervisor() instance and short-lived read-only bridge probes.
 // Session manualStopFlags live strictly in Owner Console server memory and reset on a fresh server process.
 
 const { LIFECYCLE_STATES } = require('./broker-supervisor');
@@ -10,8 +10,10 @@ function createAutostartCoordinator(options = {}) {
   if (!supervisor || typeof supervisor.getStatus !== 'function') {
     throw new Error('createAutostartCoordinator requires a valid brokerSupervisor instance.');
   }
+  const bridgeProbes = options.bridgeProbes || null;
 
   // Session-only manual stop flags (never persisted to disk, DPAPI, Registry, env, or Broker state).
+  // For mcp & extension, true means session monitoring probes are paused (external client/browser untouched).
   const manualStopFlags = {
     broker: false,
     mcp: false,
@@ -19,11 +21,43 @@ function createAutostartCoordinator(options = {}) {
   };
 
   let brokerManualEpoch = 0;
+  let mcpManualEpoch = 0;
+  let extensionManualEpoch = 0;
   let autostartInFlight = null;
+  let mcpProbeInFlight = null;
+  let extensionProbeInFlight = null;
   let lastAutostartResult = null;
+
+  const mcpStatus = {
+    state: 'STOPPED',
+    lastProbedAt: null,
+    lastOperation: null,
+    lastError: null,
+    healthVerified: false,
+    details: null,
+  };
+
+  const extensionStatus = {
+    state: 'STOPPED',
+    lastProbedAt: null,
+    lastOperation: null,
+    lastError: null,
+    healthVerified: false,
+    details: null,
+  };
 
   function getManualStopFlags() {
     return { ...manualStopFlags };
+  }
+
+  function isBrokerHealthyStatus(brokerStatus) {
+    return Boolean(
+      brokerStatus &&
+      (brokerStatus.state === LIFECYCLE_STATES.RUNNING_SUPERVISED ||
+        brokerStatus.state === LIFECYCLE_STATES.ATTACHED_EXTERNAL) &&
+      brokerStatus.health &&
+      brokerStatus.health.ok === true
+    );
   }
 
   function mapBrokerCapabilities(state) {
@@ -59,36 +93,46 @@ function createAutostartCoordinator(options = {}) {
     };
   }
 
-  function formatDeferredMcpComponent() {
+  function formatMcpComponent() {
     return {
-      state: 'UNKNOWN',
+      state: mcpStatus.state,
       ownership: 'EXTERNAL_CLIENT_MANAGED',
+      probeOwnership: 'GOVERNANCE_SHORT_LIVED_STDIO',
       manuallyStoppedInSession: manualStopFlags.mcp,
-      healthVerified: false,
-      lastOperation: null,
-      lastError: null,
-      note: 'MCP readiness probes are deferred to GOV-P2-4.3; Antigravity Desktop MCP client lifecycle is externally owned.',
+      monitoringPaused: manualStopFlags.mcp,
+      healthVerified: mcpStatus.healthVerified,
+      externalClientConnected: null,
+      lastProbedAt: mcpStatus.lastProbedAt,
+      lastOperation: mcpStatus.lastOperation,
+      lastError: mcpStatus.lastError,
+      details: mcpStatus.details,
+      note: 'Probe verifies broker-mcp.js + worker DPAPI + Broker connectivity only; Antigravity Desktop MCP client lifecycle is externally owned.',
       capabilities: {
-        canStart: false,
-        canStop: false,
-        canRestart: false,
+        canStart: true,
+        canStop: !manualStopFlags.mcp,
+        canRestart: true,
       },
     };
   }
 
-  function formatDeferredExtensionComponent() {
+  function formatExtensionComponent() {
     return {
-      state: 'UNKNOWN',
+      state: extensionStatus.state,
       ownership: 'BROWSER_MANAGED',
+      probeOwnership: 'GOVERNANCE_SHORT_LIVED_STDIO',
       manuallyStoppedInSession: manualStopFlags.extension,
-      healthVerified: false,
-      lastOperation: null,
-      lastError: null,
-      note: 'Extension Host readiness probes are deferred to GOV-P2-4.3; Edge Extension lifecycle is browser-managed.',
+      monitoringPaused: manualStopFlags.extension,
+      healthVerified: extensionStatus.healthVerified,
+      extensionConnected: null,
+      lastProbedAt: extensionStatus.lastProbedAt,
+      lastOperation: extensionStatus.lastOperation,
+      lastError: extensionStatus.lastError,
+      details: extensionStatus.details,
+      note: 'Probe verifies Edge HKCU Native Messaging + host.js + pet DPAPI + Broker health only; Edge Extension lifecycle is browser-managed.',
       capabilities: {
-        canStart: false,
-        canStop: false,
-        canRestart: false,
+        canStart: true,
+        canStop: !manualStopFlags.extension,
+        canRestart: true,
       },
     };
   }
@@ -117,10 +161,182 @@ function createAutostartCoordinator(options = {}) {
       lastAutostart: lastAutostartResult,
       components: {
         broker: formatBrokerComponent(brokerStatus),
-        mcp: formatDeferredMcpComponent(),
-        extension: formatDeferredExtensionComponent(),
+        mcp: formatMcpComponent(),
+        extension: formatExtensionComponent(),
       },
     };
+  }
+
+  async function executeMcpProbe({ clearPause = false } = {}) {
+    if (clearPause) {
+      manualStopFlags.mcp = false;
+      mcpManualEpoch += 1;
+    }
+    const epochAtStart = mcpManualEpoch;
+    const nowIso = new Date().toISOString();
+
+    if (!bridgeProbes || typeof bridgeProbes.probeMcpBridge !== 'function') {
+      mcpStatus.state = 'STOPPED';
+      mcpStatus.healthVerified = false;
+      mcpStatus.lastError = { code: 'PROBE_UNCONFIGURED', message: 'MCP probe runner not configured.' };
+      mcpStatus.lastOperation = { action: 'probe', status: 'FAILED', at: nowIso };
+      return { ok: false, statusCode: 409, component: formatMcpComponent(), manualStopFlags: getManualStopFlags() };
+    }
+
+    mcpStatus.state = 'PROBING';
+    mcpStatus.healthVerified = false;
+
+    let brokerStatus;
+    try {
+      brokerStatus = await supervisor.getStatus();
+    } catch (err) {
+      brokerStatus = { state: LIFECYCLE_STATES.ERROR, health: null, lastError: { message: err.message } };
+    }
+
+    let res;
+    try {
+      res = await bridgeProbes.probeMcpBridge({ brokerStatus });
+    } catch (err) {
+      res = {
+        ok: false,
+        state: 'ERROR',
+        code: (err && err.code) || 'MCP_PROBE_EXCEPTION',
+        error: redactString(err && err.message ? err.message : 'MCP probe failed unexpectedly.'),
+      };
+    }
+
+    const doneIso = new Date().toISOString();
+    if (manualStopFlags.mcp || mcpManualEpoch !== epochAtStart) {
+      return { ok: true, statusCode: 200, skipped: 'paused_during_probe', component: formatMcpComponent(), manualStopFlags: getManualStopFlags() };
+    }
+
+    mcpStatus.lastProbedAt = doneIso;
+    if (res && res.ok === true) {
+      mcpStatus.state = 'READY';
+      mcpStatus.healthVerified = true;
+      mcpStatus.lastError = null;
+      mcpStatus.details = res.details || null;
+      mcpStatus.lastOperation = { action: 'probe', status: 'SUCCESS', at: doneIso };
+      return { ok: true, statusCode: 200, component: formatMcpComponent(), manualStopFlags: getManualStopFlags() };
+    }
+
+    mcpStatus.state = res && res.state ? res.state : 'ERROR';
+    mcpStatus.healthVerified = false;
+    mcpStatus.details = (res && res.details) || null;
+    mcpStatus.lastError = {
+      code: (res && res.code) || 'MCP_PROBE_FAILED',
+      message: redactString((res && res.error) || 'MCP bridge probe failed.'),
+    };
+    mcpStatus.lastOperation = { action: 'probe', status: 'FAILED', at: doneIso };
+    return { ok: false, statusCode: 409, component: formatMcpComponent(), manualStopFlags: getManualStopFlags() };
+  }
+
+  function probeMcp(opts = {}) {
+    if (opts.clearPause) {
+      manualStopFlags.mcp = false;
+      mcpManualEpoch += 1;
+    }
+    if (mcpProbeInFlight) return mcpProbeInFlight;
+    mcpProbeInFlight = executeMcpProbe(opts).finally(() => {
+      mcpProbeInFlight = null;
+    });
+    return mcpProbeInFlight;
+  }
+
+  function pauseMcpMonitoring() {
+    manualStopFlags.mcp = true;
+    mcpManualEpoch += 1;
+    mcpStatus.state = 'STOPPED';
+    mcpStatus.healthVerified = false;
+    mcpStatus.lastError = null;
+    mcpStatus.lastOperation = { action: 'pause_monitoring', status: 'SUCCESS', at: new Date().toISOString() };
+    return { ok: true, statusCode: 200, component: formatMcpComponent(), manualStopFlags: getManualStopFlags() };
+  }
+
+  async function executeExtensionProbe({ clearPause = false } = {}) {
+    if (clearPause) {
+      manualStopFlags.extension = false;
+      extensionManualEpoch += 1;
+    }
+    const epochAtStart = extensionManualEpoch;
+    const nowIso = new Date().toISOString();
+
+    if (!bridgeProbes || typeof bridgeProbes.probeExtensionBridge !== 'function') {
+      extensionStatus.state = 'UNKNOWN';
+      extensionStatus.healthVerified = false;
+      extensionStatus.lastError = { code: 'PROBE_UNCONFIGURED', message: 'Extension probe runner not configured.' };
+      extensionStatus.lastOperation = { action: 'probe', status: 'FAILED', at: nowIso };
+      return { ok: false, statusCode: 409, component: formatExtensionComponent(), manualStopFlags: getManualStopFlags() };
+    }
+
+    extensionStatus.state = 'PROBING';
+    extensionStatus.healthVerified = false;
+
+    let brokerStatus;
+    try {
+      brokerStatus = await supervisor.getStatus();
+    } catch (err) {
+      brokerStatus = { state: LIFECYCLE_STATES.ERROR, health: null, lastError: { message: err.message } };
+    }
+
+    let res;
+    try {
+      res = await bridgeProbes.probeExtensionBridge({ brokerStatus });
+    } catch (err) {
+      res = {
+        ok: false,
+        state: 'ERROR',
+        code: (err && err.code) || 'HOST_PROBE_EXCEPTION',
+        error: redactString(err && err.message ? err.message : 'Extension Host probe failed unexpectedly.'),
+      };
+    }
+
+    const doneIso = new Date().toISOString();
+    if (manualStopFlags.extension || extensionManualEpoch !== epochAtStart) {
+      return { ok: true, statusCode: 200, skipped: 'paused_during_probe', component: formatExtensionComponent(), manualStopFlags: getManualStopFlags() };
+    }
+
+    extensionStatus.lastProbedAt = doneIso;
+    if (res && res.ok === true) {
+      extensionStatus.state = 'READY';
+      extensionStatus.healthVerified = true;
+      extensionStatus.lastError = null;
+      extensionStatus.details = res.details || null;
+      extensionStatus.lastOperation = { action: 'probe', status: 'SUCCESS', at: doneIso };
+      return { ok: true, statusCode: 200, component: formatExtensionComponent(), manualStopFlags: getManualStopFlags() };
+    }
+
+    extensionStatus.state = res && res.state ? res.state : 'ERROR';
+    extensionStatus.healthVerified = false;
+    extensionStatus.details = (res && res.details) || null;
+    extensionStatus.lastError = {
+      code: (res && res.code) || 'HOST_PROBE_FAILED',
+      message: redactString((res && res.error) || 'Extension Host probe failed.'),
+    };
+    extensionStatus.lastOperation = { action: 'probe', status: 'FAILED', at: doneIso };
+    return { ok: false, statusCode: 409, component: formatExtensionComponent(), manualStopFlags: getManualStopFlags() };
+  }
+
+  function probeExtension(opts = {}) {
+    if (opts.clearPause) {
+      manualStopFlags.extension = false;
+      extensionManualEpoch += 1;
+    }
+    if (extensionProbeInFlight) return extensionProbeInFlight;
+    extensionProbeInFlight = executeExtensionProbe(opts).finally(() => {
+      extensionProbeInFlight = null;
+    });
+    return extensionProbeInFlight;
+  }
+
+  function pauseExtensionMonitoring() {
+    manualStopFlags.extension = true;
+    extensionManualEpoch += 1;
+    extensionStatus.state = 'STOPPED';
+    extensionStatus.healthVerified = false;
+    extensionStatus.lastError = null;
+    extensionStatus.lastOperation = { action: 'pause_monitoring', status: 'SUCCESS', at: new Date().toISOString() };
+    return { ok: true, statusCode: 200, component: formatExtensionComponent(), manualStopFlags: getManualStopFlags() };
   }
 
   async function executeAutostart() {
@@ -172,7 +388,6 @@ function createAutostartCoordinator(options = {}) {
             code: null,
           };
         } else if (status.state === LIFECYCLE_STATES.STOPPED) {
-          // Re-check manualStopFlags & epoch immediately before spawning so a concurrent manual Stop wins.
           if (manualStopFlags.broker === true || brokerManualEpoch !== epochAtStart) {
             const latest = await supervisor.getStatus();
             brokerOutcome = {
@@ -196,9 +411,7 @@ function createAutostartCoordinator(options = {}) {
                 code: null,
               };
             } else {
-              const errMsg = redactString(
-                (startRes && startRes.error) || 'Broker Auto-start failed.'
-              );
+              const errMsg = redactString((startRes && startRes.error) || 'Broker Auto-start failed.');
               const errCode = (startRes && startRes.code) || 'BROKER_AUTOSTART_FAILED';
               const latest = (startRes && startRes.status) || (await supervisor.getStatus());
               brokerOutcome = {
@@ -213,7 +426,6 @@ function createAutostartCoordinator(options = {}) {
             }
           }
         } else {
-          // Unsafe or error state: STALE_LOCK_DETECTED, PORT_CONFLICT, CREDENTIAL_ERROR, ERROR.
           const errCode = (status.lastError && status.lastError.code) || status.state;
           const errMsg = redactString(
             (status.lastError && status.lastError.message) ||
@@ -243,6 +455,30 @@ function createAutostartCoordinator(options = {}) {
       };
     }
 
+    // Dependent MCP & Extension Host readiness probes (GOV-P2-4.3).
+    if (bridgeProbes) {
+      const postBrokerStatus = await supervisor.getStatus().catch(() => null);
+      if (isBrokerHealthyStatus(postBrokerStatus)) {
+        if (!manualStopFlags.mcp) {
+          await probeMcp({ clearPause: false });
+        }
+        if (!manualStopFlags.extension) {
+          await probeExtension({ clearPause: false });
+        }
+      } else {
+        if (!manualStopFlags.mcp) {
+          mcpStatus.state = 'DEGRADED';
+          mcpStatus.healthVerified = false;
+          mcpStatus.lastError = { code: 'BROKER_UNAVAILABLE', message: 'Broker is unavailable; MCP probe halted fail-closed.' };
+        }
+        if (!manualStopFlags.extension) {
+          extensionStatus.state = 'DEGRADED';
+          extensionStatus.healthVerified = false;
+          extensionStatus.lastError = { code: 'BROKER_UNAVAILABLE', message: 'Broker is unavailable; Extension Host probe halted fail-closed.' };
+        }
+      }
+    }
+
     const componentsPayload = await getComponentsStatus();
     const result = {
       ok: Boolean(brokerOutcome && brokerOutcome.ok),
@@ -268,7 +504,6 @@ function createAutostartCoordinator(options = {}) {
 
   async function runBrokerAction(action, fn) {
     if (action === 'stop') {
-      // Increment epoch before awaiting stop so any concurrent in-flight autostart cannot spawn afterward.
       brokerManualEpoch += 1;
     }
     const result = await fn();
@@ -284,8 +519,10 @@ function createAutostartCoordinator(options = {}) {
   }
 
   async function waitForIdle() {
-    if (autostartInFlight) {
-      try { await autostartInFlight; } catch {}
+    for (const p of [autostartInFlight, mcpProbeInFlight, extensionProbeInFlight]) {
+      if (p) {
+        try { await p; } catch {}
+      }
     }
   }
 
@@ -294,6 +531,10 @@ function createAutostartCoordinator(options = {}) {
     getComponentsStatus,
     runAutostart,
     runBrokerAction,
+    probeMcp,
+    pauseMcpMonitoring,
+    probeExtension,
+    pauseExtensionMonitoring,
     waitForIdle,
   };
 }

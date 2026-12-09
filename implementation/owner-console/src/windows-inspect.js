@@ -206,11 +206,19 @@ async function terminateProcessByPid(pid, options = {}) {
   const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
     ? Math.min(8000, Math.max(500, options.timeoutMs))
     : 4000;
-  await execFileAsync('taskkill.exe', ['/PID', String(numericPid), '/T', '/F'], {
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: timeoutMs,
-  });
+  try {
+    await execFileAsync('taskkill.exe', ['/PID', String(numericPid), '/T', '/F'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: timeoutMs,
+    });
+  } catch (err) {
+    // taskkill /T /F can exit 128 if a transient grandchild exited mid-walk after terminating numericPid.
+    const postCheck = await inspectWindowsProcess(numericPid);
+    if (postCheck.status !== 'NOT_FOUND') {
+      throw err;
+    }
+  }
   return true;
 }
 

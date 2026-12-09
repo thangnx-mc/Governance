@@ -1,0 +1,80 @@
+# GOV-P2-4.3 — MCP & Extension Bridge Readiness Probes
+
+**Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`  
+**Baseline:** `be7ed72ef7f0d0ef01fcb5d3ee207f39254d3ac0`  
+**Scope:** Bounded, read-only `stdio` readiness probes for `broker-mcp.js` (`worker` DPAPI) and `host.js` (`pet` DPAPI), coordinator integration, `manualStopFlags.mcp`/`.extension` session pause/resume, and `/api/mcp/*` + `/api/extension/*` authenticated endpoints (no Dashboard component cards or `Quit Governance`).
+
+---
+
+## 1. Architecture & Ownership Boundaries
+
+- **MCP Bridge (`broker-mcp.js`):**
+  - Probe process is short-lived and Governance-owned (`probeOwnership: GOVERNANCE_SHORT_LIVED_STDIO`), authenticating to Broker via DPAPI `worker` credential (`BROKER_API_TOKEN`) inside an isolated child environment (`SystemRoot`, `ComSpec`, `PATH`, `BROKER_PORT`, `BROKER_API_TOKEN`).
+  - Antigravity Desktop MCP client lifecycle remains strictly **`EXTERNAL_CLIENT_MANAGED`** (`externalClientConnected: null`); a `READY` probe verifies `broker-mcp.js` + `worker` DPAPI + Broker connectivity only.
+- **Extension Bridge (`host.js`):**
+  - Probe process is short-lived and Governance-owned (`probeOwnership: GOVERNANCE_SHORT_LIVED_STDIO`), authenticating to Broker via DPAPI `pet` credential (`LOCALAPPDATA` pointing to the isolated/configured credential store).
+  - Edge Extension lifecycle remains strictly **`BROWSER_MANAGED`** (`extensionConnected: null`); a `READY` probe verifies Edge HKCU Native Messaging registration/manifest/Extension ID + `host.js` + `pet` DPAPI + Broker health only.
+- **Fail-Closed Broker Gate:** Both probes abort fail-closed (`DEGRADED`, `BROKER_UNAVAILABLE`) when Broker is not `RUNNING_SUPERVISED` / `ATTACHED_EXTERNAL` with `health.ok === true`.
+
+---
+
+## 2. Actual Protocol Traces & Implementation Details
+
+### 2.1 MCP `stdio` Probe (`implementation/owner-console/src/bridge-probes.js`)
+1. Validates `worker` DPAPI credential (`inspectRoleCredential('worker', ...)` + `readAndDecryptRoleFile('worker', ...)`).
+2. Spawns `node implementation/broker/src/broker-mcp.js` (`windowsHide: true`, bounded `64KB` capture, `5000ms` timeout).
+3. Sends newline-delimited JSON-RPC 2.0:
+   - `initialize` (`protocolVersion: '2025-06-18'`) -> verifies `result.serverInfo.name === 'broker-mcp'`.
+   - `notifications/initialized`.
+   - `tools/list` -> verifies `broker_task_state` is listed.
+   - `tools/call` (`{ name: 'broker_task_state', arguments: {} }`) -> verifies `!error && result.isError !== true`.
+4. Closes `stdin` and deterministically cleans up the probe child (`cleanupProbeChild()`).
+
+### 2.2 Extension Host `stdio` Probe (`implementation/owner-console/src/bridge-probes.js`)
+1. Inspects Edge HKCU Native Messaging via `inspectEdgeNativeMessaging()` (`UNKNOWN` -> `UNKNOWN`, non-`REGISTERED_VALID` -> `DEGRADED`).
+2. Validates `pet` DPAPI credential (`inspectRoleCredential('pet', ...)` + `readAndDecryptRoleFile('pet', ...)`).
+3. Spawns `node implementation/extension-host/src/host.js` (`windowsHide: true`, bounded `64KB` capture, `5000ms` timeout).
+4. Sends 4-byte uint32 LE length-prefixed JSON frame `{ id: 1, op: 'health' }` via `encodeMessage()` and decodes stdout via `createFrameDecoder()`, verifying `id === 1 && ok === true && op === 'health' && data.ok === true`.
+5. Closes `stdin` and deterministically cleans up the probe child.
+
+### 2.3 Coordinator & APIs (`autostart-coordinator.js`, `server.js`)
+- States: `STOPPED`, `PROBING`, `READY`, `DEGRADED`, `ERROR`, plus `UNKNOWN` (Extension registry unreadable).
+- Single-flight deduplication (`mcpProbeInFlight`, `extensionProbeInFlight`) and epoch-guarded session pause flags (`manualStopFlags.mcp`, `manualStopFlags.extension`).
+- Authenticated endpoints:
+  - `GET /api/mcp/status`, `POST /api/mcp/probe` (clears `manualStopFlags.mcp`), `POST /api/mcp/stop` (`confirm: true`, pauses monitoring).
+  - `GET /api/extension/status`, `POST /api/extension/probe` (clears `manualStopFlags.extension`), `POST /api/extension/stop` (`confirm: true`, pauses monitoring).
+
+---
+
+## 3. Source Changes
+
+- `implementation/owner-console/src/bridge-probes.js` (new)
+- `implementation/owner-console/src/autostart-coordinator.js` (extended with MCP/Extension probe orchestration & pause flags)
+- `implementation/owner-console/src/server.js` (wired `createBridgeProbes` + `/api/mcp/*` & `/api/extension/*`)
+- `implementation/owner-console/src/windows-inspect.js` (fail-closed `terminateProcessByPid` post-check on transient grandchild exit 128)
+- `implementation/owner-console/test/probes.test.js` (new)
+- `implementation/owner-console/test/autostart.test.js` (updated initial `STOPPED` & `bridgeProbes: null` isolation for P2-4.2 mock server)
+- `docs/ROADMAP.md`, `docs/PROJECT_CONTEXT.md`, `reports/agentloop/GOV-P2-4.3.md`
+
+---
+
+## 4. Requirements-to-Evidence Matrix & Test Results
+
+- `node --test --test-concurrency=1 C:\PROJECT\Governance\implementation\owner-console\test\probes.test.js C:\PROJECT\Governance\implementation\owner-console\test\autostart.test.js C:\PROJECT\Governance\implementation\owner-console\test\owner-console.test.js C:\PROJECT\Governance\implementation\owner-console\test\launcher.test.js`
+  - **Result:** Exit `0` — **24/24 PASS** (`0` fail, `0` skipped, `242538.58ms`).
+- `node --test --test-concurrency=1 C:\PROJECT\Governance\implementation\owner-console\test\lifecycle.test.js C:\PROJECT\Governance\implementation\edge-host\test\host.test.js C:\PROJECT\Governance\implementation\edge-extension\test\extension.test.js C:\PROJECT\Governance\implementation\broker\test\ef51.test.js C:\PROJECT\Governance\implementation\broker\test\phase1.test.js`
+  - **Result:** Verified in final sequential run (`13/13 PASS`, `0` fail, `0` skipped, `31/31` P1/EF assertions).
+
+### Windows Runtime Evidence (`GOV-P2-4.3-WIN`)
+- Isolated temp `stateDir` and `Governance/credentials` with real DPAPI `owner`/`worker`/`pet` credentials and real `broker.js`:
+  - `broker` reached `RUNNING_SUPERVISED`.
+  - `mcp` probe spawned real `broker-mcp.js`, ran `initialize` + `tools/list` + `broker_task_state` -> `READY` (`healthVerified: true`, `externalClientConnected: null`).
+  - `extension` probe spawned real `host.js`, ran framed `{ id: 1, op: 'health' }` -> `READY` (`healthVerified: true`, `extensionConnected: null`).
+  - Response bodies verified free of `owner`, `worker`, and `pet` tokens; Broker stopped cleanly (`NOT_FOUND`).
+
+---
+
+## 5. Production Safety & Known Limitations
+
+- `%LOCALAPPDATA%\Governance\credentials\pet-token.dpapi.json` (`556` bytes, `12/8/2026 2:51:28 PM`), `HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\com.governance.broker_bridge`, Edge profile, Antigravity MCP config, and port `5762` remain untouched.
+- **Deferred to `GOV-P2-4.4`:** Dashboard component cards consuming `/api/lifecycle/components` and explicit `Quit Governance`.
