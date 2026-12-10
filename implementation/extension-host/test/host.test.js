@@ -140,7 +140,7 @@ describe('extension-host credential provider & validation', () => {
   });
 
   test('AC-06 & AC-12: strict allowlist blocks mutations, pet cursor endpoints, and arbitrary URL/path/header/command fields', () => {
-    assert.deepEqual([...ALLOWED_OPS].sort(), ['events.list', 'health', 'tasks.get', 'tasks.list']);
+    assert.deepEqual([...ALLOWED_OPS].sort(), ['events.list', 'health', 'pairing.complete', 'pairing.status', 'tasks.get', 'tasks.list']);
 
     for (const blockedOp of [
       'consumers.ack',

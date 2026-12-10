@@ -12,6 +12,11 @@ const { createBrokerSupervisor } = require('./broker-supervisor');
 const { createAutostartCoordinator } = require('./autostart-coordinator');
 const { createBridgeProbes } = require('./bridge-probes');
 const { inspectEdgeNativeMessaging } = require('./windows-inspect');
+const {
+  createBrowserPairingStore,
+  BrowserPairingError,
+  BROWSER_IDS,
+} = require('../../extension-host/src/browser-pairing');
 
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 const MIME_TYPES = Object.freeze({
@@ -188,6 +193,13 @@ function createOwnerConsoleServer(options = {}) {
         ...(options.probeOptions || {}),
       });
   const coordinator = options.autostartCoordinator || createAutostartCoordinator({ supervisor, bridgeProbes, brokerClient: client });
+  const pairingStore = options.browserPairingStore || createBrowserPairingStore({
+    pairingDir: options.pairingDir,
+    manifestDir: options.manifestDir,
+    launcherPath: options.launcherPath,
+    inspectProcessFn: options.inspectProcessFn,
+    autoMigrateExistingEdge: options.autoMigrateExistingEdge,
+  });
   const exitOnQuit = options.exitOnQuit === true;
   const quitIdleWaitMs = Number.isInteger(options.quitIdleWaitMs) && options.quitIdleWaitMs > 0
     ? options.quitIdleWaitMs
@@ -1076,6 +1088,10 @@ function createOwnerConsoleServer(options = {}) {
                 authoritative: Boolean(comp.components?.extension?.extensionPolicyAuthoritative),
                 error: comp.components?.extension?.extensionPolicyError ?? null,
               };
+          const browsers = await pairingStore.listBrowsersStatus({
+            integrationEnabled: policy.browserExtensionEnabled,
+          });
+          const anyConnected = browsers.some((b) => b.connected === true);
           sendJson(res, 200, {
             ok: true,
             checkedAt: comp.checkedAt,
@@ -1083,8 +1099,50 @@ function createOwnerConsoleServer(options = {}) {
             credential: creds?.roles?.extension || null,
             nativeMessaging: edgeNm,
             extension: comp.components?.extension || null,
-            extensionConnected: null,
+            extensionConnected: anyConnected ? true : null,
+            browsers,
           });
+          return;
+        }
+        const browserActionMatch = /^\/api\/browser-extensions\/browsers\/([^/]+)\/(pair\/start|pair\/cancel|repair|forget)$/.exec(p);
+        if (req.method === 'POST' && browserActionMatch) {
+          const browserId = decodeURIComponent(browserActionMatch[1]);
+          const action = browserActionMatch[2];
+          if (!BROWSER_IDS.includes(browserId)) {
+            sendJson(res, 400, { ok: false, code: 'INVALID_BROWSER_ID', error: 'Unsupported browser identifier.' });
+            return;
+          }
+          let body;
+          try {
+            body = await readJsonBody(req);
+          } catch (bodyErr) {
+            sendJson(res, bodyErr.statusCode || 400, { error: redactString(bodyErr.message || 'Invalid request body.') });
+            return;
+          }
+          if (body.confirm !== true) {
+            sendJson(res, 400, { error: 'Explicit confirm=true is required for browser pairing actions.' });
+            return;
+          }
+          try {
+            let result;
+            if (action === 'pair/start') {
+              result = await pairingStore.startPairing(browserId);
+            } else if (action === 'pair/cancel') {
+              result = await pairingStore.cancelPairing(browserId);
+            } else if (action === 'repair') {
+              result = await pairingStore.repairBrowser(browserId);
+            } else {
+              result = await pairingStore.forgetBrowser(browserId);
+            }
+            sendJson(res, 200, result);
+          } catch (pairErr) {
+            const statusCode = pairErr instanceof BrowserPairingError ? pairErr.statusCode : 500;
+            sendJson(res, statusCode, {
+              ok: false,
+              code: (pairErr && pairErr.code) || 'PAIRING_ERROR',
+              error: redactString((pairErr && pairErr.message) || 'Browser pairing action failed.'),
+            });
+          }
           return;
         }
         if (req.method === 'POST' && (p === '/api/browser-extensions/enable' || p === '/api/browser-extensions/disable')) {

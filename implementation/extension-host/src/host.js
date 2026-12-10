@@ -10,10 +10,17 @@ const {
 } = require('./framing');
 const { createExtensionDpapiCredentialProvider } = require('./credential-provider');
 const { BrokerClientError, createBrokerClient, redactText } = require('./broker-client');
+const {
+  PAIRING_STATES,
+  BrowserPairingError,
+  detectCallerBrowserIdentity,
+  createBrowserPairingStore,
+} = require('./browser-pairing');
 
 const ALLOWED_TOP_KEYS = new Set(['id', 'op', 'params']);
-const ALLOWED_OPS = new Set(['health', 'tasks.list', 'tasks.get', 'events.list']);
+const ALLOWED_OPS = new Set(['health', 'tasks.list', 'tasks.get', 'events.list', 'pairing.status', 'pairing.complete']);
 const TASK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const HEX_TOKEN_RE = /^[0-9a-f]{32,128}$/i;
 
 class HostValidationError extends Error {
   constructor(code, message) {
@@ -56,11 +63,26 @@ function validateRequest(msg) {
     throw new HostValidationError('INVALID_PARAMS', 'params must be a JSON object when provided.');
   }
 
-  if (msg.op === 'health' || msg.op === 'tasks.list') {
+  if (msg.op === 'health' || msg.op === 'tasks.list' || msg.op === 'pairing.status') {
     if (Object.keys(params).length > 0) {
       throw new HostValidationError('INVALID_PARAMS', `${msg.op} does not accept parameters.`);
     }
-    return { id, op: msg.op, path: msg.op === 'health' ? '/health' : '/tasks' };
+    const reqPath = msg.op === 'health' || msg.op === 'pairing.status' ? '/health' : '/tasks';
+    return { id, op: msg.op, path: reqPath };
+  }
+
+  if (msg.op === 'pairing.complete') {
+    const keys = Object.keys(params);
+    if (keys.length !== 2 || !keys.includes('challengeId') || !keys.includes('nonce')) {
+      throw new HostValidationError('INVALID_PARAMS', 'pairing.complete requires exactly challengeId and nonce.');
+    }
+    if (typeof params.challengeId !== 'string' || !HEX_TOKEN_RE.test(params.challengeId)) {
+      throw new HostValidationError('INVALID_PARAMS', 'params.challengeId must be a valid hex identifier.');
+    }
+    if (typeof params.nonce !== 'string' || !HEX_TOKEN_RE.test(params.nonce)) {
+      throw new HostValidationError('INVALID_PARAMS', 'params.nonce must be a valid hex proof.');
+    }
+    return { id, op: msg.op, params: { challengeId: params.challengeId, nonce: params.nonce } };
   }
 
   if (msg.op === 'tasks.get') {
@@ -104,6 +126,54 @@ function createHostHandler(options = {}) {
     maxResponseBytes: options.maxResponseBytes,
     credentialProvider: options.credentialProvider || createExtensionDpapiCredentialProvider(),
   });
+  const pairingStore = options.pairingStore || null;
+  let callerIdentityPromise = options.callerIdentity
+    ? Promise.resolve(options.callerIdentity)
+    : (typeof options.detectCallerIdentityFn === 'function'
+      ? Promise.resolve().then(() => options.detectCallerIdentityFn())
+      : null);
+
+  async function resolveCaller() {
+    if (!pairingStore) return { mode: 'legacy_unscoped' };
+    if (!callerIdentityPromise) {
+      callerIdentityPromise = detectCallerBrowserIdentity({ argv: options.argv || process.argv.slice(2) });
+    }
+    return callerIdentityPromise;
+  }
+
+  async function queryBrokerAvailabilitySafe() {
+    try {
+      const res = await brokerClient.requestGet('/health');
+      const d = res && res.data ? res.data : {};
+      return {
+        governanceAvailable: true,
+        brokerPaused: typeof d.paused === 'boolean' ? d.paused : null,
+        taskCount: Number.isInteger(d.count) ? d.count : null,
+        extensionPolicyEnabled: d.browserExtensionEnabled !== false,
+        petEnabled: typeof d.petEnabled === 'boolean' ? d.petEnabled : null,
+        error: null,
+      };
+    } catch (err) {
+      if (err instanceof BrokerClientError && err.code === 'EXTENSION_DISABLED') {
+        return {
+          governanceAvailable: true,
+          brokerPaused: null,
+          taskCount: null,
+          extensionPolicyEnabled: false,
+          petEnabled: null,
+          error: null,
+        };
+      }
+      return {
+        governanceAvailable: false,
+        brokerPaused: null,
+        taskCount: null,
+        extensionPolicyEnabled: null,
+        petEnabled: null,
+        error: err ? { code: err.code || 'BROKER_UNAVAILABLE', message: redactText(err.message) } : null,
+      };
+    }
+  }
 
   async function handleMessage(msg) {
     let validated;
@@ -124,14 +194,170 @@ function createHostHandler(options = {}) {
     }
 
     try {
+      const caller = await resolveCaller();
+      if (caller.mode === 'unverified') {
+        return {
+          id: validated.id,
+          ok: false,
+          op: validated.op,
+          error: {
+            code: 'UNVERIFIED_BROWSER_PROCESS',
+            statusCode: 403,
+            message: redactText(caller.error || 'Caller process could not be verified as a supported browser.'),
+          },
+        };
+      }
+
+      if (pairingStore && caller.mode === 'self_test') {
+        if (validated.op !== 'health') {
+          return {
+            id: validated.id,
+            ok: false,
+            op: validated.op,
+            error: {
+              code: 'BROWSER_NOT_PAIRED',
+              statusCode: 403,
+              message: 'Operation requires a verified paired browser.',
+            },
+          };
+        }
+      }
+
+      if (pairingStore && caller.mode === 'browser') {
+        if (validated.op === 'pairing.status') {
+          const [statusRec, avail] = await Promise.all([
+            pairingStore.resolveBrowserStatus(caller.browserId),
+            queryBrokerAvailabilitySafe(),
+          ]);
+          let pendingChallenge = null;
+          if (statusRec.pairingState === PAIRING_STATES.PAIRING_PENDING) {
+            pendingChallenge = await pairingStore.discoverPendingChallenge({
+              browserId: caller.browserId,
+              extensionId: caller.extensionId,
+            });
+          }
+          let effectivePairingState = statusRec.pairingState;
+          if (
+            effectivePairingState === PAIRING_STATES.PAIRED_OFFLINE ||
+            effectivePairingState === PAIRING_STATES.PAIRED_CONNECTING ||
+            effectivePairingState === PAIRING_STATES.PAIRED_CONNECTED
+          ) {
+            const pairCheck = await pairingStore.verifyCallerPairing({
+              browserId: caller.browserId,
+              extensionId: caller.extensionId,
+            });
+            if (pairCheck.ok) {
+              await pairingStore.touchPresence({
+                browserId: caller.browserId,
+                extensionId: caller.extensionId,
+                hostPid: process.pid,
+                browserPid: caller.browserPid,
+                phase: 'CONNECTED',
+              });
+              effectivePairingState = PAIRING_STATES.PAIRED_CONNECTED;
+            } else {
+              effectivePairingState = pairCheck.pairingState;
+            }
+          }
+          return {
+            id: validated.id,
+            ok: true,
+            op: 'pairing.status',
+            data: {
+              browserId: caller.browserId,
+              pairingState: effectivePairingState,
+              governanceAvailable: avail.governanceAvailable,
+              brokerPaused: avail.brokerPaused,
+              extensionPolicyEnabled: avail.extensionPolicyEnabled,
+              petEnabled: avail.petEnabled,
+              ...(pendingChallenge ? { pendingChallenge } : {}),
+            },
+          };
+        }
+
+        if (validated.op === 'pairing.complete') {
+          const completed = await pairingStore.completePairing({
+            browserId: caller.browserId,
+            extensionId: caller.extensionId,
+            challengeId: validated.params.challengeId,
+            nonce: validated.params.nonce,
+            hostPid: process.pid,
+            browserPid: caller.browserPid,
+          });
+          return {
+            id: validated.id,
+            ok: true,
+            op: 'pairing.complete',
+            data: completed,
+          };
+        }
+
+        const pairCheck = await pairingStore.verifyCallerPairing({
+          browserId: caller.browserId,
+          extensionId: caller.extensionId,
+        });
+        if (!pairCheck.ok) {
+          if (validated.op === 'health' && pairCheck.pairingState !== PAIRING_STATES.PAIRING_INVALID) {
+            const avail = await queryBrokerAvailabilitySafe();
+            return {
+              id: validated.id,
+              ok: true,
+              op: 'health',
+              data: {
+                ok: avail.governanceAvailable,
+                paused: Boolean(avail.brokerPaused),
+                count: 0,
+                petEnabled: avail.petEnabled === true,
+                browserExtensionEnabled: avail.extensionPolicyEnabled !== false,
+                browserId: caller.browserId,
+                pairingState: pairCheck.pairingState,
+              },
+            };
+          }
+          return {
+            id: validated.id,
+            ok: false,
+            op: validated.op,
+            error: {
+              code: pairCheck.code || 'BROWSER_NOT_PAIRED',
+              statusCode: 403,
+              message: redactText(pairCheck.error || 'Browser is not paired with Governance Desktop.'),
+            },
+          };
+        }
+
+        await pairingStore.touchPresence({
+          browserId: caller.browserId,
+          extensionId: caller.extensionId,
+          hostPid: process.pid,
+          browserPid: caller.browserPid,
+          phase: 'CONNECTED',
+        });
+      }
+
       const res = await brokerClient.requestGet(validated.path);
+      const outData = (pairingStore && caller.mode === 'browser' && validated.op === 'health' && res.data)
+        ? { ...res.data, browserId: caller.browserId, pairingState: PAIRING_STATES.PAIRED_CONNECTED }
+        : res.data;
       return {
         id: validated.id,
         ok: true,
         op: validated.op,
-        data: res.data,
+        data: outData,
       };
     } catch (err) {
+      if (err instanceof BrowserPairingError) {
+        return {
+          id: validated.id,
+          ok: false,
+          op: validated.op,
+          error: {
+            code: err.code,
+            statusCode: err.statusCode,
+            message: redactText(err.message),
+          },
+        };
+      }
       if (err instanceof BrokerClientError) {
         return {
           id: validated.id,
@@ -156,7 +382,7 @@ function createHostHandler(options = {}) {
     }
   }
 
-  return { handleMessage };
+  return { handleMessage, resolveCaller };
 }
 
 function runStdioHost(options = {}) {
@@ -166,7 +392,10 @@ function runStdioHost(options = {}) {
   const maxInboundBytes = options.maxInboundBytes || DEFAULT_MAX_INBOUND_BYTES;
   const maxOutboundBytes = resolveMaxOutboundBytes(options.maxOutboundBytes);
   const decoder = createFrameDecoder({ maxInboundBytes });
-  const { handleMessage } = createHostHandler(options);
+  const pairingStore = options.pairingStore !== undefined
+    ? options.pairingStore
+    : (options.enablePairingStore === true ? createBrowserPairingStore() : null);
+  const { handleMessage, resolveCaller } = createHostHandler({ ...options, pairingStore });
 
   let brokenPipe = false;
   let queue = Promise.resolve();
@@ -234,15 +463,25 @@ function runStdioHost(options = {}) {
     }
   });
 
+  async function cleanupPresenceOnExit() {
+    if (!pairingStore || typeof resolveCaller !== 'function') return;
+    try {
+      const caller = await resolveCaller();
+      if (caller && caller.mode === 'browser' && caller.browserId) {
+        await pairingStore.clearPresence(caller.browserId, process.pid);
+      }
+    } catch {}
+  }
+
   return new Promise((resolve) => {
     stdin.on('end', () => {
       if (decoder.hasPendingBytes()) {
         logErr('EOF reached with incomplete Native Messaging frame.');
       }
-      queue.finally(() => resolve());
+      queue.finally(() => cleanupPresenceOnExit().finally(() => resolve()));
     });
     stdin.on('close', () => {
-      queue.finally(() => resolve());
+      queue.finally(() => cleanupPresenceOnExit().finally(() => resolve()));
     });
   });
 }
@@ -251,6 +490,7 @@ if (require.main === module) {
   const maxIn = Number(process.env.GOVERNANCE_HOST_MAX_INBOUND_BYTES || DEFAULT_MAX_INBOUND_BYTES);
   const rawMaxOut = Number(process.env.GOVERNANCE_HOST_MAX_OUTBOUND_BYTES);
   runStdioHost({
+    enablePairingStore: true,
     maxInboundBytes: Number.isInteger(maxIn) && maxIn > 0 ? maxIn : DEFAULT_MAX_INBOUND_BYTES,
     maxOutboundBytes: resolveMaxOutboundBytes(Number.isInteger(rawMaxOut) && rawMaxOut > 0 ? rawMaxOut : DEFAULT_MAX_OUTBOUND_BYTES),
   }).then(() => process.exit(0));

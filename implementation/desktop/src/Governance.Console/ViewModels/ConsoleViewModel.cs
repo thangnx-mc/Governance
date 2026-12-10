@@ -47,6 +47,115 @@ public sealed record ConsoleStateSnapshot(
     string EnginePillText,
     string LastPollText);
 
+public sealed class BrowserCardViewModel
+{
+    public string BrowserId { get; }
+    public string DisplayName { get; }
+    public bool Installed { get; }
+    public string PairingState { get; }
+    public bool Paired { get; }
+    public bool Connected { get; }
+    public string BadgeLabel { get; }
+    public string BadgeTone { get; }
+    public string InstalledLabel { get; }
+    public string PairingLabel { get; }
+    public string ConnectionLabel { get; }
+    public string IntegrationLabel { get; }
+    public string LastConnectedLabel { get; }
+    public string GuidanceText { get; }
+    public bool ShowConnect { get; }
+    public bool ShowCancelPairing { get; }
+    public bool ShowReconnectRecovery { get; }
+    public bool ShowForget { get; }
+    public ICommand ConnectCommand { get; }
+    public ICommand CancelPairingCommand { get; }
+    public ICommand ReconnectRecoveryCommand { get; }
+    public ICommand ForgetBrowserCommand { get; }
+
+    public BrowserCardViewModel(
+        BrowserIntegrationInfo info,
+        bool? policyEnabled,
+        ICommand connectCommand,
+        ICommand cancelPairingCommand,
+        ICommand reconnectRecoveryCommand,
+        ICommand forgetBrowserCommand)
+    {
+        BrowserId = info.BrowserId ?? string.Empty;
+        DisplayName = info.DisplayName ?? BrowserId;
+        Installed = info.Installed;
+        PairingState = info.PairingState ?? "UNPAIRED";
+        Paired = info.Paired;
+        Connected = info.Connected;
+
+        InstalledLabel = Installed ? "Installed" : "Not Installed";
+        PairingLabel = PairingState switch
+        {
+            "PAIRED_CONNECTED" or "PAIRED_OFFLINE" or "PAIRED_CONNECTING" => "Paired",
+            "PAIRING_PENDING" => "Pairing...",
+            "REPAIR_REQUIRED" => "Repair Needed",
+            "PAIRING_INVALID" => "Invalid",
+            _ => "Unpaired"
+        };
+        ConnectionLabel = PairingState switch
+        {
+            "PAIRED_CONNECTED" => "Connected",
+            "PAIRED_CONNECTING" => "Connecting...",
+            "PAIRED_OFFLINE" => "Offline",
+            _ => "Not Connected"
+        };
+        var effectivePolicy = info.IntegrationEnabled ?? policyEnabled;
+        IntegrationLabel = effectivePolicy switch
+        {
+            true => "Enabled",
+            false => "Disabled",
+            _ => "Unavailable"
+        };
+        LastConnectedLabel = FormatTimestamp(info.LastConnectedAt);
+
+        (BadgeLabel, BadgeTone) = PairingState switch
+        {
+            "PAIRED_CONNECTED" => effectivePolicy == false ? ("Paired · Disabled", "warn") : ("Connected", "ok"),
+            "PAIRED_CONNECTING" => ("Connecting...", "muted"),
+            "PAIRED_OFFLINE" => ("Paired · Offline", "muted"),
+            "PAIRING_PENDING" => ("Waiting to Pair...", "warn"),
+            "REPAIR_REQUIRED" => ("Repair Needed", "warn"),
+            "PAIRING_INVALID" => ("Pairing Invalid", "err"),
+            _ => Installed ? ("Not Paired", "muted") : ("Not Installed", "muted")
+        };
+
+        GuidanceText = PairingState switch
+        {
+            "PAIRING_PENDING" => info.RecoveryGuidance ?? $"Open {DisplayName} with the Governance extension installed to finish pairing.",
+            "REPAIR_REQUIRED" or "PAIRING_INVALID" => info.RecoveryGuidance ?? $"Click Reconnect to repair {DisplayName} integration.",
+            "PAIRED_CONNECTED" => effectivePolicy == false
+                ? "Browser Extensions are turned off. Your pairing is preserved and will resume when turned back on."
+                : $"{DisplayName} is paired and connected.",
+            "PAIRED_OFFLINE" => $"{DisplayName} is paired. It reconnects automatically whenever the browser is open.",
+            _ => Installed
+                ? $"{info.InstallGuidance} Then click Connect."
+                : $"{DisplayName} was not detected on this PC. {info.InstallGuidance}"
+        };
+
+        ShowConnect = Installed && PairingState == "UNPAIRED";
+        ShowCancelPairing = PairingState == "PAIRING_PENDING";
+        ShowReconnectRecovery = PairingState is "REPAIR_REQUIRED" or "PAIRING_INVALID";
+        ShowForget = Paired || PairingState == "PAIRING_INVALID";
+
+        ConnectCommand = connectCommand;
+        CancelPairingCommand = cancelPairingCommand;
+        ReconnectRecoveryCommand = reconnectRecoveryCommand;
+        ForgetBrowserCommand = forgetBrowserCommand;
+    }
+
+    private static string FormatTimestamp(string? iso)
+    {
+        if (string.IsNullOrWhiteSpace(iso)) return "Never";
+        return DateTimeOffset.TryParse(iso, out var dto)
+            ? dto.LocalDateTime.ToString("g")
+            : "Recently";
+    }
+}
+
 public sealed class AsyncRelayCommand : ICommand
 {
     private readonly Func<Task> _execute;
@@ -82,6 +191,7 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     private int _activeActivityTab; // 0 = Tasks, 1 = Recent Activity
     private int _refreshSeq;
     private CancellationTokenSource? _toastCts;
+    private CancellationTokenSource? _pairingPollCts;
 
     private string _viewTitle = "Home";
     private string _viewSubtitle = "Governance status, active features, and recent activity";
@@ -127,6 +237,7 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
     public ObservableCollection<CredentialRoleInfo> CredentialRoles { get; } = new();
     public ObservableCollection<DiagnosticCheckRecord> DiagnosticChecks { get; } = new();
     public ObservableCollection<ConnectionRecord> WebhookConnections { get; } = new();
+    public ObservableCollection<BrowserCardViewModel> BrowserCards { get; } = new();
 
     public ConsoleViewSection ActiveView
     {
@@ -267,11 +378,27 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         }
     }
 
-    public string EdgeIntegrationDetailLabel => _edgeStatus?.Status == "VERIFIED_OK"
-        ? (IsBrowserExtensionsEnabled
-            ? "Microsoft Edge extension bridge is configured and ready when the browser is open."
-            : "Microsoft Edge integration is installed, but currently turned off.")
-        : "Microsoft Edge extension integration needs attention. Open Advanced Diagnostics for details.";
+    public string EdgeIntegrationDetailLabel
+    {
+        get
+        {
+            if (IsBrowserExtensionsPolicyKnown && !IsBrowserExtensionsEnabled)
+            {
+                return "Browser Extensions are turned off. Existing browser pairings are preserved.";
+            }
+            if (BrowserCards.Count > 0)
+            {
+                var connected = BrowserCards.Count(b => b.Connected);
+                var paired = BrowserCards.Count(b => b.Paired);
+                if (connected > 0) return $"{connected} connected · {paired} paired browser(s)";
+                if (paired > 0) return $"{paired} paired browser(s) · reconnects automatically when open";
+                return "No browsers paired yet. Open Manage Browsers to connect Edge, Chrome, Opera GX, or Firefox.";
+            }
+            return _edgeStatus?.Status == "VERIFIED_OK"
+                ? "Microsoft Edge extension bridge is configured and ready when the browser is open."
+                : "Open Manage Browsers to pair Edge, Chrome, Opera GX, or Firefox.";
+        }
+    }
 
     public string GovernanceServiceConsumerLabel => _components?.Components?.Broker is { } b
         ? (b.HealthVerified && b.State is "RUNNING_SUPERVISED" or "ATTACHED_EXTERNAL"
@@ -596,7 +723,96 @@ public sealed class ConsoleViewModel : INotifyPropertyChanged
         ApplyActivityFilters();
         UpdateCredentialRoles();
         UpdateWebhooks();
+        UpdateBrowserCards(s.BrowserExtensionsStatus);
         NotifyAllDerived();
+    }
+
+    private void UpdateBrowserCards(BrowserExtensionsStatusResponse? extStatus)
+    {
+        BrowserCards.Clear();
+        var list = extStatus?.Browsers;
+        if (list is null || list.Count == 0) return;
+        var policyEnabled = IsBrowserExtensionsPolicyKnown ? IsBrowserExtensionsEnabled : (bool?)null;
+        foreach (var b in list)
+        {
+            var id = b.BrowserId ?? string.Empty;
+            var name = b.DisplayName ?? id;
+            BrowserCards.Add(new BrowserCardViewModel(
+                b,
+                policyEnabled,
+                new AsyncRelayCommand(() => StartBrowserPairingAsync(id, name)),
+                new AsyncRelayCommand(() => CancelBrowserPairingAsync(id, name)),
+                new AsyncRelayCommand(() => RepairBrowserAsync(id, name)),
+                new AsyncRelayCommand(() => ForgetBrowserAsync(id, name))));
+        }
+
+        if (list.Any(b => b.PairingState == "PAIRING_PENDING"))
+        {
+            EnsurePairingPollRunning();
+        }
+        else
+        {
+            _pairingPollCts?.Cancel();
+        }
+    }
+
+    private void EnsurePairingPollRunning()
+    {
+        if (_pairingPollCts is not null && !_pairingPollCts.IsCancellationRequested) return;
+        _pairingPollCts?.Dispose();
+        _pairingPollCts = new CancellationTokenSource();
+        var token = _pairingPollCts.Token;
+        _ = PollPendingPairingAsync(token);
+    }
+
+    private async Task PollPendingPairingAsync(CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested && !HasQuit)
+            {
+                await Task.Delay(2000, token);
+                if (token.IsCancellationRequested || HasQuit) break;
+                await RefreshCurrentViewAsync(forceRefresh: true);
+                if (!BrowserCards.Any(b => b.PairingState == "PAIRING_PENDING")) break;
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    public async Task StartBrowserPairingAsync(string browserId, string displayName)
+    {
+        await ExecuteActionAsync(
+            () => _api.StartBrowserPairingAsync(browserId),
+            $"Waiting to pair with {displayName}. Open {displayName} with the Governance extension installed.");
+    }
+
+    public async Task CancelBrowserPairingAsync(string browserId, string displayName)
+    {
+        await ExecuteActionAsync(
+            () => _api.CancelBrowserPairingAsync(browserId),
+            $"Cancelled pairing for {displayName}.");
+    }
+
+    public async Task RepairBrowserAsync(string browserId, string displayName)
+    {
+        await ExecuteActionAsync(
+            () => _api.RepairBrowserIntegrationAsync(browserId),
+            $"Repaired integration for {displayName}.");
+    }
+
+    public async Task ForgetBrowserAsync(string browserId, string displayName)
+    {
+        var confirmed = await _confirm.ConfirmAsync(
+            $"Forget {displayName}?",
+            $"Removes {displayName} pairing from Governance Desktop and unregisters its browser integration. Other browsers are not affected.",
+            "You can pair this browser again anytime.",
+            "Forget Browser",
+            danger: true);
+        if (!confirmed) return;
+        await ExecuteActionAsync(
+            () => _api.ForgetBrowserAsync(browserId),
+            $"Removed pairing for {displayName}.");
     }
 
     public async Task<bool> UnlockWithBootstrapCodeAsync(string code)

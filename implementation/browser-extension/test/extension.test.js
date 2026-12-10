@@ -9,6 +9,7 @@ import {
   ALLOWED_OPS,
   CONNECTION_STATES,
   BROKER_HEALTH_STATES,
+  PAIRING_STATES,
   MAX_OUTGOING_BYTES,
   ProtocolValidationError,
   validateOutgoingRequest,
@@ -75,6 +76,7 @@ function createMockDocument() {
   for (const id of [
     'overall-pill',
     'governance-state',
+    'pairing-state',
     'connection-state',
     'extension-state',
     'pet-state',
@@ -107,7 +109,9 @@ describe('AC-01 & AC-09: Manifest V3 validity & cross-browser shared source', ()
     assert.equal(manifest.host_permissions, undefined);
     assert.equal(manifest.content_scripts, undefined);
     assert.equal(manifest.background.service_worker, 'src/background.js');
+    assert.deepEqual(manifest.background.scripts, ['src/background.js']);
     assert.equal(manifest.background.type, 'module');
+    assert.equal(manifest.browser_specific_settings.gecko.id, 'governance-bridge@governance.local');
     assert.equal(manifest.action.default_popup, 'src/popup.html');
     assert.match(manifest.content_security_policy.extension_pages, /connect-src 'none'/);
     assert.equal(manifest.key, undefined, 'Extension ID/key must not be fabricated');
@@ -119,8 +123,8 @@ describe('AC-01 & AC-09: Manifest V3 validity & cross-browser shared source', ()
 });
 
 describe('AC-03 & AC-04 & AC-05: Protocol allowlist, request & response validation', () => {
-  test('AC-03: allows only the 4 read-only ops and rejects mutations and arbitrary fields', () => {
-    assert.deepEqual([...ALLOWED_OPS], ['health', 'tasks.list', 'tasks.get', 'events.list']);
+  test('AC-03: allows only the 6 allowlisted ops and rejects mutations and arbitrary fields', () => {
+    assert.deepEqual([...ALLOWED_OPS], ['health', 'tasks.list', 'tasks.get', 'events.list', 'pairing.status', 'pairing.complete']);
     assert.equal(validateOutgoingRequest({ id: 1, op: 'health' }).op, 'health');
     assert.equal(validateOutgoingRequest({ id: 2, op: 'tasks.list' }).op, 'tasks.list');
     assert.equal(validateOutgoingRequest({ id: 3, op: 'tasks.get', params: { taskId: 'tsk-1' } }).params.taskId, 'tsk-1');
@@ -349,11 +353,100 @@ describe('AC-02 & AC-07: Native Messaging lifecycle, truthful UI state, and send
 });
 
 describe('AC-06 & AC-08 & AC-10: Credential hygiene & safe DOM text rendering', () => {
-  test('AC-08: popup renders consumer status, independent PET/Extension states, and untrusted strings strictly via textContent', () => {
+  test('C2-R1: auto-pairing discovers pending challenge, completes once, and reconnects with bounded backoff without reverting to UNPAIRED', async () => {
+    let connectCalls = 0;
+    const ports = [];
+    const ctrl = createBridgeController({
+      runtimeId: 'ext-id-1',
+      timeoutMs: 200,
+      autoConnect: true,
+      reconnectDelaysMs: [15, 30, 60],
+      pairedHeartbeatMs: 5000,
+      unpairedPollMs: 5000,
+      connectNative: () => {
+        connectCalls += 1;
+        const p = createMockPort();
+        ports.push(p);
+        const origPost = p.postMessage.bind(p);
+        p.postMessage = (msg) => {
+          origPost(msg);
+          queueMicrotask(() => {
+            if (msg.op === 'pairing.status') {
+              if (connectCalls === 1 && p.sentMessages.length === 1) {
+                p.onMessage.emit({
+                  id: msg.id,
+                  ok: true,
+                  op: 'pairing.status',
+                  data: {
+                    browserId: 'opera_gx',
+                    pairingState: PAIRING_STATES.PAIRING_PENDING,
+                    governanceAvailable: true,
+                    extensionPolicyEnabled: true,
+                    petEnabled: true,
+                    pendingChallenge: {
+                      challengeId: 'a'.repeat(32),
+                      nonce: 'b'.repeat(64),
+                      expiresAt: new Date(Date.now() + 30000).toISOString(),
+                    },
+                  },
+                });
+              } else {
+                p.onMessage.emit({
+                  id: msg.id,
+                  ok: true,
+                  op: 'pairing.status',
+                  data: {
+                    browserId: 'opera_gx',
+                    pairingState: PAIRING_STATES.PAIRED_CONNECTED,
+                    governanceAvailable: true,
+                    extensionPolicyEnabled: true,
+                    petEnabled: true,
+                  },
+                });
+              }
+            } else if (msg.op === 'pairing.complete') {
+              p.onMessage.emit({
+                id: msg.id,
+                ok: true,
+                op: 'pairing.complete',
+                data: { ok: true, browserId: 'opera_gx', pairingState: PAIRING_STATES.PAIRED_CONNECTED },
+              });
+            } else if (msg.op === 'health') {
+              p.onMessage.emit({
+                id: msg.id,
+                ok: true,
+                op: 'health',
+                data: { ok: true, paused: false, count: 1, petEnabled: true, browserExtensionEnabled: true },
+              });
+            }
+          });
+        };
+        return p;
+      },
+    });
+
+    const sync1 = await ctrl.syncPairingAndHealth();
+    assert.equal(sync1.ok, true);
+    assert.equal(ctrl.getStatus().pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+    assert.equal(ctrl.getStatus().browserId, 'opera_gx');
+    assert.equal(connectCalls, 1, 'Single Native Messaging port reused without duplicates');
+
+    // Simulate Host disconnect -> transitions to PAIRED_OFFLINE (never UNPAIRED), then auto-reconnects
+    ports[0].onDisconnect.emit(ports[0]);
+    assert.equal(ctrl.getStatus().pairingState, PAIRING_STATES.PAIRED_CONNECTING);
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(connectCalls, 2);
+    assert.equal(ctrl.getStatus().pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+    ctrl.disconnect();
+  });
+
+  test('AC-08: popup renders consumer status, pairing state, independent PET/Extension states, and untrusted strings strictly via textContent', () => {
     const doc = createMockDocument();
     renderStatus(doc, {
       hostConnection: 'CONNECTED',
       brokerHealth: 'HEALTHY',
+      pairingState: 'PAIRED_CONNECTED',
       extensionIntegration: 'ENABLED',
       petFeature: 'DISABLED',
       brokerPaused: false,
@@ -362,10 +455,30 @@ describe('AC-06 & AC-08 & AC-10: Credential hygiene & safe DOM text rendering', 
     });
     assert.equal(doc.getElementById('overall-pill').textContent, 'Ready');
     assert.equal(doc.getElementById('governance-state').textContent, 'Available');
+    assert.equal(doc.getElementById('pairing-state').textContent, 'Paired');
     assert.equal(doc.getElementById('connection-state').textContent, 'Connected');
     assert.equal(doc.getElementById('extension-state').textContent, 'Enabled');
     assert.equal(doc.getElementById('pet-state').textContent, 'Disabled');
     assert.equal(doc.getElementById('task-count').textContent, '2');
+
+    // Paired offline never asks user to re-pair
+    renderStatus(doc, {
+      hostConnection: 'DISCONNECTED',
+      brokerHealth: 'UNKNOWN',
+      pairingState: 'PAIRED_OFFLINE',
+    });
+    assert.equal(doc.getElementById('pairing-state').textContent, 'Paired');
+    assert.equal(doc.getElementById('connection-state').textContent, 'Offline');
+    assert.equal(doc.getElementById('notice-title').textContent, 'Reconnecting to Governance');
+
+    // Unpaired browser prompts Connect in Desktop
+    renderStatus(doc, {
+      hostConnection: 'CONNECTED',
+      brokerHealth: 'HEALTHY',
+      pairingState: 'UNPAIRED',
+    });
+    assert.equal(doc.getElementById('overall-pill').textContent, 'Not Paired');
+    assert.equal(doc.getElementById('pairing-state').textContent, 'Not Paired');
 
     // Extension disabled by Owner must show Disabled in Desktop and NOT claim PET is enabled.
     renderStatus(doc, {

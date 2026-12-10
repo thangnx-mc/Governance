@@ -67,7 +67,8 @@ try {
   $SubDirs = @(
     'implementation\owner-console',
     'implementation\broker',
-    'implementation\extension-host'
+    'implementation\extension-host',
+    'implementation\browser-extension'
   )
   foreach ($rel in $SubDirs) {
     $srcSub = Join-Path $RepoRoot $rel

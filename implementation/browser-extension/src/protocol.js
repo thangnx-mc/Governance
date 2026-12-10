@@ -2,11 +2,19 @@
 // Mirrors implementation/extension-host/src/host.js without inventing a parallel protocol.
 
 export const NATIVE_HOST_NAME = 'com.governance.broker_bridge';
-export const ALLOWED_OPS = Object.freeze(['health', 'tasks.list', 'tasks.get', 'events.list']);
+export const ALLOWED_OPS = Object.freeze([
+  'health',
+  'tasks.list',
+  'tasks.get',
+  'events.list',
+  'pairing.status',
+  'pairing.complete',
+]);
 const ALLOWED_OP_SET = new Set(ALLOWED_OPS);
 const ALLOWED_TOP_REQUEST_KEYS = new Set(['id', 'op', 'params']);
 const ALLOWED_TOP_RESPONSE_KEYS = new Set(['id', 'ok', 'op', 'data', 'error']);
 const TASK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const HEX_TOKEN_RE = /^[0-9a-f]{32,128}$/i;
 
 export const MAX_OUTGOING_BYTES = 16 * 1024;
 export const MAX_INCOMING_BYTES = 512 * 1024;
@@ -36,6 +44,17 @@ export const EXTENSION_INTEGRATION_STATES = Object.freeze({
 export const PET_FEATURE_STATES = Object.freeze({
   ENABLED: 'ENABLED',
   DISABLED: 'DISABLED',
+  UNKNOWN: 'UNKNOWN',
+});
+
+export const PAIRING_STATES = Object.freeze({
+  UNPAIRED: 'UNPAIRED',
+  PAIRING_PENDING: 'PAIRING_PENDING',
+  PAIRED_OFFLINE: 'PAIRED_OFFLINE',
+  PAIRED_CONNECTING: 'PAIRED_CONNECTING',
+  PAIRED_CONNECTED: 'PAIRED_CONNECTED',
+  PAIRING_INVALID: 'PAIRING_INVALID',
+  REPAIR_REQUIRED: 'REPAIR_REQUIRED',
   UNKNOWN: 'UNKNOWN',
 });
 
@@ -96,11 +115,23 @@ export function validateOutgoingRequest(msg) {
   }
 
   let cleanParams;
-  if (msg.op === 'health' || msg.op === 'tasks.list') {
+  if (msg.op === 'health' || msg.op === 'tasks.list' || msg.op === 'pairing.status') {
     if (Object.keys(params).length > 0) {
       throw new ProtocolValidationError('INVALID_PARAMS', `${msg.op} does not accept parameters.`);
     }
     cleanParams = {};
+  } else if (msg.op === 'pairing.complete') {
+    const keys = Object.keys(params);
+    if (keys.length !== 2 || !keys.includes('challengeId') || !keys.includes('nonce')) {
+      throw new ProtocolValidationError('INVALID_PARAMS', 'pairing.complete requires only challengeId and nonce.');
+    }
+    if (typeof params.challengeId !== 'string' || !HEX_TOKEN_RE.test(params.challengeId)) {
+      throw new ProtocolValidationError('INVALID_PARAMS', 'params.challengeId must be a valid hex string.');
+    }
+    if (typeof params.nonce !== 'string' || !HEX_TOKEN_RE.test(params.nonce)) {
+      throw new ProtocolValidationError('INVALID_PARAMS', 'params.nonce must be a valid hex string.');
+    }
+    cleanParams = { challengeId: params.challengeId, nonce: params.nonce };
   } else if (msg.op === 'tasks.get') {
     const keys = Object.keys(params);
     if (keys.length !== 1 || keys[0] !== 'taskId') {
@@ -212,6 +243,14 @@ export function validateIncomingResponse(msg, expectedOp = null) {
       }
       if (msg.data.browserExtensionEnabled !== undefined && typeof msg.data.browserExtensionEnabled !== 'boolean') {
         throw new ProtocolValidationError('INVALID_RESPONSE', 'Invalid health response browserExtensionEnabled flag.');
+      }
+    } else if (op === 'pairing.status') {
+      if (typeof msg.data.pairingState !== 'string' || typeof msg.data.governanceAvailable !== 'boolean') {
+        throw new ProtocolValidationError('INVALID_RESPONSE', 'Invalid pairing.status response shape.');
+      }
+    } else if (op === 'pairing.complete') {
+      if (msg.data.ok !== true || typeof msg.data.pairingState !== 'string') {
+        throw new ProtocolValidationError('INVALID_RESPONSE', 'Invalid pairing.complete response shape.');
       }
     } else if (op === 'tasks.list') {
       if (typeof msg.data.paused !== 'boolean' || !Number.isInteger(msg.data.count) || !Array.isArray(msg.data.tasks)) {

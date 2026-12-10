@@ -1,0 +1,382 @@
+const { test, describe } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+
+const {
+  FIREFOX_GECKO_ID,
+  PAIRING_STATES,
+  computeChromiumUnpackedExtensionId,
+  buildNativeMessagingManifest,
+  registerBrowserNativeMessaging,
+  unregisterBrowserNativeMessaging,
+  inspectBrowserNativeMessaging,
+  detectCallerBrowserIdentity,
+  createBrowserPairingStore,
+} = require('../src/browser-pairing');
+const { createHostHandler } = require('../src/host');
+const { startBroker } = require('../../broker/src/broker');
+
+function createMockRegistry() {
+  const map = new Map();
+  return {
+    map,
+    readRegistryFn: async (key) => (map.has(key) ? { status: 'FOUND', value: map.get(key) } : { status: 'NOT_REGISTERED', value: null }),
+    writeRegistryFn: async (key, val) => { map.set(key, val); },
+    deleteRegistryFn: async (key) => { map.delete(key); },
+  };
+}
+
+function makeFakeDpapiEnv() {
+  return {
+    protectFn: async (plain, entropy) => Buffer.from(`${entropy}::${plain}`, 'utf8').toString('base64'),
+    unprotectFn: async (b64, entropy) => {
+      const decoded = Buffer.from(b64, 'base64').toString('utf8');
+      const prefix = `${entropy}::`;
+      if (!decoded.startsWith(prefix)) throw new Error('DPAPI entropy mismatch.');
+      return decoded.slice(prefix.length);
+    },
+    applyAclFn: async () => true,
+    verifyAclFn: async () => true,
+  };
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address();
+      srv.close((e) => (e ? reject(e) : resolve(port)));
+    });
+    srv.on('error', reject);
+  });
+}
+
+describe('GOV-P2-4.7-C2-R1: Multi-Browser Adapters, Persistent Pairing & Isolation', () => {
+  test('1. Pairing lifecycle: Owner-approved pairing, challenge expiry, single-use replay rejection, wrong browser/extension, cancellation, corruption', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-pair-1-'));
+    const reg = createMockRegistry();
+    const fakeDpapi = makeFakeDpapiEnv();
+    const launcherPath = path.join(tmp, 'governance-broker-host.cmd');
+    fs.writeFileSync(launcherPath, '@echo off\n', 'utf8');
+    const extDir = path.join(tmp, 'ext');
+    fs.mkdirSync(extDir, { recursive: true });
+    const expectedChromeId = computeChromiumUnpackedExtensionId(extDir);
+
+    let nowMs = 1_700_000_000_000;
+    const store = createBrowserPairingStore({
+      pairingDir: path.join(tmp, 'pairings'),
+      manifestDir: path.join(tmp, 'manifests'),
+      launcherPath,
+      extensionDirs: [extDir],
+      expectedExtensionIds: [expectedChromeId],
+      ...reg,
+      ...fakeDpapi,
+      nowFn: () => nowMs,
+      challengeTtlMs: 5000,
+      autoMigrateExistingEdge: false,
+      detectInstalledFn: async (id) => ({ installed: id === 'chrome' || id === 'edge', executablePath: 'mock.exe' }),
+      inspectProcessFn: async (pid) => ({ status: pid === process.pid ? 'FOUND' : 'NOT_FOUND', exists: pid === process.pid }),
+    });
+
+    try {
+      // Initial state: UNPAIRED
+      const initChrome = await store.resolveBrowserStatus('chrome');
+      assert.equal(initChrome.pairingState, PAIRING_STATES.UNPAIRED);
+      assert.equal(initChrome.paired, false);
+
+      // Owner clicks Connect -> PAIRING_PENDING
+      const started = await store.startPairing('chrome');
+      assert.equal(started.ok, true);
+      assert.equal(started.pairingState, PAIRING_STATES.PAIRING_PENDING);
+
+      // Wrong extension identity is rejected and invalidates challenge
+      await assert.rejects(
+        () => store.discoverPendingChallenge({ browserId: 'chrome', extensionId: 'pppppppppppppppppppppppppppppppp' }),
+        (e) => e.code === 'EXTENSION_IDENTITY_MISMATCH'
+      );
+      assert.equal((await store.resolveBrowserStatus('chrome')).pairingState, PAIRING_STATES.UNPAIRED);
+
+      // Start again, then test expiry
+      await store.startPairing('chrome');
+      nowMs += 6000;
+      const expiredDiscovery = await store.discoverPendingChallenge({ browserId: 'chrome', extensionId: expectedChromeId });
+      assert.equal(expiredDiscovery, null);
+      assert.equal((await store.resolveBrowserStatus('chrome')).pairingState, PAIRING_STATES.UNPAIRED);
+
+      // Start again, test cancellation
+      await store.startPairing('chrome');
+      assert.equal((await store.resolveBrowserStatus('chrome')).pairingState, PAIRING_STATES.PAIRING_PENDING);
+      await store.cancelPairing('chrome');
+      assert.equal((await store.resolveBrowserStatus('chrome')).pairingState, PAIRING_STATES.UNPAIRED);
+
+      // Owner-approved pairing succeeds, and replay is rejected
+      await store.startPairing('chrome');
+      const challenge = await store.discoverPendingChallenge({ browserId: 'chrome', extensionId: expectedChromeId });
+      assert.ok(challenge && challenge.challengeId && challenge.nonce);
+
+      // Wrong browser ID cannot complete Chrome's challenge
+      await assert.rejects(
+        () => store.completePairing({ browserId: 'edge', extensionId: expectedChromeId, challengeId: challenge.challengeId, nonce: challenge.nonce }),
+        (e) => e.code === 'CHALLENGE_NOT_FOUND'
+      );
+
+      const completed = await store.completePairing({
+        browserId: 'chrome',
+        extensionId: expectedChromeId,
+        challengeId: challenge.challengeId,
+        nonce: challenge.nonce,
+        hostPid: process.pid,
+      });
+      assert.equal(completed.ok, true);
+      assert.equal(completed.pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+
+      // Replay with exact same challenge/nonce fails closed
+      await assert.rejects(
+        () => store.completePairing({ browserId: 'chrome', extensionId: expectedChromeId, challengeId: challenge.challengeId, nonce: challenge.nonce }),
+        (e) => e.code === 'CHALLENGE_NOT_FOUND'
+      );
+
+      // Corrupt pairing file fails closed with PAIRING_INVALID
+      fs.writeFileSync(path.join(tmp, 'pairings', 'browser-pairings.dpapi.json'), '{"version":1,"corrupt":true}', 'utf8');
+      const corruptStatus = await store.resolveBrowserStatus('chrome');
+      assert.equal(corruptStatus.pairingState, PAIRING_STATES.PAIRING_INVALID);
+      assert.equal(corruptStatus.recoveryAction, 'REPAIR');
+
+      // Repair resets corrupt store; forgetBrowser removes cleanly
+      await store.repairBrowser('chrome');
+      assert.equal((await store.resolveBrowserStatus('chrome')).pairingState, PAIRING_STATES.UNPAIRED);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('2. OS caller verification rejects non-browser ancestors and family mismatches fail-closed', async () => {
+    const edgeOk = await detectCallerBrowserIdentity({
+      argv: ['chrome-extension://oedbgdahjdbpahemcfnmjcleccdhlgpi/'],
+      startPid: 999,
+      inspectAncestorsFn: async () => [
+        { pid: 999, parentPid: 500, name: 'node.exe', executablePath: 'C:\\Program Files\\nodejs\\node.exe' },
+        { pid: 500, parentPid: 100, name: 'msedge.exe', executablePath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' },
+      ],
+    });
+    assert.equal(edgeOk.mode, 'browser');
+    assert.equal(edgeOk.browserId, 'edge');
+    assert.equal(edgeOk.browserPid, 500);
+
+    const ffMismatch = await detectCallerBrowserIdentity({
+      argv: ['chrome-extension://oedbgdahjdbpahemcfnmjcleccdhlgpi/'],
+      startPid: 999,
+      inspectAncestorsFn: async () => [
+        { pid: 999, parentPid: 600, name: 'node.exe' },
+        { pid: 600, parentPid: 100, name: 'firefox.exe', executablePath: 'C:\\Program Files\\Mozilla Firefox\\firefox.exe' },
+      ],
+    });
+    assert.equal(ffMismatch.mode, 'unverified');
+
+    const rogueProcess = await detectCallerBrowserIdentity({
+      argv: ['chrome-extension://oedbgdahjdbpahemcfnmjcleccdhlgpi/'],
+      startPid: 999,
+      inspectAncestorsFn: async () => [
+        { pid: 999, parentPid: 700, name: 'powershell.exe', executablePath: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' },
+      ],
+    });
+    assert.equal(rogueProcess.mode, 'unverified');
+  });
+
+  test('3. Multi-browser coexistence (Edge, Chrome, Opera GX shared key, Firefox) & independent removal/repair', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-pair-multi-'));
+    const reg = createMockRegistry();
+    const fakeDpapi = makeFakeDpapiEnv();
+    const launcherPath = path.join(tmp, 'governance-broker-host.cmd');
+    fs.writeFileSync(launcherPath, '@echo off\n', 'utf8');
+    const manifestDir = path.join(tmp, 'manifests');
+
+    const edgeNm = await registerBrowserNativeMessaging('edge', { manifestDir, launcherPath, expectedExtensionIds: ['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'], ...reg });
+    const chromeNm = await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'], ...reg });
+    const operaNm = await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: ['cccccccccccccccccccccccccccccccc'], ...reg });
+    const ffNm = await registerBrowserNativeMessaging('firefox', { manifestDir, launcherPath, expectedExtensionIds: [FIREFOX_GECKO_ID], ...reg });
+
+    assert.equal(edgeNm.status, 'VERIFIED_OK');
+    assert.equal(chromeNm.status, 'VERIFIED_OK');
+    assert.equal(operaNm.status, 'VERIFIED_OK');
+    assert.equal(ffNm.status, 'VERIFIED_OK');
+
+    // Chrome shared HKCU key should point to chromium-shared.json with union of Chrome + Opera GX IDs
+    const sharedKeyVal = reg.map.get('HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.governance.broker_bridge');
+    assert.match(sharedKeyVal, /chromium-shared\.json$/);
+    const sharedJson = JSON.parse(fs.readFileSync(sharedKeyVal, 'utf8'));
+    assert.deepEqual(sharedJson.allowed_origins.sort(), [
+      'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/',
+      'chrome-extension://cccccccccccccccccccccccccccccccc/',
+    ]);
+
+    // Firefox manifest uses allowed_extensions, NOT allowed_origins
+    const ffJson = JSON.parse(fs.readFileSync(ffNm.manifestPath, 'utf8'));
+    assert.deepEqual(ffJson.allowed_extensions, [FIREFOX_GECKO_ID]);
+    assert.equal(ffJson.allowed_origins, undefined);
+
+    // Unregistering Chrome must preserve Opera GX (repointing Chrome HKCU key to opera_gx manifest)
+    await unregisterBrowserNativeMessaging('chrome', { manifestDir, launcherPath, ...reg });
+    const operaAfterChromeRemoved = await inspectBrowserNativeMessaging('opera_gx', { manifestDir, expectedExtensionIds: ['cccccccccccccccccccccccccccccccc'], ...reg });
+    assert.equal(operaAfterChromeRemoved.status, 'VERIFIED_OK');
+    assert.match(reg.map.get('HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.governance.broker_bridge'), /opera_gx\.json$/);
+
+    // Pairings persist independently and removing one browser's registration leaves others paired & connected
+    const store = createBrowserPairingStore({
+      pairingDir: path.join(tmp, 'pairings'),
+      manifestDir,
+      launcherPath,
+      expectedExtensionIds: ['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'cccccccccccccccccccccccccccccccc', FIREFOX_GECKO_ID],
+      ...reg,
+      ...fakeDpapi,
+      autoMigrateExistingEdge: false,
+      detectInstalledFn: async () => ({ installed: true, executablePath: 'mock.exe' }),
+      inspectProcessFn: async (pid) => ({ status: pid === process.pid ? 'FOUND' : 'NOT_FOUND', exists: pid === process.pid }),
+    });
+
+    await store.startPairing('edge');
+    const cEdge = await store.discoverPendingChallenge({ browserId: 'edge', extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
+    await store.completePairing({ browserId: 'edge', extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', challengeId: cEdge.challengeId, nonce: cEdge.nonce, hostPid: process.pid });
+
+    await store.startPairing('firefox');
+    const cFf = await store.discoverPendingChallenge({ browserId: 'firefox', extensionId: FIREFOX_GECKO_ID });
+    await store.completePairing({ browserId: 'firefox', extensionId: FIREFOX_GECKO_ID, challengeId: cFf.challengeId, nonce: cFf.nonce, hostPid: process.pid });
+
+    // Break Edge registry key -> Edge becomes REPAIR_REQUIRED while Firefox stays PAIRED_CONNECTED
+    reg.map.delete('HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.governance.broker_bridge');
+    assert.equal((await store.resolveBrowserStatus('edge')).pairingState, PAIRING_STATES.REPAIR_REQUIRED);
+    assert.equal((await store.resolveBrowserStatus('firefox')).pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+
+    // Repair restores Edge without requiring re-pairing!
+    await store.repairBrowser('edge');
+    assert.equal((await store.resolveBrowserStatus('edge')).pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+
+    // Forget Firefox removes Firefox while Edge remains paired & connected
+    await store.forgetBrowser('firefox');
+    assert.equal((await store.resolveBrowserStatus('firefox')).pairingState, PAIRING_STATES.UNPAIRED);
+    assert.equal((await store.resolveBrowserStatus('edge')).pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  test('4. End-to-end host.js + real Broker: persistence across restarts, offline/reconnect, policy isolation (PET OFF vs EXT OFF)', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-pair-e2e-'));
+    const stateDir = path.join(tmp, 'broker-state');
+    const reg = createMockRegistry();
+    const fakeDpapi = makeFakeDpapiEnv();
+    const launcherPath = path.join(tmp, 'governance-broker-host.cmd');
+    fs.writeFileSync(launcherPath, '@echo off\n', 'utf8');
+    const extId = 'dddddddddddddddddddddddddddddddd';
+
+    const OWNER_TOKEN = 'own_pairing_e2e_token_0123456789abcdef';
+    const WORKER_TOKEN = 'wrk_pairing_e2e_token_0123456789abcdef';
+    const PET_TOKEN = 'pet_pairing_e2e_token_0123456789abcdef';
+    const EXT_TOKEN = 'ext_pairing_e2e_token_0123456789abcdef';
+
+    let port = await getFreePort();
+    let broker = await startBroker({ port, stateDir, token: WORKER_TOKEN, ownerToken: OWNER_TOKEN, petToken: PET_TOKEN, extensionToken: EXT_TOKEN });
+
+    let liveHostPid = process.pid;
+    const store1 = createBrowserPairingStore({
+      pairingDir: path.join(tmp, 'pairings'),
+      manifestDir: path.join(tmp, 'manifests'),
+      launcherPath,
+      expectedExtensionIds: [extId],
+      ...reg,
+      ...fakeDpapi,
+      autoMigrateExistingEdge: false,
+      detectInstalledFn: async () => ({ installed: true, executablePath: 'mock.exe' }),
+      inspectProcessFn: async (pid) => ({ status: pid === liveHostPid ? 'FOUND' : 'NOT_FOUND', exists: pid === liveHostPid }),
+    });
+
+    try {
+      const host = createHostHandler({
+        port: broker.port,
+        credentialProvider: { role: 'extension', getToken: async () => EXT_TOKEN },
+        pairingStore: store1,
+        callerIdentity: { mode: 'browser', browserId: 'opera_gx', extensionId: extId, browserPid: 4242 },
+      });
+
+      // Unpaired Opera GX cannot list tasks or events (fail closed)
+      const unpairedTasks = await host.handleMessage({ id: 't1', op: 'tasks.list' });
+      assert.equal(unpairedTasks.ok, false);
+      assert.equal(unpairedTasks.error.code, 'BROWSER_NOT_PAIRED');
+
+      // Start pairing -> extension discovers challenge -> completes pairing
+      await store1.startPairing('opera_gx');
+      const ps1 = await host.handleMessage({ id: 'p1', op: 'pairing.status' });
+      assert.equal(ps1.ok, true);
+      assert.equal(ps1.data.pairingState, PAIRING_STATES.PAIRING_PENDING);
+      assert.ok(ps1.data.pendingChallenge?.challengeId);
+
+      const comp = await host.handleMessage({
+        id: 'p2',
+        op: 'pairing.complete',
+        params: { challengeId: ps1.data.pendingChallenge.challengeId, nonce: ps1.data.pendingChallenge.nonce },
+      });
+      assert.equal(comp.ok, true);
+      assert.equal(comp.data.pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+
+      // Now tasks.list succeeds
+      assert.equal((await host.handleMessage({ id: 't2', op: 'tasks.list' })).ok, true);
+
+      // Simulate browser close -> presence cleared -> PAIRED_OFFLINE (NOT UNPAIRED!)
+      await store1.clearPresence('opera_gx', process.pid);
+      assert.equal((await store1.resolveBrowserStatus('opera_gx')).pairingState, PAIRING_STATES.PAIRED_OFFLINE);
+
+      // Simulate Desktop & Broker restart: new store instance loads persisted DPAPI pairing without re-pairing
+      await broker.close();
+      port = await getFreePort();
+      broker = await startBroker({ port, stateDir, token: WORKER_TOKEN, ownerToken: OWNER_TOKEN, petToken: PET_TOKEN, extensionToken: EXT_TOKEN });
+
+      const store2 = createBrowserPairingStore({
+        pairingDir: path.join(tmp, 'pairings'),
+        manifestDir: path.join(tmp, 'manifests'),
+        launcherPath,
+        expectedExtensionIds: [extId],
+        ...reg,
+        ...fakeDpapi,
+        autoMigrateExistingEdge: false,
+        detectInstalledFn: async () => ({ installed: true, executablePath: 'mock.exe' }),
+        inspectProcessFn: async (pid) => ({ status: pid === liveHostPid ? 'FOUND' : 'NOT_FOUND', exists: pid === liveHostPid }),
+      });
+
+      const hostAfterRestart = createHostHandler({
+        port: broker.port,
+        credentialProvider: { role: 'extension', getToken: async () => EXT_TOKEN },
+        pairingStore: store2,
+        callerIdentity: { mode: 'browser', browserId: 'opera_gx', extensionId: extId, browserPid: 5555 },
+      });
+
+      const psAfterRestart = await hostAfterRestart.handleMessage({ id: 'p3', op: 'pairing.status' });
+      assert.equal(psAfterRestart.ok, true);
+      assert.equal(psAfterRestart.data.pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+      assert.equal(psAfterRestart.data.pendingChallenge, undefined);
+
+      // Turning Extension policy OFF preserves pairing; turning it ON restores immediately without re-pairing
+      broker.store.setExtensionPolicy(false, 'owner');
+      const psExtOff = await hostAfterRestart.handleMessage({ id: 'p4', op: 'pairing.status' });
+      assert.equal(psExtOff.data.pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+      assert.equal(psExtOff.data.extensionPolicyEnabled, false);
+      const tasksExtOff = await hostAfterRestart.handleMessage({ id: 't3', op: 'tasks.list' });
+      assert.equal(tasksExtOff.ok, false);
+      assert.equal(tasksExtOff.error.code, 'EXTENSION_DISABLED');
+
+      broker.store.setExtensionPolicy(true, 'owner');
+      assert.equal((await hostAfterRestart.handleMessage({ id: 't4', op: 'tasks.list' })).ok, true);
+
+      // Turning PET policy OFF does not affect Extension pairing or Extension tasks.list
+      broker.store.setPetPolicy(false, 'owner');
+      const psPetOff = await hostAfterRestart.handleMessage({ id: 'p5', op: 'pairing.status' });
+      assert.equal(psPetOff.data.pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+      assert.equal(psPetOff.data.petEnabled, false);
+      assert.equal((await hostAfterRestart.handleMessage({ id: 't5', op: 'tasks.list' })).ok, true);
+    } finally {
+      if (broker) await broker.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

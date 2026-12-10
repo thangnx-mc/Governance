@@ -121,7 +121,17 @@ public sealed class ConsoleViewModelTests
         }
 
         public Task<BrowserExtensionsStatusResponse> GetBrowserExtensionsStatusAsync(bool forceRefresh = false, CancellationToken ct = default) =>
-            Task.FromResult(new BrowserExtensionsStatusResponse { Ok = true, Policy = new ExtensionPolicyInfo { BrowserExtensionEnabled = ExtensionEnabled, Authoritative = true } });
+            Task.FromResult(new BrowserExtensionsStatusResponse
+            {
+                Ok = true,
+                Policy = new ExtensionPolicyInfo { BrowserExtensionEnabled = ExtensionEnabled, Authoritative = true },
+                Browsers = new List<BrowserIntegrationInfo>
+                {
+                    new() { BrowserId = "edge", DisplayName = "Microsoft Edge", Installed = true, RegistrationStatus = "VERIFIED_OK", PairingState = "PAIRED_CONNECTED", Paired = true, Connected = true, IntegrationEnabled = ExtensionEnabled },
+                    new() { BrowserId = "opera_gx", DisplayName = "Opera GX", Installed = true, RegistrationStatus = "NOT_REGISTERED", PairingState = "UNPAIRED", Paired = false, Connected = false, IntegrationEnabled = ExtensionEnabled },
+                    new() { BrowserId = "chrome", DisplayName = "Google Chrome", Installed = false, RegistrationStatus = "NOT_REGISTERED", PairingState = "REPAIR_REQUIRED", Paired = true, Connected = false, IntegrationEnabled = ExtensionEnabled },
+                },
+            });
 
         public Task<ActionResultResponse> EnableBrowserExtensionsAsync(CancellationToken ct = default)
         {
@@ -134,6 +144,30 @@ public sealed class ConsoleViewModelTests
         {
             Calls.Add("ext:disable");
             ExtensionEnabled = false;
+            return Task.FromResult(new ActionResultResponse { Ok = true });
+        }
+
+        public Task<ActionResultResponse> StartBrowserPairingAsync(string browserId, CancellationToken ct = default)
+        {
+            Calls.Add($"pair:start:{browserId}");
+            return Task.FromResult(new ActionResultResponse { Ok = true });
+        }
+
+        public Task<ActionResultResponse> CancelBrowserPairingAsync(string browserId, CancellationToken ct = default)
+        {
+            Calls.Add($"pair:cancel:{browserId}");
+            return Task.FromResult(new ActionResultResponse { Ok = true });
+        }
+
+        public Task<ActionResultResponse> RepairBrowserIntegrationAsync(string browserId, CancellationToken ct = default)
+        {
+            Calls.Add($"pair:repair:{browserId}");
+            return Task.FromResult(new ActionResultResponse { Ok = true });
+        }
+
+        public Task<ActionResultResponse> ForgetBrowserAsync(string browserId, CancellationToken ct = default)
+        {
+            Calls.Add($"pair:forget:{browserId}");
             return Task.FromResult(new ActionResultResponse { Ok = true });
         }
 
@@ -221,7 +255,24 @@ public sealed class ConsoleViewModelTests
         Assert.Equal(ConsoleViewSection.BrowserExtensions, vm.ActiveView);
         Assert.Equal("Browser Extensions", vm.ViewTitle);
 
-        // 6. Manual Refresh sends forceRefresh=true and supersedes stale in-flight response.
+        // 6. Multi-browser cards expose Connect (unpaired), Reconnect (recovery-only), Forget (paired), and invoke BFF endpoints.
+        Assert.Equal(3, vm.BrowserCards.Count);
+        var edgeCard = vm.BrowserCards.First(b => b.BrowserId == "edge");
+        var operaCard = vm.BrowserCards.First(b => b.BrowserId == "opera_gx");
+        var chromeCard = vm.BrowserCards.First(b => b.BrowserId == "chrome");
+        Assert.False(edgeCard.ShowConnect);
+        Assert.False(edgeCard.ShowReconnectRecovery);
+        Assert.True(edgeCard.ShowForget);
+        Assert.True(operaCard.ShowConnect);
+        Assert.False(operaCard.ShowForget);
+        Assert.True(chromeCard.ShowReconnectRecovery);
+
+        await vm.StartBrowserPairingAsync("opera_gx", "Opera GX");
+        Assert.Contains("pair:start:opera_gx", api.Calls);
+        await vm.ForgetBrowserAsync("edge", "Microsoft Edge");
+        Assert.Contains("pair:forget:edge", api.Calls);
+
+        // 7. Manual Refresh sends forceRefresh=true and supersedes stale in-flight response.
         api.Calls.Clear();
         await vm.RefreshCurrentViewAsync(forceRefresh: true);
         Assert.Contains("overview:True", api.Calls);

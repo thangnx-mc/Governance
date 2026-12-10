@@ -6,6 +6,7 @@ import {
   BROKER_HEALTH_STATES,
   EXTENSION_INTEGRATION_STATES,
   PET_FEATURE_STATES,
+  PAIRING_STATES,
   redactSensitiveText,
 } from './protocol.js';
 
@@ -40,20 +41,44 @@ export function derivePopupViewModel(status) {
   const brokerHealth = s.brokerHealth || BROKER_HEALTH_STATES.UNKNOWN;
   const extIntegration = s.extensionIntegration || EXTENSION_INTEGRATION_STATES.UNKNOWN;
   const petFeature = s.petFeature || PET_FEATURE_STATES.UNKNOWN;
+  const pairingState = s.pairingState || PAIRING_STATES.UNKNOWN;
   const errCode = s.lastErrorCode || '';
   const errMsg = s.lastError ? redactSensitiveText(String(s.lastError)) : '';
 
   let overall = { label: 'Checking...', tone: 'muted' };
   let governance = { label: 'Checking', tone: 'muted' };
+  let pairing = { label: 'Checking', tone: 'muted' };
   let connection = { label: 'Disconnected', tone: 'muted' };
   let extension = { label: 'Unknown', tone: 'muted' };
   let pet = { label: 'Unknown', tone: 'muted' };
   let notice = null;
 
+  if (pairingState === PAIRING_STATES.PAIRED_CONNECTED) {
+    pairing = { label: 'Paired', tone: 'ok' };
+  } else if (pairingState === PAIRING_STATES.PAIRED_OFFLINE || pairingState === PAIRING_STATES.PAIRED_CONNECTING) {
+    pairing = { label: 'Paired', tone: 'ok' };
+  } else if (pairingState === PAIRING_STATES.PAIRING_PENDING) {
+    pairing = { label: 'Pairing...', tone: 'warn' };
+  } else if (pairingState === PAIRING_STATES.UNPAIRED) {
+    pairing = { label: 'Not Paired', tone: 'warn' };
+  } else if (pairingState === PAIRING_STATES.REPAIR_REQUIRED) {
+    pairing = { label: 'Repair Needed', tone: 'warn' };
+  } else if (pairingState === PAIRING_STATES.PAIRING_INVALID) {
+    pairing = { label: 'Pairing Invalid', tone: 'err' };
+  } else {
+    pairing = { label: 'Checking', tone: 'muted' };
+  }
+
   if (hostConn === CONNECTION_STATES.CONNECTED) {
-    connection = { label: 'Connected', tone: 'ok' };
+    connection = pairingState === PAIRING_STATES.PAIRED_CONNECTING
+      ? { label: 'Connecting...', tone: 'muted' }
+      : { label: 'Connected', tone: 'ok' };
   } else if (hostConn === CONNECTION_STATES.ERROR) {
     connection = { label: 'Unavailable', tone: 'err' };
+  } else if (pairingState === PAIRING_STATES.PAIRED_CONNECTING) {
+    connection = { label: 'Reconnecting...', tone: 'muted' };
+  } else if (pairingState === PAIRING_STATES.PAIRED_OFFLINE) {
+    connection = { label: 'Offline', tone: 'muted' };
   } else {
     connection = { label: 'Disconnected', tone: 'muted' };
   }
@@ -74,7 +99,47 @@ export function derivePopupViewModel(status) {
     pet = { label: 'Unknown', tone: 'muted' };
   }
 
-  if (hostConn === CONNECTION_STATES.CONNECTED && brokerHealth === BROKER_HEALTH_STATES.HEALTHY) {
+  if (pairingState === PAIRING_STATES.PAIRING_INVALID) {
+    overall = { label: 'Pairing Invalid', tone: 'err' };
+    governance = brokerHealth === BROKER_HEALTH_STATES.HEALTHY
+      ? { label: 'Available', tone: 'ok' }
+      : { label: 'Unavailable', tone: 'muted' };
+    notice = {
+      tone: 'err',
+      title: 'Browser pairing needs reset',
+      body: 'Open Governance Desktop -> Browser Extensions and click Reconnect for this browser.',
+    };
+  } else if (pairingState === PAIRING_STATES.REPAIR_REQUIRED) {
+    overall = { label: 'Repair Needed', tone: 'warn' };
+    governance = brokerHealth === BROKER_HEALTH_STATES.HEALTHY
+      ? { label: 'Available', tone: 'ok' }
+      : { label: 'Unavailable', tone: 'muted' };
+    notice = {
+      tone: 'warn',
+      title: 'Browser integration needs repair',
+      body: 'Open Governance Desktop -> Browser Extensions and click Reconnect for this browser.',
+    };
+  } else if (pairingState === PAIRING_STATES.PAIRING_PENDING) {
+    overall = { label: 'Pairing...', tone: 'warn' };
+    governance = brokerHealth === BROKER_HEALTH_STATES.HEALTHY
+      ? { label: 'Available', tone: 'ok' }
+      : { label: 'Checking', tone: 'muted' };
+    notice = {
+      tone: 'warn',
+      title: 'Finishing one-time pairing',
+      body: 'Connecting this browser with Governance Desktop...',
+    };
+  } else if (pairingState === PAIRING_STATES.UNPAIRED) {
+    overall = { label: 'Not Paired', tone: 'warn' };
+    governance = brokerHealth === BROKER_HEALTH_STATES.HEALTHY
+      ? { label: 'Available', tone: 'ok' }
+      : { label: 'Unavailable', tone: 'muted' };
+    notice = {
+      tone: 'warn',
+      title: 'This browser is not paired',
+      body: 'Open Governance Desktop -> Browser Extensions and click Connect for this browser.',
+    };
+  } else if (hostConn === CONNECTION_STATES.CONNECTED && brokerHealth === BROKER_HEALTH_STATES.HEALTHY) {
     if (extIntegration === EXTENSION_INTEGRATION_STATES.DISABLED || errCode === 'EXTENSION_DISABLED') {
       overall = { label: 'Disabled', tone: 'warn' };
       governance = { label: 'Available', tone: 'ok' };
@@ -108,8 +173,10 @@ export function derivePopupViewModel(status) {
     governance = { label: 'Unavailable', tone: 'muted' };
     notice = {
       tone: 'warn',
-      title: 'Not connected to Governance',
-      body: 'Make sure Governance Desktop is running, then click Refresh.',
+      title: pairingState === PAIRING_STATES.PAIRED_OFFLINE ? 'Reconnecting to Governance' : 'Not connected to Governance',
+      body: pairingState === PAIRING_STATES.PAIRED_OFFLINE
+        ? 'This browser is paired and will reconnect automatically when Governance is running.'
+        : 'Make sure Governance Desktop is running, then click Refresh.',
     };
   }
 
@@ -124,12 +191,14 @@ export function derivePopupViewModel(status) {
   return {
     overall,
     governance,
+    pairing,
     connection,
     extension,
     pet,
     taskCount: Number.isInteger(s.taskCount) ? s.taskCount : 0,
     notice,
-    canLoadActivity: overall.label === 'Ready' || overall.label === 'Paused',
+    canLoadActivity: (overall.label === 'Ready' || overall.label === 'Paused') &&
+      (pairingState === PAIRING_STATES.PAIRED_CONNECTED || pairingState === PAIRING_STATES.UNKNOWN),
     lastUpdatedText: s.lastUpdatedAt ? 'Read-only status updated' : 'Read-only view',
   };
 }
@@ -160,6 +229,7 @@ export function renderStatus(doc, status) {
   };
 
   setRow('governance-state', vm.governance);
+  setRow('pairing-state', vm.pairing);
   setRow('connection-state', vm.connection);
   setRow('extension-state', vm.extension);
   setRow('pet-state', vm.pet);
@@ -243,7 +313,10 @@ export function renderEvents(doc, events) {
   }
 }
 
-export function initPopup(doc = globalThis.document, sendMessage = (msg) => globalThis.chrome.runtime.sendMessage(msg)) {
+export function initPopup(
+  doc = globalThis.document,
+  sendMessage = (msg) => (globalThis.browser?.runtime || globalThis.chrome?.runtime).sendMessage(msg)
+) {
   let activeTab = 'tasks';
 
   function switchTab(tab) {
@@ -287,21 +360,27 @@ export function initPopup(doc = globalThis.document, sendMessage = (msg) => glob
   }
 
   async function refreshAll() {
-    const healthRes = await sendMessage({ type: 'governance.query', op: 'health', params: {} }).catch((err) => ({
+    const syncRes = await sendMessage({ type: 'governance.sync' }).catch((err) => ({
       ok: false,
       error: { code: 'BRIDGE_ERROR', message: err?.message || 'Communication failed.' },
     }));
-    if (healthRes?.status) {
-      renderStatus(doc, healthRes.status);
-    } else if (!healthRes?.ok) {
+    const effectiveRes = syncRes?.error?.code === 'UNKNOWN_MESSAGE_TYPE'
+      ? await sendMessage({ type: 'governance.query', op: 'health', params: {} }).catch((err) => ({
+          ok: false,
+          error: { code: 'BRIDGE_ERROR', message: err?.message || 'Communication failed.' },
+        }))
+      : syncRes;
+    if (effectiveRes?.status) {
+      renderStatus(doc, effectiveRes.status);
+    } else if (!effectiveRes?.ok) {
       renderStatus(doc, {
         hostConnection: CONNECTION_STATES.ERROR,
         brokerHealth: BROKER_HEALTH_STATES.UNKNOWN,
-        lastError: healthRes?.error?.message || 'Unable to reach Governance.',
-        lastErrorCode: healthRes?.error?.code || 'BRIDGE_ERROR',
+        lastError: effectiveRes?.error?.message || 'Unable to reach Governance.',
+        lastErrorCode: effectiveRes?.error?.code || 'BRIDGE_ERROR',
       });
     }
-    if (healthRes?.ok) {
+    if (effectiveRes?.ok && effectiveRes?.status?.pairingState !== PAIRING_STATES.UNPAIRED && effectiveRes?.status?.extensionIntegration !== EXTENSION_INTEGRATION_STATES.DISABLED) {
       await runQuery(activeTab === 'tasks' ? 'tasks.list' : 'events.list', activeTab === 'events' ? { limit: 20 } : {});
     }
   }
@@ -325,6 +404,6 @@ export function initPopup(doc = globalThis.document, sendMessage = (msg) => glob
   return { runQuery, refreshAll, switchTab };
 }
 
-if (typeof globalThis.document !== 'undefined' && typeof globalThis.chrome !== 'undefined') {
+if (typeof globalThis.document !== 'undefined' && typeof (globalThis.browser?.runtime || globalThis.chrome?.runtime) !== 'undefined') {
   initPopup();
 }

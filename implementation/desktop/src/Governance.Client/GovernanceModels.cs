@@ -233,6 +233,25 @@ public sealed class ExtensionPolicyInfo
     [JsonPropertyName("error")] public string? Error { get; set; }
 }
 
+public sealed class BrowserIntegrationInfo
+{
+    [JsonPropertyName("browserId")] public string? BrowserId { get; set; }
+    [JsonPropertyName("displayName")] public string? DisplayName { get; set; }
+    [JsonPropertyName("family")] public string? Family { get; set; }
+    [JsonPropertyName("installed")] public bool Installed { get; set; }
+    [JsonPropertyName("registrationStatus")] public string? RegistrationStatus { get; set; }
+    [JsonPropertyName("pairingState")] public string? PairingState { get; set; }
+    [JsonPropertyName("paired")] public bool Paired { get; set; }
+    [JsonPropertyName("connected")] public bool Connected { get; set; }
+    [JsonPropertyName("integrationEnabled")] public bool? IntegrationEnabled { get; set; }
+    [JsonPropertyName("pairedAt")] public string? PairedAt { get; set; }
+    [JsonPropertyName("lastConnectedAt")] public string? LastConnectedAt { get; set; }
+    [JsonPropertyName("challengeExpiresAt")] public string? ChallengeExpiresAt { get; set; }
+    [JsonPropertyName("installGuidance")] public string? InstallGuidance { get; set; }
+    [JsonPropertyName("recoveryAction")] public string? RecoveryAction { get; set; }
+    [JsonPropertyName("recoveryGuidance")] public string? RecoveryGuidance { get; set; }
+}
+
 public sealed class BrowserExtensionsStatusResponse
 {
     [JsonPropertyName("ok")] public bool Ok { get; set; }
@@ -242,6 +261,7 @@ public sealed class BrowserExtensionsStatusResponse
     [JsonPropertyName("nativeMessaging")] public EdgeNativeMessagingResponse? NativeMessaging { get; set; }
     [JsonPropertyName("extension")] public ExtensionComponentInfo? Extension { get; set; }
     [JsonPropertyName("extensionConnected")] public bool? ExtensionConnected { get; set; }
+    [JsonPropertyName("browsers")] public List<BrowserIntegrationInfo> Browsers { get; set; } = new();
 }
 
 public sealed class TaskRecord

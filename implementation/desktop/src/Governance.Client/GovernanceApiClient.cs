@@ -20,6 +20,10 @@ public interface IGovernanceApiClient : IDisposable
     Task<BrowserExtensionsStatusResponse> GetBrowserExtensionsStatusAsync(bool forceRefresh = false, CancellationToken ct = default);
     Task<ActionResultResponse> EnableBrowserExtensionsAsync(CancellationToken ct = default);
     Task<ActionResultResponse> DisableBrowserExtensionsAsync(CancellationToken ct = default);
+    Task<ActionResultResponse> StartBrowserPairingAsync(string browserId, CancellationToken ct = default);
+    Task<ActionResultResponse> CancelBrowserPairingAsync(string browserId, CancellationToken ct = default);
+    Task<ActionResultResponse> RepairBrowserIntegrationAsync(string browserId, CancellationToken ct = default);
+    Task<ActionResultResponse> ForgetBrowserAsync(string browserId, CancellationToken ct = default);
     Task<TasksResponse> GetTasksAsync(CancellationToken ct = default);
     Task<EventsResponse> GetEventsAsync(long sinceSeq = 0, int limit = 100, CancellationToken ct = default);
     Task<CompanionSummaryResponse> GetCompanionSummaryAsync(CancellationToken ct = default);
@@ -89,6 +93,18 @@ public sealed class GovernanceApiClient : IGovernanceApiClient
 
     public Task<ActionResultResponse> DisableBrowserExtensionsAsync(CancellationToken ct = default) =>
         SendAsync<ActionResultResponse>(HttpMethod.Post, "/api/browser-extensions/disable", new { confirm = true }, ct);
+
+    public Task<ActionResultResponse> StartBrowserPairingAsync(string browserId, CancellationToken ct = default) =>
+        SendAsync<ActionResultResponse>(HttpMethod.Post, $"/api/browser-extensions/browsers/{Uri.EscapeDataString(browserId)}/pair/start", new { confirm = true }, ct);
+
+    public Task<ActionResultResponse> CancelBrowserPairingAsync(string browserId, CancellationToken ct = default) =>
+        SendAsync<ActionResultResponse>(HttpMethod.Post, $"/api/browser-extensions/browsers/{Uri.EscapeDataString(browserId)}/pair/cancel", new { confirm = true }, ct);
+
+    public Task<ActionResultResponse> RepairBrowserIntegrationAsync(string browserId, CancellationToken ct = default) =>
+        SendAsync<ActionResultResponse>(HttpMethod.Post, $"/api/browser-extensions/browsers/{Uri.EscapeDataString(browserId)}/repair", new { confirm = true }, ct);
+
+    public Task<ActionResultResponse> ForgetBrowserAsync(string browserId, CancellationToken ct = default) =>
+        SendAsync<ActionResultResponse>(HttpMethod.Post, $"/api/browser-extensions/browsers/{Uri.EscapeDataString(browserId)}/forget", new { confirm = true }, ct);
 
     public Task<TasksResponse> GetTasksAsync(CancellationToken ct = default) =>
         SendAsync<TasksResponse>(HttpMethod.Get, "/api/tasks", null, ct);

@@ -1760,6 +1760,15 @@ test('GOV-P2-4.6 & GOV-P2-4.7-C2: Real Broker independent PET and Browser Extens
     const enPet = await httpRequest(ocInfo.port, 'POST', '/api/pet/enable', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
     assert.equal(enPet.statusCode, 200);
     assert.equal(enPet.json.policy.petEnabled, true);
+
+    // 6. C2-R1 multi-browser pairing endpoints enforce CSRF, confirm=true, valid browserId, and expose browsers list.
+    assert.equal(Array.isArray(extSt1.json.browsers), true);
+    assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/browser-extensions/browsers/unknown_browser/pair/start', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true })).statusCode, 400);
+    assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/browser-extensions/browsers/edge/pair/start', { origin, cookie }, { confirm: true })).statusCode, 403);
+    assert.equal((await httpRequest(ocInfo.port, 'POST', '/api/browser-extensions/browsers/edge/pair/start', { origin, cookie, 'x-governance-csrf': csrf }, {})).statusCode, 400);
+    const pairCancel = await httpRequest(ocInfo.port, 'POST', '/api/browser-extensions/browsers/edge/pair/cancel', { origin, cookie, 'x-governance-csrf': csrf }, { confirm: true });
+    assert.equal(pairCancel.statusCode, 200);
+    assert.equal(pairCancel.json.cancelled, true);
   } finally {
     if (ocInfo) await ocInfo.close();
     if (broker) await broker.close();
