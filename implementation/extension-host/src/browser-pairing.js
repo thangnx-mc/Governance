@@ -98,8 +98,8 @@ const BROWSER_ADAPTERS = Object.freeze({
     appPathExe: 'firefox.exe',
     requiresSignedPackageForReleasePersistence: true,
     temporaryUnpackedSurvivesRestart: false,
-    releaseLimitation: 'Standard Firefox Release enforces AMO extension signing (xpinstall.signatures.required) and unloads temporary about:debugging add-ons on browser restart; permanent Firefox persistence requires a signed .xpi or Firefox Developer Edition/ESR.',
-    installGuidance: 'Open about:debugging#/runtime/this-firefox, click Load Temporary Add-on, and select packages\\firefox\\manifest.json (note: standard Firefox release requires a signed .xpi for permanent install across restarts).',
+    releaseLimitation: 'Firefox Release and Beta require Mozilla-signed extensions; Developer Edition, Nightly, and ESR can support unsigned extensions when signing enforcement is disabled using xpinstall.signatures.required=false. Production distribution should use a Mozilla-signed .xpi. Do not claim Firefox production readiness without actual installed-browser runtime verification.',
+    installGuidance: 'Open about:debugging#/runtime/this-firefox, click Load Temporary Add-on, and select packages\\firefox\\manifest.json (Firefox Release and Beta require Mozilla-signed extensions; Developer Edition, Nightly, and ESR can support unsigned extensions with xpinstall.signatures.required=false; production distribution should use a Mozilla-signed .xpi).',
   }),
 });
 
@@ -499,29 +499,126 @@ async function inspectBrowserNativeMessaging(browserId, options = {}) {
 }
 
 const REGISTRATION_LEDGER_FILE = 'registration-state.json';
+const REGISTRATION_LEDGER_SCHEMA_VERSION = 2;
 
 function getRegistrationLedgerPath(manifestDir) {
   return path.join(manifestDir, REGISTRATION_LEDGER_FILE);
 }
 
-function readRegistrationLedger(manifestDir) {
-  const ledgerPath = getRegistrationLedgerPath(manifestDir);
-  try {
-    if (!fs.existsSync(ledgerPath)) {
-      return { schemaVersion: 1, preExisting: {}, c2r1Registrations: {} };
-    }
-    const parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { schemaVersion: 1, preExisting: {}, c2r1Registrations: {} };
-    }
-    return {
-      schemaVersion: 1,
-      preExisting: parsed.preExisting && typeof parsed.preExisting === 'object' ? parsed.preExisting : {},
-      c2r1Registrations: parsed.c2r1Registrations && typeof parsed.c2r1Registrations === 'object' ? parsed.c2r1Registrations : {},
-    };
-  } catch {
-    return { schemaVersion: 1, preExisting: {}, c2r1Registrations: {} };
+function getBrowserRegistryKeys(browserId) {
+  const adapter = resolveAdapter(browserId);
+  const keys = [adapter.registryKey, ...(adapter.extraRegistryKeys || [])];
+  if (adapter.sharedChromeRegistryKey) {
+    keys.push(adapter.sharedChromeRegistryKey);
   }
+  return Array.from(new Set(keys.filter(Boolean)));
+}
+
+function createEmptyRegistrationLedger() {
+  return {
+    schemaVersion: REGISTRATION_LEDGER_SCHEMA_VERSION,
+    preExistingKeys: {},
+    c2r1Registrations: {},
+    modifiedKeys: {},
+  };
+}
+
+function isValidPreExistingEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+  if (typeof entry.existedBeforeC2R1 !== 'boolean') return false;
+  if (typeof entry.regKey !== 'string' || !entry.regKey.trim()) return false;
+  if (entry.existedBeforeC2R1) {
+    return typeof entry.previousValue === 'string' && entry.previousValue.trim().length > 0;
+  }
+  return entry.previousValue === null || entry.previousValue === undefined;
+}
+
+function readRegistrationLedgerWithStatus(manifestDir) {
+  const ledgerPath = getRegistrationLedgerPath(manifestDir);
+  if (!fs.existsSync(ledgerPath)) {
+    return { status: 'MISSING', ledger: null, error: null };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+  } catch (err) {
+    return {
+      status: 'MALFORMED',
+      ledger: null,
+      error: `Registration ledger JSON is invalid: ${err && err.message ? err.message : String(err)}`,
+    };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { status: 'MALFORMED', ledger: null, error: 'Registration ledger root must be a JSON object.' };
+  }
+
+  // Backward-compatible read of schemaVersion 1 ledger
+  if (parsed.schemaVersion === 1) {
+    const preRaw = parsed.preExisting;
+    const regRaw = parsed.c2r1Registrations;
+    if (!preRaw || typeof preRaw !== 'object' || Array.isArray(preRaw)) {
+      return { status: 'MALFORMED', ledger: null, error: 'Registration ledger v1 preExisting must be an object.' };
+    }
+    if (!regRaw || typeof regRaw !== 'object' || Array.isArray(regRaw)) {
+      return { status: 'MALFORMED', ledger: null, error: 'Registration ledger v1 c2r1Registrations must be an object.' };
+    }
+    const ledger = createEmptyRegistrationLedger();
+    for (const entry of Object.values(preRaw)) {
+      if (!isValidPreExistingEntry(entry)) {
+        return { status: 'MALFORMED', ledger: null, error: 'Registration ledger v1 contains an invalid preExisting entry.' };
+      }
+      ledger.preExistingKeys[entry.regKey] = {
+        existedBeforeC2R1: entry.existedBeforeC2R1,
+        regKey: entry.regKey,
+        previousValue: entry.existedBeforeC2R1 ? entry.previousValue : null,
+      };
+    }
+    for (const [bid, val] of Object.entries(regRaw)) {
+      if (typeof val !== 'boolean') {
+        return { status: 'MALFORMED', ledger: null, error: `Registration ledger v1 c2r1Registrations.${bid} must be a boolean.` };
+      }
+      if (val) ledger.c2r1Registrations[bid] = true;
+    }
+    return { status: 'VALID', ledger, error: null };
+  }
+
+  if (parsed.schemaVersion !== REGISTRATION_LEDGER_SCHEMA_VERSION) {
+    return { status: 'MALFORMED', ledger: null, error: `Unsupported registration ledger schemaVersion: ${String(parsed.schemaVersion)}.` };
+  }
+  if (!parsed.preExistingKeys || typeof parsed.preExistingKeys !== 'object' || Array.isArray(parsed.preExistingKeys)) {
+    return { status: 'MALFORMED', ledger: null, error: 'Registration ledger preExistingKeys must be an object.' };
+  }
+  if (!parsed.c2r1Registrations || typeof parsed.c2r1Registrations !== 'object' || Array.isArray(parsed.c2r1Registrations)) {
+    return { status: 'MALFORMED', ledger: null, error: 'Registration ledger c2r1Registrations must be an object.' };
+  }
+  if (!parsed.modifiedKeys || typeof parsed.modifiedKeys !== 'object' || Array.isArray(parsed.modifiedKeys)) {
+    return { status: 'MALFORMED', ledger: null, error: 'Registration ledger modifiedKeys must be an object.' };
+  }
+
+  const ledger = createEmptyRegistrationLedger();
+  for (const [k, entry] of Object.entries(parsed.preExistingKeys)) {
+    if (!isValidPreExistingEntry(entry) || entry.regKey !== k) {
+      return { status: 'MALFORMED', ledger: null, error: `Registration ledger preExistingKeys entry for '${k}' is invalid.` };
+    }
+    ledger.preExistingKeys[k] = {
+      existedBeforeC2R1: entry.existedBeforeC2R1,
+      regKey: entry.regKey,
+      previousValue: entry.existedBeforeC2R1 ? entry.previousValue : null,
+    };
+  }
+  for (const [bid, val] of Object.entries(parsed.c2r1Registrations)) {
+    if (typeof val !== 'boolean') {
+      return { status: 'MALFORMED', ledger: null, error: `Registration ledger c2r1Registrations.${bid} must be a boolean.` };
+    }
+    if (val) ledger.c2r1Registrations[bid] = true;
+  }
+  for (const [k, owners] of Object.entries(parsed.modifiedKeys)) {
+    if (!Array.isArray(owners) || owners.some((o) => typeof o !== 'string' || !o.trim())) {
+      return { status: 'MALFORMED', ledger: null, error: `Registration ledger modifiedKeys entry for '${k}' is invalid.` };
+    }
+    ledger.modifiedKeys[k] = Array.from(new Set(owners));
+  }
+  return { status: 'VALID', ledger, error: null };
 }
 
 function isC2R1ManagedManifestValue(manifestDir, value) {
@@ -536,14 +633,70 @@ function isC2R1ManagedManifestValue(manifestDir, value) {
   return c2r1Files.includes(resolved);
 }
 
-async function recordPreExistingKeyIfNeeded(ledger, keyId, regKey, manifestDir, readRegFn) {
-  if (Object.prototype.hasOwnProperty.call(ledger.preExisting, keyId)) return;
+async function snapshotPreExistingKeyIfNeeded(ledger, regKey, readRegFn) {
+  if (Object.prototype.hasOwnProperty.call(ledger.preExistingKeys, regKey)) return;
   const cur = await readRegFn(regKey);
-  if (cur.status === 'FOUND' && cur.value && !isC2R1ManagedManifestValue(manifestDir, cur.value)) {
-    ledger.preExisting[keyId] = { existedBeforeC2R1: true, regKey, previousValue: cur.value };
-  } else {
-    ledger.preExisting[keyId] = { existedBeforeC2R1: false, regKey, previousValue: null };
+  if (!cur || cur.status === 'UNKNOWN') {
+    throw new BrowserPairingError(
+      'REGISTRY_INSPECTION_FAILED',
+      `Failed to inspect registry key '${regKey}' before modification.`,
+      500
+    );
   }
+  if (cur.status === 'FOUND' && typeof cur.value === 'string' && cur.value.trim().length > 0) {
+    ledger.preExistingKeys[regKey] = {
+      existedBeforeC2R1: true,
+      regKey,
+      previousValue: cur.value,
+    };
+  } else {
+    ledger.preExistingKeys[regKey] = {
+      existedBeforeC2R1: false,
+      regKey,
+      previousValue: null,
+    };
+  }
+}
+
+async function restoreOrDeleteRegistryKey(regKey, ledger, manifestDir, io, options = {}) {
+  const { readRegFn, writeRegFn, deleteRegFn } = io;
+  const snap = ledger && ledger.preExistingKeys ? ledger.preExistingKeys[regKey] : null;
+  if (!snap || typeof snap.existedBeforeC2R1 !== 'boolean') {
+    return { action: 'SKIPPED_UNVERIFIED', regKey };
+  }
+  if (snap.existedBeforeC2R1 === true) {
+    if (typeof snap.previousValue !== 'string' || !snap.previousValue.trim()) {
+      return { action: 'SKIPPED_UNVERIFIED', regKey };
+    }
+    await writeRegFn(regKey, snap.previousValue);
+    return { action: 'RESTORED', regKey, value: snap.previousValue };
+  }
+  const cur = await readRegFn(regKey);
+  if (!cur || cur.status === 'UNKNOWN') {
+    return { action: 'SKIPPED_UNVERIFIED', regKey };
+  }
+  if (cur.status === 'NOT_REGISTERED' || cur.status === 'NOT_FOUND') {
+    return { action: 'ALREADY_ABSENT', regKey };
+  }
+  const allowEdgePath = options.allowEdgeManifest === true;
+  const edgeManifestLower = path.resolve(path.join(manifestDir, BROWSER_ADAPTERS.edge.manifestFileName)).toLowerCase();
+  const curMatchesEdge = allowEdgePath && typeof cur.value === 'string' && path.resolve(cur.value.trim()).toLowerCase() === edgeManifestLower;
+  if (cur.status === 'FOUND' && (isC2R1ManagedManifestValue(manifestDir, cur.value) || curMatchesEdge)) {
+    await deleteRegFn(regKey);
+    return { action: 'DELETED', regKey };
+  }
+  return { action: 'SKIPPED_UNVERIFIED', regKey };
+}
+
+function collectRestoredManifestPaths(ledger) {
+  const preserved = new Set();
+  if (!ledger || !ledger.preExistingKeys) return preserved;
+  for (const entry of Object.values(ledger.preExistingKeys)) {
+    if (entry && entry.existedBeforeC2R1 && typeof entry.previousValue === 'string' && entry.previousValue.trim()) {
+      preserved.add(path.resolve(entry.previousValue.trim()).toLowerCase());
+    }
+  }
+  return preserved;
 }
 
 async function syncChromiumSharedChromeKey(options = {}) {
@@ -575,21 +728,28 @@ async function syncChromiumSharedChromeKey(options = {}) {
       description: 'Governance Broker shared Chromium Native Messaging Host (Google Chrome + Opera GX)',
     });
     await writeRegFn(sharedKey, sharedManifestPath);
+    return { action: 'SHARED_UNION', regKey: sharedKey };
   } else if (chromeActive) {
     try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
     await writeRegFn(sharedKey, chromeManifestPath);
+    return { action: 'CHROME_ONLY', regKey: sharedKey };
   } else if (operaActive) {
     try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
     await writeRegFn(sharedKey, operaManifestPath);
+    return { action: 'OPERA_ONLY', regKey: sharedKey };
   } else {
     try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
-    const ledger = readRegistrationLedger(manifestDir);
-    const prev = ledger.preExisting?.chromeSharedKey;
-    if (prev && prev.existedBeforeC2R1 && prev.previousValue && !isC2R1ManagedManifestValue(manifestDir, prev.previousValue)) {
-      await writeRegFn(sharedKey, prev.previousValue);
-    } else {
-      await deleteRegFn(sharedKey);
+    const ledgerState = options.ledger
+      ? { status: 'VALID', ledger: options.ledger }
+      : readRegistrationLedgerWithStatus(manifestDir);
+    if (ledgerState.status !== 'VALID') {
+      return { action: 'SKIPPED_UNVERIFIED', regKey: sharedKey };
     }
+    return restoreOrDeleteRegistryKey(sharedKey, ledgerState.ledger, manifestDir, {
+      readRegFn,
+      writeRegFn,
+      deleteRegFn,
+    });
   }
 }
 
@@ -604,10 +764,17 @@ async function registerBrowserNativeMessaging(browserId, options = {}) {
     throw new BrowserPairingError('LAUNCHER_MISSING', `Native Messaging launcher missing at ${launcherPath}.`, 500);
   }
 
-  const ledger = readRegistrationLedger(manifestDir);
-  await recordPreExistingKeyIfNeeded(ledger, browserId, adapter.registryKey, manifestDir, readRegFn);
-  if (browserId === 'chrome' || browserId === 'opera_gx') {
-    await recordPreExistingKeyIfNeeded(ledger, 'chromeSharedKey', BROWSER_ADAPTERS.chrome.registryKey, manifestDir, readRegFn);
+  const ledgerState = readRegistrationLedgerWithStatus(manifestDir);
+  if (ledgerState.status === 'MALFORMED') {
+    throw new BrowserPairingError('LEDGER_MALFORMED', ledgerState.error || 'Registration ledger is malformed.', 500);
+  }
+  const ledger = ledgerState.status === 'VALID' ? ledgerState.ledger : createEmptyRegistrationLedger();
+
+  const keysToTouch = getBrowserRegistryKeys(browserId);
+  for (const regKey of keysToTouch) {
+    await snapshotPreExistingKeyIfNeeded(ledger, regKey, readRegFn);
+    const existingOwners = Array.isArray(ledger.modifiedKeys[regKey]) ? ledger.modifiedKeys[regKey] : [];
+    ledger.modifiedKeys[regKey] = Array.from(new Set([...existingOwners, browserId]));
   }
   ledger.c2r1Registrations[browserId] = true;
   writeJsonAtomic(getRegistrationLedgerPath(manifestDir), ledger);
@@ -627,6 +794,7 @@ async function registerBrowserNativeMessaging(browserId, options = {}) {
       ...options,
       manifestDir,
       launcherPath,
+      ledger,
       ...(browserId === 'chrome' ? { forceChromeActive: true } : {}),
       ...(browserId === 'opera_gx' ? { forceOperaActive: true } : {}),
     });
@@ -638,37 +806,78 @@ async function registerBrowserNativeMessaging(browserId, options = {}) {
 async function unregisterBrowserNativeMessaging(browserId, options = {}) {
   const adapter = resolveAdapter(browserId);
   const manifestDir = options.manifestDir ? path.resolve(options.manifestDir) : getDefaultManifestDir();
+  const readRegFn = typeof options.readRegistryFn === 'function' ? options.readRegistryFn : defaultReadRegDefault;
+  const writeRegFn = typeof options.writeRegistryFn === 'function' ? options.writeRegistryFn : defaultWriteRegDefault;
   const deleteRegFn = typeof options.deleteRegistryFn === 'function' ? options.deleteRegistryFn : defaultDeleteRegKey;
+  const io = { readRegFn, writeRegFn, deleteRegFn };
 
-  const manifestPath = path.join(manifestDir, adapter.manifestFileName);
+  const ledgerState = readRegistrationLedgerWithStatus(manifestDir);
+  if (ledgerState.status === 'MALFORMED') {
+    throw new BrowserPairingError('LEDGER_MALFORMED', ledgerState.error || 'Registration ledger is malformed.', 500);
+  }
+  if (ledgerState.status === 'MISSING') {
+    return {
+      ok: false,
+      code: 'LEDGER_MISSING',
+      browserId,
+      restoredKeys: [],
+      deletedKeys: [],
+      skippedKeys: getBrowserRegistryKeys(browserId),
+    };
+  }
+  const ledger = ledgerState.ledger;
+  const restoredKeys = [];
+  const deletedKeys = [];
+  const skippedKeys = [];
+  const recordResult = (res) => {
+    if (!res) return;
+    if (res.action === 'RESTORED') restoredKeys.push(res.regKey);
+    else if (res.action === 'DELETED') deletedKeys.push(res.regKey);
+    else if (res.action === 'SKIPPED_UNVERIFIED') skippedKeys.push(res.regKey);
+  };
+
   if (browserId !== 'chrome') {
-    await deleteRegFn(adapter.registryKey);
+    recordResult(await restoreOrDeleteRegistryKey(adapter.registryKey, ledger, manifestDir, io, {
+      allowEdgeManifest: browserId === 'edge',
+    }));
   }
   for (const extraKey of adapter.extraRegistryKeys) {
-    await deleteRegFn(extraKey);
+    recordResult(await restoreOrDeleteRegistryKey(extraKey, ledger, manifestDir, io));
   }
-  try {
-    if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
-  } catch {}
 
-  const ledger = readRegistrationLedger(manifestDir);
+  const preservedManifests = collectRestoredManifestPaths(ledger);
+  const manifestPath = path.join(manifestDir, adapter.manifestFileName);
+  if (!preservedManifests.has(path.resolve(manifestPath).toLowerCase())) {
+    try {
+      if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
+    } catch {}
+  }
+
   if (ledger.c2r1Registrations && Object.prototype.hasOwnProperty.call(ledger.c2r1Registrations, browserId)) {
     delete ledger.c2r1Registrations[browserId];
-    if (fs.existsSync(getRegistrationLedgerPath(manifestDir))) {
-      writeJsonAtomic(getRegistrationLedgerPath(manifestDir), ledger);
+  }
+  for (const regKey of getBrowserRegistryKeys(browserId)) {
+    if (Array.isArray(ledger.modifiedKeys[regKey])) {
+      ledger.modifiedKeys[regKey] = ledger.modifiedKeys[regKey].filter((o) => o !== browserId);
+      if (ledger.modifiedKeys[regKey].length === 0) {
+        delete ledger.modifiedKeys[regKey];
+      }
     }
   }
+  writeJsonAtomic(getRegistrationLedgerPath(manifestDir), ledger);
 
   if (browserId === 'chrome' || browserId === 'opera_gx') {
-    await syncChromiumSharedChromeKey({
+    const sharedRes = await syncChromiumSharedChromeKey({
       ...options,
       manifestDir,
+      ledger,
       ...(browserId === 'chrome' ? { forceChromeActive: false } : {}),
       ...(browserId === 'opera_gx' ? { forceOperaActive: false } : {}),
     });
+    recordResult(sharedRes);
   }
 
-  return { ok: true, browserId };
+  return { ok: true, browserId, restoredKeys, deletedKeys, skippedKeys };
 }
 
 async function rollbackC2R1Registrations(options = {}) {
@@ -676,29 +885,75 @@ async function rollbackC2R1Registrations(options = {}) {
   const pairingDir = options.pairingDir ? path.resolve(options.pairingDir) : getDefaultPairingDir();
   const preserveEdge = options.preserveEdge !== false;
   const preserveEdgePairing = options.preserveEdgePairing !== false;
-  const ledger = readRegistrationLedger(manifestDir);
 
+  const ledgerState = readRegistrationLedgerWithStatus(manifestDir);
+  if (ledgerState.status === 'MALFORMED') {
+    return {
+      ok: false,
+      code: 'LEDGER_MALFORMED',
+      error: ledgerState.error || 'Registration ledger is malformed; aborting rollback fail-closed.',
+      removedBrowsers: [],
+      restoredKeys: [],
+      deletedKeys: [],
+      skippedKeys: [],
+      preservedEdge: preserveEdge,
+    };
+  }
+  if (ledgerState.status === 'MISSING') {
+    return {
+      ok: true,
+      idempotentNoOp: true,
+      removedBrowsers: [],
+      restoredKeys: [],
+      deletedKeys: [],
+      skippedKeys: [],
+      preservedEdge: preserveEdge,
+    };
+  }
+
+  const ledger = ledgerState.ledger;
+  const restoredKeys = new Set();
+  const deletedKeys = new Set();
+  const skippedKeys = new Set();
   const removedBrowsers = [];
+
   for (const id of ['chrome', 'opera_gx', 'firefox']) {
-    await unregisterBrowserNativeMessaging(id, { ...options, manifestDir });
+    const ownedByC2R1 = Boolean(ledger.c2r1Registrations && ledger.c2r1Registrations[id]);
+    const modifiedById = getBrowserRegistryKeys(id).some(
+      (k) => Array.isArray(ledger.modifiedKeys[k]) && ledger.modifiedKeys[k].includes(id)
+    );
+    if (!ownedByC2R1 && !modifiedById) continue;
+
+    const unreg = await unregisterBrowserNativeMessaging(id, { ...options, manifestDir });
     removedBrowsers.push(id);
+    for (const k of unreg.restoredKeys || []) restoredKeys.add(k);
+    for (const k of unreg.deletedKeys || []) deletedKeys.add(k);
+    for (const k of unreg.skippedKeys || []) skippedKeys.add(k);
   }
 
-  // Clean up any leftover C2-R1 manifests without touching Edge's manifest when preserveEdge=true.
-  const c2r1ManifestFiles = [
-    BROWSER_ADAPTERS.chrome.manifestFileName,
-    BROWSER_ADAPTERS.opera_gx.manifestFileName,
-    `${HOST_NAME}.chromium-shared.json`,
-    BROWSER_ADAPTERS.firefox.manifestFileName,
-  ];
-  for (const rel of c2r1ManifestFiles) {
-    const abs = path.join(manifestDir, rel);
-    try { if (fs.existsSync(abs)) fs.unlinkSync(abs); } catch {}
-  }
-
-  if (!preserveEdge && ledger.preExisting?.edge?.existedBeforeC2R1 === false) {
-    await unregisterBrowserNativeMessaging('edge', { ...options, manifestDir });
+  if (!preserveEdge && ledger.c2r1Registrations?.edge && ledger.preExistingKeys?.[BROWSER_ADAPTERS.edge.registryKey]?.existedBeforeC2R1 === false) {
+    const unregEdge = await unregisterBrowserNativeMessaging('edge', { ...options, manifestDir });
     removedBrowsers.push('edge');
+    for (const k of unregEdge.restoredKeys || []) restoredKeys.add(k);
+    for (const k of unregEdge.deletedKeys || []) deletedKeys.add(k);
+    for (const k of unregEdge.skippedKeys || []) skippedKeys.add(k);
+  }
+
+  // Re-read ledger after unregistrations to compute preserved manifests and clean leftover C2-R1 artifacts.
+  const afterState = readRegistrationLedgerWithStatus(manifestDir);
+  const effectiveLedger = afterState.status === 'VALID' ? afterState.ledger : ledger;
+  const preservedManifests = collectRestoredManifestPaths(effectiveLedger);
+
+  for (const id of removedBrowsers) {
+    if (id === 'edge' && preserveEdge) continue;
+    const manifestPath = path.join(manifestDir, BROWSER_ADAPTERS[id].manifestFileName);
+    if (!preservedManifests.has(path.resolve(manifestPath).toLowerCase())) {
+      try { if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath); } catch {}
+    }
+  }
+  const sharedManifestPath = path.join(manifestDir, `${HOST_NAME}.chromium-shared.json`);
+  if (!preservedManifests.has(path.resolve(sharedManifestPath).toLowerCase())) {
+    try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
   }
 
   // Remove non-Edge C2-R1 pairing records, challenges, and presence while preserving Edge pairing & DPAPI credentials.
@@ -707,32 +962,46 @@ async function rollbackC2R1Registrations(options = {}) {
   const presenceDir = path.join(pairingDir, 'presence');
   if (fs.existsSync(pairingDir)) {
     for (const id of ['chrome', 'opera_gx', 'firefox']) {
+      if (!removedBrowsers.includes(id)) continue;
       try {
         const pf = path.join(presenceDir, `${id}.json`);
         if (fs.existsSync(pf)) fs.unlinkSync(pf);
       } catch {}
     }
-    try {
-      if (fs.existsSync(challengesFile)) fs.unlinkSync(challengesFile);
-    } catch {}
+    if (removedBrowsers.length > 0) {
+      try {
+        if (fs.existsSync(challengesFile)) fs.unlinkSync(challengesFile);
+      } catch {}
+    }
     if (!preserveEdgePairing) {
       try { if (fs.existsSync(pairingsFile)) fs.unlinkSync(pairingsFile); } catch {}
-    } else if (fs.existsSync(pairingsFile)) {
+    } else if (fs.existsSync(pairingsFile) && removedBrowsers.some((id) => id !== 'edge')) {
       const store = createBrowserPairingStore({ ...options, pairingDir, manifestDir, autoMigrateExistingEdge: false });
       for (const id of ['chrome', 'opera_gx', 'firefox']) {
+        if (!removedBrowsers.includes(id)) continue;
         try { await store.forgetBrowser(id); } catch {}
       }
     }
   }
 
-  try {
-    const ledgerPath = getRegistrationLedgerPath(manifestDir);
-    if (fs.existsSync(ledgerPath)) fs.unlinkSync(ledgerPath);
-  } catch {}
+  // Only remove ledger when no non-Edge C2-R1 registrations remain.
+  const remainingNonEdge = ['chrome', 'opera_gx', 'firefox'].some(
+    (id) => Boolean(effectiveLedger.c2r1Registrations && effectiveLedger.c2r1Registrations[id])
+  );
+  if (!remainingNonEdge) {
+    try {
+      const ledgerPath = getRegistrationLedgerPath(manifestDir);
+      if (fs.existsSync(ledgerPath)) fs.unlinkSync(ledgerPath);
+    } catch {}
+  }
 
   return {
     ok: true,
+    idempotentNoOp: false,
     removedBrowsers,
+    restoredKeys: Array.from(restoredKeys),
+    deletedKeys: Array.from(deletedKeys),
+    skippedKeys: Array.from(skippedKeys),
     preservedEdge: preserveEdge,
   };
 }

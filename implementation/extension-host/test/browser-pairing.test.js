@@ -478,4 +478,195 @@ describe('GOV-P2-4.7-C2-R1: Multi-Browser Adapters, Persistent Pairing & Isolati
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('6. C2-R1-C2: Rollback preserves pre-existing Opera GX/Chrome/Firefox keys, fails closed on missing/malformed ledger, and is idempotent', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-pair-c2-'));
+    const fakeDpapi = makeFakeDpapiEnv();
+    const launcherPath = path.join(tmp, 'governance-broker-host.cmd');
+    fs.writeFileSync(launcherPath, '@echo off\n', 'utf8');
+
+    const edgeKey = BROWSER_ADAPTERS.edge.registryKey;
+    const chromeSharedKey = BROWSER_ADAPTERS.chrome.registryKey;
+    const operaPrimaryKey = BROWSER_ADAPTERS.opera_gx.registryKey;
+    const operaExtraKey = BROWSER_ADAPTERS.opera_gx.extraRegistryKeys[0];
+    const firefoxKey = BROWSER_ADAPTERS.firefox.registryKey;
+    const unrelatedKey = 'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.other.unrelated';
+    const unrelatedOperaKey = 'HKCU\\Software\\Opera Software\\Opera GX Stable\\NativeMessagingHosts\\com.other.unrelated';
+
+    const edgeId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const chromeId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const operaId = 'cccccccccccccccccccccccccccccccc';
+
+    const makeStore = (pairingDir, manifestDir, reg) => createBrowserPairingStore({
+      pairingDir,
+      manifestDir,
+      launcherPath,
+      expectedExtensionIds: [edgeId, chromeId, operaId, FIREFOX_GECKO_ID],
+      ...reg,
+      ...fakeDpapi,
+      autoMigrateExistingEdge: false,
+      detectInstalledFn: async () => ({ installed: true, executablePath: 'mock.exe' }),
+      inspectProcessFn: async (pid) => ({ status: pid === process.pid ? 'FOUND' : 'NOT_FOUND', exists: pid === process.pid }),
+    });
+
+    try {
+      // Scenario A: Pre-existing Opera GX primary + additional key, Chrome shared key, Firefox key, Edge + pairing, and unrelated keys
+      {
+        const dir = path.join(tmp, 'case-a');
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+
+        const preOperaPrimary = path.join(dir, 'pre-existing-opera-primary.json');
+        const preOperaExtra = path.join(dir, 'pre-existing-opera-extra.json');
+        const preChromeShared = path.join(dir, 'pre-existing-chrome-shared.json');
+        const preFirefox = path.join(dir, 'pre-existing-firefox.json');
+        const unrelatedVal = 'C:\\Other\\unrelated.json';
+        const unrelatedOperaVal = 'C:\\Other\\unrelated-opera.json';
+
+        reg.map.set(operaPrimaryKey, preOperaPrimary);
+        reg.map.set(operaExtraKey, preOperaExtra);
+        reg.map.set(chromeSharedKey, preChromeShared);
+        reg.map.set(firefoxKey, preFirefox);
+        reg.map.set(unrelatedKey, unrelatedVal);
+        reg.map.set(unrelatedOperaKey, unrelatedOperaVal);
+
+        // Pre-existing Edge registration + pairing
+        await registerBrowserNativeMessaging('edge', { manifestDir, launcherPath, expectedExtensionIds: [edgeId], ...reg });
+        const edgeManifestVal = reg.map.get(edgeKey);
+        const store = makeStore(pairingDir, manifestDir, reg);
+        await store.startPairing('edge');
+        const ce = await store.discoverPendingChallenge({ browserId: 'edge', extensionId: edgeId });
+        await store.completePairing({ browserId: 'edge', extensionId: edgeId, challengeId: ce.challengeId, nonce: ce.nonce, hostPid: process.pid });
+
+        // Register Opera GX, Chrome, and Firefox (overwriting pre-existing keys in mock registry)
+        await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: [operaId], ...reg });
+        await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: [chromeId], ...reg });
+        await registerBrowserNativeMessaging('firefox', { manifestDir, launcherPath, expectedExtensionIds: [FIREFOX_GECKO_ID], ...reg });
+
+        // Confirm coexistence created shared union manifest
+        const sharedManifestPath = path.join(manifestDir, 'com.governance.broker_bridge.chromium-shared.json');
+        assert.equal(fs.existsSync(sharedManifestPath), true);
+        assert.equal(reg.map.get(chromeSharedKey), sharedManifestPath);
+
+        // Independent unregister of Chrome leaves Opera GX registered on shared key
+        await unregisterBrowserNativeMessaging('chrome', { manifestDir, launcherPath, ...reg });
+        assert.equal(reg.map.get(chromeSharedKey), path.join(manifestDir, 'com.governance.broker_bridge.opera_gx.json'));
+        assert.equal(reg.map.get(operaExtraKey), path.join(manifestDir, 'com.governance.broker_bridge.opera_gx.json'));
+
+        // Re-register Chrome so rollback cleans up all three (chrome, opera_gx, firefox)
+        await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: [chromeId], ...reg });
+
+        const rb1 = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+        assert.equal(rb1.ok, true);
+        assert.equal(rb1.idempotentNoOp, false);
+        assert.equal(rb1.preservedEdge, true);
+
+        // Pre-existing keys restored EXACTLY
+        assert.equal(reg.map.get(operaPrimaryKey), preOperaPrimary);
+        assert.equal(reg.map.get(operaExtraKey), preOperaExtra);
+        assert.equal(reg.map.get(chromeSharedKey), preChromeShared);
+        assert.equal(reg.map.get(firefoxKey), preFirefox);
+
+        // Edge registration + pairing unchanged
+        assert.equal(reg.map.get(edgeKey), edgeManifestVal);
+        assert.equal((await store.resolveBrowserStatus('edge')).pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+
+        // Unrelated keys untouched
+        assert.equal(reg.map.get(unrelatedKey), unrelatedVal);
+        assert.equal(reg.map.get(unrelatedOperaKey), unrelatedOperaVal);
+
+        // Repeated rollback is safe & idempotent (leaves restored pre-existing keys & Edge intact)
+        const rb2 = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+        assert.equal(rb2.ok, true);
+        assert.equal(rb2.idempotentNoOp, true);
+        assert.equal(reg.map.get(operaPrimaryKey), preOperaPrimary);
+        assert.equal(reg.map.get(operaExtraKey), preOperaExtra);
+        assert.equal(reg.map.get(chromeSharedKey), preChromeShared);
+        assert.equal(reg.map.get(firefoxKey), preFirefox);
+        assert.equal(reg.map.get(edgeKey), edgeManifestVal);
+        assert.equal(reg.map.get(unrelatedKey), unrelatedVal);
+      }
+
+      // Scenario B: Newly created Opera GX additional key IS removed by rollback, while pre-existing unregistered Firefox key is untouched
+      {
+        const dir = path.join(tmp, 'case-b');
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+
+        const preFirefox = 'C:\\ExistingFirefox\\host.json';
+        reg.map.set(firefoxKey, preFirefox);
+
+        await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: [operaId], ...reg });
+        assert.equal(reg.map.has(operaExtraKey), true);
+        assert.equal(reg.map.has(operaPrimaryKey), true);
+        assert.equal(reg.map.has(chromeSharedKey), true);
+
+        const rb = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+        assert.equal(rb.ok, true);
+        assert.equal(reg.map.has(operaExtraKey), false);
+        assert.equal(reg.map.has(operaPrimaryKey), false);
+        assert.equal(reg.map.has(chromeSharedKey), false);
+        assert.equal(reg.map.get(firefoxKey), preFirefox);
+      }
+
+      // Scenario C: Missing ledger fails closed (never deletes unverified pre-existing keys)
+      {
+        const dir = path.join(tmp, 'case-c');
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+
+        const preOperaExtra = 'C:\\Legacy\\opera-extra.json';
+        const preChrome = 'C:\\Legacy\\chrome.json';
+        const preFirefox = 'C:\\Legacy\\firefox.json';
+        reg.map.set(operaExtraKey, preOperaExtra);
+        reg.map.set(chromeSharedKey, preChrome);
+        reg.map.set(firefoxKey, preFirefox);
+
+        const rb = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+        assert.equal(rb.ok, true);
+        assert.equal(rb.idempotentNoOp, true);
+        assert.equal(reg.map.get(operaExtraKey), preOperaExtra);
+        assert.equal(reg.map.get(chromeSharedKey), preChrome);
+        assert.equal(reg.map.get(firefoxKey), preFirefox);
+      }
+
+      // Scenario D: Malformed/corrupt ledger JSON fails closed (never deletes or modifies any keys)
+      {
+        const dir = path.join(tmp, 'case-d');
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+        fs.mkdirSync(manifestDir, { recursive: true });
+        fs.writeFileSync(path.join(manifestDir, 'registration-state.json'), '{not-valid-json', 'utf8');
+
+        const preOperaExtra = 'C:\\Legacy\\opera-extra.json';
+        const preChrome = 'C:\\Legacy\\chrome.json';
+        const preFirefox = 'C:\\Legacy\\firefox.json';
+        const preEdge = 'C:\\Legacy\\edge.json';
+        reg.map.set(operaExtraKey, preOperaExtra);
+        reg.map.set(chromeSharedKey, preChrome);
+        reg.map.set(firefoxKey, preFirefox);
+        reg.map.set(edgeKey, preEdge);
+
+        const rb = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+        assert.equal(rb.ok, false);
+        assert.equal(rb.code, 'LEDGER_MALFORMED');
+        assert.equal(reg.map.get(operaExtraKey), preOperaExtra);
+        assert.equal(reg.map.get(chromeSharedKey), preChrome);
+        assert.equal(reg.map.get(firefoxKey), preFirefox);
+        assert.equal(reg.map.get(edgeKey), preEdge);
+      }
+
+      // Scenario E: Firefox release documentation metadata accuracy
+      assert.match(BROWSER_ADAPTERS.firefox.releaseLimitation, /Release and Beta/i);
+      assert.match(BROWSER_ADAPTERS.firefox.releaseLimitation, /Developer Edition.*Nightly.*ESR/i);
+      assert.match(BROWSER_ADAPTERS.firefox.releaseLimitation, /xpinstall\.signatures\.required=false/i);
+      assert.match(BROWSER_ADAPTERS.firefox.releaseLimitation, /Mozilla-signed \.xpi/i);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

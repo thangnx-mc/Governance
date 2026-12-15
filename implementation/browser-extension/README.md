@@ -27,4 +27,8 @@ node C:\PROJECT\Governance\implementation\browser-extension\bin\build-extension.
 - **Permissions:** `["nativeMessaging"]` only. Zero host permissions, zero `content_scripts`, zero `storage`, zero `tabs`.
 - **CSP:** `default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; connect-src 'none';`
 - **Allowlisted Read-Only Operations (`src/protocol.js`):** `health`, `tasks.list`, `tasks.get`, `events.list`, `pairing.status`, `pairing.complete`.
-- **Firefox Release Limitation:** Standard Mozilla Firefox Release enforces AMO code signing (`xpinstall.signatures.required`) and unloads temporary `about:debugging` unpacked add-ons on browser restart; permanent Firefox persistence requires a signed `.xpi` or Firefox Developer Edition/ESR.
+- **Firefox Signing & Release Requirements:**
+  - Firefox **Release** and **Beta** require Mozilla-signed extensions.
+  - Firefox **Developer Edition**, **Nightly**, and **ESR** can support unsigned extensions when signing enforcement is disabled using `xpinstall.signatures.required=false`.
+  - **Production distribution** should use a **Mozilla-signed `.xpi`**.
+  - Do not claim Firefox production readiness without actual installed-browser runtime verification.
