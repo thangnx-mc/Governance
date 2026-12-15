@@ -15,8 +15,13 @@ import {
   validateOutgoingRequest,
   validateIncomingResponse,
 } from '../src/protocol.js';
-import { createBridgeController } from '../src/background.js';
+import { createBridgeController, attachRuntimeListeners } from '../src/background.js';
 import { renderStatus, renderTasks, renderEvents } from '../src/popup.js';
+import {
+  SHARED_SOURCE_FILES,
+  validateManifestObject,
+  validateBrowserExtensionPackage,
+} from '../bin/build-extension.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_ROOT = path.resolve(__dirname, '..');
@@ -101,24 +106,114 @@ function createMockDocument() {
   };
 }
 
-describe('AC-01 & AC-09: Manifest V3 validity & cross-browser shared source', () => {
-  test('manifest.json is valid MV3 with minimal nativeMessaging permission and strict CSP', () => {
+describe('AC-01 & AC-09: Browser-specific Manifest V3 builds & background execution compatibility', () => {
+  test('root manifest.json is pure Chromium MV3 and packages/chromium + packages/firefox are valid and synchronized', () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'manifest.json'), 'utf8'));
-    assert.equal(manifest.manifest_version, 3);
-    assert.deepEqual(manifest.permissions, ['nativeMessaging']);
-    assert.equal(manifest.host_permissions, undefined);
-    assert.equal(manifest.content_scripts, undefined);
+    validateManifestObject('chromium', manifest);
     assert.equal(manifest.background.service_worker, 'src/background.js');
-    assert.deepEqual(manifest.background.scripts, ['src/background.js']);
-    assert.equal(manifest.background.type, 'module');
-    assert.equal(manifest.browser_specific_settings.gecko.id, 'governance-bridge@governance.local');
-    assert.equal(manifest.action.default_popup, 'src/popup.html');
-    assert.match(manifest.content_security_policy.extension_pages, /connect-src 'none'/);
+    assert.equal(manifest.background.scripts, undefined);
+    assert.equal(manifest.browser_specific_settings, undefined);
     assert.equal(manifest.key, undefined, 'Extension ID/key must not be fabricated');
 
-    for (const rel of ['src/background.js', 'src/protocol.js', 'src/popup.html', 'src/popup.js', 'src/popup.css']) {
-      assert.equal(fs.existsSync(path.join(EXT_ROOT, rel)), true, `Missing ${rel}`);
+    const chromiumPkg = path.join(EXT_ROOT, 'packages', 'chromium');
+    const firefoxPkg = path.join(EXT_ROOT, 'packages', 'firefox');
+    const chromiumManifest = validateBrowserExtensionPackage('chromium', chromiumPkg);
+    const firefoxManifest = validateBrowserExtensionPackage('firefox', firefoxPkg);
+
+    assert.equal(chromiumManifest.background.service_worker, 'src/background.js');
+    assert.equal(chromiumManifest.background.scripts, undefined);
+    assert.deepEqual(firefoxManifest.background.scripts, ['src/background.js']);
+    assert.equal(firefoxManifest.background.service_worker, undefined);
+    assert.equal(firefoxManifest.browser_specific_settings.gecko.id, 'governance-bridge@governance.local');
+
+    for (const rel of SHARED_SOURCE_FILES) {
+      const rootBytes = fs.readFileSync(path.join(EXT_ROOT, rel));
+      assert.deepEqual(fs.readFileSync(path.join(chromiumPkg, rel)), rootBytes, `chromium package drift: ${rel}`);
+      assert.deepEqual(fs.readFileSync(path.join(firefoxPkg, rel)), rootBytes, `firefox package drift: ${rel}`);
     }
+  });
+
+  test('validateManifestObject rejects hybrid manifests, missing gecko.id, low Firefox min_version, and broadened permissions', () => {
+    const base = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'manifests', 'manifest.chromium.json'), 'utf8'));
+    assert.throws(() => validateManifestObject('chromium', {
+      ...base,
+      background: { service_worker: 'src/background.js', scripts: ['src/background.js'], type: 'module' },
+    }), /must not declare background\.scripts/);
+
+    assert.throws(() => validateManifestObject('chromium', {
+      ...base,
+      browser_specific_settings: { gecko: { id: 'x@y' } },
+    }), /must not declare browser_specific_settings/);
+
+    const ffBase = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, 'manifests', 'manifest.firefox.json'), 'utf8'));
+    assert.throws(() => validateManifestObject('firefox', {
+      ...ffBase,
+      background: { service_worker: 'src/background.js', scripts: ['src/background.js'], type: 'module' },
+    }), /must not declare background\.service_worker/);
+
+    assert.throws(() => validateManifestObject('firefox', {
+      ...ffBase,
+      browser_specific_settings: { gecko: { id: 'governance-bridge@governance.local', strict_min_version: '109.0' } },
+    }), /strict_min_version >= 112/);
+
+    assert.throws(() => validateManifestObject('chromium', {
+      ...base,
+      permissions: ['nativeMessaging', 'tabs'],
+    }), /nativeMessaging/);
+  });
+
+  test('attachRuntimeListeners supports both Chromium callback sendResponse and Firefox Promise onMessage + port.error', async () => {
+    // Chromium callback model
+    let chromeListener = null;
+    const chromeEnv = {
+      chrome: {
+        runtime: {
+          id: 'ext-chrome-1',
+          lastError: { message: 'Specified native messaging host not found.' },
+          onMessage: { addListener(fn) { chromeListener = fn; } },
+        },
+      },
+    };
+    const chromeCtrl = createBridgeController({
+      runtimeApi: chromeEnv.chrome.runtime,
+      runtimeId: 'ext-chrome-1',
+      connectNative: () => createMockPort(),
+    });
+    attachRuntimeListeners(chromeCtrl, chromeEnv);
+    assert.equal(typeof chromeListener, 'function');
+    const chromeReply = await new Promise((resolve) => {
+      const keepOpen = chromeListener({ type: 'governance.getStatus' }, { id: 'ext-chrome-1' }, resolve);
+      assert.equal(keepOpen, true, 'Chromium onMessage listener must return true for async sendResponse');
+    });
+    assert.equal(chromeReply.ok, true);
+
+    // Firefox Promise model + port.error
+    let ffListener = null;
+    const ffPort = createMockPort();
+    ffPort.error = { message: 'No such native application com.governance.broker_bridge' };
+    const ffEnv = {
+      browser: {
+        runtime: {
+          id: 'governance-bridge@governance.local',
+          onMessage: { addListener(fn) { ffListener = fn; } },
+        },
+      },
+    };
+    const ffCtrl = createBridgeController({
+      runtimeApi: ffEnv.browser.runtime,
+      runtimeId: 'governance-bridge@governance.local',
+      connectNative: () => ffPort,
+    });
+    attachRuntimeListeners(ffCtrl, ffEnv);
+    const ffPromise = ffListener({ type: 'governance.getStatus' }, { id: 'governance-bridge@governance.local' });
+    assert.equal(typeof ffPromise?.then, 'function', 'Firefox onMessage listener must return a Promise');
+    const ffReply = await ffPromise;
+    assert.equal(ffReply.ok, true);
+
+    const pQuery = ffCtrl.sendQuery('health');
+    ffPort.onDisconnect.emit(ffPort);
+    await assert.rejects(() => pQuery, /No such native application/);
+    assert.equal(ffCtrl.getStatus().lastError, 'No such native application com.governance.broker_bridge');
   });
 });
 

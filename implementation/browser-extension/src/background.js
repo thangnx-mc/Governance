@@ -15,7 +15,7 @@ import {
   validateIncomingResponse,
 } from './protocol.js';
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 const DEFAULT_RECONNECT_DELAYS_MS = Object.freeze([1000, 2000, 5000, 10000, 30000]);
 const DEFAULT_PAIRED_HEARTBEAT_MS = 10000;
 const DEFAULT_UNPAIRED_POLL_MS = 2500;
@@ -135,7 +135,8 @@ export function createBridgeController(options = {}) {
 
   function handlePortDisconnect(disconnectedPort) {
     if (port && disconnectedPort && disconnectedPort !== port) return;
-    const runtimeErr = getRuntimeApi()?.lastError?.message
+    const runtimeErr = runtimeApi?.lastError?.message
+      || getRuntimeApi()?.lastError?.message
       || disconnectedPort?.error?.message
       || null;
     port = null;
@@ -397,37 +398,37 @@ export function createBridgeController(options = {}) {
   }
 
   async function runSyncPairingAndHealth() {
-    let psRes;
     try {
-      psRes = await sendQuery('pairing.status');
+      let psRes = await sendQuery('pairing.status');
+
+      if (psRes.ok && psRes.data?.pendingChallenge?.challengeId && psRes.data?.pendingChallenge?.nonce) {
+        const { challengeId, nonce } = psRes.data.pendingChallenge;
+        const compRes = await sendQuery('pairing.complete', { challengeId, nonce });
+        if (compRes.ok) {
+          psRes = await sendQuery('pairing.status');
+        }
+      }
+
+      if (
+        psRes.ok &&
+        psRes.data?.pairingState === PAIRING_STATES.PAIRED_CONNECTED &&
+        psRes.data?.governanceAvailable === true &&
+        psRes.data?.extensionPolicyEnabled !== false
+      ) {
+        try {
+          await sendQuery('health');
+        } catch {
+          // pairing.status already captured availability
+        }
+      }
+
+      return { ok: Boolean(psRes.ok), status: getStatus() };
     } catch (err) {
       scheduleReconnect();
       throw err;
+    } finally {
+      scheduleHeartbeat();
     }
-
-    if (psRes.ok && psRes.data?.pendingChallenge?.challengeId && psRes.data?.pendingChallenge?.nonce) {
-      const { challengeId, nonce } = psRes.data.pendingChallenge;
-      const compRes = await sendQuery('pairing.complete', { challengeId, nonce });
-      if (compRes.ok) {
-        psRes = await sendQuery('pairing.status');
-      }
-    }
-
-    if (
-      psRes.ok &&
-      psRes.data?.pairingState === PAIRING_STATES.PAIRED_CONNECTED &&
-      psRes.data?.governanceAvailable === true &&
-      psRes.data?.extensionPolicyEnabled !== false
-    ) {
-      try {
-        await sendQuery('health');
-      } catch {
-        // pairing.status already captured availability
-      }
-    }
-
-    scheduleHeartbeat();
-    return { ok: Boolean(psRes.ok), status: getStatus() };
   }
 
   function syncPairingAndHealth() {
@@ -520,15 +521,32 @@ export function createBridgeController(options = {}) {
   };
 }
 
-const runtime = getRuntimeApi();
-if (runtime?.onMessage) {
-  const controller = createBridgeController({ autoConnect: true });
-  runtime.onMessage.addListener((message, sender, sendResponse) => {
-    controller.handleRuntimeMessage(message, sender).then(sendResponse);
-    return true;
-  });
+export function attachRuntimeListeners(controller, env = globalThis) {
+  const browserRuntime = env?.browser?.runtime;
+  const chromeRuntime = env?.chrome?.runtime;
+  const runtime = browserRuntime || chromeRuntime || null;
+  if (!runtime?.onMessage) return null;
+
+  if (browserRuntime?.onMessage) {
+    // Firefox MV3 Event Page WebExtensions Promise API: return Promise directly.
+    browserRuntime.onMessage.addListener((message, sender) => controller.handleRuntimeMessage(message, sender));
+  } else {
+    // Chromium MV3 Service Worker callback API: invoke sendResponse and return true.
+    chromeRuntime.onMessage.addListener((message, sender, sendResponse) => {
+      controller.handleRuntimeMessage(message, sender).then(sendResponse);
+      return true;
+    });
+  }
+
   runtime.onStartup?.addListener?.(() => { void controller.syncPairingAndHealth().catch(() => {}); });
   runtime.onInstalled?.addListener?.(() => { void controller.syncPairingAndHealth().catch(() => {}); });
   runtime.onSuspend?.addListener?.(() => controller.disconnect());
   void controller.syncPairingAndHealth().catch(() => {});
+  return controller;
+}
+
+const runtime = getRuntimeApi();
+if (runtime?.onMessage) {
+  const controller = createBridgeController({ autoConnect: true });
+  attachRuntimeListeners(controller, globalThis);
 }

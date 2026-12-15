@@ -54,9 +54,10 @@ const BROWSER_ADAPTERS = Object.freeze({
     registryKey: `HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\${HOST_NAME}`,
     extraRegistryKeys: Object.freeze([]),
     manifestFileName: `${HOST_NAME}.edge.json`,
+    packageRelativeDir: 'packages\\chromium',
     exeNames: Object.freeze(['msedge.exe']),
     appPathExe: 'msedge.exe',
-    installGuidance: 'Open edge://extensions, enable Developer Mode, click Load unpacked, and select the Governance browser-extension folder.',
+    installGuidance: 'Open edge://extensions, enable Developer Mode, click Load unpacked, and select the Governance browser-extension (or packages\\chromium) folder.',
   }),
   chrome: Object.freeze({
     id: 'chrome',
@@ -65,9 +66,10 @@ const BROWSER_ADAPTERS = Object.freeze({
     registryKey: `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${HOST_NAME}`,
     extraRegistryKeys: Object.freeze([]),
     manifestFileName: `${HOST_NAME}.chrome.json`,
+    packageRelativeDir: 'packages\\chromium',
     exeNames: Object.freeze(['chrome.exe']),
     appPathExe: 'chrome.exe',
-    installGuidance: 'Open chrome://extensions, enable Developer Mode, click Load unpacked, and select the Governance browser-extension folder.',
+    installGuidance: 'Open chrome://extensions, enable Developer Mode, click Load unpacked, and select the Governance browser-extension\\packages\\chromium folder.',
   }),
   opera_gx: Object.freeze({
     id: 'opera_gx',
@@ -79,9 +81,10 @@ const BROWSER_ADAPTERS = Object.freeze({
     ]),
     sharedChromeRegistryKey: `HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\${HOST_NAME}`,
     manifestFileName: `${HOST_NAME}.opera_gx.json`,
+    packageRelativeDir: 'packages\\chromium',
     exeNames: Object.freeze(['opera.exe']),
     appPathExe: 'opera.exe',
-    installGuidance: 'Open opera://extensions, enable Developer Mode, click Load unpacked, and select the Governance browser-extension folder.',
+    installGuidance: 'Open opera://extensions, enable Developer Mode, click Load unpacked, and select the Governance browser-extension\\packages\\chromium folder.',
   }),
   firefox: Object.freeze({
     id: 'firefox',
@@ -90,9 +93,13 @@ const BROWSER_ADAPTERS = Object.freeze({
     registryKey: `HKCU\\Software\\Mozilla\\NativeMessagingHosts\\${HOST_NAME}`,
     extraRegistryKeys: Object.freeze([]),
     manifestFileName: `${HOST_NAME}.firefox.json`,
+    packageRelativeDir: 'packages\\firefox',
     exeNames: Object.freeze(['firefox.exe']),
     appPathExe: 'firefox.exe',
-    installGuidance: 'Open about:debugging#/runtime/this-firefox, click Load Temporary Add-on, and select manifest.json (note: standard Firefox release requires a signed .xpi for permanent install across restarts).',
+    requiresSignedPackageForReleasePersistence: true,
+    temporaryUnpackedSurvivesRestart: false,
+    releaseLimitation: 'Standard Firefox Release enforces AMO extension signing (xpinstall.signatures.required) and unloads temporary about:debugging add-ons on browser restart; permanent Firefox persistence requires a signed .xpi or Firefox Developer Edition/ESR.',
+    installGuidance: 'Open about:debugging#/runtime/this-firefox, click Load Temporary Add-on, and select packages\\firefox\\manifest.json (note: standard Firefox release requires a signed .xpi for permanent install across restarts).',
   }),
 });
 
@@ -110,10 +117,16 @@ function getDefaultLocalAppData() {
 }
 
 function getDefaultManifestDir() {
+  if (process.env.GOVERNANCE_MANIFEST_DIR && process.env.GOVERNANCE_MANIFEST_DIR.trim()) {
+    return path.resolve(process.env.GOVERNANCE_MANIFEST_DIR.trim());
+  }
   return path.join(getDefaultLocalAppData(), 'Governance', 'native-messaging');
 }
 
 function getDefaultPairingDir() {
+  if (process.env.GOVERNANCE_PAIRING_DIR && process.env.GOVERNANCE_PAIRING_DIR.trim()) {
+    return path.resolve(process.env.GOVERNANCE_PAIRING_DIR.trim());
+  }
   return path.join(getDefaultLocalAppData(), 'Governance', 'pairings');
 }
 
@@ -123,8 +136,10 @@ function getDefaultLauncherPath() {
 
 function getDefaultExtensionPaths() {
   const repoExt = path.resolve(__dirname, '..', '..', 'browser-extension');
+  const repoChromiumExt = path.join(repoExt, 'packages', 'chromium');
   const installedExt = path.join(getDefaultLocalAppData(), 'Governance', 'Desktop', 'implementation', 'browser-extension');
-  return [repoExt, installedExt];
+  const installedChromiumExt = path.join(installedExt, 'packages', 'chromium');
+  return [repoExt, repoChromiumExt, installedExt, installedChromiumExt];
 }
 
 function resolveAdapter(browserId) {
@@ -376,6 +391,28 @@ async function inspectBrowserNativeMessaging(browserId, options = {}) {
     };
   }
 
+  // Prevent Opera GX's fallback on HKCU\Software\Google\Chrome from masquerading as Chrome's own registration.
+  if (browserId === 'chrome') {
+    const chromeOwnManifest = path.join(manifestDir, BROWSER_ADAPTERS.chrome.manifestFileName);
+    const pointsToOperaOnly = /com\.governance\.broker_bridge\.opera_gx\.json$/i.test(String(reg.value || ''));
+    if (pointsToOperaOnly && !fs.existsSync(chromeOwnManifest)) {
+      return {
+        browserId,
+        status: 'NOT_REGISTERED',
+        registryKey: adapter.registryKey,
+        registryStatus: 'NOT_REGISTERED',
+        manifestPath: chromeOwnManifest,
+        manifestExists: false,
+        allowedExtensionIds: [],
+        expectedExtensionIds,
+        extensionIdConsistent: false,
+        launcherPath: null,
+        launcherExists: false,
+        detail: 'Google Chrome Native Messaging host is not registered (shared key is currently used only by Opera GX).',
+      };
+    }
+  }
+
   const manifestPath = reg.value;
   if (!fs.existsSync(manifestPath)) {
     return {
@@ -434,6 +471,15 @@ async function inspectBrowserNativeMessaging(browserId, options = {}) {
   } else if (!extensionIdConsistent) {
     status = 'EXTENSION_ID_MISMATCH';
     detail = `Manifest for ${adapter.displayName} does not allow any expected Extension ID.`;
+  } else if (browserId === 'opera_gx' && options.checkSharedKeys !== false) {
+    for (const extraKey of [...adapter.extraRegistryKeys, adapter.sharedChromeRegistryKey].filter(Boolean)) {
+      const extraReg = await readRegFn(extraKey);
+      if (extraReg.status !== 'FOUND' || !extraReg.value || !fs.existsSync(extraReg.value)) {
+        status = 'NOT_REGISTERED';
+        detail = `${adapter.displayName} secondary Native Messaging key '${extraKey}' is missing or points to a missing manifest.`;
+        break;
+      }
+    }
   }
 
   return {
@@ -452,6 +498,54 @@ async function inspectBrowserNativeMessaging(browserId, options = {}) {
   };
 }
 
+const REGISTRATION_LEDGER_FILE = 'registration-state.json';
+
+function getRegistrationLedgerPath(manifestDir) {
+  return path.join(manifestDir, REGISTRATION_LEDGER_FILE);
+}
+
+function readRegistrationLedger(manifestDir) {
+  const ledgerPath = getRegistrationLedgerPath(manifestDir);
+  try {
+    if (!fs.existsSync(ledgerPath)) {
+      return { schemaVersion: 1, preExisting: {}, c2r1Registrations: {} };
+    }
+    const parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { schemaVersion: 1, preExisting: {}, c2r1Registrations: {} };
+    }
+    return {
+      schemaVersion: 1,
+      preExisting: parsed.preExisting && typeof parsed.preExisting === 'object' ? parsed.preExisting : {},
+      c2r1Registrations: parsed.c2r1Registrations && typeof parsed.c2r1Registrations === 'object' ? parsed.c2r1Registrations : {},
+    };
+  } catch {
+    return { schemaVersion: 1, preExisting: {}, c2r1Registrations: {} };
+  }
+}
+
+function isC2R1ManagedManifestValue(manifestDir, value) {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  const resolved = path.resolve(value.trim()).toLowerCase();
+  const c2r1Files = [
+    path.join(manifestDir, BROWSER_ADAPTERS.chrome.manifestFileName),
+    path.join(manifestDir, BROWSER_ADAPTERS.opera_gx.manifestFileName),
+    path.join(manifestDir, `${HOST_NAME}.chromium-shared.json`),
+    path.join(manifestDir, BROWSER_ADAPTERS.firefox.manifestFileName),
+  ].map((p) => path.resolve(p).toLowerCase());
+  return c2r1Files.includes(resolved);
+}
+
+async function recordPreExistingKeyIfNeeded(ledger, keyId, regKey, manifestDir, readRegFn) {
+  if (Object.prototype.hasOwnProperty.call(ledger.preExisting, keyId)) return;
+  const cur = await readRegFn(regKey);
+  if (cur.status === 'FOUND' && cur.value && !isC2R1ManagedManifestValue(manifestDir, cur.value)) {
+    ledger.preExisting[keyId] = { existedBeforeC2R1: true, regKey, previousValue: cur.value };
+  } else {
+    ledger.preExisting[keyId] = { existedBeforeC2R1: false, regKey, previousValue: null };
+  }
+}
+
 async function syncChromiumSharedChromeKey(options = {}) {
   const manifestDir = options.manifestDir ? path.resolve(options.manifestDir) : getDefaultManifestDir();
   const launcherPath = options.launcherPath ? path.resolve(options.launcherPath) : getDefaultLauncherPath();
@@ -464,7 +558,9 @@ async function syncChromiumSharedChromeKey(options = {}) {
   const sharedManifestPath = path.join(manifestDir, `${HOST_NAME}.chromium-shared.json`);
 
   const operaReg = await readRegFn(BROWSER_ADAPTERS.opera_gx.registryKey);
-  const operaActive = operaReg.status === 'FOUND' && fs.existsSync(operaManifestPath);
+  const operaActive = options.forceOperaActive !== undefined
+    ? Boolean(options.forceOperaActive)
+    : (operaReg.status === 'FOUND' && fs.existsSync(operaManifestPath));
   const chromeActive = options.forceChromeActive !== undefined
     ? Boolean(options.forceChromeActive)
     : fs.existsSync(chromeManifestPath);
@@ -487,7 +583,13 @@ async function syncChromiumSharedChromeKey(options = {}) {
     await writeRegFn(sharedKey, operaManifestPath);
   } else {
     try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
-    await deleteRegFn(sharedKey);
+    const ledger = readRegistrationLedger(manifestDir);
+    const prev = ledger.preExisting?.chromeSharedKey;
+    if (prev && prev.existedBeforeC2R1 && prev.previousValue && !isC2R1ManagedManifestValue(manifestDir, prev.previousValue)) {
+      await writeRegFn(sharedKey, prev.previousValue);
+    } else {
+      await deleteRegFn(sharedKey);
+    }
   }
 }
 
@@ -495,11 +597,20 @@ async function registerBrowserNativeMessaging(browserId, options = {}) {
   const adapter = resolveAdapter(browserId);
   const manifestDir = options.manifestDir ? path.resolve(options.manifestDir) : getDefaultManifestDir();
   const launcherPath = options.launcherPath ? path.resolve(options.launcherPath) : getDefaultLauncherPath();
+  const readRegFn = typeof options.readRegistryFn === 'function' ? options.readRegistryFn : defaultReadRegDefault;
   const writeRegFn = typeof options.writeRegistryFn === 'function' ? options.writeRegistryFn : defaultWriteRegDefault;
 
   if (!fs.existsSync(launcherPath)) {
     throw new BrowserPairingError('LAUNCHER_MISSING', `Native Messaging launcher missing at ${launcherPath}.`, 500);
   }
+
+  const ledger = readRegistrationLedger(manifestDir);
+  await recordPreExistingKeyIfNeeded(ledger, browserId, adapter.registryKey, manifestDir, readRegFn);
+  if (browserId === 'chrome' || browserId === 'opera_gx') {
+    await recordPreExistingKeyIfNeeded(ledger, 'chromeSharedKey', BROWSER_ADAPTERS.chrome.registryKey, manifestDir, readRegFn);
+  }
+  ledger.c2r1Registrations[browserId] = true;
+  writeJsonAtomic(getRegistrationLedgerPath(manifestDir), ledger);
 
   const extensionIds = resolveExpectedExtensionIds(browserId, options);
   const manifestPath = path.join(manifestDir, adapter.manifestFileName);
@@ -517,6 +628,7 @@ async function registerBrowserNativeMessaging(browserId, options = {}) {
       manifestDir,
       launcherPath,
       ...(browserId === 'chrome' ? { forceChromeActive: true } : {}),
+      ...(browserId === 'opera_gx' ? { forceOperaActive: true } : {}),
     });
   }
 
@@ -539,15 +651,90 @@ async function unregisterBrowserNativeMessaging(browserId, options = {}) {
     if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);
   } catch {}
 
+  const ledger = readRegistrationLedger(manifestDir);
+  if (ledger.c2r1Registrations && Object.prototype.hasOwnProperty.call(ledger.c2r1Registrations, browserId)) {
+    delete ledger.c2r1Registrations[browserId];
+    if (fs.existsSync(getRegistrationLedgerPath(manifestDir))) {
+      writeJsonAtomic(getRegistrationLedgerPath(manifestDir), ledger);
+    }
+  }
+
   if (browserId === 'chrome' || browserId === 'opera_gx') {
     await syncChromiumSharedChromeKey({
       ...options,
       manifestDir,
       ...(browserId === 'chrome' ? { forceChromeActive: false } : {}),
+      ...(browserId === 'opera_gx' ? { forceOperaActive: false } : {}),
     });
   }
 
   return { ok: true, browserId };
+}
+
+async function rollbackC2R1Registrations(options = {}) {
+  const manifestDir = options.manifestDir ? path.resolve(options.manifestDir) : getDefaultManifestDir();
+  const pairingDir = options.pairingDir ? path.resolve(options.pairingDir) : getDefaultPairingDir();
+  const preserveEdge = options.preserveEdge !== false;
+  const preserveEdgePairing = options.preserveEdgePairing !== false;
+  const ledger = readRegistrationLedger(manifestDir);
+
+  const removedBrowsers = [];
+  for (const id of ['chrome', 'opera_gx', 'firefox']) {
+    await unregisterBrowserNativeMessaging(id, { ...options, manifestDir });
+    removedBrowsers.push(id);
+  }
+
+  // Clean up any leftover C2-R1 manifests without touching Edge's manifest when preserveEdge=true.
+  const c2r1ManifestFiles = [
+    BROWSER_ADAPTERS.chrome.manifestFileName,
+    BROWSER_ADAPTERS.opera_gx.manifestFileName,
+    `${HOST_NAME}.chromium-shared.json`,
+    BROWSER_ADAPTERS.firefox.manifestFileName,
+  ];
+  for (const rel of c2r1ManifestFiles) {
+    const abs = path.join(manifestDir, rel);
+    try { if (fs.existsSync(abs)) fs.unlinkSync(abs); } catch {}
+  }
+
+  if (!preserveEdge && ledger.preExisting?.edge?.existedBeforeC2R1 === false) {
+    await unregisterBrowserNativeMessaging('edge', { ...options, manifestDir });
+    removedBrowsers.push('edge');
+  }
+
+  // Remove non-Edge C2-R1 pairing records, challenges, and presence while preserving Edge pairing & DPAPI credentials.
+  const pairingsFile = path.join(pairingDir, 'browser-pairings.dpapi.json');
+  const challengesFile = path.join(pairingDir, 'challenges.dpapi.json');
+  const presenceDir = path.join(pairingDir, 'presence');
+  if (fs.existsSync(pairingDir)) {
+    for (const id of ['chrome', 'opera_gx', 'firefox']) {
+      try {
+        const pf = path.join(presenceDir, `${id}.json`);
+        if (fs.existsSync(pf)) fs.unlinkSync(pf);
+      } catch {}
+    }
+    try {
+      if (fs.existsSync(challengesFile)) fs.unlinkSync(challengesFile);
+    } catch {}
+    if (!preserveEdgePairing) {
+      try { if (fs.existsSync(pairingsFile)) fs.unlinkSync(pairingsFile); } catch {}
+    } else if (fs.existsSync(pairingsFile)) {
+      const store = createBrowserPairingStore({ ...options, pairingDir, manifestDir, autoMigrateExistingEdge: false });
+      for (const id of ['chrome', 'opera_gx', 'firefox']) {
+        try { await store.forgetBrowser(id); } catch {}
+      }
+    }
+  }
+
+  try {
+    const ledgerPath = getRegistrationLedgerPath(manifestDir);
+    if (fs.existsSync(ledgerPath)) fs.unlinkSync(ledgerPath);
+  } catch {}
+
+  return {
+    ok: true,
+    removedBrowsers,
+    preservedEdge: preserveEdge,
+  };
 }
 
 function parseCallerOriginArg(argv = []) {
@@ -557,6 +744,9 @@ function parseCallerOriginArg(argv = []) {
     const cm = CHROMIUM_EXT_ORIGIN_RE.exec(arg);
     if (cm) {
       return { family: 'chromium', extensionId: cm[1].toLowerCase(), rawOrigin: arg };
+    }
+    if (arg.includes('\\') || arg.includes('/') || /\.json$/i.test(arg)) {
+      continue;
     }
     if (GECKO_EXT_ID_RE.test(arg)) {
       return { family: 'gecko', extensionId: arg, rawOrigin: arg };
@@ -619,7 +809,7 @@ async function detectCallerBrowserIdentity(options = {}) {
   const inspectFn = typeof options.inspectAncestorsFn === 'function'
     ? options.inspectAncestorsFn
     : defaultInspectAncestors;
-  const ancestors = await inspectFn(options.startPid || process.pid, 5);
+  const ancestors = await inspectFn(options.startPid || process.pid, 8);
   for (const proc of ancestors) {
     if (!proc || proc.pid === (options.startPid || process.pid)) continue;
     const browserId = classifyBrowserExecutable(proc.executablePath || proc.name, proc.commandLine || '');
@@ -656,16 +846,54 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function acquirePairingLock(dirPath, timeoutMs = DEFAULT_LOCK_TIMEOUT_MS) {
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === 'EPERM';
+  }
+}
+
+async function acquirePairingLock(dirPath, timeoutMs = DEFAULT_LOCK_TIMEOUT_MS, options = {}) {
   await fs.promises.mkdir(dirPath, { recursive: true });
   const lockPath = path.join(dirPath, '.pairings.lock');
   const deadline = Date.now() + timeoutMs;
+  const staleLockMs = Number.isInteger(options.staleLockMs) && options.staleLockMs > 0
+    ? options.staleLockMs
+    : Math.min(timeoutMs, 3000);
   while (true) {
     try {
       const handle = await fs.promises.open(lockPath, 'wx');
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, createdAtMs: Date.now() }), 'utf8');
+      } catch {}
       return { handle, lockPath };
     } catch (err) {
       if (!err || (err.code !== 'EEXIST' && err.code !== 'EPERM')) throw err;
+      try {
+        const st = fs.statSync(lockPath);
+        const ageMs = Date.now() - st.mtimeMs;
+        let isStale = false;
+        const raw = fs.readFileSync(lockPath, 'utf8').trim();
+        if (raw) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (parsed && Number.isInteger(parsed.pid) && !isPidAlive(parsed.pid) && ageMs > 200) {
+              isStale = true;
+            }
+          } catch {
+            if (ageMs >= staleLockMs) isStale = true;
+          }
+        } else if (ageMs >= staleLockMs) {
+          isStale = true;
+        }
+        if (isStale) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {}
       if (Date.now() >= deadline) {
         throw new BrowserPairingError('PAIRING_LOCK_TIMEOUT', 'Timed out waiting for browser pairing lock.', 503);
       }
@@ -1240,6 +1468,7 @@ module.exports = {
   inspectBrowserNativeMessaging,
   registerBrowserNativeMessaging,
   unregisterBrowserNativeMessaging,
+  rollbackC2R1Registrations,
   parseCallerOriginArg,
   classifyBrowserExecutable,
   detectCallerBrowserIdentity,

@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Governance Broker Bridge (Read-Only)",
+  "version": "0.1.0",
+  "description": "Minimal read-only Chromium Manifest V3 extension communicating exclusively with the Governance Native Messaging Host.",
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "src/popup.html",
+    "default_title": "Governance"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; connect-src 'none';"
+  }
+}

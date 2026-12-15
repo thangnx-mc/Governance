@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Governance</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="header">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">G</div>
+        <div class="brand-copy">
+          <h1>Governance</h1>
+          <p class="subtitle">Browser Companion</p>
+        </div>
+      </div>
+      <span id="overall-pill" class="pill pill-muted">Checking...</span>
+    </header>
+
+    <section class="card status-card" aria-label="Governance Status">
+      <div class="status-row">
+        <span class="row-label">Governance</span>
+        <span id="governance-state" class="row-value">Checking</span>
+      </div>
+      <div class="status-row">
+        <span class="row-label">This Browser</span>
+        <span id="pairing-state" class="row-value">Checking</span>
+      </div>
+      <div class="status-row">
+        <span class="row-label">Browser Connection</span>
+        <span id="connection-state" class="row-value">Disconnected</span>
+      </div>
+      <div class="status-row">
+        <span class="row-label">Browser Extension</span>
+        <span id="extension-state" class="row-value">Unknown</span>
+      </div>
+      <div class="status-row">
+        <span class="row-label">PET</span>
+        <span id="pet-state" class="row-value">Unknown</span>
+      </div>
+    </section>
+
+    <section id="notice-banner" class="notice-banner hidden" aria-live="polite">
+      <strong id="notice-title" class="notice-title"></strong>
+      <p id="notice-body" class="notice-body"></p>
+    </section>
+
+    <section class="actions" aria-label="Extension Actions">
+      <button id="btn-refresh" class="btn btn-primary" type="button">Refresh</button>
+      <button id="btn-activity" class="btn btn-secondary" type="button">Load Activity</button>
+    </section>
+
+    <section class="card activity-card" aria-label="Activity">
+      <div class="activity-header">
+        <div class="tabs" role="tablist">
+          <button id="tab-tasks" class="tab-btn active" type="button" role="tab" aria-selected="true">Tasks (<span id="task-count">0</span>)</button>
+          <button id="tab-events" class="tab-btn" type="button" role="tab" aria-selected="false">Recent Activity</button>
+        </div>
+      </div>
+
+      <ul id="tasks-list" class="item-list"></ul>
+      <ul id="events-list" class="item-list hidden"></ul>
+    </section>
+
+    <footer class="footer">
+      <span id="last-updated" class="footer-note">Read-only view</span>
+    </footer>
+  </main>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

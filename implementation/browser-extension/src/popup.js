@@ -313,9 +313,16 @@ export function renderEvents(doc, events) {
   }
 }
 
+export function createDefaultSendMessage(env = globalThis) {
+  return (msg) => {
+    const rt = env?.browser?.runtime || env?.chrome?.runtime;
+    return rt.sendMessage(msg);
+  };
+}
+
 export function initPopup(
   doc = globalThis.document,
-  sendMessage = (msg) => (globalThis.browser?.runtime || globalThis.chrome?.runtime).sendMessage(msg)
+  sendMessage = createDefaultSendMessage()
 ) {
   let activeTab = 'tasks';
 

@@ -6,12 +6,14 @@ const os = require('node:os');
 const path = require('node:path');
 
 const {
+  BROWSER_ADAPTERS,
   FIREFOX_GECKO_ID,
   PAIRING_STATES,
   computeChromiumUnpackedExtensionId,
   buildNativeMessagingManifest,
   registerBrowserNativeMessaging,
   unregisterBrowserNativeMessaging,
+  rollbackC2R1Registrations,
   inspectBrowserNativeMessaging,
   detectCallerBrowserIdentity,
   createBrowserPairingStore,
@@ -376,6 +378,103 @@ describe('GOV-P2-4.7-C2-R1: Multi-Browser Adapters, Persistent Pairing & Isolati
       assert.equal((await hostAfterRestart.handleMessage({ id: 't5', op: 'tasks.list' })).ok, true);
     } finally {
       if (broker) await broker.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('5. C2-R1-C1: Chrome/Opera shared-key isolation, C2-R1 -> C2 rollback, stale .pairings.lock recovery, and Firefox argv/release metadata', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-pair-c1-'));
+    const reg = createMockRegistry();
+    const fakeDpapi = makeFakeDpapiEnv();
+    const launcherPath = path.join(tmp, 'governance-broker-host.cmd');
+    fs.writeFileSync(launcherPath, '@echo off\n', 'utf8');
+    const manifestDir = path.join(tmp, 'manifests');
+    const pairingDir = path.join(tmp, 'pairings');
+
+    try {
+      // Seed pre-existing C2 Edge registration + unrelated third-party Native Messaging registration
+      await registerBrowserNativeMessaging('edge', { manifestDir, launcherPath, expectedExtensionIds: ['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'], ...reg });
+      reg.map.set('HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.other.unrelated', 'C:\\Other\\host.json');
+
+      // Registering ONLY Opera GX must NOT cause inspectBrowserNativeMessaging('chrome') to report VERIFIED_OK
+      await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: ['cccccccccccccccccccccccccccccccc'], ...reg });
+      const chromeWhileOperaOnly = await inspectBrowserNativeMessaging('chrome', { manifestDir, expectedExtensionIds: ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'], ...reg });
+      assert.equal(chromeWhileOperaOnly.status, 'NOT_REGISTERED');
+
+      // Register Chrome + Firefox as well
+      await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'], ...reg });
+      await registerBrowserNativeMessaging('firefox', { manifestDir, launcherPath, expectedExtensionIds: [FIREFOX_GECKO_ID], ...reg });
+      assert.equal((await inspectBrowserNativeMessaging('chrome', { manifestDir, expectedExtensionIds: ['bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'], ...reg })).status, 'VERIFIED_OK');
+      assert.equal((await inspectBrowserNativeMessaging('opera_gx', { manifestDir, expectedExtensionIds: ['cccccccccccccccccccccccccccccccc'], ...reg })).status, 'VERIFIED_OK');
+
+      // Seed pairings for Edge (pre-existing) + Opera GX + Firefox
+      const store = createBrowserPairingStore({
+        pairingDir,
+        manifestDir,
+        launcherPath,
+        expectedExtensionIds: ['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'cccccccccccccccccccccccccccccccc', FIREFOX_GECKO_ID],
+        ...reg,
+        ...fakeDpapi,
+        autoMigrateExistingEdge: false,
+        detectInstalledFn: async () => ({ installed: true, executablePath: 'mock.exe' }),
+        inspectProcessFn: async (pid) => ({ status: pid === process.pid ? 'FOUND' : 'NOT_FOUND', exists: pid === process.pid }),
+      });
+      await store.startPairing('edge');
+      const ce = await store.discoverPendingChallenge({ browserId: 'edge', extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' });
+      await store.completePairing({ browserId: 'edge', extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', challengeId: ce.challengeId, nonce: ce.nonce, hostPid: process.pid });
+
+      await store.startPairing('opera_gx');
+      const co = await store.discoverPendingChallenge({ browserId: 'opera_gx', extensionId: 'cccccccccccccccccccccccccccccccc' });
+      await store.completePairing({ browserId: 'opera_gx', extensionId: 'cccccccccccccccccccccccccccccccc', challengeId: co.challengeId, nonce: co.nonce, hostPid: process.pid });
+
+      // Rollback C2-R1 -> C2: removes chrome, opera_gx, firefox registrations & non-Edge pairings while preserving Edge & unrelated keys
+      const rb = await rollbackC2R1Registrations({
+        manifestDir,
+        pairingDir,
+        launcherPath,
+        expectedExtensionIds: ['aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'cccccccccccccccccccccccccccccccc', FIREFOX_GECKO_ID],
+        ...reg,
+        ...fakeDpapi,
+      });
+      assert.equal(rb.ok, true);
+      assert.equal(rb.preservedEdge, true);
+      assert.equal(reg.map.has('HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.governance.broker_bridge'), true);
+      assert.equal(reg.map.has('HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.other.unrelated'), true);
+      assert.equal(reg.map.has('HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\com.governance.broker_bridge'), false);
+      assert.equal(reg.map.has('HKCU\\Software\\Chromium\\NativeMessagingHosts\\com.governance.broker_bridge'), false);
+      assert.equal(reg.map.has('HKCU\\Software\\Opera Software\\Opera GX Stable\\NativeMessagingHosts\\com.governance.broker_bridge'), false);
+      assert.equal(reg.map.has('HKCU\\Software\\Mozilla\\NativeMessagingHosts\\com.governance.broker_bridge'), false);
+      assert.equal(fs.existsSync(path.join(manifestDir, 'com.governance.broker_bridge.edge.json')), true);
+      assert.equal(fs.existsSync(path.join(manifestDir, 'com.governance.broker_bridge.opera_gx.json')), false);
+      assert.equal(fs.existsSync(path.join(manifestDir, 'com.governance.broker_bridge.firefox.json')), false);
+      assert.equal((await store.resolveBrowserStatus('edge')).pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+      assert.equal((await store.resolveBrowserStatus('opera_gx')).pairingState, PAIRING_STATES.UNPAIRED);
+
+      // Crash-safe stale .pairings.lock recovery (dead-PID lock)
+      const lockPath = path.join(pairingDir, '.pairings.lock');
+      fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, createdAtMs: Date.now() - 5000 }), 'utf8');
+      const stalePastMs = new Date(Date.now() - 5000);
+      fs.utimesSync(lockPath, stalePastMs, stalePastMs);
+      const afterStaleLock = await store.resolveBrowserStatus('edge');
+      assert.equal(afterStaleLock.pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+      assert.equal(fs.existsSync(lockPath), false);
+
+      // Firefox Windows Native Messaging argv ([manifestJsonPath, geckoId]) + explicit release limitation metadata
+      const ffCaller = await detectCallerBrowserIdentity({
+        argv: ['C:\\Users\\test\\AppData\\Local\\Governance\\native-messaging\\com.governance.broker_bridge.firefox.json', FIREFOX_GECKO_ID],
+        startPid: 999,
+        inspectAncestorsFn: async () => [
+          { pid: 999, parentPid: 800, name: 'node.exe' },
+          { pid: 800, parentPid: 700, name: 'cmd.exe' },
+          { pid: 700, parentPid: 100, name: 'firefox.exe', executablePath: 'C:\\Program Files\\Mozilla Firefox\\firefox.exe' },
+        ],
+      });
+      assert.equal(ffCaller.mode, 'browser');
+      assert.equal(ffCaller.browserId, 'firefox');
+      assert.equal(ffCaller.extensionId, FIREFOX_GECKO_ID);
+      assert.equal(BROWSER_ADAPTERS.firefox.requiresSignedPackageForReleasePersistence, true);
+      assert.equal(BROWSER_ADAPTERS.firefox.temporaryUnpackedSurvivesRestart, false);
+    } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
