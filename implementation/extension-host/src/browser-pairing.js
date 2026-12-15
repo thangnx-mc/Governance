@@ -664,28 +664,47 @@ async function restoreOrDeleteRegistryKey(regKey, ledger, manifestDir, io, optio
   if (!snap || typeof snap.existedBeforeC2R1 !== 'boolean') {
     return { action: 'SKIPPED_UNVERIFIED', regKey };
   }
-  if (snap.existedBeforeC2R1 === true) {
-    if (typeof snap.previousValue !== 'string' || !snap.previousValue.trim()) {
-      return { action: 'SKIPPED_UNVERIFIED', regKey };
-    }
-    await writeRegFn(regKey, snap.previousValue);
-    return { action: 'RESTORED', regKey, value: snap.previousValue };
-  }
   const cur = await readRegFn(regKey);
   if (!cur || cur.status === 'UNKNOWN') {
     return { action: 'SKIPPED_UNVERIFIED', regKey };
   }
+  const allowEdgePath = options.allowEdgeManifest === true;
+  const edgeManifestLower = path.resolve(path.join(manifestDir, BROWSER_ADAPTERS.edge.manifestFileName)).toLowerCase();
+  const curMatchesEdge = allowEdgePath
+    && cur.status === 'FOUND'
+    && typeof cur.value === 'string'
+    && path.resolve(cur.value.trim()).toLowerCase() === edgeManifestLower;
+  const isC2R1Owned = cur.status === 'FOUND' && (isC2R1ManagedManifestValue(manifestDir, cur.value) || curMatchesEdge);
+
+  if (snap.existedBeforeC2R1 === true) {
+    if (typeof snap.previousValue !== 'string' || !snap.previousValue.trim()) {
+      return { action: 'SKIPPED_UNVERIFIED', regKey };
+    }
+    if (cur.status === 'FOUND' && cur.value === snap.previousValue) {
+      return { action: 'ALREADY_RESTORED', regKey, value: snap.previousValue };
+    }
+    if (isC2R1Owned) {
+      await writeRegFn(regKey, snap.previousValue);
+      return { action: 'RESTORED', regKey, value: snap.previousValue };
+    }
+    return {
+      action: 'SKIPPED_EXTERNAL_MODIFICATION',
+      regKey,
+      currentValue: cur.status === 'FOUND' ? cur.value : null,
+    };
+  }
   if (cur.status === 'NOT_REGISTERED' || cur.status === 'NOT_FOUND') {
     return { action: 'ALREADY_ABSENT', regKey };
   }
-  const allowEdgePath = options.allowEdgeManifest === true;
-  const edgeManifestLower = path.resolve(path.join(manifestDir, BROWSER_ADAPTERS.edge.manifestFileName)).toLowerCase();
-  const curMatchesEdge = allowEdgePath && typeof cur.value === 'string' && path.resolve(cur.value.trim()).toLowerCase() === edgeManifestLower;
-  if (cur.status === 'FOUND' && (isC2R1ManagedManifestValue(manifestDir, cur.value) || curMatchesEdge)) {
+  if (isC2R1Owned) {
     await deleteRegFn(regKey);
     return { action: 'DELETED', regKey };
   }
-  return { action: 'SKIPPED_UNVERIFIED', regKey };
+  return {
+    action: 'SKIPPED_EXTERNAL_MODIFICATION',
+    regKey,
+    currentValue: cur.status === 'FOUND' ? cur.value : null,
+  };
 }
 
 function collectRestoredManifestPaths(ledger) {
@@ -816,24 +835,38 @@ async function unregisterBrowserNativeMessaging(browserId, options = {}) {
     throw new BrowserPairingError('LEDGER_MALFORMED', ledgerState.error || 'Registration ledger is malformed.', 500);
   }
   if (ledgerState.status === 'MISSING') {
+    const missingKeys = getBrowserRegistryKeys(browserId);
     return {
       ok: false,
       code: 'LEDGER_MISSING',
       browserId,
       restoredKeys: [],
+      alreadyRestoredKeys: [],
       deletedKeys: [],
-      skippedKeys: getBrowserRegistryKeys(browserId),
+      skippedKeys: missingKeys,
+      skippedExternalKeys: [],
+      skippedUnverifiedKeys: missingKeys,
     };
   }
   const ledger = ledgerState.ledger;
   const restoredKeys = [];
+  const alreadyRestoredKeys = [];
   const deletedKeys = [];
   const skippedKeys = [];
+  const skippedExternalKeys = [];
+  const skippedUnverifiedKeys = [];
   const recordResult = (res) => {
     if (!res) return;
     if (res.action === 'RESTORED') restoredKeys.push(res.regKey);
+    else if (res.action === 'ALREADY_RESTORED') alreadyRestoredKeys.push(res.regKey);
     else if (res.action === 'DELETED') deletedKeys.push(res.regKey);
-    else if (res.action === 'SKIPPED_UNVERIFIED') skippedKeys.push(res.regKey);
+    else if (res.action === 'SKIPPED_EXTERNAL_MODIFICATION') {
+      skippedKeys.push(res.regKey);
+      skippedExternalKeys.push(res.regKey);
+    } else if (res.action === 'SKIPPED_UNVERIFIED') {
+      skippedKeys.push(res.regKey);
+      skippedUnverifiedKeys.push(res.regKey);
+    }
   };
 
   if (browserId !== 'chrome') {
@@ -877,7 +910,16 @@ async function unregisterBrowserNativeMessaging(browserId, options = {}) {
     recordResult(sharedRes);
   }
 
-  return { ok: true, browserId, restoredKeys, deletedKeys, skippedKeys };
+  return {
+    ok: true,
+    browserId,
+    restoredKeys,
+    alreadyRestoredKeys,
+    deletedKeys,
+    skippedKeys,
+    skippedExternalKeys,
+    skippedUnverifiedKeys,
+  };
 }
 
 async function rollbackC2R1Registrations(options = {}) {
@@ -894,8 +936,11 @@ async function rollbackC2R1Registrations(options = {}) {
       error: ledgerState.error || 'Registration ledger is malformed; aborting rollback fail-closed.',
       removedBrowsers: [],
       restoredKeys: [],
+      alreadyRestoredKeys: [],
       deletedKeys: [],
       skippedKeys: [],
+      skippedExternalKeys: [],
+      skippedUnverifiedKeys: [],
       preservedEdge: preserveEdge,
     };
   }
@@ -905,16 +950,22 @@ async function rollbackC2R1Registrations(options = {}) {
       idempotentNoOp: true,
       removedBrowsers: [],
       restoredKeys: [],
+      alreadyRestoredKeys: [],
       deletedKeys: [],
       skippedKeys: [],
+      skippedExternalKeys: [],
+      skippedUnverifiedKeys: [],
       preservedEdge: preserveEdge,
     };
   }
 
   const ledger = ledgerState.ledger;
   const restoredKeys = new Set();
+  const alreadyRestoredKeys = new Set();
   const deletedKeys = new Set();
   const skippedKeys = new Set();
+  const skippedExternalKeys = new Set();
+  const skippedUnverifiedKeys = new Set();
   const removedBrowsers = [];
 
   for (const id of ['chrome', 'opera_gx', 'firefox']) {
@@ -927,16 +978,22 @@ async function rollbackC2R1Registrations(options = {}) {
     const unreg = await unregisterBrowserNativeMessaging(id, { ...options, manifestDir });
     removedBrowsers.push(id);
     for (const k of unreg.restoredKeys || []) restoredKeys.add(k);
+    for (const k of unreg.alreadyRestoredKeys || []) alreadyRestoredKeys.add(k);
     for (const k of unreg.deletedKeys || []) deletedKeys.add(k);
     for (const k of unreg.skippedKeys || []) skippedKeys.add(k);
+    for (const k of unreg.skippedExternalKeys || []) skippedExternalKeys.add(k);
+    for (const k of unreg.skippedUnverifiedKeys || []) skippedUnverifiedKeys.add(k);
   }
 
   if (!preserveEdge && ledger.c2r1Registrations?.edge && ledger.preExistingKeys?.[BROWSER_ADAPTERS.edge.registryKey]?.existedBeforeC2R1 === false) {
     const unregEdge = await unregisterBrowserNativeMessaging('edge', { ...options, manifestDir });
     removedBrowsers.push('edge');
     for (const k of unregEdge.restoredKeys || []) restoredKeys.add(k);
+    for (const k of unregEdge.alreadyRestoredKeys || []) alreadyRestoredKeys.add(k);
     for (const k of unregEdge.deletedKeys || []) deletedKeys.add(k);
     for (const k of unregEdge.skippedKeys || []) skippedKeys.add(k);
+    for (const k of unregEdge.skippedExternalKeys || []) skippedExternalKeys.add(k);
+    for (const k of unregEdge.skippedUnverifiedKeys || []) skippedUnverifiedKeys.add(k);
   }
 
   // Re-read ledger after unregistrations to compute preserved manifests and clean leftover C2-R1 artifacts.
@@ -1000,8 +1057,11 @@ async function rollbackC2R1Registrations(options = {}) {
     idempotentNoOp: false,
     removedBrowsers,
     restoredKeys: Array.from(restoredKeys),
+    alreadyRestoredKeys: Array.from(alreadyRestoredKeys),
     deletedKeys: Array.from(deletedKeys),
     skippedKeys: Array.from(skippedKeys),
+    skippedExternalKeys: Array.from(skippedExternalKeys),
+    skippedUnverifiedKeys: Array.from(skippedUnverifiedKeys),
     preservedEdge: preserveEdge,
   };
 }

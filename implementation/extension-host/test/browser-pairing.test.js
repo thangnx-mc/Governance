@@ -669,4 +669,205 @@ describe('GOV-P2-4.7-C2-R1: Multi-Browser Adapters, Persistent Pairing & Isolati
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('7. C2-R1-C3: Conditional restoration protects third-party modifications and UNKNOWN inspection across unregister and rollback', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-pair-c3-'));
+    const fakeDpapi = makeFakeDpapiEnv();
+    const launcherPath = path.join(tmp, 'governance-broker-host.cmd');
+    fs.writeFileSync(launcherPath, '@echo off\n', 'utf8');
+
+    const edgeKey = BROWSER_ADAPTERS.edge.registryKey;
+    const chromeSharedKey = BROWSER_ADAPTERS.chrome.registryKey;
+    const operaPrimaryKey = BROWSER_ADAPTERS.opera_gx.registryKey;
+    const operaExtraKey = BROWSER_ADAPTERS.opera_gx.extraRegistryKeys[0];
+    const firefoxKey = BROWSER_ADAPTERS.firefox.registryKey;
+
+    const edgeId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const chromeId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const operaId = 'cccccccccccccccccccccccccccccccc';
+
+    const makeStore = (pairingDir, manifestDir, reg) => createBrowserPairingStore({
+      pairingDir,
+      manifestDir,
+      launcherPath,
+      expectedExtensionIds: [edgeId, chromeId, operaId, FIREFOX_GECKO_ID],
+      ...reg,
+      ...fakeDpapi,
+      autoMigrateExistingEdge: false,
+      detectInstalledFn: async () => ({ installed: true, executablePath: 'mock.exe' }),
+      inspectProcessFn: async (pid) => ({ status: pid === process.pid ? 'FOUND' : 'NOT_FOUND', exists: pid === process.pid }),
+    });
+
+    try {
+      // Case 1 & 8: Original -> C2-R1 -> rollback restores original; Edge registration & pairing unchanged
+      for (const mode of ['unregister', 'rollback']) {
+        const dir = path.join(tmp, `c1-${mode}`);
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+        const original = 'C:\\Vendor\\original-firefox.json';
+        reg.map.set(firefoxKey, original);
+
+        await registerBrowserNativeMessaging('edge', { manifestDir, launcherPath, expectedExtensionIds: [edgeId], ...reg });
+        const edgeVal = reg.map.get(edgeKey);
+        const store = makeStore(pairingDir, manifestDir, reg);
+        await store.startPairing('edge');
+        const ce = await store.discoverPendingChallenge({ browserId: 'edge', extensionId: edgeId });
+        await store.completePairing({ browserId: 'edge', extensionId: edgeId, challengeId: ce.challengeId, nonce: ce.nonce, hostPid: process.pid });
+
+        await registerBrowserNativeMessaging('firefox', { manifestDir, launcherPath, expectedExtensionIds: [FIREFOX_GECKO_ID], ...reg });
+        const res = mode === 'unregister'
+          ? await unregisterBrowserNativeMessaging('firefox', { manifestDir, launcherPath, ...reg })
+          : await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+
+        assert.equal(res.ok, true);
+        assert.ok(res.restoredKeys.includes(firefoxKey), `${mode} must restore original Firefox key`);
+        assert.equal(reg.map.get(firefoxKey), original);
+        assert.equal(reg.map.get(edgeKey), edgeVal);
+        assert.equal((await store.resolveBrowserStatus('edge')).pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+      }
+
+      // Case 2: Original -> C2-R1 -> third-party value -> preserves third-party value (SKIPPED_EXTERNAL_MODIFICATION)
+      for (const mode of ['unregister', 'rollback']) {
+        const dir = path.join(tmp, `c2-${mode}`);
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+        const original = 'C:\\Vendor\\original-opera-extra.json';
+        const thirdParty = 'C:\\ThirdParty\\replacement-opera-extra.json';
+        reg.map.set(operaExtraKey, original);
+
+        await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: [operaId], ...reg });
+        // Third-party application overwrites key AFTER Governance registration
+        reg.map.set(operaExtraKey, thirdParty);
+
+        const res = mode === 'unregister'
+          ? await unregisterBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, ...reg })
+          : await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+
+        assert.equal(res.ok, true);
+        assert.equal(reg.map.get(operaExtraKey), thirdParty, `${mode} must preserve third-party modification`);
+        assert.ok(res.skippedExternalKeys.includes(operaExtraKey));
+        assert.ok(res.skippedKeys.includes(operaExtraKey));
+      }
+
+      // Case 3: Original -> C2-R1 -> registry inspection returns UNKNOWN -> does not overwrite (SKIPPED_UNVERIFIED)
+      for (const mode of ['unregister', 'rollback']) {
+        const dir = path.join(tmp, `c3-${mode}`);
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+        const original = 'C:\\Vendor\\original-ff.json';
+        reg.map.set(firefoxKey, original);
+
+        await registerBrowserNativeMessaging('firefox', { manifestDir, launcherPath, expectedExtensionIds: [FIREFOX_GECKO_ID], ...reg });
+        const afterRegisterVal = reg.map.get(firefoxKey);
+        let writeCalls = 0;
+        const unknownIo = {
+          readRegistryFn: async (k) => (k === firefoxKey ? { status: 'UNKNOWN', value: null, error: 'simulated read failure' } : reg.readRegistryFn(k)),
+          writeRegistryFn: async (k, v) => { writeCalls += 1; return reg.writeRegistryFn(k, v); },
+          deleteRegistryFn: reg.deleteRegistryFn,
+        };
+
+        const res = mode === 'unregister'
+          ? await unregisterBrowserNativeMessaging('firefox', { manifestDir, launcherPath, ...unknownIo })
+          : await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...unknownIo, ...fakeDpapi });
+
+        assert.equal(res.ok, true);
+        assert.equal(writeCalls, 0, `${mode} must not write when inspection returns UNKNOWN`);
+        assert.equal(reg.map.get(firefoxKey), afterRegisterVal);
+        assert.ok(res.skippedUnverifiedKeys.includes(firefoxKey));
+        assert.ok(res.skippedKeys.includes(firefoxKey));
+      }
+
+      // Case 4: Already restored to original -> idempotent ALREADY_RESTORED with zero writes
+      for (const mode of ['unregister', 'rollback']) {
+        const dir = path.join(tmp, `c4-${mode}`);
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+        const original = 'C:\\Vendor\\original-ff.json';
+        reg.map.set(firefoxKey, original);
+
+        await registerBrowserNativeMessaging('firefox', { manifestDir, launcherPath, expectedExtensionIds: [FIREFOX_GECKO_ID], ...reg });
+        // Restore key externally before unregister/rollback
+        reg.map.set(firefoxKey, original);
+        let writeCalls = 0;
+        const spyIo = {
+          readRegistryFn: reg.readRegistryFn,
+          writeRegistryFn: async (k, v) => { writeCalls += 1; return reg.writeRegistryFn(k, v); },
+          deleteRegistryFn: reg.deleteRegistryFn,
+        };
+
+        const res = mode === 'unregister'
+          ? await unregisterBrowserNativeMessaging('firefox', { manifestDir, launcherPath, ...spyIo })
+          : await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...spyIo, ...fakeDpapi });
+
+        assert.equal(res.ok, true);
+        assert.equal(writeCalls, 0, `${mode} must not rewrite an already-restored key`);
+        assert.equal(reg.map.get(firefoxKey), original);
+        assert.ok(res.alreadyRestoredKeys.includes(firefoxKey));
+      }
+
+      // Case 5 & 6: Newly created key removed on rollback/unregister; if modified by third party, preserved!
+      for (const mode of ['unregister', 'rollback']) {
+        const dirNew = path.join(tmp, `c5-${mode}`);
+        const manifestDirNew = path.join(dirNew, 'manifests');
+        const pairingDirNew = path.join(dirNew, 'pairings');
+        const regNew = createMockRegistry();
+        await registerBrowserNativeMessaging('firefox', { manifestDir: manifestDirNew, launcherPath, expectedExtensionIds: [FIREFOX_GECKO_ID], ...regNew });
+        const resNew = mode === 'unregister'
+          ? await unregisterBrowserNativeMessaging('firefox', { manifestDir: manifestDirNew, launcherPath, ...regNew })
+          : await rollbackC2R1Registrations({ manifestDir: manifestDirNew, pairingDir: pairingDirNew, launcherPath, ...regNew, ...fakeDpapi });
+        assert.equal(resNew.ok, true);
+        assert.ok(resNew.deletedKeys.includes(firefoxKey));
+        assert.equal(regNew.map.has(firefoxKey), false);
+
+        const dirExt = path.join(tmp, `c6-${mode}`);
+        const manifestDirExt = path.join(dirExt, 'manifests');
+        const pairingDirExt = path.join(dirExt, 'pairings');
+        const regExt = createMockRegistry();
+        const thirdParty = 'C:\\ThirdParty\\claimed-new-key.json';
+        await registerBrowserNativeMessaging('firefox', { manifestDir: manifestDirExt, launcherPath, expectedExtensionIds: [FIREFOX_GECKO_ID], ...regExt });
+        regExt.map.set(firefoxKey, thirdParty);
+
+        const resExt = mode === 'unregister'
+          ? await unregisterBrowserNativeMessaging('firefox', { manifestDir: manifestDirExt, launcherPath, ...regExt })
+          : await rollbackC2R1Registrations({ manifestDir: manifestDirExt, pairingDir: pairingDirExt, launcherPath, ...regExt, ...fakeDpapi });
+        assert.equal(resExt.ok, true);
+        assert.equal(regExt.map.get(firefoxKey), thirdParty, `${mode} must preserve newly created key later claimed by third party`);
+        assert.ok(resExt.skippedExternalKeys.includes(firefoxKey));
+        assert.ok(resExt.skippedKeys.includes(firefoxKey));
+      }
+
+      // Case 7: Chrome + Opera GX shared key coexistence and external mutation protection on shared key
+      {
+        const dir = path.join(tmp, 'c7-shared');
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+        const originalShared = 'C:\\Vendor\\original-chrome-shared.json';
+        reg.map.set(chromeSharedKey, originalShared);
+
+        await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: [chromeId], ...reg });
+        await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: [operaId], ...reg });
+        const sharedManifestPath = path.join(manifestDir, 'com.governance.broker_bridge.chromium-shared.json');
+        assert.equal(reg.map.get(chromeSharedKey), sharedManifestPath);
+
+        // Unregister Opera GX alone -> Chrome remains active on shared key
+        await unregisterBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, ...reg });
+        assert.equal(reg.map.get(chromeSharedKey), path.join(manifestDir, 'com.governance.broker_bridge.chrome.json'));
+
+        // Third party takes over shared Chrome key -> final rollback preserves third-party value
+        const thirdPartyShared = 'C:\\ThirdParty\\new-chrome-shared.json';
+        reg.map.set(chromeSharedKey, thirdPartyShared);
+        const rb = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+        assert.equal(rb.ok, true);
+        assert.equal(reg.map.get(chromeSharedKey), thirdPartyShared);
+        assert.ok(rb.skippedExternalKeys.includes(chromeSharedKey));
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
