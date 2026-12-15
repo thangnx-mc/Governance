@@ -725,51 +725,90 @@ async function syncChromiumSharedChromeKey(options = {}) {
   const deleteRegFn = typeof options.deleteRegistryFn === 'function' ? options.deleteRegistryFn : defaultDeleteRegKey;
   const readRegFn = typeof options.readRegistryFn === 'function' ? options.readRegistryFn : defaultReadRegDefault;
 
+  const sharedKey = BROWSER_ADAPTERS.chrome.registryKey;
   const chromeManifestPath = path.join(manifestDir, BROWSER_ADAPTERS.chrome.manifestFileName);
   const operaManifestPath = path.join(manifestDir, BROWSER_ADAPTERS.opera_gx.manifestFileName);
   const sharedManifestPath = path.join(manifestDir, `${HOST_NAME}.chromium-shared.json`);
 
-  const operaReg = await readRegFn(BROWSER_ADAPTERS.opera_gx.registryKey);
-  const operaActive = options.forceOperaActive !== undefined
-    ? Boolean(options.forceOperaActive)
-    : (operaReg.status === 'FOUND' && fs.existsSync(operaManifestPath));
+  const ledgerState = options.ledger
+    ? { status: 'VALID', ledger: options.ledger }
+    : readRegistrationLedgerWithStatus(manifestDir);
+  if (ledgerState.status !== 'VALID' || !ledgerState.ledger?.preExistingKeys?.[sharedKey]) {
+    return { action: 'SKIPPED_UNVERIFIED', regKey: sharedKey };
+  }
+  const ledger = ledgerState.ledger;
+  const snap = ledger.preExistingKeys[sharedKey];
+  if (!snap || typeof snap.existedBeforeC2R1 !== 'boolean') {
+    return { action: 'SKIPPED_UNVERIFIED', regKey: sharedKey };
+  }
+
+  let operaActive;
+  if (options.forceOperaActive !== undefined) {
+    operaActive = Boolean(options.forceOperaActive);
+  } else {
+    const operaReg = await readRegFn(BROWSER_ADAPTERS.opera_gx.registryKey);
+    if (!operaReg || operaReg.status === 'UNKNOWN') {
+      return { action: 'SKIPPED_UNVERIFIED', regKey: sharedKey };
+    }
+    operaActive = operaReg.status === 'FOUND' && fs.existsSync(operaManifestPath);
+  }
   const chromeActive = options.forceChromeActive !== undefined
     ? Boolean(options.forceChromeActive)
     : fs.existsSync(chromeManifestPath);
 
-  const sharedKey = BROWSER_ADAPTERS.chrome.registryKey;
-  if (chromeActive && operaActive) {
-    const chromeIds = parseManifestAllowedIds(JSON.parse(fs.readFileSync(chromeManifestPath, 'utf8')), 'chromium');
-    const operaIds = parseManifestAllowedIds(JSON.parse(fs.readFileSync(operaManifestPath, 'utf8')), 'chromium');
-    const union = Array.from(new Set([...chromeIds, ...operaIds]));
-    writeJsonAtomic(sharedManifestPath, {
-      ...buildNativeMessagingManifest('chrome', launcherPath, union),
-      description: 'Governance Broker shared Chromium Native Messaging Host (Google Chrome + Opera GX)',
-    });
-    await writeRegFn(sharedKey, sharedManifestPath);
-    return { action: 'SHARED_UNION', regKey: sharedKey };
-  } else if (chromeActive) {
-    try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
-    await writeRegFn(sharedKey, chromeManifestPath);
-    return { action: 'CHROME_ONLY', regKey: sharedKey };
-  } else if (operaActive) {
-    try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
-    await writeRegFn(sharedKey, operaManifestPath);
-    return { action: 'OPERA_ONLY', regKey: sharedKey };
-  } else {
-    try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
-    const ledgerState = options.ledger
-      ? { status: 'VALID', ledger: options.ledger }
-      : readRegistrationLedgerWithStatus(manifestDir);
-    if (ledgerState.status !== 'VALID') {
-      return { action: 'SKIPPED_UNVERIFIED', regKey: sharedKey };
-    }
-    return restoreOrDeleteRegistryKey(sharedKey, ledgerState.ledger, manifestDir, {
-      readRegFn,
-      writeRegFn,
-      deleteRegFn,
-    });
+  const cur = await readRegFn(sharedKey);
+  if (!cur || cur.status === 'UNKNOWN') {
+    return { action: 'SKIPPED_UNVERIFIED', regKey: sharedKey };
   }
+
+  const isC2R1Managed = cur.status === 'FOUND' && isC2R1ManagedManifestValue(manifestDir, cur.value);
+  const isRegisterMode = options.mode === 'register';
+  const isInitialRegisterFromSnapshot = isRegisterMode && (
+    (snap.existedBeforeC2R1 === false && (cur.status === 'NOT_REGISTERED' || cur.status === 'NOT_FOUND'))
+    || (snap.existedBeforeC2R1 === true && cur.status === 'FOUND' && cur.value === snap.previousValue)
+  );
+  const preservedManifests = collectRestoredManifestPaths(ledger);
+  const maybeRemoveSharedManifest = () => {
+    if (!preservedManifests.has(path.resolve(sharedManifestPath).toLowerCase())) {
+      try { if (fs.existsSync(sharedManifestPath)) fs.unlinkSync(sharedManifestPath); } catch {}
+    }
+  };
+
+  if (chromeActive || operaActive) {
+    if (!isC2R1Managed && !isInitialRegisterFromSnapshot) {
+      return {
+        action: 'SKIPPED_EXTERNAL_MODIFICATION',
+        regKey: sharedKey,
+        currentValue: cur.status === 'FOUND' ? cur.value : null,
+      };
+    }
+    if (chromeActive && operaActive) {
+      const chromeIds = parseManifestAllowedIds(JSON.parse(fs.readFileSync(chromeManifestPath, 'utf8')), 'chromium');
+      const operaIds = parseManifestAllowedIds(JSON.parse(fs.readFileSync(operaManifestPath, 'utf8')), 'chromium');
+      const union = Array.from(new Set([...chromeIds, ...operaIds]));
+      writeJsonAtomic(sharedManifestPath, {
+        ...buildNativeMessagingManifest('chrome', launcherPath, union),
+        description: 'Governance Broker shared Chromium Native Messaging Host (Google Chrome + Opera GX)',
+      });
+      await writeRegFn(sharedKey, sharedManifestPath);
+      return { action: 'UPDATED', transition: 'SHARED_UNION', regKey: sharedKey, value: sharedManifestPath };
+    }
+    if (chromeActive) {
+      maybeRemoveSharedManifest();
+      await writeRegFn(sharedKey, chromeManifestPath);
+      return { action: 'UPDATED', transition: 'CHROME_ONLY', regKey: sharedKey, value: chromeManifestPath };
+    }
+    maybeRemoveSharedManifest();
+    await writeRegFn(sharedKey, operaManifestPath);
+    return { action: 'UPDATED', transition: 'OPERA_ONLY', regKey: sharedKey, value: operaManifestPath };
+  }
+
+  maybeRemoveSharedManifest();
+  return restoreOrDeleteRegistryKey(sharedKey, ledger, manifestDir, {
+    readRegFn,
+    writeRegFn,
+    deleteRegFn,
+  });
 }
 
 async function registerBrowserNativeMessaging(browserId, options = {}) {
@@ -803,7 +842,9 @@ async function registerBrowserNativeMessaging(browserId, options = {}) {
   const manifest = buildNativeMessagingManifest(browserId, launcherPath, extensionIds);
   writeJsonAtomic(manifestPath, manifest);
 
-  await writeRegFn(adapter.registryKey, manifestPath);
+  if (browserId !== 'chrome') {
+    await writeRegFn(adapter.registryKey, manifestPath);
+  }
   for (const extraKey of adapter.extraRegistryKeys) {
     await writeRegFn(extraKey, manifestPath);
   }
@@ -814,6 +855,7 @@ async function registerBrowserNativeMessaging(browserId, options = {}) {
       manifestDir,
       launcherPath,
       ledger,
+      mode: 'register',
       ...(browserId === 'chrome' ? { forceChromeActive: true } : {}),
       ...(browserId === 'opera_gx' ? { forceOperaActive: true } : {}),
     });
@@ -840,6 +882,7 @@ async function unregisterBrowserNativeMessaging(browserId, options = {}) {
       ok: false,
       code: 'LEDGER_MISSING',
       browserId,
+      updatedKeys: [],
       restoredKeys: [],
       alreadyRestoredKeys: [],
       deletedKeys: [],
@@ -849,6 +892,7 @@ async function unregisterBrowserNativeMessaging(browserId, options = {}) {
     };
   }
   const ledger = ledgerState.ledger;
+  const updatedKeys = [];
   const restoredKeys = [];
   const alreadyRestoredKeys = [];
   const deletedKeys = [];
@@ -857,7 +901,8 @@ async function unregisterBrowserNativeMessaging(browserId, options = {}) {
   const skippedUnverifiedKeys = [];
   const recordResult = (res) => {
     if (!res) return;
-    if (res.action === 'RESTORED') restoredKeys.push(res.regKey);
+    if (res.action === 'UPDATED') updatedKeys.push(res.regKey);
+    else if (res.action === 'RESTORED') restoredKeys.push(res.regKey);
     else if (res.action === 'ALREADY_RESTORED') alreadyRestoredKeys.push(res.regKey);
     else if (res.action === 'DELETED') deletedKeys.push(res.regKey);
     else if (res.action === 'SKIPPED_EXTERNAL_MODIFICATION') {
@@ -913,6 +958,7 @@ async function unregisterBrowserNativeMessaging(browserId, options = {}) {
   return {
     ok: true,
     browserId,
+    updatedKeys,
     restoredKeys,
     alreadyRestoredKeys,
     deletedKeys,
@@ -935,6 +981,7 @@ async function rollbackC2R1Registrations(options = {}) {
       code: 'LEDGER_MALFORMED',
       error: ledgerState.error || 'Registration ledger is malformed; aborting rollback fail-closed.',
       removedBrowsers: [],
+      updatedKeys: [],
       restoredKeys: [],
       alreadyRestoredKeys: [],
       deletedKeys: [],
@@ -949,6 +996,7 @@ async function rollbackC2R1Registrations(options = {}) {
       ok: true,
       idempotentNoOp: true,
       removedBrowsers: [],
+      updatedKeys: [],
       restoredKeys: [],
       alreadyRestoredKeys: [],
       deletedKeys: [],
@@ -960,6 +1008,7 @@ async function rollbackC2R1Registrations(options = {}) {
   }
 
   const ledger = ledgerState.ledger;
+  const updatedKeys = new Set();
   const restoredKeys = new Set();
   const alreadyRestoredKeys = new Set();
   const deletedKeys = new Set();
@@ -977,6 +1026,7 @@ async function rollbackC2R1Registrations(options = {}) {
 
     const unreg = await unregisterBrowserNativeMessaging(id, { ...options, manifestDir });
     removedBrowsers.push(id);
+    for (const k of unreg.updatedKeys || []) updatedKeys.add(k);
     for (const k of unreg.restoredKeys || []) restoredKeys.add(k);
     for (const k of unreg.alreadyRestoredKeys || []) alreadyRestoredKeys.add(k);
     for (const k of unreg.deletedKeys || []) deletedKeys.add(k);
@@ -988,6 +1038,7 @@ async function rollbackC2R1Registrations(options = {}) {
   if (!preserveEdge && ledger.c2r1Registrations?.edge && ledger.preExistingKeys?.[BROWSER_ADAPTERS.edge.registryKey]?.existedBeforeC2R1 === false) {
     const unregEdge = await unregisterBrowserNativeMessaging('edge', { ...options, manifestDir });
     removedBrowsers.push('edge');
+    for (const k of unregEdge.updatedKeys || []) updatedKeys.add(k);
     for (const k of unregEdge.restoredKeys || []) restoredKeys.add(k);
     for (const k of unregEdge.alreadyRestoredKeys || []) alreadyRestoredKeys.add(k);
     for (const k of unregEdge.deletedKeys || []) deletedKeys.add(k);
@@ -1056,6 +1107,7 @@ async function rollbackC2R1Registrations(options = {}) {
     ok: true,
     idempotentNoOp: false,
     removedBrowsers,
+    updatedKeys: Array.from(updatedKeys),
     restoredKeys: Array.from(restoredKeys),
     alreadyRestoredKeys: Array.from(alreadyRestoredKeys),
     deletedKeys: Array.from(deletedKeys),

@@ -870,4 +870,186 @@ describe('GOV-P2-4.7-C2-R1: Multi-Browser Adapters, Persistent Pairing & Isolati
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('8. C2-R1-C4: Shared Chromium registry transitions protect against external mutations, UNKNOWN inspection, and missing/malformed ledger', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-pair-c4-'));
+    const fakeDpapi = makeFakeDpapiEnv();
+    const launcherPath = path.join(tmp, 'governance-broker-host.cmd');
+    fs.writeFileSync(launcherPath, '@echo off\n', 'utf8');
+
+    const edgeKey = BROWSER_ADAPTERS.edge.registryKey;
+    const chromeSharedKey = BROWSER_ADAPTERS.chrome.registryKey;
+    const operaPrimaryKey = BROWSER_ADAPTERS.opera_gx.registryKey;
+    const operaExtraKey = BROWSER_ADAPTERS.opera_gx.extraRegistryKeys[0];
+
+    const edgeId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const chromeId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const operaId = 'cccccccccccccccccccccccccccccccc';
+
+    const makeStore = (pairingDir, manifestDir, reg) => createBrowserPairingStore({
+      pairingDir,
+      manifestDir,
+      launcherPath,
+      expectedExtensionIds: [edgeId, chromeId, operaId, FIREFOX_GECKO_ID],
+      ...reg,
+      ...fakeDpapi,
+      autoMigrateExistingEdge: false,
+      detectInstalledFn: async () => ({ installed: true, executablePath: 'mock.exe' }),
+      inspectProcessFn: async (pid) => ({ status: pid === process.pid ? 'FOUND' : 'NOT_FOUND', exists: pid === process.pid }),
+    });
+
+    try {
+      // 1, 2, 3, 10: Chrome + Opera GX active; third party replaces shared key -> unregister Chrome, unregister Opera GX, and full rollback ALL preserve third-party value
+      for (const action of ['unregister-chrome', 'unregister-opera', 'rollback']) {
+        const dir = path.join(tmp, `ext-${action}`);
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+        const originalShared = 'C:\\Vendor\\orig-shared.json';
+        const thirdPartyShared = 'C:\\ThirdParty\\hijacked-shared.json';
+        reg.map.set(chromeSharedKey, originalShared);
+
+        await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: [chromeId], ...reg });
+        await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: [operaId], ...reg });
+        assert.equal(reg.map.get(chromeSharedKey), path.join(manifestDir, 'com.governance.broker_bridge.chromium-shared.json'));
+
+        // Third party modifies shared key between registration and unregister/rollback
+        reg.map.set(chromeSharedKey, thirdPartyShared);
+
+        let res;
+        if (action === 'unregister-chrome') {
+          res = await unregisterBrowserNativeMessaging('chrome', { manifestDir, launcherPath, ...reg });
+        } else if (action === 'unregister-opera') {
+          res = await unregisterBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, ...reg });
+        } else {
+          res = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...reg, ...fakeDpapi });
+        }
+
+        assert.equal(res.ok, true);
+        assert.equal(reg.map.get(chromeSharedKey), thirdPartyShared, `${action} must preserve third-party shared key`);
+        assert.ok(res.skippedExternalKeys.includes(chromeSharedKey), `${action} must report skippedExternalKeys`);
+        assert.ok(res.skippedKeys.includes(chromeSharedKey), `${action} must report skippedKeys`);
+      }
+
+      // 4, 5, 6, 8, 9: Normal Chrome/Opera GX transitions, original restoration, idempotency, and Edge preservation
+      {
+        const dir = path.join(tmp, 'normal-transitions');
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+        const originalShared = 'C:\\Vendor\\orig-chrome-shared.json';
+        reg.map.set(chromeSharedKey, originalShared);
+
+        await registerBrowserNativeMessaging('edge', { manifestDir, launcherPath, expectedExtensionIds: [edgeId], ...reg });
+        const edgeVal = reg.map.get(edgeKey);
+        const store = makeStore(pairingDir, manifestDir, reg);
+        await store.startPairing('edge');
+        const ce = await store.discoverPendingChallenge({ browserId: 'edge', extensionId: edgeId });
+        await store.completePairing({ browserId: 'edge', extensionId: edgeId, challengeId: ce.challengeId, nonce: ce.nonce, hostPid: process.pid });
+
+        await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: [chromeId], ...reg });
+        await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: [operaId], ...reg });
+
+        // (4) Normal Chrome unregister while Opera GX remains active -> UPDATED to opera_gx.json
+        const uChrome = await unregisterBrowserNativeMessaging('chrome', { manifestDir, launcherPath, ...reg });
+        assert.equal(uChrome.ok, true);
+        assert.ok(uChrome.updatedKeys.includes(chromeSharedKey));
+        assert.equal(reg.map.get(chromeSharedKey), path.join(manifestDir, 'com.governance.broker_bridge.opera_gx.json'));
+        assert.equal(reg.map.has(operaPrimaryKey), true);
+        assert.equal(reg.map.has(operaExtraKey), true);
+
+        // Re-register Chrome, then (5) normal Opera GX unregister while Chrome remains active -> UPDATED to chrome.json
+        await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: [chromeId], ...reg });
+        assert.equal(reg.map.get(chromeSharedKey), path.join(manifestDir, 'com.governance.broker_bridge.chromium-shared.json'));
+        const uOpera = await unregisterBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, ...reg });
+        assert.equal(uOpera.ok, true);
+        assert.ok(uOpera.updatedKeys.includes(chromeSharedKey));
+        assert.equal(reg.map.get(chromeSharedKey), path.join(manifestDir, 'com.governance.broker_bridge.chrome.json'));
+        assert.equal(reg.map.has(operaPrimaryKey), false);
+        assert.equal(reg.map.has(operaExtraKey), false);
+
+        // (6) Final Chrome unregister restores exact original shared key value
+        const uChromeFinal = await unregisterBrowserNativeMessaging('chrome', { manifestDir, launcherPath, ...reg });
+        assert.equal(uChromeFinal.ok, true);
+        assert.ok(uChromeFinal.restoredKeys.includes(chromeSharedKey));
+        assert.equal(reg.map.get(chromeSharedKey), originalShared);
+
+        // (8) Repeated unregister / rollback is idempotent with zero writes
+        let writeCalls = 0;
+        const spyIo = {
+          readRegistryFn: reg.readRegistryFn,
+          writeRegistryFn: async (k, v) => { writeCalls += 1; return reg.writeRegistryFn(k, v); },
+          deleteRegistryFn: reg.deleteRegistryFn,
+        };
+        const uAgain = await unregisterBrowserNativeMessaging('chrome', { manifestDir, launcherPath, ...spyIo });
+        assert.equal(uAgain.ok, true);
+        assert.ok(uAgain.alreadyRestoredKeys.includes(chromeSharedKey));
+        const rbAgain = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...spyIo, ...fakeDpapi });
+        assert.equal(rbAgain.ok, true);
+        assert.deepEqual(rbAgain.removedBrowsers, []);
+        const rbThird = await rollbackC2R1Registrations({ manifestDir, pairingDir, launcherPath, ...spyIo, ...fakeDpapi });
+        assert.equal(rbThird.ok, true);
+        assert.equal(rbThird.idempotentNoOp, true);
+        assert.equal(writeCalls, 0);
+
+        // (9) Edge registration and pairing remain unchanged
+        assert.equal(reg.map.get(edgeKey), edgeVal);
+        assert.equal((await store.resolveBrowserStatus('edge')).pairingState, PAIRING_STATES.PAIRED_CONNECTED);
+      }
+
+      // 7: UNKNOWN registry inspection on shared key -> zero writes or deletes (SKIPPED_UNVERIFIED)
+      {
+        const dir = path.join(tmp, 'unknown-shared');
+        const manifestDir = path.join(dir, 'manifests');
+        const pairingDir = path.join(dir, 'pairings');
+        const reg = createMockRegistry();
+
+        await registerBrowserNativeMessaging('chrome', { manifestDir, launcherPath, expectedExtensionIds: [chromeId], ...reg });
+        await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, expectedExtensionIds: [operaId], ...reg });
+        const valBefore = reg.map.get(chromeSharedKey);
+        let writeCalls = 0;
+        let deleteCalls = 0;
+        const unknownIo = {
+          readRegistryFn: async (k) => (k === chromeSharedKey ? { status: 'UNKNOWN', value: null, error: 'simulated read failure' } : reg.readRegistryFn(k)),
+          writeRegistryFn: async (k, v) => { writeCalls += 1; return reg.writeRegistryFn(k, v); },
+          deleteRegistryFn: async (k) => { deleteCalls += 1; return reg.deleteRegistryFn(k); },
+        };
+
+        const uChrome = await unregisterBrowserNativeMessaging('chrome', { manifestDir, launcherPath, ...unknownIo });
+        assert.equal(uChrome.ok, true);
+        assert.ok(uChrome.skippedUnverifiedKeys.includes(chromeSharedKey));
+        assert.equal(writeCalls, 0);
+        assert.equal(deleteCalls, 0);
+        assert.equal(reg.map.get(chromeSharedKey), valBefore);
+      }
+
+      // 11: Missing or malformed ownership ledger fails closed (zero writes or deletes)
+      {
+        const dirMissing = path.join(tmp, 'ledger-missing');
+        const manifestDirMissing = path.join(dirMissing, 'manifests');
+        const regMissing = createMockRegistry();
+        const thirdParty = 'C:\\ThirdParty\\shared.json';
+        regMissing.map.set(chromeSharedKey, thirdParty);
+        const uMissing = await unregisterBrowserNativeMessaging('chrome', { manifestDir: manifestDirMissing, launcherPath, ...regMissing });
+        assert.equal(uMissing.ok, false);
+        assert.equal(uMissing.code, 'LEDGER_MISSING');
+        assert.ok(uMissing.skippedUnverifiedKeys.includes(chromeSharedKey));
+        assert.equal(regMissing.map.get(chromeSharedKey), thirdParty);
+
+        const dirMalformed = path.join(tmp, 'ledger-malformed');
+        const manifestDirMalformed = path.join(dirMalformed, 'manifests');
+        fs.mkdirSync(manifestDirMalformed, { recursive: true });
+        fs.writeFileSync(path.join(manifestDirMalformed, 'registration-state.json'), '{"schemaVersion":2,"preExistingKeys":"bad"}', 'utf8');
+        const regMalformed = createMockRegistry();
+        regMalformed.map.set(chromeSharedKey, thirdParty);
+        await assert.rejects(
+          () => unregisterBrowserNativeMessaging('chrome', { manifestDir: manifestDirMalformed, launcherPath, ...regMalformed }),
+          (err) => err && err.code === 'LEDGER_MALFORMED'
+        );
+        assert.equal(regMalformed.map.get(chromeSharedKey), thirdParty);
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
