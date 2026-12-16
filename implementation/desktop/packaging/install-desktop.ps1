@@ -77,6 +77,12 @@ try {
     Copy-Item -Path (Join-Path $srcSub '*') -Destination $dstSub -Recurse -Force -Exclude @('state', '*.log', '*.dpapi.json', '.broker.lock*')
   }
 
+  $InstallMetadata = [ordered]@{
+    sourceRepoRoot = $RepoRoot
+    installedAt = (Get-Date).ToUniversalTime().ToString('o')
+  }
+  $InstallMetadata | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StageDir 'install-metadata.json') -Encoding UTF8
+
   if (Test-Path -LiteralPath $InstallDir) {
     if (Test-Path -LiteralPath $BackupDir) { Remove-Item -Recurse -Force -LiteralPath $BackupDir }
     Move-Item -LiteralPath $InstallDir -Destination $BackupDir

@@ -119,6 +119,8 @@ function validateRequest(msg) {
   return { id, op: msg.op, path: qs ? `/events?${qs}` : '/events' };
 }
 
+const DEFAULT_PRESENCE_KEEPALIVE_MS = 15 * 1000;
+
 function createHostHandler(options = {}) {
   const brokerClient = options.brokerClient || createBrokerClient({
     port: options.port,
@@ -127,11 +129,30 @@ function createHostHandler(options = {}) {
     credentialProvider: options.credentialProvider || createExtensionDpapiCredentialProvider(),
   });
   const pairingStore = options.pairingStore || null;
+  let connectedPresence = null;
   let callerIdentityPromise = options.callerIdentity
     ? Promise.resolve(options.callerIdentity)
     : (typeof options.detectCallerIdentityFn === 'function'
       ? Promise.resolve().then(() => options.detectCallerIdentityFn())
       : null);
+
+  function setConnectedPresence(caller) {
+    if (caller && caller.mode === 'browser' && caller.browserId && caller.extensionId) {
+      connectedPresence = {
+        browserId: caller.browserId,
+        extensionId: caller.extensionId,
+        browserPid: caller.browserPid || null,
+      };
+    }
+  }
+
+  function clearConnectedPresence() {
+    connectedPresence = null;
+  }
+
+  function getConnectedPresence() {
+    return connectedPresence ? { ...connectedPresence } : null;
+  }
 
   async function resolveCaller() {
     if (!pairingStore) return { mode: 'legacy_unscoped' };
@@ -254,8 +275,10 @@ function createHostHandler(options = {}) {
                 browserPid: caller.browserPid,
                 phase: 'CONNECTED',
               });
+              setConnectedPresence(caller);
               effectivePairingState = PAIRING_STATES.PAIRED_CONNECTED;
             } else {
+              clearConnectedPresence();
               effectivePairingState = pairCheck.pairingState;
             }
           }
@@ -284,6 +307,7 @@ function createHostHandler(options = {}) {
             hostPid: process.pid,
             browserPid: caller.browserPid,
           });
+          setConnectedPresence(caller);
           return {
             id: validated.id,
             ok: true,
@@ -297,6 +321,7 @@ function createHostHandler(options = {}) {
           extensionId: caller.extensionId,
         });
         if (!pairCheck.ok) {
+          clearConnectedPresence();
           if (validated.op === 'health' && pairCheck.pairingState !== PAIRING_STATES.PAIRING_INVALID) {
             const avail = await queryBrokerAvailabilitySafe();
             return {
@@ -333,6 +358,7 @@ function createHostHandler(options = {}) {
           browserPid: caller.browserPid,
           phase: 'CONNECTED',
         });
+        setConnectedPresence(caller);
       }
 
       const res = await brokerClient.requestGet(validated.path);
@@ -382,7 +408,7 @@ function createHostHandler(options = {}) {
     }
   }
 
-  return { handleMessage, resolveCaller };
+  return { handleMessage, resolveCaller, getConnectedPresence, clearConnectedPresence };
 }
 
 function runStdioHost(options = {}) {
@@ -395,10 +421,60 @@ function runStdioHost(options = {}) {
   const pairingStore = options.pairingStore !== undefined
     ? options.pairingStore
     : (options.enablePairingStore === true ? createBrowserPairingStore() : null);
-  const { handleMessage, resolveCaller } = createHostHandler({ ...options, pairingStore });
+  const { handleMessage, resolveCaller, getConnectedPresence, clearConnectedPresence } = createHostHandler({ ...options, pairingStore });
 
   let brokenPipe = false;
+  let closing = false;
+  let keepaliveInFlight = false;
+  let keepaliveTimer = null;
   let queue = Promise.resolve();
+
+  const keepaliveMs = Number.isInteger(options.presenceKeepaliveMs) && options.presenceKeepaliveMs > 0
+    ? options.presenceKeepaliveMs
+    : DEFAULT_PRESENCE_KEEPALIVE_MS;
+
+  if (pairingStore && keepaliveMs > 0) {
+    keepaliveTimer = setInterval(async () => {
+      if (closing || keepaliveInFlight || stdin.destroyed || stdin.readableEnded) return;
+      const active = getConnectedPresence();
+      if (!active) return;
+      keepaliveInFlight = true;
+      try {
+        const pairCheck = await pairingStore.verifyCallerPairing({
+          browserId: active.browserId,
+          extensionId: active.extensionId,
+        });
+        if (!pairCheck || !pairCheck.ok) {
+          clearConnectedPresence();
+          return;
+        }
+        if (closing || stdin.destroyed || stdin.readableEnded) return;
+        await pairingStore.touchPresence({
+          browserId: active.browserId,
+          extensionId: active.extensionId,
+          hostPid: process.pid,
+          browserPid: active.browserPid,
+          phase: 'CONNECTED',
+        });
+      } catch {
+        // Leave state untouched on transient I/O errors; next tick will retry while pipe stays open.
+      } finally {
+        keepaliveInFlight = false;
+      }
+    }, keepaliveMs);
+    if (typeof keepaliveTimer.unref === 'function') {
+      keepaliveTimer.unref();
+    }
+  }
+
+  function stopKeepalive() {
+    closing = true;
+    clearConnectedPresence();
+    if (keepaliveTimer) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  }
 
   function logErr(msg) {
     try {
@@ -463,24 +539,32 @@ function runStdioHost(options = {}) {
     }
   });
 
-  async function cleanupPresenceOnExit() {
-    if (!pairingStore || typeof resolveCaller !== 'function') return;
-    try {
-      const caller = await resolveCaller();
-      if (caller && caller.mode === 'browser' && caller.browserId) {
-        await pairingStore.clearPresence(caller.browserId, process.pid);
-      }
-    } catch {}
+  let cleanupPromise = null;
+  function cleanupPresenceOnExit() {
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        if (!pairingStore || typeof resolveCaller !== 'function') return;
+        try {
+          const caller = await resolveCaller();
+          if (caller && caller.mode === 'browser' && caller.browserId) {
+            await pairingStore.clearPresence(caller.browserId, process.pid);
+          }
+        } catch {}
+      })();
+    }
+    return cleanupPromise;
   }
 
   return new Promise((resolve) => {
     stdin.on('end', () => {
+      stopKeepalive();
       if (decoder.hasPendingBytes()) {
         logErr('EOF reached with incomplete Native Messaging frame.');
       }
       queue.finally(() => cleanupPresenceOnExit().finally(() => resolve()));
     });
     stdin.on('close', () => {
+      stopKeepalive();
       queue.finally(() => cleanupPresenceOnExit().finally(() => resolve()));
     });
   });

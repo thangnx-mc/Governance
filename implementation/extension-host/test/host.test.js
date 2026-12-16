@@ -1386,3 +1386,68 @@ test('GOV-P2-4.7-C2: host.js propagates EXTENSION_DISABLED (403) across health, 
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('GOV-P2-4.7-C2-R1-C5: runStdioHost refreshes CONNECTED presence while stdin stays open and clears it on close', async () => {
+  const { PassThrough } = require('node:stream');
+  const { PAIRING_STATES } = require('../src/browser-pairing');
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+
+  let touchCount = 0;
+  let clearCount = 0;
+  let lastTouchPhase = null;
+  let pairedOk = true;
+  const mockPairingStore = {
+    async resolveBrowserStatus() {
+      return {
+        pairingState: pairedOk ? PAIRING_STATES.PAIRED_OFFLINE : PAIRING_STATES.UNPAIRED,
+      };
+    },
+    async verifyCallerPairing() {
+      return pairedOk
+        ? { ok: true, pairingState: PAIRING_STATES.PAIRED_CONNECTED }
+        : { ok: false, code: 'BROWSER_NOT_PAIRED', pairingState: PAIRING_STATES.UNPAIRED };
+    },
+    async touchPresence({ phase }) {
+      touchCount += 1;
+      lastTouchPhase = phase;
+    },
+    async clearPresence() {
+      clearCount += 1;
+    },
+  };
+
+  const hostPromise = runStdioHost({
+    stdin,
+    stdout,
+    stderr,
+    pairingStore: mockPairingStore,
+    callerIdentity: {
+      mode: 'browser',
+      browserId: 'edge',
+      extensionId: 'oedbgdahjdbpahemcfnmjcleccdhlgpi',
+      browserPid: 12345,
+    },
+    presenceKeepaliveMs: 40,
+    brokerClient: {
+      requestGet: async () => ({ data: { ok: true, paused: false, count: 0, petEnabled: true, browserExtensionEnabled: true } }),
+    },
+  });
+
+  stdin.write(encodeMessage({ id: 'ps-1', op: 'pairing.status' }));
+  await new Promise((r) => setTimeout(r, 170));
+
+  assert.ok(touchCount >= 3, `Expected keepalive to refresh presence while idle (got ${touchCount})`);
+  assert.equal(lastTouchPhase, 'CONNECTED');
+
+  // Revoking pairing stops keepalive refreshes (fail-closed)
+  pairedOk = false;
+  const countBeforeRevoke = touchCount;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(touchCount, countBeforeRevoke, 'Keepalive must stop when pairing is no longer valid');
+
+  stdin.end();
+  await hostPromise;
+  assert.equal(clearCount, 1, 'Presence must be cleared on stdin close');
+});

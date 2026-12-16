@@ -134,12 +134,97 @@ function getDefaultLauncherPath() {
   return path.resolve(__dirname, '..', 'bin', 'governance-broker-host.cmd');
 }
 
-function getDefaultExtensionPaths() {
-  const repoExt = path.resolve(__dirname, '..', '..', 'browser-extension');
-  const repoChromiumExt = path.join(repoExt, 'packages', 'chromium');
-  const installedExt = path.join(getDefaultLocalAppData(), 'Governance', 'Desktop', 'implementation', 'browser-extension');
-  const installedChromiumExt = path.join(installedExt, 'packages', 'chromium');
-  return [repoExt, repoChromiumExt, installedExt, installedChromiumExt];
+function isValidGovernanceExtensionDir(dirPath) {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) return false;
+  const manifestPath = path.join(path.resolve(dirPath.trim()), 'manifest.json');
+  try {
+    if (!fs.existsSync(manifestPath)) return false;
+    const raw = fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '');
+    const manifest = JSON.parse(raw);
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return false;
+    if (manifest.manifest_version !== 3) return false;
+    if (typeof manifest.name !== 'string' || !/governance/i.test(manifest.name)) return false;
+    if (!Array.isArray(manifest.permissions) || !manifest.permissions.includes('nativeMessaging')) return false;
+    const bg = manifest.background;
+    if (!bg || typeof bg !== 'object' || Array.isArray(bg)) return false;
+    const hasWorker = typeof bg.service_worker === 'string' && bg.service_worker.replace(/\\/g, '/') === 'src/background.js';
+    const hasScripts = Array.isArray(bg.scripts) && bg.scripts.some((s) => typeof s === 'string' && s.replace(/\\/g, '/') === 'src/background.js');
+    return hasWorker || hasScripts;
+  } catch {
+    return false;
+  }
+}
+
+function getDefaultExtensionPaths(options = {}) {
+  const candidates = [];
+  const seen = new Set();
+  const addPair = (repoRoot) => {
+    if (typeof repoRoot !== 'string' || !repoRoot.trim()) return;
+    const extDir = path.resolve(repoRoot.trim(), 'implementation', 'browser-extension');
+    const chromiumDir = path.join(extDir, 'packages', 'chromium');
+    for (const p of [extDir, chromiumDir]) {
+      const key = p.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        candidates.push(p);
+      }
+    }
+  };
+  const addExtDir = (extDir) => {
+    if (typeof extDir !== 'string' || !extDir.trim()) return;
+    const resolved = path.resolve(extDir.trim());
+    const chromiumDir = path.join(resolved, 'packages', 'chromium');
+    for (const p of [resolved, chromiumDir]) {
+      const key = p.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        candidates.push(p);
+      }
+    }
+  };
+
+  // 1. __dirname-relative implementation/browser-extension (+ packages/chromium)
+  addExtDir(path.resolve(__dirname, '..', '..', 'browser-extension'));
+
+  // 2. Installed Desktop location (+ packages/chromium)
+  const desktopRoot = options.desktopInstallDir
+    ? path.resolve(options.desktopInstallDir)
+    : path.join(getDefaultLocalAppData(), 'Governance', 'Desktop');
+  addPair(desktopRoot);
+
+  // 3. sourceRepoRoot recorded by install-desktop.ps1 in install-metadata.json
+  const metadataPath = options.installMetadataPath
+    ? path.resolve(options.installMetadataPath)
+    : path.join(desktopRoot, 'install-metadata.json');
+  try {
+    if (fs.existsSync(metadataPath)) {
+      const meta = JSON.parse(fs.readFileSync(metadataPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (meta && typeof meta.sourceRepoRoot === 'string' && meta.sourceRepoRoot.trim()) {
+        addPair(meta.sourceRepoRoot);
+      }
+    }
+  } catch {}
+
+  // 4. Optional explicit GOVERNANCE_REPO_ROOT env var
+  const envRepoRoot = options.repoRoot || process.env.GOVERNANCE_REPO_ROOT;
+  if (typeof envRepoRoot === 'string' && envRepoRoot.trim()) {
+    addPair(envRepoRoot);
+  }
+
+  // 5. Fallback: derive repo root from existing verified Edge Native Messaging manifest launcher path
+  const manifestDir = options.manifestDir ? path.resolve(options.manifestDir) : getDefaultManifestDir();
+  const edgeManifestPath = path.join(manifestDir, BROWSER_ADAPTERS.edge.manifestFileName);
+  try {
+    if (fs.existsSync(edgeManifestPath)) {
+      const edgeManifest = JSON.parse(fs.readFileSync(edgeManifestPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (edgeManifest && edgeManifest.name === HOST_NAME && typeof edgeManifest.path === 'string' && edgeManifest.path.trim()) {
+        const launcherDir = path.dirname(path.resolve(edgeManifest.path.trim()));
+        addExtDir(path.resolve(launcherDir, '..', '..', 'browser-extension'));
+      }
+    }
+  } catch {}
+
+  return candidates;
 }
 
 function resolveAdapter(browserId) {
@@ -174,7 +259,25 @@ function computeChromiumUnpackedExtensionId(extensionDir) {
 function resolveExpectedExtensionIds(browserId, options = {}) {
   const adapter = resolveAdapter(browserId);
   if (Array.isArray(options.expectedExtensionIds) && options.expectedExtensionIds.length > 0) {
-    return Array.from(new Set(options.expectedExtensionIds.map((x) => String(x).trim().toLowerCase()).filter(Boolean)));
+    const out = new Set();
+    for (const raw of options.expectedExtensionIds) {
+      const id = String(raw || '').trim().toLowerCase();
+      if (!id) continue;
+      const isChromium = CHROMIUM_EXT_ID_RE.test(id);
+      const isGecko = GECKO_EXT_ID_RE.test(id);
+      if (!isChromium && !isGecko) {
+        throw new BrowserPairingError('INVALID_EXTENSION_ID', `Invalid extension ID: ${id}`, 400);
+      }
+      if (adapter.family === 'gecko' && isGecko) {
+        out.add(id);
+      } else if (adapter.family !== 'gecko' && isChromium) {
+        out.add(id);
+      }
+    }
+    if (out.size === 0) {
+      throw new BrowserPairingError('INVALID_EXTENSION_ID', `No valid ${adapter.family} extension IDs provided.`, 400);
+    }
+    return Array.from(out);
   }
   if (adapter.family === 'gecko') {
     return [FIREFOX_GECKO_ID];
@@ -183,9 +286,9 @@ function resolveExpectedExtensionIds(browserId, options = {}) {
   if (browserId === 'edge') {
     ids.add(DEFAULT_PINNED_EDGE_EXTENSION_ID);
   }
-  const extDirs = Array.isArray(options.extensionDirs) ? options.extensionDirs : getDefaultExtensionPaths();
+  const extDirs = Array.isArray(options.extensionDirs) ? options.extensionDirs : getDefaultExtensionPaths(options);
   for (const dir of extDirs) {
-    if (dir && fs.existsSync(dir)) {
+    if (dir && fs.existsSync(dir) && isValidGovernanceExtensionDir(dir)) {
       const derived = computeChromiumUnpackedExtensionId(dir);
       if (derived) ids.add(derived);
     }
@@ -1841,6 +1944,8 @@ module.exports = {
   getDefaultManifestDir,
   getDefaultPairingDir,
   getDefaultLauncherPath,
+  getDefaultExtensionPaths,
+  isValidGovernanceExtensionDir,
   resolveAdapter,
   computeChromiumUnpackedExtensionId,
   resolveExpectedExtensionIds,

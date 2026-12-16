@@ -10,6 +10,9 @@ const {
   FIREFOX_GECKO_ID,
   PAIRING_STATES,
   computeChromiumUnpackedExtensionId,
+  getDefaultExtensionPaths,
+  isValidGovernanceExtensionDir,
+  resolveExpectedExtensionIds,
   buildNativeMessagingManifest,
   registerBrowserNativeMessaging,
   unregisterBrowserNativeMessaging,
@@ -1048,6 +1051,115 @@ describe('GOV-P2-4.7-C2-R1: Multi-Browser Adapters, Persistent Pairing & Isolati
         );
         assert.equal(regMalformed.map.get(chromeSharedKey), thirdParty);
       }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('9. C2-R1-C5: Extension path discovery from install-metadata/Edge manifest authorizes both Edge and Opera GX IDs and rejects invalid IDs/dirs', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-pair-c5-'));
+    const fakeDpapi = makeFakeDpapiEnv();
+    const repoRoot = path.join(tmp, 'repo');
+    const repoExt = path.join(repoRoot, 'implementation', 'browser-extension');
+    const repoChromium = path.join(repoExt, 'packages', 'chromium');
+    const desktopRoot = path.join(tmp, 'installed-desktop');
+    const manifestDir = path.join(tmp, 'manifests');
+    const pairingDir = path.join(tmp, 'pairings');
+    const bogusDir = path.join(tmp, 'not-governance-ext');
+    const launcherPath = path.join(repoRoot, 'implementation', 'extension-host', 'bin', 'governance-broker-host.cmd');
+
+    const validManifest = JSON.stringify({
+      manifest_version: 3,
+      name: 'Governance Broker Bridge',
+      version: '1.0.0',
+      permissions: ['nativeMessaging'],
+      background: { service_worker: 'src/background.js', type: 'module' },
+    });
+
+    try {
+      fs.mkdirSync(repoChromium, { recursive: true });
+      fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
+      fs.mkdirSync(desktopRoot, { recursive: true });
+      fs.mkdirSync(manifestDir, { recursive: true });
+      fs.mkdirSync(bogusDir, { recursive: true });
+      fs.writeFileSync(launcherPath, '@echo off\n', 'utf8');
+      fs.writeFileSync(path.join(repoExt, 'manifest.json'), validManifest, 'utf8');
+      fs.writeFileSync(path.join(repoChromium, 'manifest.json'), validManifest, 'utf8');
+      fs.writeFileSync(path.join(bogusDir, 'manifest.json'), JSON.stringify({
+        manifest_version: 3,
+        name: 'Some Unrelated Extension',
+        version: '1.0.0',
+        permissions: ['nativeMessaging'],
+        background: { service_worker: 'bg.js' },
+      }), 'utf8');
+
+      // Non-Governance directory must fail validation and never be authorized
+      assert.equal(isValidGovernanceExtensionDir(repoExt), true);
+      assert.equal(isValidGovernanceExtensionDir(repoChromium), true);
+      assert.equal(isValidGovernanceExtensionDir(bogusDir), false);
+
+      // Invalid/malformed explicit Extension IDs fail closed
+      assert.throws(
+        () => resolveExpectedExtensionIds('opera_gx', { expectedExtensionIds: ['not-a-valid-id'] }),
+        (err) => err && err.code === 'INVALID_EXTENSION_ID'
+      );
+      assert.throws(
+        () => resolveExpectedExtensionIds('opera_gx', { expectedExtensionIds: ['chrome-extension://oedbgdahjdbpahemcfnmjcleccdhlgpi/'] }),
+        (err) => err && err.code === 'INVALID_EXTENSION_ID'
+      );
+
+      // Discovery via install-metadata.json finds both repo extension dirs even when desktopRoot differs
+      const metaPath = path.join(desktopRoot, 'install-metadata.json');
+      fs.writeFileSync(metaPath, JSON.stringify({ sourceRepoRoot: repoRoot }), 'utf8');
+      const discovered = getDefaultExtensionPaths({ desktopInstallDir: desktopRoot, installMetadataPath: metaPath, manifestDir });
+      assert.ok(discovered.includes(repoExt));
+      assert.ok(discovered.includes(repoChromium));
+
+      const edgeExtId = computeChromiumUnpackedExtensionId(repoExt);
+      const operaExtId = computeChromiumUnpackedExtensionId(repoChromium);
+      const bogusExtId = computeChromiumUnpackedExtensionId(bogusDir);
+      const derivedIds = resolveExpectedExtensionIds('opera_gx', {
+        extensionDirs: [repoExt, repoChromium, bogusDir],
+      });
+      assert.ok(derivedIds.includes(edgeExtId));
+      assert.ok(derivedIds.includes(operaExtId));
+      assert.equal(derivedIds.includes(bogusExtId), false, 'Unrelated extension dir must never be authorized');
+
+      // Registering Edge and Opera GX authorizes both IDs simultaneously; unregistering one preserves the other
+      const reg = createMockRegistry();
+      const edgeNm = await registerBrowserNativeMessaging('edge', { manifestDir, launcherPath, extensionDirs: [repoExt, repoChromium], ...reg });
+      const operaNm = await registerBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, extensionDirs: [repoExt, repoChromium], ...reg });
+      assert.equal(edgeNm.status, 'VERIFIED_OK');
+      assert.equal(operaNm.status, 'VERIFIED_OK');
+      assert.ok(edgeNm.allowedExtensionIds.includes(edgeExtId));
+      assert.ok(operaNm.allowedExtensionIds.includes(operaExtId));
+      assert.ok(operaNm.allowedExtensionIds.includes(edgeExtId));
+
+      // Fallback discovery via existing Edge manifest path when install-metadata.json is absent
+      fs.unlinkSync(metaPath);
+      const fromEdgeManifest = getDefaultExtensionPaths({ desktopInstallDir: desktopRoot, installMetadataPath: metaPath, manifestDir });
+      assert.ok(fromEdgeManifest.includes(repoExt));
+      assert.ok(fromEdgeManifest.includes(repoChromium));
+
+      // Unregistering Opera GX preserves Edge registration and existing Edge pairing
+      const store = createBrowserPairingStore({
+        pairingDir,
+        manifestDir,
+        launcherPath,
+        extensionDirs: [repoExt, repoChromium],
+        ...reg,
+        ...fakeDpapi,
+        autoMigrateExistingEdge: false,
+        detectInstalledFn: async () => ({ installed: true, executablePath: 'mock.exe' }),
+        inspectProcessFn: async (pid) => ({ status: pid === process.pid ? 'FOUND' : 'NOT_FOUND', exists: pid === process.pid }),
+      });
+      await store.startPairing('edge');
+      const ce = await store.discoverPendingChallenge({ browserId: 'edge', extensionId: edgeExtId });
+      await store.completePairing({ browserId: 'edge', extensionId: edgeExtId, challengeId: ce.challengeId, nonce: ce.nonce, hostPid: process.pid });
+
+      await unregisterBrowserNativeMessaging('opera_gx', { manifestDir, launcherPath, ...reg });
+      assert.equal((await inspectBrowserNativeMessaging('edge', { manifestDir, extensionDirs: [repoExt, repoChromium], ...reg })).status, 'VERIFIED_OK');
+      assert.equal((await store.resolveBrowserStatus('edge')).pairingState, PAIRING_STATES.PAIRED_CONNECTED);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
