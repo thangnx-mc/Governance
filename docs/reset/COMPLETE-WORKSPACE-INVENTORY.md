@@ -1,8 +1,8 @@
-# Complete Workspace Inventory (`GOV-RESET-P0-C1-R1`)
+# Complete Workspace Inventory (`GOV-RESET-P0-C1-R2`)
 
 **Owner:** Project Owner  
-**Purpose:** Human-readable summary of the complete Governance repository, `C:\PROJECT\broker-test`, build outputs, and `%LOCALAPPDATA%\Governance` read-only audit. Machine-readable manifest: [WORKSPACE-INVENTORY.json](WORKSPACE-INVENTORY.json) (`schemaVersion: 2`, `49` entries).  
-**Status:** `AUTHORITATIVE — P0-C1-R1 AUDIT`  
+**Purpose:** Human-readable summary of the complete Governance repository, `C:\PROJECT\broker-test`, build outputs, and `%LOCALAPPDATA%\Governance` read-only audit. Machine-readable manifest: [WORKSPACE-INVENTORY.json](WORKSPACE-INVENTORY.json) (`schemaVersion: 2`, `50` entries).  
+**Status:** `AUTHORITATIVE — P0-C1-R2 AUDIT`  
 **Last Updated:** `2026-12-17`
 
 ---
@@ -30,6 +30,7 @@
 | `implementation/extension-host/manifests` | `SOURCE` | 2 | 649 | Obsolete candidate post-migration | `FREEZE` | Static NM manifest templates |
 | `implementation/extension-host/test` | `TEST` | 3 | 156,848 | Historical tests only | `FREEZE` | Extension-host & pairing tests |
 | `implementation/browser-extension/src` | `SOURCE` | 5 | 56,273 | Obsolete candidate post-migration | `FREEZE` | Extension source; C2-R1 stopped |
+| `implementation/browser-extension/bin` | `SOURCE` | 1 | 5,939 | Obsolete candidate post-migration | `FREEZE` | `build-extension.mjs`; no live runtime dependency |
 | `implementation/browser-extension/manifests` | `SOURCE` | 2 | 1,391 | Obsolete candidate post-migration | `FREEZE` | Chromium & Firefox MV3 source manifests |
 | `implementation/browser-extension/packages/chromium` | `GENERATED_ARTIFACT` | 6 | 56,893 | Installer manifest dependency only | `FREEZE` | `packages/chromium/manifest.json` checked by `install-desktop.ps1` (not Core runtime) |
 | `implementation/browser-extension/packages/firefox` | `GENERATED_ARTIFACT` | 6 | 57,044 | Obsolete candidate post-migration | `FREEZE` | Firefox not installed; no runtime or installer dependency |
@@ -61,7 +62,7 @@
 | `state\tasks.json` | 37 B (`{"paused":false,"tasks":[]}`) | Non-Git | No unique user data |
 | `state\logs\broker.log` | 50 B (`2026-12-03T06:50:13Z`) | — | No unique runtime data |
 
-- **Machine-Readable State:** `proposedAction: "REMOVE_PENDING_OWNER_APPROVAL"`, `approvalRequired: true`, `executableWithoutApproval: false`. Left untouched in `GOV-RESET-P0-C1-R1`.
+- **Machine-Readable State:** `proposedAction: "REMOVE_PENDING_OWNER_APPROVAL"`, `approvalRequired: true`, `executableWithoutApproval: false`. Left untouched in `GOV-RESET-P0-C1-R2`.
 
 ---
 

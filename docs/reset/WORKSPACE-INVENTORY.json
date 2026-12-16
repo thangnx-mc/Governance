@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
-  "generatedAtUtc": "2026-12-16T22:10:00Z",
-  "baselineCommit": "0964420d00a8094664ef52272bbad2ed3e39dfb2",
+  "generatedAtUtc": "2026-12-16T22:15:00Z",
+  "baselineCommit": "4a83c817c29618364976e440bb1dc2ac7b1887ac",
   "validClassifications": [
     "SOURCE",
     "DOCUMENTATION",
@@ -549,6 +549,22 @@
       "approvalRequired": false,
       "proposedAction": "FREEZE",
       "evidence": "Shared extension source; C2-R1 development stopped per Owner reset",
+      "confidence": "HIGH"
+    },
+    {
+      "path": "C:\\PROJECT\\Governance\\implementation\\browser-extension\\bin",
+      "classification": "SOURCE",
+      "gitStatus": "TRACKED",
+      "fileCount": 1,
+      "bytes": 5939,
+      "lastModifiedUtc": "2026-12-10T09:45:33Z",
+      "dependencies": ["implementation/browser-extension/src", "implementation/browser-extension/manifests"],
+      "activeRuntimeUse": false,
+      "legacyNecessity": "OBSOLETE_CANDIDATE_POST_MIGRATION",
+      "verificationSource": "GIT_AND_LOCAL",
+      "approvalRequired": false,
+      "proposedAction": "FREEZE",
+      "evidence": "build-extension.mjs generates packages/chromium and packages/firefox; no live runtime dependency",
       "confidence": "HIGH"
     },
     {

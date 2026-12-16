@@ -9,7 +9,7 @@
 
 | Phase | Name | Goal | Status |
 |---|---|---|---|
-| **P0 / P0-C1** | **Reset, Complete Workspace Audit & Canonical Docs (`GOV-RESET-P0`, `GOV-RESET-P0-C1`, `C1-R1`)** | Inventory repo/runtime, audit `broker-test` & legacy necessity, reconstruct canonical `docs/`, freeze legacy `implementation/`, archive legacy docs/reports, establish `.gitignore` | `IN PROGRESS (P0-C1-R1 ACTIVE UNTIL REVIEWED & APPROVED)` |
+| **P0 / P0-C1** | **Reset, Complete Workspace Audit & Canonical Docs (`GOV-RESET-P0`, `GOV-RESET-P0-C1/R1/R2`)** | Inventory repo/runtime, audit `broker-test` & legacy necessity, reconstruct canonical `docs/`, freeze legacy `implementation/`, archive legacy docs/reports, establish `.gitignore` | `IN PROGRESS (P0-C1-R2 ACTIVE UNTIL REVIEWED & APPROVED)` |
 | **P1** | **Core Platform & Project/Task Store Design** | Specify Governance Core APIs, Task Inbox schema, and local storage layout | `PLANNED` |
 | **P2** | **Native Desktop Workspace MVP** | Build the new native Windows workspace, Kanban/Phase views, and execution monitor | `PLANNED` |
 | **P3** | **Multi-Provider Chat & Role Orchestration** | Add multi-provider conversations, configurable agent roles, and CLI/Desktop adapters | `PLANNED` |

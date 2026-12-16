@@ -17,7 +17,7 @@
 | `ARCHIVE` | `reports/agentloop/` and `reports/architecture/` | `git mv` to `reports/archive/legacy-v1/agentloop/` and `reports/archive/legacy-v1/architecture/` + add `README.md` | Preserves immutable P1/P2 audit history while clearing `reports/` for post-reset reports | `git mv reports/archive/legacy-v1/* reports/` |
 | `FREEZE` | `implementation/*` (`broker`, `owner-console`, `desktop`, `extension-host`, `browser-extension`) | Add `implementation/LEGACY-FREEZE.md`; keep all source files intact | All 5 components are actively referenced by installed Desktop, live Broker `33704`, live host `33652`, or regression tests | Remove `implementation/LEGACY-FREEZE.md` |
 | `REMOVE` (Source) | **None (0 source files removed)** | N/A | Dependency analysis proved all 5 `implementation/` subtrees are active or required by `install-desktop.ps1` / rollback | N/A |
-| `KEEP` / `REMOVE (PENDING OWNER)` | `C:\PROJECT\agentloop-test` (KEEP), `C:\PROJECT\broker-test` (REMOVE pending Owner approval), `%LOCALAPPDATA%\Governance\` (KEEP) | Untouched in P0/P0-C1 | `agentloop-test` runs live MCP processes (`25828`, `10032`, `33120`); `broker-test` is fully superseded by `implementation/broker/` with `0` references; `%LOCALAPPDATA%\Governance` holds live production state | N/A |
+| `KEEP` / `REMOVE_PENDING_OWNER_APPROVAL` | `C:\PROJECT\agentloop-test` (KEEP), `C:\PROJECT\broker-test` (`REMOVE_PENDING_OWNER_APPROVAL`), `%LOCALAPPDATA%\Governance\` (KEEP) | Untouched in P0/P0-C1/R1/R2 | `agentloop-test` runs live MCP processes (`25828`, `10032`, `33120`); `broker-test` is fully superseded by `implementation/broker/` with `0` references; `%LOCALAPPDATA%\Governance` holds live production state | N/A |
 
 ---
 
@@ -25,7 +25,7 @@
 
 | Target | Classification | Reason Intentionally Skipped |
 |---|---|---|
-| `C:\PROJECT\broker-test` (8 files, 304,793 B) | `SOURCE` / `RUNTIME_STATE` | Outside `C:\PROJECT\Governance`; recommended `REMOVE (PENDING OWNER APPROVAL)` rather than silent deletion |
+| `C:\PROJECT\broker-test` (8 files, 304,793 B) | `SOURCE` / `RUNTIME_STATE` | Outside `C:\PROJECT\Governance`; encoded as `REMOVE_PENDING_OWNER_APPROVAL` (`approvalRequired: true`), not an immediately executable removal |
 | `implementation/desktop/packaging/dist` (12 files, 727,709 B) | `BUILD_OUTPUT` | Gitignored; required by `install-desktop.ps1` without forcing a rebuild |
 | `implementation/desktop/{src,tests}/**/bin,obj` (610 files, 18.78 MB) | `BUILD_OUTPUT` | Gitignored; retained to preserve frozen `.NET` build state |
 | `%LOCALAPPDATA%\Governance\Desktop.backup-{14888,21456,38824}` & `owner-console/*.stale.*.bak` | `BACKUP` / `RUNTIME_STATE` | Outside repo under `%LOCALAPPDATA%\Governance`; production appdata must not be modified |
