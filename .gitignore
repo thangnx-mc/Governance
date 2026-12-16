@@ -1,0 +1,27 @@
+# Secrets & DPAPI credentials (never commit)
+*.dpapi.json
+.env
+.env.*
+!.env.example
+
+# Local runtime state, locks, and logs
+implementation/broker/state/
+**/state/.broker.lock
+.broker.lock*
+.launcher.lock*
+.pairings.lock*
+*.log
+
+# Build outputs, caches, and installer staging/backups
+**/bin/Debug/
+**/bin/Release/
+**/obj/
+TestResults/
+node_modules/
+implementation/desktop/packaging/dist/
+.install-backups/
+.pending-updates/
+.install-transaction.json
+.vs/
+*.user
+*.suo

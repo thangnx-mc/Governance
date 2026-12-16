@@ -1,0 +1,46 @@
+# Governance Canonical Documentation
+
+**Owner:** Project Owner  
+**Purpose:** Authoritative documentation index and source-of-truth rules for the Governance Personal AI Operations Platform.  
+**Status:** `AUTHORITATIVE`  
+**Last Updated:** `2026-12-17`
+
+---
+
+## Source-of-Truth Rules
+
+1. **Single Source of Truth:** Each topic has one authoritative document below. Do not duplicate requirements, architecture, or roadmaps across multiple files.
+2. **Git Exchange Channel:** Until the Governance MCP Gateway is implemented, **Git** is the official documentation and review exchange channel between Owner, ChatGPT Architect/Planner/Reviewer, and Antigravity Desktop Agent. Chat messages are not authoritative project state.
+3. **Update In Place:** Living documents are updated in place when Owner decisions change. Historical pre-reset docs live under [docs/archive/legacy-v1/](archive/legacy-v1/README.md) and are **not authoritative**.
+
+---
+
+## Canonical Index
+
+### Product
+- [Product Constitution](product/PRODUCT-CONSTITUTION.md) — Mission, identity, and non-negotiable product boundaries.
+- [Product Requirements](product/PRODUCT-REQUIREMENTS.md) — Functional and non-functional requirements for the target platform.
+- [User Experience Principles](product/USER-EXPERIENCE-PRINCIPLES.md) — Consumer-grade UX standards and control principles.
+
+### Architecture
+- [Target Architecture](architecture/TARGET-ARCHITECTURE.md) — High-level platform topology and component responsibilities.
+- [Component Boundaries](architecture/COMPONENT-BOUNDARIES.md) — Strict isolation between UI, orchestration, MCP Gateway, providers, and frozen legacy v1.
+- [Data and Storage Architecture](architecture/DATA-AND-STORAGE-ARCHITECTURE.md) — Local-first persistence, project records, secrets, and ignore boundaries.
+- [Security and Permission Model](architecture/SECURITY-AND-PERMISSION-MODEL.md) — Loopback isolation, DPAPI, policy-gated automation, and least privilege.
+
+### Operations
+- [Operating Rules](operations/OPERATING-RULES.md) — Binding rules for Owner, Architect/Reviewer, and Executor.
+- [Agent Execution Policy](operations/AGENT-EXECUTION-POLICY.md) — Binding Antigravity Desktop Agent executor rule and role separation.
+- [MCP Access Policy](operations/MCP-ACCESS-POLICY.md) — Current Git-only boundary and target ChatGPT Web MCP Gateway permissions.
+- [Task Contract](operations/TASK-CONTRACT.md) — Mandatory fields, scope discipline, and acceptance criteria for every task.
+- [Project Lifecycle](operations/PROJECT-LIFECYCLE.md) — Kanban task flow, Scrum-style phases, and Owner change impact analysis.
+
+### Planning & Decisions
+- [Roadmap](planning/ROADMAP.md) — Long-term strategic phases from Reset (`P0`) to Personal AI Operations Platform.
+- [Phase Plan](planning/PHASE-PLAN.md) — Current phase breakdown, entry/exit criteria, and dependencies.
+- [ADR Index](decisions/ADR-INDEX.md) — Index of binding Architecture Decision Records.
+
+### Reset & Legacy Reference (`GOV-RESET-P0`)
+- [Project Inventory](reset/PROJECT-INVENTORY.md) — Complete archaeology inventory of `C:\PROJECT\Governance` and related local paths.
+- [Legacy Architecture Map](reset/LEGACY-ARCHITECTURE-MAP.md) — Frozen v1 runtime/source map and test commands.
+- [Repository Cleanup Plan](reset/REPOSITORY-CLEANUP-PLAN.md) — Auditable cleanup actions, zero-removal evidence, and rollback plan.
