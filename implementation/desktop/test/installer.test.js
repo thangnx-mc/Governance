@@ -377,7 +377,15 @@ describe('GOV-P2-4.7-C2-R1-C6: Broker-Safe Transactional Desktop Installer', () 
       fs.unlinkSync(path.join(installDir, 'implementation', 'broker', 'src', 'broker.js'));
       assert.equal(fs.existsSync(path.join(installDir, 'implementation', 'broker', 'src', 'broker.js')), false);
 
-      // Run v2 installer while Broker is alive:
+      // 3a. Prove seeded Broker file is journaled and rolled back cleanly on post-promote failure (no untracked partial files)
+      const rSeedRollback = await runInstaller(installDir, repoV2, ['-FaultInject', 'MissingCoreAfterPromote']);
+      assert.notEqual(rSeedRollback.exitCode, 0, 'MissingCoreAfterPromote while Broker active must fail');
+      assert.equal(brokerProc.exitCode, null, 'Live Broker must remain alive during failed deployment rollback');
+      assert.equal(sha256File(holdScript), v1McpHash, 'Existing live Broker file must NOT be overwritten on rollback');
+      assert.equal(fs.existsSync(path.join(installDir, 'implementation', 'broker', 'src', 'broker.js')), false, 'Seeded broker.js must be rolled back cleanly');
+      assert.equal(fs.existsSync(path.join(installDir, '.install-transaction.json')), false, 'Transaction journal must be cleaned up after rollback');
+
+      // 3b. Run v2 installer while Broker is alive:
       // - Must NOT kill Broker or overwrite live broker-mcp.js
       // - Must seed missing broker.js so Host Core-file validation passes
       // - Must stage .pending-updates/broker/ for deferred Broker upgrade
