@@ -1,14 +1,14 @@
 # Target Architecture
 
 **Owner:** Project Owner  
-**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`[PROPOSED — PENDING OWNER APPROVAL]`).  
-**Status:** `AUTHORITATIVE — TARGET ARCHITECTURE`  
+**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`[PROPOSED — PENDING REVIEW & OWNER APPROVAL]`).  
+**Status:** `AUTHORITATIVE — P1-R1 TARGET ARCHITECTURE`  
 **Last Updated:** `2026-12-17`
 
 ---
 
 > [!IMPORTANT]
-> This document describes the **target architecture** (not yet implemented). The current runnable system is the frozen v1 architecture in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed MVP contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
+> This document describes the **target architecture** (not yet implemented). The current runnable system is the frozen v1 architecture in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
 
 ## 1. MVP Vertical Slice Topology (`P1`)
 
@@ -23,14 +23,14 @@
 |  - Project Registry (canonical paths) & Task Inbox Validator      |
 |  - Local Evidence Collector (OBSERVED/NOT_OBSERVED/UNKNOWN/STALE/ERROR)
 |  - Minimal MCP Gateway (127.0.0.1:<port>/mcp, Streamable HTTP)    |
-|  - Local OAuth 2.1 + PKCE Server (DPAPI-protected signing key)    |
 +----------------+---------------------------------+----------------+
                  |                                 |
-    Owner Approves Task               Outbound-Only HTTPS Tunnel
-                 |                    (cloudflared / Tailscale Funnel)
-                 v                                 |
-    Antigravity Desktop Agent                      v
-      (Sole Authorized Executor)          ChatGPT Web (Remote HTTPS)
+    Owner Approves Task               Primary: openai/tunnel-client
+                 |                    (Outbound HTTPS to api.openai.com)
+                 v                    [Fallback: Cloudflare/Tailscale + OAuth 2.1]
+    Antigravity Desktop Agent                      |
+      (Sole Authorized Executor)                   v
+                                          ChatGPT Web (Remote)
 ```
 
 ## 2. Migration Boundary

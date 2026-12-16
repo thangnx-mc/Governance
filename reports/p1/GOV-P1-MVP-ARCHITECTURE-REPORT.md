@@ -1,30 +1,26 @@
-# GOV-P1 — MVP Architecture & Delivery Acceleration Report
+# GOV-P1 — MVP Architecture & Delivery Acceleration Report (`R1`)
 
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`  
-**Baseline:** `dc78c64f67de9b2859b4b7886366cf62a5cf81fd` (`origin/main`)  
+**Task Lineage:** `GOV-P1` (`01c9bc56f96ad1a3e560f7985abe9102aebc6ee8`) → `GOV-P1-R1`  
 **Last Updated:** `2026-12-17`
 
 ---
 
-## 1. Governance Updates Recorded
-- Recorded Owner approval and closure of `GOV-RESET-P0` (`b111a67`) and `GOV-RESET-P0-C1/R1/R2` (`0964420`, `4a83c81`, `dc78c64`).
-- Activated `P1` (MVP Architecture & Vertical Slice) in [ROADMAP.md](../../docs/planning/ROADMAP.md) and [PHASE-PLAN.md](../../docs/planning/PHASE-PLAN.md).
-- Preserved `C:\PROJECT\broker-test` untouched (removal NOT authorized; `ADR-010`), and preserved all frozen `implementation/` source, `%LOCALAPPDATA%\Governance`, DPAPI credentials, pairings, backups, and `AgentLoop`.
+## 1. Authoritative OpenAI Connectivity & Plan Findings
+- **Verified Official Sources:**
+  - `https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt`
+  - `https://github.com/openai/tunnel-client` (`docs/onboarding.md`, `docs/permissions.md`, `docs/connectors.md`)
+- **Correction:** OpenAI **Secure MCP Tunnel (`openai/tunnel-client`)** IS officially supported for ChatGPT Web (`Connection: Tunnel`, `tunnel_id`) alongside public HTTPS MCP URLs.
+- **Plan/Workspace Constraint:** Custom MCP connectors on ChatGPT Web are documented for **ChatGPT Business, Enterprise, and Edu** workspaces (`Create plugins with MCPs` / Developer Mode) and require OpenAI Platform Org `Tunnels Read + Manage` / `Use` permissions. Access and zero cost are **not** assumed without verification (`GOV-P1-0` gate).
 
-## 2. ChatGPT Web ↔ Local MCP Feasibility Findings
-- **Verified Platform Constraints:** ChatGPT Web initiates MCP calls from OpenAI cloud servers; `localhost`/`127.0.0.1` is unreachable. ChatGPT Web requires a publicly reachable **HTTPS** `/mcp` endpoint using **Streamable HTTP** and **OAuth 2.1 + PKCE** for private data/write tools.
-- **Selected Zero-Cost Architecture:** Loopback MCP Gateway (`127.0.0.1:<port>/mcp`) + Local OAuth 2.1/PKCE server (DPAPI-protected signing key) + Owner-enabled outbound-only HTTPS tunnel (**Cloudflare Quick Tunnel** `*.trycloudflare.com` for immediate zero-account testing; **Cloudflare Named Tunnel** or **Tailscale Funnel** for stable URL). Git remains the fallback channel.
-- **Unverified Item:** OpenAI Secure MCP Tunnel (`openai/tunnel-client`) support for ChatGPT Web custom connectors vs. Responses/Agents API is marked `[REQUIRES EXTERNAL VERIFICATION]`.
+## 2. Tunnel Comparison & Corrected Authentication Decision
+- **Preferred Option:** **OpenAI Secure MCP Tunnel (`openai/tunnel-client`)** — outbound-only HTTPS (`443` to `api.openai.com`), official Windows `tunnel-client-runtime.exe`, no public URL exposed. When used, Governance does **not** need a local OAuth 2.1 Authorization Server (uses DPAPI-protected local shared secret or stdio isolation).
+- **Fallback Options:** **Cloudflare Quick/Named Tunnel** and **Tailscale Funnel** — require public HTTPS `/mcp` exposure and therefore trigger Governance's conditional **OAuth 2.1 + PKCE** server (`15 min` access token, `7-day` rotating refresh token with `offline_access`, `/oauth/revoke`, DPAPI + `CurrentUser + SYSTEM` ACLs).
 
-## 3. Architecture Decisions & MVP Task Breakdown
-- Added `ADR-006` through `ADR-010` in [ADR-INDEX.md](../../docs/decisions/ADR-INDEX.md) and full contracts in [MVP-CONTRACTS-AND-CONNECTIVITY.md](../../docs/architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md).
-- Ordered MVP tasks (`P1-1` → `P1-5`) in [PHASE-PLAN.md](../../docs/planning/PHASE-PLAN.md):
-  1. `GOV-P1-1`: Core Local Store, Project Registry & Task Inbox Validator.
-  2. `GOV-P1-2`: Local Evidence Collector (`OBSERVED`, `NOT_OBSERVED`, `UNKNOWN`, `STALE`, `ERROR`).
-  3. `GOV-P1-3`: Minimal MCP Gateway (Streamable HTTP + OAuth 2.1 + Path Jail).
-  4. `GOV-P1-4`: Outbound HTTPS Tunnel Adapter & ChatGPT Web E2E Verification.
-  5. `GOV-P1-5`: Native Desktop Workspace MVP (direct launch without mandatory login).
+## 3. Task Inbox Security & Proportionate Threat Model
+- **Server-Owned Identity/Timestamp (`ADR-011`):** `submittedBy` (derived from authenticated principal) and `submittedAtUtc` (generated server-side) are strictly server-owned; caller attempts to supply them are rejected fail-closed (`FORBIDDEN_SERVER_OWNED_FIELD`) and audit-logged. Submissions remain `INBOX_PENDING_OWNER_APPROVAL`.
+- **Threat Model Additions:** `32 KB` payload cap, `10/min` rate limit, `50` pending cap, `(projectId, taskId)` idempotency/conflict (`409`), bounded Local Evidence scope (`<= 64 KB` redacted Governance logs + allowlisted PIDs), explicit DPAPI same-user process threat boundary, and tunnel disconnect/rotation behavior.
 
 ## 4. Validation & Remaining Blockers
-- **Validation:** Verified all canonical docs contain `**Owner:**` and `**Purpose:**`, `0` broken relative Markdown links, `0` frozen source files modified, and `0` runtime/credential changes.
-- **Remaining Blockers before `GOV-P1-1`:** Independent Architect review and Owner approval of `GOV-P1` architecture, plus Owner preference on initial tunnel mode (Cloudflare Quick Tunnel vs. Named Tunnel/Tailscale Funnel).
+- **Validation:** Verified `0` broken relative Markdown links, `0` missing doc metadata (`Owner`/`Purpose`), `0` frozen source files modified, and `0` runtime/`broker-test`/`AgentLoop` changes.
+- **Remaining Blockers before `GOV-P1-1`:** Independent Architect review and Owner approval of `GOV-P1-R1`, followed by `GOV-P1-0` verification of Owner's ChatGPT workspace & OpenAI Platform Org permissions.
