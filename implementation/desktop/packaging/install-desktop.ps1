@@ -12,8 +12,11 @@ param(
   [bool]$CreateStartMenuShortcut = $true,
   [switch]$DryRun,
   [switch]$ApplyPendingBrokerOnly,
+  [switch]$DeferPendingCleanup,
   [ValidateSet('', 'DuringBackup', 'MidPromote', 'DuringValidation', 'InterruptMidPromote')]
   [string]$FaultInject = '',
+  [ValidateSet('', 'TempWriteFail', 'BeforeReplace', 'ReplaceFail', 'AfterReplace', 'InterruptDuringUpdate')]
+  [string]$JournalFaultInject = '',
   [switch]$SimulateBrokerRunning,
   [string]$RepoRootOverride = ''
 )
@@ -40,18 +43,73 @@ function Get-FileSha256([string]$Path) {
   return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
 }
 
-function Write-JsonAtomic([string]$TargetPath, $Object) {
+function Write-JsonAtomic([string]$TargetPath, $Object, [switch]$EnableFaultInject) {
   $dir = Split-Path -Parent $TargetPath
   if (-not (Test-Path -LiteralPath $dir)) {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
   }
-  $tmp = "$TargetPath.tmp.$([System.Diagnostics.Process]::GetCurrentProcess().Id).$([Guid]::NewGuid().ToString('N'))"
+  $uid = "$([System.Diagnostics.Process]::GetCurrentProcess().Id).$([Guid]::NewGuid().ToString('N'))"
+  $tmp = "$TargetPath.tmp.$uid"
+  $prevBak = "$TargetPath.prev.$uid"
   $json = $Object | ConvertTo-Json -Depth 10
-  [System.IO.File]::WriteAllText($tmp, $json, [System.Text.UTF8Encoding]::new($false))
-  if (Test-Path -LiteralPath $TargetPath) {
-    Remove-Item -LiteralPath $TargetPath -Force
+  $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($json)
+  $activeFault = if ($EnableFaultInject) { $JournalFaultInject } else { '' }
+
+  try {
+    $fs = [System.IO.FileStream]::new(
+      $tmp,
+      [System.IO.FileMode]::CreateNew,
+      [System.IO.FileAccess]::Write,
+      [System.IO.FileShare]::None,
+      4096,
+      [System.IO.FileOptions]::WriteThrough
+    )
+    try {
+      if ($activeFault -eq 'TempWriteFail') {
+        $half = [Math]::Max(1, [int]($bytes.Length / 2))
+        $fs.Write($bytes, 0, $half)
+        $fs.Flush($true)
+        throw 'INJECTED_JOURNAL_TEMP_WRITE_FAIL'
+      }
+      $fs.Write($bytes, 0, $bytes.Length)
+      $fs.Flush($true)
+    } finally {
+      $fs.Dispose()
+    }
+
+    if ($activeFault -eq 'BeforeReplace') {
+      throw 'INJECTED_JOURNAL_BEFORE_REPLACE'
+    }
+    if ($activeFault -eq 'InterruptDuringUpdate') {
+      [Environment]::Exit(98)
+    }
+
+    if (Test-Path -LiteralPath $TargetPath) {
+      if ($activeFault -eq 'ReplaceFail') {
+        throw 'INJECTED_JOURNAL_REPLACE_FAIL'
+      }
+      [System.IO.File]::Replace($tmp, $TargetPath, $prevBak, $true)
+      if (Test-Path -LiteralPath $prevBak) {
+        Remove-Item -LiteralPath $prevBak -Force -ErrorAction SilentlyContinue
+      }
+    } else {
+      if ($activeFault -eq 'ReplaceFail') {
+        throw 'INJECTED_JOURNAL_MOVE_FAIL'
+      }
+      [System.IO.File]::Move($tmp, $TargetPath)
+    }
+
+    if ($activeFault -eq 'AfterReplace') {
+      throw 'INJECTED_JOURNAL_AFTER_REPLACE'
+    }
+  } finally {
+    if (Test-Path -LiteralPath $tmp) {
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $prevBak) {
+      Remove-Item -LiteralPath $prevBak -Force -ErrorAction SilentlyContinue
+    }
   }
-  Move-Item -LiteralPath $tmp -Destination $TargetPath -Force
 }
 
 function Get-RelativePathNormalized([string]$BaseDir, [string]$FullPath) {
@@ -163,6 +221,12 @@ function Invoke-TransactionRollback([string]$JournalFile) {
   }
   if (Test-Path -LiteralPath $JournalFile) {
     Remove-Item -LiteralPath $JournalFile -Force
+  }
+  $journalParent = Split-Path -Parent $JournalFile
+  if (Test-Path -LiteralPath $journalParent) {
+    $jName = Split-Path -Leaf $JournalFile
+    Get-ChildItem -LiteralPath $journalParent -Filter "$jName.tmp.*" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $journalParent -Filter "$jName.prev.*" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
   }
 }
 
@@ -318,10 +382,19 @@ if ($ApplyPendingBrokerOnly) {
 
     $journal.status = 'COMMITTED'
     Write-JsonAtomic $JournalPath $journal
-    Remove-Item -LiteralPath $PendingBrokerDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $JournalPath -Force -ErrorAction SilentlyContinue
-    Write-Output "[installer] Applied pending Broker update ($($journal.entries.Count) files)."
+    if ($DeferPendingCleanup) {
+      $pendingMeta | Add-Member -NotePropertyName 'status' -NotePropertyValue 'APPLIED_PENDING_HEALTH' -Force
+      $pendingMeta | Add-Member -NotePropertyName 'backupDir' -NotePropertyValue $BackupDir -Force
+      $pendingMeta | Add-Member -NotePropertyName 'appliedAt' -NotePropertyValue ((Get-Date).ToUniversalTime().ToString('o')) -Force
+      Write-JsonAtomic $PendingBrokerManifestPath $pendingMeta
+      Remove-Item -LiteralPath $JournalPath -Force -ErrorAction SilentlyContinue
+      Write-Output "[installer] Applied pending Broker update ($($journal.entries.Count) files); cleanup deferred until Broker health passes."
+    } else {
+      Remove-Item -LiteralPath $PendingBrokerDir -Recurse -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
+      Remove-Item -LiteralPath $JournalPath -Force -ErrorAction SilentlyContinue
+      Write-Output "[installer] Applied pending Broker update ($($journal.entries.Count) files)."
+    }
     exit 0
   } catch {
     Invoke-TransactionRollback $JournalPath
@@ -441,7 +514,7 @@ try {
 
   # 4. Promote staged files per-file into $InstallDir.
   $journal.status = 'PROMOTING'
-  Write-JsonAtomic $JournalPath $journal
+  Write-JsonAtomic $JournalPath $journal -EnableFaultInject
 
   $promCount = 0
   foreach ($entry in $journal.entries) {

@@ -3,9 +3,12 @@
 // verification, DPAPI multi-role credential loading, isolated child-process environment,
 // authenticated external Broker adoption, graceful shutdown, and Owner-confirmed stale-lock recovery.
 
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { promisify } = require('node:util');
+
+const execFileAsync = promisify(execFile);
 
 const {
   CredentialProviderError,
@@ -99,7 +102,16 @@ function createBrokerSupervisor(options = {}) {
   const brokerPort = Number.isInteger(options.brokerPort)
     ? options.brokerPort
     : Number(process.env.BROKER_PORT || 5761);
-  const brokerRepoRoot = path.resolve(__dirname, '..', '..', 'broker');
+  const brokerRepoRoot = path.resolve(options.brokerRepoRoot || path.join(__dirname, '..', '..', 'broker'));
+  const desktopInstallDir = path.resolve(options.desktopInstallDir || path.resolve(brokerRepoRoot, '..', '..'));
+  const pendingBrokerDir = path.resolve(
+    options.pendingBrokerDir || path.join(desktopInstallDir, '.pending-updates', 'broker')
+  );
+  const pendingBrokerManifestPath = path.join(pendingBrokerDir, 'pending-update.json');
+  const pendingBrokerPayloadDir = path.join(pendingBrokerDir, 'payload');
+  const installerScriptPath = path.resolve(
+    options.installerScriptPath || path.join(desktopInstallDir, 'implementation', 'desktop', 'packaging', 'install-desktop.ps1')
+  );
   const brokerEntryScript = path.resolve(options.brokerEntryScript || path.join(brokerRepoRoot, 'src', 'broker.js'));
   const brokerCwd = path.resolve(options.brokerCwd || brokerRepoRoot);
   const stateDir = path.resolve(
@@ -157,6 +169,10 @@ function createBrokerSupervisor(options = {}) {
   let credsInFlight = null;
   let statusCache = { value: null, expiresAt: 0 };
   let statusInFlight = null;
+  let opDepth = 0;
+  let deferredUpdateCheckScheduled = false;
+  let lastDeferredUpdateResult = null;
+  const attemptedPendingUpdateKeys = new Set();
   const operationalEvents = [];
 
   function invalidateStatusCache({ includeCreds = false } = {}) {
@@ -169,9 +185,235 @@ function createBrokerSupervisor(options = {}) {
   // Exclusive operation lock to prevent concurrent start/stop/restart races.
   let opChain = Promise.resolve();
   function withOperationLock(fn) {
-    const next = opChain.then(fn, fn);
+    const next = opChain.then(
+      async () => {
+        opDepth += 1;
+        try {
+          return await fn();
+        } finally {
+          opDepth -= 1;
+        }
+      },
+      async () => {
+        opDepth += 1;
+        try {
+          return await fn();
+        } finally {
+          opDepth -= 1;
+        }
+      }
+    );
     opChain = next.then(() => {}, () => {});
     return next;
+  }
+
+  function sha256FileUpper(filePath) {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').toUpperCase();
+  }
+
+  function readPendingBrokerManifest() {
+    try {
+      if (!fs.existsSync(pendingBrokerManifestPath)) return null;
+      const raw = fs.readFileSync(pendingBrokerManifestPath, 'utf8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.files || typeof parsed.files !== 'object') {
+        return { malformed: true, error: 'Pending Broker update manifest is malformed.' };
+      }
+      return parsed;
+    } catch (err) {
+      return { malformed: true, error: err && err.message ? err.message : 'Failed to read pending Broker update manifest.' };
+    }
+  }
+
+  function inspectPendingBrokerUpdate() {
+    const meta = readPendingBrokerManifest();
+    if (!meta) {
+      return {
+        pending: false,
+        status: null,
+        createdAt: null,
+        fileCount: 0,
+        lastAttempt: lastDeferredUpdateResult,
+      };
+    }
+    if (meta.malformed) {
+      return {
+        pending: true,
+        status: 'MALFORMED',
+        createdAt: null,
+        fileCount: 0,
+        error: meta.error,
+        lastAttempt: lastDeferredUpdateResult,
+      };
+    }
+    const fileKeys = Object.keys(meta.files || {});
+    return {
+      pending: meta.status !== 'APPLIED',
+      status: meta.status || 'PENDING_BROKER_EXIT',
+      createdAt: meta.createdAt || null,
+      fileCount: fileKeys.length,
+      lastAttempt: lastDeferredUpdateResult,
+    };
+  }
+
+  async function applyPendingBrokerUpdateIfReady({ deferCleanup = false } = {}) {
+    const meta = readPendingBrokerManifest();
+    if (!meta) {
+      return { ok: true, applied: false };
+    }
+    if (meta.malformed) {
+      lastDeferredUpdateResult = { ok: false, code: 'PENDING_UPDATE_MALFORMED', error: meta.error };
+      return lastDeferredUpdateResult;
+    }
+    if (meta.status === 'APPLIED') {
+      return { ok: true, applied: false };
+    }
+
+    const updateKey = crypto
+      .createHash('sha256')
+      .update(`${meta.createdAt || ''}:${JSON.stringify(meta.files)}`)
+      .digest('hex');
+
+    if (attemptedPendingUpdateKeys.has(updateKey) && lastDeferredUpdateResult && !lastDeferredUpdateResult.ok) {
+      return {
+        ok: false,
+        skippedRetry: true,
+        code: 'DEFERRED_UPDATE_RETRY_EXHAUSTED',
+        error: lastDeferredUpdateResult.error || 'Deferred Broker update previously failed; preserving recovery data.',
+      };
+    }
+
+    // Never apply while Broker is active or holding lock/port.
+    const childStillAlive = supervisedChild && supervisedChild.child && supervisedChild.child.exitCode === null && supervisedChild.child.signalCode === null;
+    const portOpen = await checkTcpPortFn(brokerPort, brokerHost, 200);
+    if (childStillAlive || attachedExternal || fs.existsSync(lockPath) || portOpen) {
+      return {
+        ok: false,
+        code: 'BROKER_STILL_ACTIVE',
+        error: 'Cannot apply deferred Broker update while Broker is active.',
+      };
+    }
+
+    // Pre-promotion SHA256 verification of staged payload.
+    const entries = Object.entries(meta.files || {});
+    for (const [relPath, expectedHashRaw] of entries) {
+      const expectedHash = String(expectedHashRaw || '').toUpperCase();
+      const stagedPath = path.join(pendingBrokerPayloadDir, relPath);
+      if (!fs.existsSync(stagedPath)) {
+        const errRes = { ok: false, code: 'PENDING_PAYLOAD_MISSING', error: `Staged Broker file missing: ${relPath}` };
+        attemptedPendingUpdateKeys.add(updateKey);
+        lastDeferredUpdateResult = errRes;
+        recordEvent('broker_deferred_update_failed', errRes.error);
+        return errRes;
+      }
+      const actualStaged = sha256FileUpper(stagedPath);
+      if (actualStaged !== expectedHash) {
+        const errRes = { ok: false, code: 'PENDING_PAYLOAD_HASH_MISMATCH', error: `Staged hash mismatch for ${relPath}` };
+        attemptedPendingUpdateKeys.add(updateKey);
+        lastDeferredUpdateResult = errRes;
+        recordEvent('broker_deferred_update_failed', errRes.error);
+        return errRes;
+      }
+    }
+
+    attemptedPendingUpdateKeys.add(updateKey);
+    try {
+      if (typeof options.applyPendingBrokerUpdateFn === 'function') {
+        const customRes = await options.applyPendingBrokerUpdateFn({
+          desktopInstallDir,
+          brokerRepoRoot,
+          pendingBrokerDir,
+          pendingBrokerManifestPath,
+          pendingBrokerPayloadDir,
+          deferCleanup,
+          files: meta.files,
+        });
+        if (!customRes || customRes.ok === false) {
+          const msg = (customRes && customRes.error) || 'Custom deferred Broker update failed.';
+          lastDeferredUpdateResult = { ok: false, code: (customRes && customRes.code) || 'DEFERRED_UPDATE_APPLY_FAILED', error: msg };
+          recordEvent('broker_deferred_update_failed', msg);
+          return lastDeferredUpdateResult;
+        }
+      } else {
+        const psArgs = [
+          '-NoProfile',
+          '-ExecutionPolicy', 'Bypass',
+          '-File', installerScriptPath,
+          '-InstallDir', desktopInstallDir,
+          '-ApplyPendingBrokerOnly',
+        ];
+        if (deferCleanup) psArgs.push('-DeferPendingCleanup');
+        await execFileAsync('powershell.exe', psArgs, {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 60000,
+        });
+      }
+
+      // Post-promotion SHA256 verification of live Broker files.
+      for (const [relPath, expectedHashRaw] of entries) {
+        const expectedHash = String(expectedHashRaw || '').toUpperCase();
+        const livePath = path.join(brokerRepoRoot, relPath);
+        if (!fs.existsSync(livePath)) {
+          const errRes = { ok: false, code: 'PROMOTED_FILE_MISSING', error: `Promoted Broker file missing: ${relPath}` };
+          lastDeferredUpdateResult = errRes;
+          recordEvent('broker_deferred_update_failed', errRes.error);
+          return errRes;
+        }
+        const actualLive = sha256FileUpper(livePath);
+        if (actualLive !== expectedHash) {
+          const errRes = { ok: false, code: 'PROMOTED_HASH_MISMATCH', error: `Promoted hash mismatch for ${relPath}` };
+          lastDeferredUpdateResult = errRes;
+          recordEvent('broker_deferred_update_failed', errRes.error);
+          return errRes;
+        }
+      }
+
+      lastDeferredUpdateResult = {
+        ok: true,
+        applied: true,
+        fileCount: entries.length,
+        appliedAt: new Date().toISOString(),
+        deferCleanup,
+      };
+      recordEvent('broker_deferred_update_applied', `Applied deferred Broker update (${entries.length} files).`);
+      invalidateStatusCache();
+      return lastDeferredUpdateResult;
+    } catch (err) {
+      const errRes = {
+        ok: false,
+        code: 'DEFERRED_UPDATE_APPLY_FAILED',
+        error: redactString(err && (err.stderr || err.message) ? (err.stderr || err.message) : 'Deferred Broker update failed.'),
+      };
+      lastDeferredUpdateResult = errRes;
+      recordEvent('broker_deferred_update_failed', errRes.error);
+      return errRes;
+    }
+  }
+
+  function finalizePendingBrokerUpdateCleanup() {
+    const meta = readPendingBrokerManifest();
+    if (!meta || meta.malformed) return;
+    if (typeof meta.backupDir === 'string' && meta.backupDir.trim()) {
+      try { fs.rmSync(meta.backupDir.trim(), { recursive: true, force: true }); } catch {}
+    }
+    try { fs.rmSync(pendingBrokerDir, { recursive: true, force: true }); } catch {}
+    invalidateStatusCache();
+  }
+
+  function scheduleDeferredUpdateOnNormalExit() {
+    if (deferredUpdateCheckScheduled) return;
+    deferredUpdateCheckScheduled = true;
+    setImmediate(() => {
+      withOperationLock(async () => {
+        deferredUpdateCheckScheduled = false;
+        const meta = readPendingBrokerManifest();
+        if (!meta || meta.malformed || meta.status === 'APPLIED') return;
+        await applyPendingBrokerUpdateIfReady({ deferCleanup: false });
+      }).catch(() => {
+        deferredUpdateCheckScheduled = false;
+      });
+    });
   }
 
   function recordEvent(type, detail) {
@@ -808,6 +1050,7 @@ function createBrokerSupervisor(options = {}) {
         credentialsOk: credStatus.ok,
         lastOperation,
         lastError,
+        pendingBrokerUpdate: inspectPendingBrokerUpdate(),
         recoveryGuidance: lastError ? lastError.recovery : (rec.staleLock ? getRecoveryMessage('STALE_LOCK_DETECTED') : (rec.portConflict ? getRecoveryMessage('PORT_CONFLICT') : null)),
         operationalEvents: operationalEvents.slice(0, 15),
       };
@@ -886,7 +1129,16 @@ function createBrokerSupervisor(options = {}) {
     let earlyExit = null;
     child.once('exit', (code, signal) => {
       earlyExit = { code, signal };
+      if (supervisedChild && supervisedChild.child === child) {
+        supervisedChild = null;
+        if (currentState === LIFECYCLE_STATES.RUNNING_SUPERVISED) {
+          currentState = LIFECYCLE_STATES.STOPPED;
+        }
+      }
       invalidateStatusCache();
+      if (code === 0 && opDepth === 0) {
+        scheduleDeferredUpdateOnNormalExit();
+      }
     });
 
     const deadline = Date.now() + startTimeoutMs;
@@ -972,10 +1224,29 @@ function createBrokerSupervisor(options = {}) {
         };
       }
 
+      const pendingBeforeStart = readPendingBrokerManifest();
+      let appliedPendingBeforeStart = false;
+      if (pendingBeforeStart && !pendingBeforeStart.malformed && pendingBeforeStart.status !== 'APPLIED') {
+        const applyRes = await applyPendingBrokerUpdateIfReady({ deferCleanup: true });
+        if (!applyRes.ok) {
+          setLastError(applyRes.code || 'DEFERRED_UPDATE_APPLY_FAILED', applyRes.error || 'Deferred Broker update failed before start.', 'deferred_update');
+          setLastOperation('start', 'FAILED', applyRes.code || 'DEFERRED_UPDATE_APPLY_FAILED');
+          return { ok: false, statusCode: 500, code: applyRes.code || 'DEFERRED_UPDATE_APPLY_FAILED', error: applyRes.error };
+        }
+        appliedPendingBeforeStart = Boolean(applyRes.applied);
+      }
+
       const spawnRes = await spawnAndVerifyBroker(creds);
       if (!spawnRes.ok) {
+        if (appliedPendingBeforeStart) {
+          lastDeferredUpdateResult = { ok: false, code: 'DEFERRED_UPDATE_HEALTH_FAILED', error: spawnRes.error || 'Broker failed health verification after deferred update; recovery data preserved.' };
+          recordEvent('broker_deferred_update_health_failed', lastDeferredUpdateResult.error);
+        }
         setLastOperation('start', 'FAILED', spawnRes.code);
         return { ...spawnRes, recovery: getRecoveryMessage(spawnRes.code) };
+      }
+      if (appliedPendingBeforeStart) {
+        finalizePendingBrokerUpdateCleanup();
       }
       setLastOperation('start', 'SUCCESS', `Started supervised Broker PID ${spawnRes.identity.pid}`);
       recordEvent('broker_started', `Started supervised Broker PID ${spawnRes.identity.pid} on ${brokerHost}:${brokerPort}`);
@@ -1084,6 +1355,7 @@ function createBrokerSupervisor(options = {}) {
         });
         setLastOperation('stop_external', res.ok ? 'SUCCESS' : 'FAILED', res.ok ? `Stopped external PID ${rec.identity.pid}` : res.code);
         if (res.ok) {
+          await applyPendingBrokerUpdateIfReady({ deferCleanup: false });
           recordEvent('external_broker_stopped', `Stopped external Broker PID ${rec.identity.pid}`);
           invalidateStatusCache();
           return { ok: true, statusCode: 200, usedFallbackTermination: Boolean(res.usedFallbackTermination), status: await getStatus({ forceRefresh: true }) };
@@ -1105,6 +1377,7 @@ function createBrokerSupervisor(options = {}) {
       });
       setLastOperation('stop', res.ok ? 'SUCCESS' : 'FAILED', res.ok ? `Stopped PID ${targetPid}` : res.code);
       if (res.ok) {
+        await applyPendingBrokerUpdateIfReady({ deferCleanup: false });
         recordEvent('broker_stopped', `Stopped supervised Broker PID ${targetPid}`);
         invalidateStatusCache();
         return { ok: true, statusCode: 200, usedFallbackTermination: Boolean(res.usedFallbackTermination), status: await getStatus({ forceRefresh: true }) };
@@ -1146,10 +1419,29 @@ function createBrokerSupervisor(options = {}) {
         return { ok: false, statusCode: 400, code, stage: 'credentials', error: redactString(credErr.message), recovery: getRecoveryMessage(code) };
       }
 
+      const pendingBeforeRestart = readPendingBrokerManifest();
+      let appliedPendingOnRestart = false;
+      if (pendingBeforeRestart && !pendingBeforeRestart.malformed && pendingBeforeRestart.status !== 'APPLIED') {
+        const applyRes = await applyPendingBrokerUpdateIfReady({ deferCleanup: true });
+        if (!applyRes.ok) {
+          setLastError(applyRes.code || 'DEFERRED_UPDATE_APPLY_FAILED', applyRes.error || 'Deferred Broker update failed during restart.', 'deferred_update');
+          setLastOperation('restart', 'FAILED', `stage=deferred_update (${applyRes.code || 'FAILED'})`);
+          return { ok: false, statusCode: 500, stage: 'deferred_update', code: applyRes.code || 'DEFERRED_UPDATE_APPLY_FAILED', error: applyRes.error };
+        }
+        appliedPendingOnRestart = Boolean(applyRes.applied);
+      }
+
       const spawnRes = await spawnAndVerifyBroker(creds);
       if (!spawnRes.ok) {
+        if (appliedPendingOnRestart) {
+          lastDeferredUpdateResult = { ok: false, code: 'DEFERRED_UPDATE_HEALTH_FAILED', error: spawnRes.error || 'Broker failed health verification after deferred update; recovery data preserved.' };
+          recordEvent('broker_deferred_update_health_failed', lastDeferredUpdateResult.error);
+        }
         setLastOperation('restart', 'FAILED', `stage=start (${spawnRes.code})`);
         return { ...spawnRes, stage: 'start', recovery: getRecoveryMessage(spawnRes.code) };
+      }
+      if (appliedPendingOnRestart) {
+        finalizePendingBrokerUpdateCleanup();
       }
 
       setLastOperation('restart', 'SUCCESS', `Restarted PID ${oldPid} -> PID ${spawnRes.identity.pid}`);
@@ -1306,6 +1598,8 @@ function createBrokerSupervisor(options = {}) {
     adoptExternalBroker,
     recoverStaleLock,
     verifyBrokerIdentity,
+    inspectPendingBrokerUpdate,
+    applyPendingBrokerUpdateIfReady,
   };
 }
 

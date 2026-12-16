@@ -238,4 +238,57 @@ describe('GOV-P2-4.7-C2-R1-C6: Broker-Safe Transactional Desktop Installer', () 
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
   });
+
+  test('C6-R1: Atomic journal replacement preserves valid journal and recovers cleanly across all 6 fault-injection points', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-inst-journal-'));
+    const repoV1 = path.join(tmp, 'repo-v1');
+    const repoV2 = path.join(tmp, 'repo-v2');
+    const installDir = path.join(tmp, 'Desktop');
+
+    try {
+      buildMockRepo(repoV1, 'v1');
+      buildMockRepo(repoV2, 'v2');
+      assert.equal((await runInstaller(installDir, repoV1)).exitCode, 0);
+
+      const v1HostHash = sha256File(path.join(installDir, 'GovernanceHost.exe'));
+      const v1ServerHash = sha256File(path.join(installDir, 'implementation', 'owner-console', 'src', 'server.js'));
+      const v2HostHash = sha256File(path.join(repoV2, 'implementation', 'desktop', 'packaging', 'dist', 'GovernanceHost.exe'));
+      const v2ServerHash = sha256File(path.join(repoV2, 'implementation', 'owner-console', 'src', 'server.js'));
+      const journalPath = path.join(installDir, '.install-transaction.json');
+
+      const assertNoOrphanJournalTemps = () => {
+        const files = fs.readdirSync(installDir);
+        assert.equal(files.some((f) => f.includes('.install-transaction.json.tmp.') || f.includes('.install-transaction.json.prev.')), false, 'Temp/prev journal files must be cleaned up');
+      };
+
+      // 1-4: TempWriteFail, BeforeReplace, ReplaceFail, AfterReplace -> rollback restores v1 cleanly
+      for (const fault of ['TempWriteFail', 'BeforeReplace', 'ReplaceFail', 'AfterReplace']) {
+        const res = await runInstaller(installDir, repoV2, ['-JournalFaultInject', fault]);
+        assert.notEqual(res.exitCode, 0, `${fault} must fail`);
+        assert.equal(sha256File(path.join(installDir, 'GovernanceHost.exe')), v1HostHash, `${fault} must restore v1 Host`);
+        assert.equal(sha256File(path.join(installDir, 'implementation', 'owner-console', 'src', 'server.js')), v1ServerHash, `${fault} must restore v1 server.js`);
+        assert.equal(fs.existsSync(journalPath), false, `${fault} must complete rollback and remove journal`);
+        assertNoOrphanJournalTemps();
+      }
+
+      // 5-6: Process interruption during journal replacement -> previous valid BACKING_UP journal remains intact & valid JSON -> next run recovers and installs v2
+      const resInt = await runInstaller(installDir, repoV2, ['-JournalFaultInject', 'InterruptDuringUpdate']);
+      assert.equal(resInt.exitCode, 98);
+      assert.equal(fs.existsSync(journalPath), true, 'Previous valid journal must be preserved on interruption');
+      const preservedJournal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+      assert.equal(preservedJournal.status, 'BACKING_UP', 'Previous valid BACKING_UP journal must remain intact and valid JSON');
+      assert.ok(Array.isArray(preservedJournal.entries) && preservedJournal.entries.length > 0);
+      assert.equal(sha256File(path.join(installDir, 'GovernanceHost.exe')), v1HostHash);
+
+      const resRecover = await runInstaller(installDir, repoV2);
+      assert.equal(resRecover.exitCode, 0, `Recovery after InterruptDuringUpdate failed: ${resRecover.stderr}`);
+      assert.match(resRecover.stdout, /Previous incomplete transaction rolled back cleanly/);
+      assert.equal(sha256File(path.join(installDir, 'GovernanceHost.exe')), v2HostHash);
+      assert.equal(sha256File(path.join(installDir, 'implementation', 'owner-console', 'src', 'server.js')), v2ServerHash);
+      assert.equal(fs.existsSync(journalPath), false);
+      assertNoOrphanJournalTemps();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+  });
 });
