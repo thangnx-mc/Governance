@@ -1,7 +1,7 @@
 # Project Inventory (`GOV-RESET-P0`)
 
 **Owner:** Project Owner  
-**Purpose:** Complete read-only archaeology inventory of `C:\PROJECT\Governance`, sibling `C:\PROJECT\` directories, and local `%LOCALAPPDATA%\Governance` runtime paths prior to repository cleanup.  
+**Purpose:** Complete read-only archaeology inventory of `C:\PROJECT\Governance`, sibling `C:\PROJECT\` directories, and local `%LOCALAPPDATA%\Governance` runtime paths prior to repository cleanup. See also [COMPLETE-WORKSPACE-INVENTORY.md](COMPLETE-WORKSPACE-INVENTORY.md) and [WORKSPACE-INVENTORY.json](WORKSPACE-INVENTORY.json).  
 **Status:** `AUTHORITATIVE — PHASE A BASELINE`  
 **Last Updated:** `2026-12-17`
 
@@ -37,7 +37,7 @@
 | Exact Path | Classification | Purpose | Status | Dependency Evidence | In Git | Runtime / Generated | Proposed Action | Risk & Rationale |
 |---|---|---|---|---|---|---|---|---|
 | `C:\PROJECT\agentloop-test\AgentLoop` | Sibling Git repo | `agentloop` v1.2.0 sequential agent orchestrator | ACTIVE | Live processes `25828` (`mcp-launcher.js`), `10032` (`daemon.js`), `33120` (`mcp-server.js`) | Separate `.git` | `state/` runtime | `KEEP` | Independent active tool; do NOT merge, move, or delete |
-| `C:\PROJECT\broker-test` | Sibling prototype | Early Phase 1 isolated Broker & `broker-mcp` prototype (`TASK-08.10`) | INACTIVE | No `.git`; superseded by `implementation/broker/` | No | `state/` runtime | `INVESTIGATE` | Leave untouched; Owner may archive/remove separately after confirming no external references |
+| `C:\PROJECT\broker-test` | Sibling prototype | Early Phase 1 isolated Broker & `broker-mcp` prototype (`TASK-08.10`) | INACTIVE | No `.git`; `0` references in `implementation/`; `0` live processes; superseded by `implementation/broker/` | No | `state/` runtime | `REMOVE (PENDING OWNER APPROVAL)` | Not deleted in P0-C1 (outside repo); empty `state/tasks.json` |
 | `%LOCALAPPDATA%\Governance\Desktop\` | Installed app | Production Governance Desktop + `.pending-updates` + `implementation\broker\state\` | ACTIVE | Running Broker PID `33704`; Desktop shortcut `Governance.lnk` | No | Installed + Runtime | `KEEP` | Never clean or modify during repository reset |
 | `%LOCALAPPDATA%\Governance\App\` | Legacy rollback | Legacy `GovernanceLauncher.exe` installation | INACTIVE | Preserved rollback target per `install-desktop.ps1` | No | Installed | `KEEP` | Do not delete |
 | `%LOCALAPPDATA%\Governance\credentials\` | DPAPI store | 4-role DPAPI tokens (`owner`, `worker`, `pet`, `extension`) | ACTIVE | Used by live Broker `33704` & `host.js` `33652` | No | Secrets | `KEEP` | Never touch, rotate, or expose |
