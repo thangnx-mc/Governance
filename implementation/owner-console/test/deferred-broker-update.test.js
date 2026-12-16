@@ -32,10 +32,16 @@ function buildMockRepo(repoRoot, versionTag) {
     writeText(path.join(distDir, bin), `BINARY:${bin}:${versionTag}`);
   }
   writeText(path.join(repoRoot, 'implementation', 'owner-console', 'packaging', 'governance.ico'), `ICO:${versionTag}`);
-  writeText(path.join(repoRoot, 'implementation', 'owner-console', 'src', 'server.js'), `// server ${versionTag}\n`);
-  writeText(path.join(repoRoot, 'implementation', 'broker', 'src', 'broker.js'), `// broker ${versionTag}\n`);
-  writeText(path.join(repoRoot, 'implementation', 'extension-host', 'src', 'dpapi.js'), `// dpapi ${versionTag}\n`);
-  writeText(path.join(repoRoot, 'implementation', 'browser-extension', 'manifest.json'), JSON.stringify({ manifest_version: 3, name: `Governance ${versionTag}` }));
+  for (const f of ['server.js', 'auth.js', 'broker-supervisor.js', 'broker-client.js', 'autostart-coordinator.js', 'bridge-probes.js', 'windows-inspect.js', 'sanitize.js']) {
+    writeText(path.join(repoRoot, 'implementation', 'owner-console', 'src', f), `// ${f} ${versionTag}\n`);
+  }
+  for (const f of ['broker.js', 'broker-mcp.js', 'store.js', 'webhook.js']) {
+    writeText(path.join(repoRoot, 'implementation', 'broker', 'src', f), `// ${f} ${versionTag}\n`);
+  }
+  for (const f of ['dpapi.js', 'browser-pairing.js', 'host.js']) {
+    writeText(path.join(repoRoot, 'implementation', 'extension-host', 'src', f), `// ${f} ${versionTag}\n`);
+  }
+  writeText(path.join(repoRoot, 'implementation', 'browser-extension', 'packages', 'chromium', 'manifest.json'), JSON.stringify({ manifest_version: 3, name: `Governance ${versionTag}` }));
 }
 
 async function runInstaller(installDir, repoRoot, extraArgs = []) {

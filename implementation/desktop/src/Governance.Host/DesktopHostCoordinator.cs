@@ -60,6 +60,28 @@ public sealed partial class DesktopHostCoordinator : IAsyncDisposable
     [GeneratedRegex(@"listening on http://127\.0\.0\.1:(\d+)\s+\(.*pipe:\s*([^)]+)\)", RegexOptions.CultureInvariant)]
     private static partial Regex ServerReadyRegex();
 
+    public static readonly string[] RequiredCoreRelativePaths =
+    [
+        Path.Combine("implementation", "owner-console", "src", "server.js"),
+        Path.Combine("implementation", "broker", "src", "broker.js"),
+        Path.Combine("implementation", "extension-host", "src", "dpapi.js"),
+        Path.Combine("implementation", "extension-host", "src", "browser-pairing.js"),
+    ];
+
+    public static IReadOnlyList<string> GetMissingCoreFiles(string installRoot)
+    {
+        var missing = new List<string>();
+        foreach (var rel in RequiredCoreRelativePaths)
+        {
+            var full = Path.Combine(installRoot, rel);
+            if (!File.Exists(full))
+            {
+                missing.Add(rel);
+            }
+        }
+        return missing;
+    }
+
     public DesktopHostCoordinator(DesktopHostOptions? options = null)
     {
         _options = options ?? new DesktopHostOptions();
@@ -111,12 +133,12 @@ public sealed partial class DesktopHostCoordinator : IAsyncDisposable
 
             // 2. Validate installation paths & Node.js runtime (no browser checks).
             var installRoot = ResolveInstallRoot(_options.InstallRoot);
-            var serverScript = Path.Combine(installRoot, "implementation", "owner-console", "src", "server.js");
-            var brokerScript = Path.Combine(installRoot, "implementation", "broker", "src", "broker.js");
-            if (!File.Exists(serverScript) || !File.Exists(brokerScript))
+            var missingCoreFiles = GetMissingCoreFiles(installRoot);
+            if (missingCoreFiles.Count > 0)
             {
-                return new HostStartResult(false, "error", 0, 0, string.Empty, null, $"Governance Core files missing under {installRoot}.");
+                return new HostStartResult(false, "error", 0, 0, string.Empty, null, $"Governance Core files missing under {installRoot}: {string.Join(", ", missingCoreFiles)}.");
             }
+            var serverScript = Path.Combine(installRoot, "implementation", "owner-console", "src", "server.js");
 
             var nodeExe = ResolveNodeExecutable(_options.NodeExecutable);
             if (string.IsNullOrWhiteSpace(nodeExe) || !File.Exists(nodeExe))

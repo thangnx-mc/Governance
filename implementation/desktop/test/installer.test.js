@@ -36,12 +36,47 @@ function buildMockRepo(repoRoot, versionTag) {
     writeText(path.join(distDir, bin), `BINARY:${bin}:${versionTag}`);
   }
   writeText(path.join(repoRoot, 'implementation', 'owner-console', 'packaging', 'governance.ico'), `ICO:${versionTag}`);
-  writeText(path.join(repoRoot, 'implementation', 'owner-console', 'src', 'server.js'), `// server ${versionTag}\n`);
-  writeText(path.join(repoRoot, 'implementation', 'broker', 'src', 'broker.js'), `// broker ${versionTag}\n`);
-  writeText(path.join(repoRoot, 'implementation', 'extension-host', 'src', 'dpapi.js'), `// dpapi ${versionTag}\n`);
-  writeText(path.join(repoRoot, 'implementation', 'extension-host', 'src', 'browser-pairing.js'), `// pairing ${versionTag}\n`);
+  for (const f of ['server.js', 'auth.js', 'broker-supervisor.js', 'broker-client.js', 'autostart-coordinator.js', 'bridge-probes.js', 'windows-inspect.js', 'sanitize.js']) {
+    writeText(path.join(repoRoot, 'implementation', 'owner-console', 'src', f), `// ${f} ${versionTag}\n`);
+  }
+  for (const f of ['broker.js', 'broker-mcp.js', 'store.js', 'webhook.js']) {
+    writeText(path.join(repoRoot, 'implementation', 'broker', 'src', f), `// ${f} ${versionTag}\n`);
+  }
+  for (const f of ['dpapi.js', 'browser-pairing.js', 'host.js']) {
+    writeText(path.join(repoRoot, 'implementation', 'extension-host', 'src', f), `// ${f} ${versionTag}\n`);
+  }
   writeText(path.join(repoRoot, 'implementation', 'browser-extension', 'packages', 'chromium', 'manifest.json'), JSON.stringify({ manifest_version: 3, name: `Governance ${versionTag}` }));
 }
+
+const REQUIRED_INSTALLED_MANIFEST = [
+  'GovernanceHost.exe',
+  'GovernanceHost.dll',
+  'GovernanceHost.runtimeconfig.json',
+  'GovernanceHost.deps.json',
+  'GovernanceConsole.exe',
+  'GovernanceConsole.dll',
+  'GovernanceConsole.runtimeconfig.json',
+  'GovernanceConsole.deps.json',
+  'Governance.Client.dll',
+  'governance.ico',
+  'install-metadata.json',
+  'implementation/owner-console/src/server.js',
+  'implementation/owner-console/src/auth.js',
+  'implementation/owner-console/src/broker-supervisor.js',
+  'implementation/owner-console/src/broker-client.js',
+  'implementation/owner-console/src/autostart-coordinator.js',
+  'implementation/owner-console/src/bridge-probes.js',
+  'implementation/owner-console/src/windows-inspect.js',
+  'implementation/owner-console/src/sanitize.js',
+  'implementation/extension-host/src/dpapi.js',
+  'implementation/extension-host/src/browser-pairing.js',
+  'implementation/extension-host/src/host.js',
+  'implementation/broker/src/broker.js',
+  'implementation/broker/src/broker-mcp.js',
+  'implementation/broker/src/store.js',
+  'implementation/broker/src/webhook.js',
+  'implementation/browser-extension/packages/chromium/manifest.json',
+];
 
 async function runInstaller(installDir, repoRoot, extraArgs = []) {
   const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
@@ -288,6 +323,81 @@ describe('GOV-P2-4.7-C2-R1-C6: Broker-Safe Transactional Desktop Installer', () 
       assert.equal(fs.existsSync(journalPath), false);
       assertNoOrphanJournalTemps();
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+  });
+
+  test('C6-R2: Complete manifest verification, missing Broker seeding while Broker active, and rollback on layout failure', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-inst-c6r2-'));
+    const repoV1 = path.join(tmp, 'repo-v1');
+    const repoV2 = path.join(tmp, 'repo-v2');
+    const installDir = path.join(tmp, 'Desktop');
+    let brokerProc = null;
+
+    try {
+      buildMockRepo(repoV1, 'v1');
+      buildMockRepo(repoV2, 'v2');
+
+      // 1. Fresh install validates every required Host/Core runtime file in REQUIRED_INSTALLED_MANIFEST
+      const r1 = await runInstaller(installDir, repoV1);
+      assert.equal(r1.exitCode, 0, `v1 install failed: ${r1.stderr}`);
+      for (const rel of REQUIRED_INSTALLED_MANIFEST) {
+        assert.equal(fs.existsSync(path.join(installDir, rel)), true, `Missing required installed file: ${rel}`);
+      }
+
+      // 2. Rollback preserves v1 when layout validation fails (MissingCoreAfterPromote)
+      const v1DpapiHash = sha256File(path.join(installDir, 'implementation', 'extension-host', 'src', 'dpapi.js'));
+      const v1ServerHash = sha256File(path.join(installDir, 'implementation', 'owner-console', 'src', 'server.js'));
+      const rLayoutFail = await runInstaller(installDir, repoV2, ['-FaultInject', 'MissingCoreAfterPromote']);
+      assert.notEqual(rLayoutFail.exitCode, 0, 'MissingCoreAfterPromote must fail');
+      assert.match(rLayoutFail.stderr + rLayoutFail.stdout, /missing required Governance Core files/i);
+      assert.equal(sha256File(path.join(installDir, 'implementation', 'extension-host', 'src', 'dpapi.js')), v1DpapiHash);
+      assert.equal(sha256File(path.join(installDir, 'implementation', 'owner-console', 'src', 'server.js')), v1ServerHash);
+
+      // 3. Simulate live Broker holding open handle on broker-mcp.js while broker.js is missing on disk
+      const holdScript = path.join(installDir, 'implementation', 'broker', 'src', 'broker-mcp.js');
+      const v1McpHash = sha256File(holdScript);
+      const lockHolderCode = `
+        const fs = require('fs');
+        const fd = fs.openSync(process.argv[1], 'r+');
+        console.log('LOCKED');
+        process.stdin.resume();
+        process.stdin.on('end', () => { try { fs.closeSync(fd); } catch {} process.exit(0); });
+      `;
+      brokerProc = spawn(process.execPath, ['-e', lockHolderCode, holdScript], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Lock holder did not start')), 5000);
+        brokerProc.stdout.on('data', (d) => {
+          if (String(d).includes('LOCKED')) { clearTimeout(timer); resolve(); }
+        });
+        brokerProc.on('error', reject);
+      });
+
+      // Remove broker.js to reproduce the exact C6-R2 damaged state while Broker remains alive
+      fs.unlinkSync(path.join(installDir, 'implementation', 'broker', 'src', 'broker.js'));
+      assert.equal(fs.existsSync(path.join(installDir, 'implementation', 'broker', 'src', 'broker.js')), false);
+
+      // Run v2 installer while Broker is alive:
+      // - Must NOT kill Broker or overwrite live broker-mcp.js
+      // - Must seed missing broker.js so Host Core-file validation passes
+      // - Must stage .pending-updates/broker/ for deferred Broker upgrade
+      const r2 = await runInstaller(installDir, repoV2);
+      assert.equal(r2.exitCode, 0, `v2 install while Broker active failed: ${r2.stderr}`);
+      assert.equal(brokerProc.exitCode, null, 'Live Broker must remain alive during deployment');
+      assert.equal(sha256File(holdScript), v1McpHash, 'Existing live Broker file must NOT be overwritten');
+      assert.equal(fs.existsSync(path.join(installDir, 'implementation', 'broker', 'src', 'broker.js')), true, 'Missing broker.js must be safely seeded');
+      for (const rel of REQUIRED_INSTALLED_MANIFEST) {
+        assert.equal(fs.existsSync(path.join(installDir, rel)), true, `Missing required installed file after live-Broker deploy: ${rel}`);
+      }
+      assert.equal(fs.existsSync(path.join(installDir, '.pending-updates', 'broker', 'pending-update.json')), true);
+
+      brokerProc.stdin.end();
+      await new Promise((resolve) => brokerProc.on('exit', resolve));
+      brokerProc = null;
+    } finally {
+      if (brokerProc && brokerProc.exitCode === null) {
+        try { brokerProc.kill(); } catch {}
+      }
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
   });

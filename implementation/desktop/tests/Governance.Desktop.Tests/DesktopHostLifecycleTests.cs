@@ -220,4 +220,137 @@ public sealed class DesktopHostLifecycleTests
             try { Directory.Delete(tmpRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task DesktopHost_MissingCoreFiles_ReportsExactMissingRelativePaths()
+    {
+        var tmpRoot = TestHelpers.MakeTempDir("gov-c6r2-missing-");
+        try
+        {
+            // Case 1: only broker.js missing (reproduces C6-R2 production symptom).
+            var serverPath = Path.Combine(tmpRoot, "implementation", "owner-console", "src", "server.js");
+            var dpapiPath = Path.Combine(tmpRoot, "implementation", "extension-host", "src", "dpapi.js");
+            var pairingPath = Path.Combine(tmpRoot, "implementation", "extension-host", "src", "browser-pairing.js");
+            foreach (var p in new[] { serverPath, dpapiPath, pairingPath })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(p)!);
+                await File.WriteAllTextAsync(p, "// stub");
+            }
+
+            await using var host1 = new DesktopHostCoordinator(new DesktopHostOptions
+            {
+                InstallRoot = tmpRoot,
+                RuntimeDir = Path.Combine(tmpRoot, "runtime1"),
+                HeadlessNoUi = true,
+            });
+            var res1 = await host1.StartOrActivateAsync();
+            Assert.False(res1.Ok);
+            Assert.NotNull(res1.Error);
+            Assert.Contains(@"implementation\broker\src\broker.js", res1.Error!);
+            Assert.DoesNotContain(@"implementation\owner-console\src\server.js", res1.Error!);
+
+            // Case 2: multiple Core files missing -> all missing relative paths are listed.
+            File.Delete(dpapiPath);
+            await using var host2 = new DesktopHostCoordinator(new DesktopHostOptions
+            {
+                InstallRoot = tmpRoot,
+                RuntimeDir = Path.Combine(tmpRoot, "runtime2"),
+                HeadlessNoUi = true,
+            });
+            var res2 = await host2.StartOrActivateAsync();
+            Assert.False(res2.Ok);
+            Assert.NotNull(res2.Error);
+            Assert.Contains(@"implementation\broker\src\broker.js", res2.Error!);
+            Assert.Contains(@"implementation\extension-host\src\dpapi.js", res2.Error!);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DesktopHost_InstalledLayout_PassesRealStartupSmokeTest()
+    {
+        var repoRoot = TestHelpers.FindRepoRoot();
+        var installScript = Path.Combine(repoRoot, "implementation", "desktop", "packaging", "install-desktop.ps1");
+        var tmpRoot = TestHelpers.MakeTempDir("gov-c6r2-smoke-");
+        var installDir = Path.Combine(tmpRoot, "Desktop");
+        var runtimeDir = Path.Combine(tmpRoot, "runtime");
+        var stateDir = Path.Combine(tmpRoot, "broker-state");
+        var credDir = Path.Combine(tmpRoot, "creds");
+        Directory.CreateDirectory(runtimeDir);
+        Directory.CreateDirectory(stateDir);
+        Directory.CreateDirectory(credDir);
+
+        await TestHelpers.ProvisionTestCredentialsAsync(repoRoot, credDir);
+
+        var psCommand = $"& '{installScript.Replace("'", "''")}' -InstallDir '{installDir.Replace("'", "''")}' -CreateDesktopShortcut:$false -CreateStartMenuShortcut:$false";
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"{psCommand.Replace("\"", "\\\"")}\"",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        using (var instProc = System.Diagnostics.Process.Start(psi)!)
+        {
+            await instProc.WaitForExitAsync();
+            if (instProc.ExitCode != 0)
+            {
+                var err = await instProc.StandardError.ReadToEndAsync();
+                var stdout = await instProc.StandardOutput.ReadToEndAsync();
+                throw new InvalidOperationException($"install-desktop.ps1 failed ({instProc.ExitCode}): {err}\n{stdout}");
+            }
+        }
+
+        Assert.Empty(DesktopHostCoordinator.GetMissingCoreFiles(installDir));
+
+        var consolePort = TestHelpers.GetFreePort();
+        var brokerPort = TestHelpers.GetFreePort();
+        int? brokerPid = null;
+
+        await using var host = new DesktopHostCoordinator(new DesktopHostOptions
+        {
+            InstallRoot = installDir,
+            RuntimeDir = runtimeDir,
+            Port = consolePort,
+            BrokerPort = brokerPort,
+            BrokerStateDir = stateDir,
+            CredentialDir = credDir,
+            AutoStartOnLaunch = false,
+            HeadlessNoUi = true,
+        });
+
+        try
+        {
+            var res = await host.StartOrActivateAsync();
+            Assert.True(res.Ok, res.Error);
+            Assert.Equal("started_new", res.Mode);
+            Assert.True(res.ServerPid > 0);
+            Assert.Equal("FOUND", WindowsProcessVerifier.Inspect(res.ServerPid).Status);
+
+            using var auth = new GovernanceAuthClient();
+            await auth.AuthenticateAsync(res.PipePath, res.ServerPort, res.ServerPid);
+            using var api = new GovernanceApiClient(auth);
+            var status = await api.GetBrokerStatusAsync(forceRefresh: true);
+            brokerPid = status.Pid;
+
+            var runTask = host.RunUntilQuitAsync();
+            var quitRes = await api.QuitGovernanceAsync();
+            Assert.True(quitRes.Ok);
+            await runTask.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("NOT_FOUND", WindowsProcessVerifier.Inspect(res.ServerPid).Status);
+        }
+        finally
+        {
+            if (brokerPid.HasValue)
+            {
+                try { System.Diagnostics.Process.GetProcessById(brokerPid.Value).Kill(entireProcessTree: false); } catch { }
+            }
+            try { Directory.Delete(tmpRoot, recursive: true); } catch { }
+        }
+    }
 }

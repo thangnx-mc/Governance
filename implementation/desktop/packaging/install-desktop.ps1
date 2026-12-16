@@ -13,7 +13,7 @@ param(
   [switch]$DryRun,
   [switch]$ApplyPendingBrokerOnly,
   [switch]$DeferPendingCleanup,
-  [ValidateSet('', 'DuringBackup', 'MidPromote', 'DuringValidation', 'InterruptMidPromote')]
+  [ValidateSet('', 'DuringBackup', 'MidPromote', 'DuringValidation', 'InterruptMidPromote', 'MissingCoreAfterPromote')]
   [string]$FaultInject = '',
   [ValidateSet('', 'TempWriteFail', 'BeforeReplace', 'ReplaceFail', 'AfterReplace', 'InterruptDuringUpdate')]
   [string]$JournalFaultInject = '',
@@ -257,6 +257,49 @@ if (Test-Path -LiteralPath $JournalPath) {
   Write-Output "[installer] Previous incomplete transaction rolled back cleanly."
 }
 
+$RequiredInstalledManifest = @(
+  'GovernanceHost.exe',
+  'GovernanceHost.dll',
+  'GovernanceHost.runtimeconfig.json',
+  'GovernanceHost.deps.json',
+  'GovernanceConsole.exe',
+  'GovernanceConsole.dll',
+  'GovernanceConsole.runtimeconfig.json',
+  'GovernanceConsole.deps.json',
+  'Governance.Client.dll',
+  'governance.ico',
+  'install-metadata.json',
+  'implementation\owner-console\src\server.js',
+  'implementation\owner-console\src\auth.js',
+  'implementation\owner-console\src\broker-supervisor.js',
+  'implementation\owner-console\src\broker-client.js',
+  'implementation\owner-console\src\autostart-coordinator.js',
+  'implementation\owner-console\src\bridge-probes.js',
+  'implementation\owner-console\src\windows-inspect.js',
+  'implementation\owner-console\src\sanitize.js',
+  'implementation\extension-host\src\dpapi.js',
+  'implementation\extension-host\src\browser-pairing.js',
+  'implementation\extension-host\src\host.js',
+  'implementation\broker\src\broker.js',
+  'implementation\broker\src\broker-mcp.js',
+  'implementation\broker\src\store.js',
+  'implementation\broker\src\webhook.js',
+  'implementation\browser-extension\packages\chromium\manifest.json'
+)
+
+function Assert-InstalledLayoutComplete([string]$TargetDir) {
+  $missing = @()
+  foreach ($rel in $RequiredInstalledManifest) {
+    $full = Join-Path $TargetDir $rel
+    if (-not (Test-Path -LiteralPath $full)) {
+      $missing += $rel
+    }
+  }
+  if ($missing.Count -gt 0) {
+    throw "Post-install layout validation failed: missing required Governance Core files under ${TargetDir}: $($missing -join ', ')"
+  }
+}
+
 $RequiredSources = @(
   (Join-Path $DistDir 'GovernanceHost.exe'),
   (Join-Path $DistDir 'GovernanceHost.dll'),
@@ -269,8 +312,21 @@ $RequiredSources = @(
   (Join-Path $DistDir 'Governance.Client.dll'),
   $IcoSrc,
   (Join-Path $RepoRoot 'implementation\owner-console\src\server.js'),
+  (Join-Path $RepoRoot 'implementation\owner-console\src\auth.js'),
+  (Join-Path $RepoRoot 'implementation\owner-console\src\broker-supervisor.js'),
+  (Join-Path $RepoRoot 'implementation\owner-console\src\broker-client.js'),
+  (Join-Path $RepoRoot 'implementation\owner-console\src\autostart-coordinator.js'),
+  (Join-Path $RepoRoot 'implementation\owner-console\src\bridge-probes.js'),
+  (Join-Path $RepoRoot 'implementation\owner-console\src\windows-inspect.js'),
+  (Join-Path $RepoRoot 'implementation\owner-console\src\sanitize.js'),
+  (Join-Path $RepoRoot 'implementation\extension-host\src\dpapi.js'),
+  (Join-Path $RepoRoot 'implementation\extension-host\src\browser-pairing.js'),
+  (Join-Path $RepoRoot 'implementation\extension-host\src\host.js'),
   (Join-Path $RepoRoot 'implementation\broker\src\broker.js'),
-  (Join-Path $RepoRoot 'implementation\extension-host\src\dpapi.js')
+  (Join-Path $RepoRoot 'implementation\broker\src\broker-mcp.js'),
+  (Join-Path $RepoRoot 'implementation\broker\src\store.js'),
+  (Join-Path $RepoRoot 'implementation\broker\src\webhook.js'),
+  (Join-Path $RepoRoot 'implementation\browser-extension\packages\chromium\manifest.json')
 )
 
 if (-not $ApplyPendingBrokerOnly) {
@@ -464,6 +520,19 @@ try {
         expectedSha256 = $bf.expectedSha256
       }
     }
+  } else {
+    # Broker is active: never overwrite existing live Broker files, but safely seed any
+    # completely missing Broker files so GovernanceHost Core-file validation cannot fail.
+    foreach ($bf in $brokerFiles) {
+      $liveBrokerFile = Join-Path $InstallDir $bf.relPath
+      if (-not (Test-Path -LiteralPath $liveBrokerFile)) {
+        $promotionTargets += @{
+          relPath = $bf.relPath
+          stagedPath = $bf.stagedPath
+          expectedSha256 = $bf.expectedSha256
+        }
+      }
+    }
   }
 
   # 2. Build explicit transaction journal BEFORE touching live installation.
@@ -536,13 +605,21 @@ try {
     }
   }
 
-  # 5. Post-deployment SHA256 validation.
+  # 5. Post-deployment SHA256 validation & complete manifest layout verification.
   $journal.status = 'VALIDATING'
   Write-JsonAtomic $JournalPath $journal
 
   if ($FaultInject -eq 'DuringValidation') {
     throw 'INJECTED_FAULT_DURING_VALIDATION'
   }
+  if ($FaultInject -eq 'MissingCoreAfterPromote') {
+    $victim = Join-Path $InstallDir 'implementation\extension-host\src\dpapi.js'
+    if (Test-Path -LiteralPath $victim) {
+      Remove-Item -LiteralPath $victim -Force
+    }
+  }
+
+  Assert-InstalledLayoutComplete -TargetDir $InstallDir
 
   foreach ($entry in $journal.entries) {
     $dst = Join-Path $InstallDir $entry.relPath
@@ -577,6 +654,12 @@ try {
       files = $brokerFileMap
     }
     Write-JsonAtomic $PendingBrokerManifestPath $pendingManifest
+    foreach ($bKey in $brokerFileMap.Keys) {
+      $pFile = Join-Path $PendingBrokerPayloadDir $bKey
+      if (-not (Test-Path -LiteralPath $pFile) -or ((Get-FileSha256 $pFile) -ne [string]$brokerFileMap[$bKey])) {
+        throw "Pending Broker payload validation failed for '$bKey'."
+      }
+    }
     Write-Output "[installer] Broker is active ($($BrokerState.reason)); staged deferred Broker update at $PendingBrokerManifestPath."
   } else {
     if (Test-Path -LiteralPath $PendingBrokerDir) {
