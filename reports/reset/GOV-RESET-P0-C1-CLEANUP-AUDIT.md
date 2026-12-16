@@ -35,3 +35,20 @@
 - `WORKSPACE-INVENTORY.json` parsed cleanly with `ConvertFrom-Json`.
 - All canonical docs contain `**Owner:**` and `**Purpose:**`; `0` broken relative Markdown links.
 - `git diff` contains only approved inventory/documentation/audit changes; `implementation/broker/state/` remains ignored.
+
+---
+
+## 6. `GOV-RESET-P0-C1-R1` Corrections (`Baseline: 0964420d00a8094664ef52272bbad2ed3e39dfb2`)
+
+1. **Split Mixed Legacy Entries (`WORKSPACE-INVENTORY.json` `schemaVersion: 2`, `COMPLETE-WORKSPACE-INVENTORY.md`):**
+   - Separated `implementation/browser-extension/{src, bin, manifests, packages/chromium, packages/firefox, test}`, `implementation/owner-console/{src, public, bin, docs, packaging, packaging/dist, test}`, `implementation/desktop/{src, packaging, packaging/dist, test, tests}`, and `implementation/extension-host/{src, bin, manifests, test}` with exact measured file counts and byte sizes.
+   - Distinguished `browser-extension/packages/chromium` as an installer manifest dependency only (not Core runtime) and marked `packages/firefox`, `browser-extension/{src, manifests}`, `owner-console/{public, bin, docs}`, `broker/bin`, and `extension-host/manifests` as obsolete candidates post-migration.
+2. **Machine-Readable Approval Gate for `C:\PROJECT\broker-test`:**
+   - Replaced bare `REMOVE` with `REMOVE_PENDING_OWNER_APPROVAL`, `approvalRequired: true`, `executableWithoutApproval: false`, and embedded the 8-file `inventoryFiles` list.
+3. **Planning Blocker Synchronization:**
+   - Updated `docs/planning/PHASE-PLAN.md` and `docs/planning/ROADMAP.md` so `P1` is explicitly blocked on independent Architect review and Owner approval of both `GOV-RESET-P0` and `GOV-RESET-P0-C1` (including `C1-R1`).
+4. **Verification Boundary (Git-Verifiable vs. Local-Only):**
+   - **Git-verifiable:** All tracked paths under `C:\PROJECT\Governance`, canonical doc metadata, Markdown links, `.gitignore`, JSON schema/uniqueness, and `0` modifications to frozen source files.
+   - **Local-only (not independently verifiable from Git alone):** `C:\PROJECT\broker-test`, `C:\PROJECT\agentloop-test\AgentLoop`, `%LOCALAPPDATA%\Governance`, gitignored `bin`/`obj`/`dist`/`state` byte counts, and point-in-time local process observations (`broker.js`, `GovernanceHost.exe`, `server.js`, `host.js`, `AgentLoop`) captured during local inspection.
+5. **Zero Destructive Actions Performed:**
+   - Confirmed `0` files deleted, `0` files moved, `0` frozen source files modified, and `0` live processes or production runtime directories touched.
