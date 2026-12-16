@@ -15,7 +15,7 @@
 | **Task Reports & Reset Records** | `C:\PROJECT\Governance\reports\` | **Yes** | Immutable after review/acceptance |
 | **Source Code & Tests** | `C:\PROJECT\Governance\` | **Yes** | Legacy `implementation/` frozen; new modules added per approved plan |
 | **DPAPI Credentials & Secrets** | `%LOCALAPPDATA%\Governance\credentials\` (or local protected store) | **Never** | Windows DPAPI CurrentUser + restrictive NTFS ACLs; excluded by `.gitignore` |
-| **Runtime State, Locks & Logs** | `%LOCALAPPDATA%\Governance\Desktop\implementation\broker\state\`, `implementation/broker/state/` | **Never** | Excluded by `.gitignore`; never committed |
+| **Runtime State, Locks & Logs** | `%LOCALAPPDATA%\Governance\Desktop\implementation\broker\state\`, `implementation/broker/state/`, `%LOCALAPPDATA%\Governance\v2\` | **Never** | Excluded by `.gitignore`; `v2` Core store (`projects.json`, `tasks.json`, `inbox.json`, `evidence.json`, `audit.jsonl`) isolated from frozen `v1` |
 | **Build Outputs & Installer Backups** | `**/bin/`, `**/obj/`, `packaging/dist/`, `.install-backups/`, `.pending-updates/` | **Never** | Reproducible build artifacts; excluded by `.gitignore` |
 
 ## 2. Project Registry & External Workspace Boundaries

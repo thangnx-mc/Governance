@@ -1,39 +1,38 @@
 # Target Architecture
 
 **Owner:** Project Owner  
-**Purpose:** High-level target architecture for the Governance Personal AI Operations Platform (`[PROPOSED / NOT YET IMPLEMENTED]`).  
+**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`[PROPOSED — PENDING OWNER APPROVAL]`).  
 **Status:** `AUTHORITATIVE — TARGET ARCHITECTURE`  
 **Last Updated:** `2026-12-17`
 
 ---
 
 > [!IMPORTANT]
-> This document describes the **target platform architecture**. It is **not** implemented yet. The current runnable system is the frozen v1 architecture documented in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md).
+> This document describes the **target architecture** (not yet implemented). The current runnable system is the frozen v1 architecture in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed MVP contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
 
-## 1. Platform Layers
+## 1. MVP Vertical Slice Topology (`P1`)
 
 ```text
 +-------------------------------------------------------------------+
-| Native Desktop Workspace (Windows)                                |
-|  - Multi-provider conversations, Kanban/Phase view, Approvals     |
-|  - Execution monitor, Token/Context/Quota/Cost telemetry          |
+| Governance Desktop MVP (Windows, Direct Launch — No Login Screen) |
+|  - Projects & Docs | Task Kanban & Inbox | Local Evidence | MCP   |
 +---------------------------------+---------------------------------+
-                                  | Authenticated Local IPC / API
+                                  | Local In-Process / Loopback IPC
 +---------------------------------v---------------------------------+
-| Governance Core & Orchestration Plane                             |
-|  - Project & Task Store (requirements, plans, contracts, ADRs)    |
-|  - Role & Policy Engine (Orchestrator/Planner/Executor/Reviewer)  |
-|  - Agent Runtime Adapters (Antigravity Desktop, CLI/Desktop)      |
-|  - Usage & Quota Aggregator                                       |
+| Governance Core (`%LOCALAPPDATA%\Governance\v2\`)                 |
+|  - Project Registry (canonical paths) & Task Inbox Validator      |
+|  - Local Evidence Collector (OBSERVED/NOT_OBSERVED/UNKNOWN/STALE/ERROR)
+|  - Minimal MCP Gateway (127.0.0.1:<port>/mcp, Streamable HTTP)    |
+|  - Local OAuth 2.1 + PKCE Server (DPAPI-protected signing key)    |
 +----------------+---------------------------------+----------------+
                  |                                 |
-+----------------v----------------+   +------------v----------------+
-| MCP Gateway (Loopback / Auth)   |   | Optional Notification Bridge|
-|  - Read-only Project/Docs/Tasks |   |  - Browser Extension        |
-|  - Write-only Task Inbox        |   |    (wakeup/notify only)     |
-+---------------------------------+   +-----------------------------+
+    Owner Approves Task               Outbound-Only HTTPS Tunnel
+                 |                    (cloudflared / Tailscale Funnel)
+                 v                                 |
+    Antigravity Desktop Agent                      v
+      (Sole Authorized Executor)          ChatGPT Web (Remote HTTPS)
 ```
 
 ## 2. Migration Boundary
-- Legacy v1 (`implementation/`) is **frozen** and remains isolated from new platform modules until a dedicated implementation plan is approved by the Owner.
-- Useful low-level primitives (e.g., DPAPI credential protection, Windows process identity verification) may be selectively reused after explicit design review.
+- Legacy v1 (`implementation/`) remains **frozen** and isolated from `v2` Core/Desktop modules.
+- Post-MVP capabilities (multi-provider chat, role orchestration, usage telemetry, policy scheduler, optional wakeup-only extension) attach cleanly to `Governance Core` in `P2`–`P4`.

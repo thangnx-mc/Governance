@@ -24,6 +24,7 @@
 
 ### Architecture
 - [Target Architecture](architecture/TARGET-ARCHITECTURE.md) — High-level platform topology and component responsibilities.
+- [MVP Contracts & Connectivity](architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md) — `P1` schemas, MCP Gateway allowlist, Local Evidence provenance, and ChatGPT Web connectivity.
 - [Component Boundaries](architecture/COMPONENT-BOUNDARIES.md) — Strict isolation between UI, orchestration, MCP Gateway, providers, and frozen legacy v1.
 - [Data and Storage Architecture](architecture/DATA-AND-STORAGE-ARCHITECTURE.md) — Local-first persistence, project records, secrets, and ignore boundaries.
 - [Security and Permission Model](architecture/SECURITY-AND-PERMISSION-MODEL.md) — Loopback isolation, DPAPI, policy-gated automation, and least privilege.
