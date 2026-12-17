@@ -2,7 +2,7 @@
 
 **Owner:** Project Owner  
 **Purpose:** Authoritative technical contracts for the `GOV-P1` MVP vertical slice (Project Registry, Task Inbox, Minimal MCP Gateway, Local Evidence, ChatGPT Web connectivity, authentication, and threat model).  
-**Status:** `AUTHORITATIVE — P1-R5 ARCHITECTURE (PENDING REVIEW & OWNER APPROVAL)`  
+**Status:** `AUTHORITATIVE — P1-R6 ARCHITECTURE (PENDING REVIEW & OWNER APPROVAL)`  
 **Last Updated:** `2026-12-17`
 
 ---
@@ -51,10 +51,11 @@ ChatGPT Web submits proposed tasks to the Task Inbox; Governance validates the s
 - `submittedBy`: Records an authenticated individual actor **only when actually verified** (e.g., a verified OAuth subject on the public-HTTPS fallback). On both the primary stdio `tunnel-client` path and direct-launch Desktop UI, Governance sets `submittedBy = "UNKNOWN_ACTOR"`.
 - `submittedAtUtc`: Generated server-side in ISO-8601 UTC.
 - `status`: Always initialized server-side to `INBOX_PENDING_OWNER_APPROVAL` (never auto-executes).
-- **Local Approval Authority (Configured Owner Windows SID — No Mandatory Login Screen):**
-  - **Trusted Bootstrap Enrollment:** An explicit one-time Owner enrollment command writes `ownerWindowsSid` into `%LOCALAPPDATA%\Governance\v2\owner-policy.json` protected by restrictive `CurrentUser + SYSTEM` NTFS ACLs. Governance **never** silently trusts whichever process happens to launch the application when enrollment is missing, corrupt, or ACL-invalid.
-  - **Fail-Closed Approval Enforcement:** Only a local process whose OS token SID matches the enrolled `ownerWindowsSid` (verified against ACL-checked `owner-policy.json`) may approve Task Inbox items. If the current SID cannot be obtained, `ownerWindowsSid` is missing/unverified, or the SID mismatches, approval is rejected fail-closed (`OWNER_SID_UNVERIFIED` / `OWNER_SID_MISMATCH`).
-  - **Audit Fields & Limitation:** Upon authorized approval, Governance records `approvalSource = "owner-desktop"` (UI channel), `approvedPrincipal = "windows-sid:<SID>"` (system-observed Windows principal — **not** proof of verified human identity), and `approvedAtUtc`. `approvedBy` records `"UNKNOWN_ACTOR"` only if the authorized Windows principal cannot be securely established (in which case approval is rejected fail-closed and never described as verified Owner approval). *Limitation:* Multiple people sharing the same Windows account cannot be distinguished by this mechanism.
+- **Local Approval Trust Boundary (Enrolled Windows Account — No Mandatory Login Screen):**
+  - **Account-Level Principal:** The enrolled Windows account (`ownerWindowsSid`) is the local Owner security principal. Every process running under that Windows account shares its SID and `CurrentUser` NTFS ACL access; **SID matching does NOT prove a request originated from Governance Desktop and does NOT prove verified human identity.**
+  - **Approval-Intent Enforcement & Limitation:** Governance Core accepts approvals only through an explicit Owner confirmation action in Governance Desktop over a constrained local approval operation (never exposed through MCP). Under the Windows security model without a separate login/auth boundary, same-account processes are inside the trusted boundary, and the approval workflow does **not** defend against malicious processes running under that same Windows account.
+  - **Bootstrap Enrollment Ceremony:** First-run enrollment requires an explicit interactive confirmation in Governance Desktop (or explicit CLI enrollment) that displays the detected Windows account name and SID and requires Owner confirmation before writing `%LOCALAPPDATA%\Governance\v2\owner-policy.json` (`CurrentUser + SYSTEM` NTFS ACLs). Core never silently auto-enrolls or overwrites an existing `ownerWindowsSid` (changing it requires explicit re-enrollment/reset by the Owner). `CurrentUser + SYSTEM` ACLs protect `owner-policy.json` against *other* Windows users, **not** against processes running as the *same* user. Missing, corrupt, or ACL-invalid enrollment, or a non-matching SID, fails closed (`OWNER_SID_UNVERIFIED` / `OWNER_POLICY_INVALID` / `OWNER_SID_MISMATCH`).
+  - **Audit Semantics:** Upon authorized approval, Governance records `approvalSource = "owner-desktop"` (UI channel only), `approvedPrincipal = "windows-sid:<SID>"` (system-observed Windows account only — **not** verified human identity), and server-generated `approvedAtUtc`. `approvedBy` records `"UNKNOWN_ACTOR"` if no verified human identity exists (and any unverified/mismatched principal fails closed). *Limitation:* Multiple people sharing the same Windows account cannot be distinguished.
 - **Strict Rejection Rule:** Any caller payload supplying `submissionSource`, `submittedBy`, `submittedAtUtc`, `approvalSource`, `approvedPrincipal`, `approvedBy`, `approvedAtUtc`, `status`, or any unknown field MUST be rejected fail-closed (`400 VALIDATION_FAILED`, field error code `FORBIDDEN_SERVER_OWNED_FIELD` or `UNKNOWN_FIELD`) and audit-logged.
 
 ### 2.3 Limits & Idempotency
@@ -119,7 +120,7 @@ Governance collects bounded local evidence explicitly (never fabricated or infer
 | **Security & Failure Modes** | No public URL exposed; OpenAI brokers access; fails closed on key expiry or network drop | Exposes public `/mcp` URL (requires Governance OAuth 2.1); Quick URL changes on restart | Exposes public `*.ts.net/mcp` (requires Governance OAuth 2.1) |
 
 ### 5.3 Pre-Implementation Feasibility Gate (`GOV-P1-0`)
-- **`GOV-P1-0` Dependency Scope:** `GOV-P1-0` is a prerequisite **only for `GOV-P1-4`** (ChatGPT Web E2E). Once `GOV-P1-R5` architecture is approved, `GOV-P1-1`, `GOV-P1-2`, `GOV-P1-3`, and `GOV-P1-5` may proceed without waiting for `GOV-P1-0`.
+- **`GOV-P1-0` Dependency Scope:** `GOV-P1-0` is a prerequisite **only for `GOV-P1-4`** (ChatGPT Web E2E). Once `GOV-P1-R6` architecture is approved, `GOV-P1-1`, `GOV-P1-2`, `GOV-P1-3`, and `GOV-P1-5` may proceed without waiting for `GOV-P1-0`.
 - **Gate Check:** Verify without disclosing API keys or credentials in Git, reports, or chat: (1) Owner's ChatGPT workspace supports custom MCP connectors (`Create plugins with MCPs` / Developer Mode), and (2) Owner's OpenAI Platform Organization supports `Tunnels Read + Manage` / `Use`.
 - **If `GOV-P1-0` Fails:** Do **not** block local Core/Gateway/Desktop work (`GOV-P1-1`–`P1-3`, `P1-5`). Mark **only `GOV-P1-4`** (ChatGPT Web E2E) as `BLOCKED` and retain Cloudflare/Tailscale fallback or Git-only exchange.
 

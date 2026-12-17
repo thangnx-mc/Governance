@@ -2,7 +2,7 @@
 
 **Owner:** Project Owner  
 **Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`[PROPOSED — PENDING REVIEW & OWNER APPROVAL]`).  
-**Status:** `AUTHORITATIVE — P1-R5 TARGET ARCHITECTURE`  
+**Status:** `AUTHORITATIVE — P1-R6 TARGET ARCHITECTURE`  
 **Last Updated:** `2026-12-17`
 
 ---
@@ -34,6 +34,7 @@
                                           ChatGPT Web (Remote)
 ```
 
-## 2. Migration Boundary
+## 2. Trust Boundary & Migration Boundary
+- **Local Trust Boundary (`ADR-007`):** Governance Desktop and Core operate inside the enrolled Windows account's trusted local boundary (`owner-desktop` channel + explicit Owner confirmation, no mandatory login screen; same-account processes share the OS SID).
 - Legacy v1 (`implementation/`) remains **frozen** and isolated from `v2` Core/Desktop modules.
 - Post-MVP capabilities (multi-provider chat, role orchestration, usage telemetry, policy scheduler, optional wakeup-only extension) attach cleanly to `Governance Core` in `P2`–`P4`.
