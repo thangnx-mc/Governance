@@ -151,7 +151,7 @@ Screenshots: [01-dashboard.png](evidence/gov-cua-research-01/01-dashboard.png), 
 ## 8. Known Limitations
 
 1. **Modal `MessageBox` Thread Blocking & Title Allowlist:** Win32 `MessageBox.Show(this, ...)` spawns a separate owned HWND (`"Confirm Owner SID Enrollment"`) and blocks the WPF UI thread until dismissed; therefore, title-prefix allowlists must include Governance V2's known modal dialog titles alongside `"Governance V2"`, and callers must avoid awaiting synchronous `click` without handling modal emergence.
-2. **WPF Background Gesture Gaps:** Per upstream `action-support.md`, background `F5` and pixel-based `drag` on WPF return `background_unavailable`. Complex pointer drags require foreground focus.
+2. **WPF Background Gesture Gaps:** Per upstream `action-support.md`, background `F5` and pixel-based `drag` on WPF return `background_unavailable`. Complex pointer drags require foreground focus. *(Follow-up occlusion & video playback verification is documented in [GOV-CUA-RESEARCH-02-OCCLUSION-REPORT.md](GOV-CUA-RESEARCH-02-OCCLUSION-REPORT.md).)*
 3. **Live Antigravity `mcp_config.json` Not Registered:** Per Phase A/C guardrails, live `C:\Users\nguye\.gemini\config\mcp_config.json` was not modified; end-to-end invocation inside Antigravity Desktop's own live tool loop remains an opt-in Owner-approved deployment step.
 4. **Same-User OS Boundary:** Proxy allowlisting protects the MCP channel; it does not sandbox OS-level processes running under the same Windows account.
 
