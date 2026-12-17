@@ -22,11 +22,12 @@
 | Governance Core (`%LOCALAPPDATA%\Governance\v2\`)                 |
 |  - Project Registry (canonical paths) & Task Inbox Validator      |
 |  - Local Evidence Collector (OBSERVED/NOT_OBSERVED/UNKNOWN/STALE/ERROR)
-|  - Minimal MCP Gateway (127.0.0.1:<port>/mcp, Streamable HTTP)    |
+|  - Minimal MCP Gateway (Primary: stdio via tunnel-client --mcp-command;
+|    Conditional Fallback: 127.0.0.1:<port>/mcp Streamable HTTP + OAuth)
 +----------------+---------------------------------+----------------+
                  |                                 |
     Owner Approves Task               Primary: openai/tunnel-client
-                 |                    (Outbound HTTPS to api.openai.com)
+                 |                    (Stdio child + Outbound HTTPS 443)
                  v                    [Fallback: Cloudflare/Tailscale + OAuth 2.1]
     Antigravity Desktop Agent                      |
       (Sole Authorized Executor)                   v
