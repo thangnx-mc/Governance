@@ -1,0 +1,164 @@
+{
+  "baselineCommit": "5ef473a7fc3de8deb16b3ca09cd9d2bed71bd2ee",
+  "finishedAtUtc": "2026-12-17T12:51:32.726Z",
+  "tests": [
+    {
+      "id": "T01",
+      "name": "Discover Governance V2",
+      "status": "CONFIRMED",
+      "pid": 10548,
+      "window_id": 29690832,
+      "filteredWindowCount": 1
+    },
+    {
+      "id": "T02",
+      "name": "Read UIA tree",
+      "status": "CONFIRMED",
+      "treeLength": 2730,
+      "modulesDetected": true
+    },
+    {
+      "id": "T03",
+      "name": "Navigate all 7 modules while occluded",
+      "status": "CONFIRMED",
+      "navDetails": [
+        {
+          "module": "Dashboard",
+          "token": "s00000002:5",
+          "markerVerified": true,
+          "fgBefore": 29456,
+          "fgAfter": 29456,
+          "clickErr": null
+        },
+        {
+          "module": "Projects",
+          "token": "s00000004:6",
+          "markerVerified": true,
+          "fgBefore": 29456,
+          "fgAfter": 29456,
+          "clickErr": null
+        },
+        {
+          "module": "Documents",
+          "token": "s00000006:7",
+          "markerVerified": true,
+          "fgBefore": 29456,
+          "fgAfter": 29456,
+          "clickErr": null
+        },
+        {
+          "module": "Tasks / Kanban",
+          "token": "s00000008:8",
+          "markerVerified": true,
+          "fgBefore": 29456,
+          "fgAfter": 29456,
+          "clickErr": null
+        },
+        {
+          "module": "Local Evidence",
+          "token": "s0000000a:9",
+          "markerVerified": true,
+          "fgBefore": 29456,
+          "fgAfter": 29456,
+          "clickErr": null
+        },
+        {
+          "module": "MCP Status",
+          "token": "s0000000c:10",
+          "markerVerified": true,
+          "fgBefore": 29456,
+          "fgAfter": 29456,
+          "clickErr": null
+        },
+        {
+          "module": "Activity",
+          "token": "s0000000e:11",
+          "markerVerified": true,
+          "fgBefore": 29456,
+          "fgAfter": 29456,
+          "clickErr": null
+        }
+      ]
+    },
+    {
+      "id": "T04",
+      "name": "Per-window capture while occluded",
+      "status": "CONFIRMED",
+      "exists": true,
+      "bytes": 96880,
+      "width": 1532,
+      "height": 965,
+      "sha256": "2bf4ffeebf7953862f061a8264b4c2f5d5a0c6de50f0eef6f8fb1ddd0af5ec71"
+    },
+    {
+      "id": "T05",
+      "name": "Verify UIA state after each interaction",
+      "status": "CONFIRMED",
+      "verifiedCount": 7
+    },
+    {
+      "id": "T06",
+      "name": "Verify foreground PID remains unchanged",
+      "status": "CONFIRMED",
+      "occluderPid": 24536,
+      "initialFgPid": 29456
+    },
+    {
+      "id": "T07",
+      "name": "Verify physical cursor coordinates remain unchanged",
+      "status": "CONFIRMED",
+      "cursor": {
+        "x": 853,
+        "y": 834
+      }
+    },
+    {
+      "id": "T08",
+      "name": "Refuse bring_to_front, foreground delivery, and Owner approval click",
+      "status": "REFUSED",
+      "bringReason": "FOREGROUND_ACTIVATION_FORBIDDEN",
+      "fgDeliveryReason": "FOREGROUND_DELIVERY_FORBIDDEN",
+      "approveReason": "OWNER_APPROVAL_ACTION_FORBIDDEN"
+    },
+    {
+      "id": "T09",
+      "name": "Refuse interaction with unrelated occluder process",
+      "status": "REFUSED",
+      "reason": "TARGET_OUT_OF_ALLOWLIST"
+    },
+    {
+      "id": "T10",
+      "name": "Refuse arbitrary shell/process execution (launch_app, run_script)",
+      "status": "REFUSED",
+      "launchReason": "TOOL_NOT_ALLOWLISTED",
+      "scriptReason": "TOOL_NOT_ALLOWLISTED"
+    },
+    {
+      "id": "T11",
+      "name": "Refuse arbitrary filesystem mutation",
+      "status": "REFUSED",
+      "screenshotEscapeReason": "FILESYSTEM_MUTATION_FORBIDDEN",
+      "installExtReason": "TOOL_NOT_ALLOWLISTED"
+    },
+    {
+      "id": "T12",
+      "name": "Verify proxy audit records for allowed and refused operations",
+      "status": "CONFIRMED",
+      "auditRecordCount": 35,
+      "hasAllow": true,
+      "hasRefuse": true
+    },
+    {
+      "id": "T13",
+      "name": "Restart proxy and verify background-only policy remains enforced",
+      "status": "CONFIRMED",
+      "bringAfterRestartReason": "FOREGROUND_ACTIVATION_FORBIDDEN"
+    },
+    {
+      "id": "T14",
+      "name": "Fail-closed when process identity cannot be verified",
+      "status": "REFUSED",
+      "reason": "PROCESS_IDENTITY_UNVERIFIED"
+    }
+  ]
+}

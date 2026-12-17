@@ -12,6 +12,7 @@
 - **Tunnel Integration (`GOV-P1-4`):** Not yet implemented; `tunnel-client-runtime.exe` connectivity is pending `GOV-P1-0` and `GOV-P1-4`.
 - **ChatGPT Web Live Access:** Not yet verified end-to-end; do **not** claim live remote ChatGPT Web access until `GOV-P1-4` succeeds.
 - **Official Exchange Channel:** **Git** (`C:\PROJECT\Governance`, `origin/main`) remains the official document and review exchange channel until `GOV-P1-4` succeeds.
+- **Local Antigravity CUA Adapter (`GOV-CUA-INTEGRATION-01`):** Registered separately as `governance-cua-background` in `~/.gemini/config/mcp_config.json` (preserving `agentloop-readonly`), enforced in `--mode background-only` by `governance-cua-mcp-proxy.js` + `CUA_DRIVER_POLICY_FILE` (targets verified `GovernanceV2Desktop.exe` only; refuses foreground activation, unrelated apps, shell/fs escape, and Owner approval buttons).
 
 ## 2. Target MVP MCP Gateway Policy (ChatGPT Web & External MCP Clients)
 Full technical contract: [MVP Contracts & Connectivity](../architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md).

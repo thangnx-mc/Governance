@@ -50,3 +50,4 @@
 ### Research & Feasibility
 - [GOV-CUA-RESEARCH-01 Report](../reports/research/GOV-CUA-RESEARCH-01-REPORT.md) — Computer Use (`trycua/cua` `cua-driver 0.76.7`) feasibility, security assessment, and isolated WPF prototype ([implementation/v2/cua-prototype/](../implementation/v2/cua-prototype/README.md)).
 - [GOV-CUA-RESEARCH-02 Occlusion Report](../reports/research/GOV-CUA-RESEARCH-02-OCCLUSION-REPORT.md) — Background UIA, per-window `PrintWindow`/`WGC` capture, and whole-desktop capture verification under maximized static and video-playing Opera GX occlusion.
+- [GOV-CUA-INTEGRATION-01 Report](../reports/research/GOV-CUA-INTEGRATION-01-REPORT.md) — Background-only CUA integration, OS process-identity policy enforcement, proxy audit trail, and 14-test acceptance verification.

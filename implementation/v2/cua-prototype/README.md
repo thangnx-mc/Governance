@@ -1,26 +1,37 @@
-# Governance V2 CUA Driver Prototype (`GOV-CUA-RESEARCH-01`)
+# Governance V2 CUA Driver Adapter (`GOV-CUA-RESEARCH-01` / `02` / `GOV-CUA-INTEGRATION-01`)
 
-Isolated Computer Use prototype wrapping `trycua/cua` (`cua-driver 0.76.7`, MIT License) for observing and testing `GovernanceV2Desktop.exe` (`.NET 10` WPF) without modifying Governance Core, `GOV-P1-5` Desktop source, or live Antigravity MCP config.
+Isolated, background-only Computer Use adapter wrapping `trycua/cua` (`cua-driver 0.76.7`, MIT License) for observing and testing `GovernanceV2Desktop.exe` (`.NET 10` WPF) without modifying Governance Core, `GOV-P1-5` Desktop source, or stealing Owner foreground focus/mouse input.
 
 ## Architecture
 
-```
-MCP Client (Test Runner / Future Executor)
-  -> governance-cua-mcp-proxy.js (stdio JSON-RPC 2.0, process/window allowlist, audit log)
+```text
+Antigravity Desktop Agent (MCP Client)
+  -> governance-cua-mcp-proxy.js (--mode background-only, OS process identity, audit log)
     -> cua-driver.exe mcp --direct (CUA_DRIVER_POLICY_FILE + CUA_DRIVER_RS_HOME)
-      -> Windows UI Automation (UIA) / Win32 / WGC
-        -> GovernanceV2Desktop.exe (--data-dir <isolated-temp-dir>)
+      -> Windows UI Automation (UIA) / Win32 / PrintWindow + WGC
+        -> GovernanceV2Desktop.exe (canonical executable allowlist)
 ```
+
+## Modes & Policies
+
+- `readonly` (`policies/governance-v2-readonly.yaml`): read-only UIA/capture observation.
+- `restricted` (`policies/governance-v2-restricted.yaml`): controlled test-runner interaction.
+- `background-only` (`policies/governance-v2-background-only.yaml`, **default Antigravity integration mode**):
+  - Verifies OS process identity (`Win32_Process` `processName` + canonical `executablePath`) fail-closed (`PROCESS_IDENTITY_UNVERIFIED`).
+  - Refuses `bring_to_front`, `set_window_frame`, `invoke_menu`, `delivery_mode: "foreground"`, `foreground_fallback: true`, and `scope: "desktop"|"global"`.
+  - Confines `screenshot_out_file` to `--allow-screenshot-dir` (`FILESYSTEM_MUTATION_FORBIDDEN`).
+  - Refuses clicks on protected Owner approval controls (`Approve Selected`, `Reject Selected`).
+  - Denies `launch_app`, `kill_app`, `run_script`, `get_desktop_state`, `clipboard_*`, `install_*`, `browser_*`.
 
 ## Runtime Binary Location (Not Committed to Git)
 
 Downloaded and SHA-256 verified outside the repository:
 - Binary: `%LOCALAPPDATA%\Governance\cua-prototype\bin\v0.76.7\cua-driver.exe`
-- Home: `%LOCALAPPDATA%\Governance\cua-prototype\home`
+- Home: `%LOCALAPPDATA%\Governance\cua-prototype\home` (telemetry disabled)
 
-## Tests & Experiment
+## Tests & Acceptance Suites
 
 ```powershell
 node --test implementation/v2/cua-prototype/test/cua-proxy.test.js
-node implementation/v2/cua-prototype/scripts/run-gui-experiment.mjs
+node implementation/v2/cua-prototype/scripts/run-integration-acceptance.mjs
 ```

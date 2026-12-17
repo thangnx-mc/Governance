@@ -36,5 +36,6 @@
 
 ## 2. Trust Boundary & Migration Boundary
 - **Local Trust Boundary (`ADR-007`):** Governance Desktop and Core operate inside the enrolled Windows account's trusted local boundary (`owner-desktop` channel + explicit Owner confirmation, no mandatory login screen; same-account processes share the OS SID).
+- **Background-Only CUA Adapter (`GOV-CUA-INTEGRATION-01`):** Antigravity Desktop Agent may observe and test `GovernanceV2Desktop.exe` via an independent, policy-enforced stdio MCP proxy (`governance-cua-mcp-proxy.js --mode background-only` + `cua-driver`), with zero dependencies inside Governance Core or `GovernanceV2Desktop.exe`, foreground activation forbidden, and Owner approval controls blocked.
 - Legacy v1 (`implementation/`) remains **frozen** and isolated from `v2` Core/Desktop modules.
 - Post-MVP capabilities (multi-provider chat, role orchestration, usage telemetry, policy scheduler, optional wakeup-only extension) attach cleanly to `Governance Core` in `P2`–`P4`.
