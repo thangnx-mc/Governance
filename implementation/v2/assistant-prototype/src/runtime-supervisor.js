@@ -258,9 +258,30 @@ public static class GovJobHelper {
       if (exitCode != 259u) {
         return new { status = "NOT_FOUND", exists = false, exitCode = (int)exitCode };
       }
-      string exe = GetHandleExePath(hProc);
-      string ticks = GetHandleCreationFileTimeTicks(hProc);
-      string startUtc = GetHandleStartTimeUtc(hProc);
+
+      var exeSb = new StringBuilder(1024);
+      uint exeCap = (uint)exeSb.Capacity;
+      if (!QueryFullProcessImageNameW(hProc, 0, exeSb, ref exeCap)) {
+        int err = Marshal.GetLastWin32Error();
+        return new { status = "INSPECTION_ERROR", exists = false, errorCode = "WIN32_QUERY_IMAGE_NAME_FAILED", win32Error = err };
+      }
+      string exe = exeSb.ToString();
+      if (string.IsNullOrWhiteSpace(exe)) {
+        return new { status = "INSPECTION_ERROR", exists = false, errorCode = "EMPTY_IMAGE_PATH", win32Error = 0 };
+      }
+
+      FILETIME cr, ex, kr, us;
+      if (!GetProcessTimes(hProc, out cr, out ex, out kr, out us)) {
+        int err = Marshal.GetLastWin32Error();
+        return new { status = "INSPECTION_ERROR", exists = false, errorCode = "WIN32_GET_PROCESS_TIMES_FAILED", win32Error = err };
+      }
+      long ft = ((long)cr.dwHighDateTime << 32) | (uint)cr.dwLowDateTime;
+      if (ft <= 0) {
+        return new { status = "INSPECTION_ERROR", exists = false, errorCode = "INVALID_CREATION_FILETIME", win32Error = 0 };
+      }
+      string ticks = ft.ToString(System.Globalization.CultureInfo.InvariantCulture);
+      string startUtc = DateTime.FromFileTimeUtc(ft).ToString("o");
+
       return new {
         status = "EXISTS",
         exists = true,
@@ -321,6 +342,31 @@ function verifyResumeThreadResult({ resumeResult, win32Error = 0, cleanupFn = nu
   return { ok: true, prevSuspendCount: resumeResult, win32Error: 0 };
 }
 
+function normalizeNativeInspectionPayload(parsed) {
+  if (!parsed || typeof parsed !== 'object' || !Object.values(PROCESS_INSPECT_STATUS).includes(parsed.status)) {
+    return {
+      status: PROCESS_INSPECT_STATUS.INSPECTION_ERROR,
+      exists: false,
+      errorCode: 'MALFORMED_INSPECT_PAYLOAD',
+    };
+  }
+  if (parsed.status === PROCESS_INSPECT_STATUS.EXISTS) {
+    const hasPid = Number.isInteger(parsed.pid) && parsed.pid > 0;
+    const hasExe = typeof parsed.executablePath === 'string' && parsed.executablePath.trim().length > 0;
+    const hasTime =
+      (typeof parsed.creationFileTimeTicks === 'string' && parsed.creationFileTimeTicks.trim().length > 0) ||
+      (typeof parsed.startTimeUtc === 'string' && Number.isFinite(Date.parse(parsed.startTimeUtc)));
+    if (!hasPid || !hasExe || !hasTime) {
+      return {
+        status: PROCESS_INSPECT_STATUS.INSPECTION_ERROR,
+        exists: false,
+        errorCode: 'INCOMPLETE_IDENTITY_FIELDS',
+      };
+    }
+  }
+  return parsed;
+}
+
 function defaultInspectProcessWindows(pid, execFileSyncFn = execFileSync) {
   if (!Number.isInteger(pid) || pid <= 0) {
     return { status: PROCESS_INSPECT_STATUS.INSPECTION_ERROR, exists: false, errorCode: 'INVALID_PID' };
@@ -337,14 +383,7 @@ function defaultInspectProcessWindows(pid, execFileSyncFn = execFileSync) {
       { encoding: 'utf8', timeout: 6000, windowsHide: true }
     );
     const parsed = JSON.parse(String(out || '').trim());
-    if (!parsed || typeof parsed !== 'object' || !Object.values(PROCESS_INSPECT_STATUS).includes(parsed.status)) {
-      return {
-        status: PROCESS_INSPECT_STATUS.INSPECTION_ERROR,
-        exists: false,
-        errorCode: 'MALFORMED_INSPECT_PAYLOAD',
-      };
-    }
-    return parsed;
+    return normalizeNativeInspectionPayload(parsed);
   } catch (err) {
     return {
       status: PROCESS_INSPECT_STATUS.INSPECTION_ERROR,
@@ -1025,6 +1064,7 @@ module.exports = {
   CLEANUP_OUTCOMES,
   identitiesMatch,
   verifyResumeThreadResult,
+  normalizeNativeInspectionPayload,
   defaultInspectProcessWindows,
   defaultTerminateVerifiedWindows,
   createWindowsJobProcessLauncher,

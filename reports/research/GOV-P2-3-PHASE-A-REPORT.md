@@ -1,7 +1,7 @@
 # GOV-P2-3 — Phase A Implementation Report: Resource Admission Controller & Runtime Supervision
 
 **Task ID:** `GOV-P2-3` (Phase A Only)  
-**Baseline SHA:** `4975a8d0fc894941076b66e8aee6e22f1f84e467` (R2 Remediation; R1: `8dbdebac7fd806861a03d82c3d7d9f7a3faa11d7`; Phase A Initial: `dbd9dc14f6a732d19bfc9fc5340208d9eb034cef`)  
+**Baseline SHA:** `83059bb371edacd78c8345d4871d1851917b045c` (R3 Remediation; R2: `4975a8d0fc894941076b66e8aee6e22f1f84e467`; R1: `8dbdebac7fd806861a03d82c3d7d9f7a3faa11d7`; Phase A Initial: `dbd9dc14f6a732d19bfc9fc5340208d9eb034cef`)  
 **Approved Plan:** `reports/research/GOV-P2-3-PROTOTYPE-PLAN.md` (`R1`, `dbd9dc14f6a732d19bfc9fc5340208d9eb034cef`)  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-18`  
@@ -96,3 +96,11 @@ All thresholds remain provisional `[ESTIMATE]` engineering values pending Phase 
 1. **Finding A — Verify `ResumeThread` Result:** Added `GovJobHelper.ResumeOrCleanup()` in `runtime-supervisor.js`, checking `ResumeThread(hThread) == 0xFFFFFFFF`, capturing `Marshal.GetLastWin32Error()`, terminating only the newly created child via `TerminateJobObject` + `TerminateProcess` + `WaitForSingleObject`, and reporting `RESUME_THREAD_FAILED` without emitting `STARTED` or entering `READY`. Added `verifyResumeThreadResult()` and `resumeFn` hook in `createRuntimeSupervisor()` to test success, `0xFFFFFFFF`, cleanup, and `RESUME_FAILED_CLEANUP_FAILED`.
 2. **Finding B — Native Win32 Process Inspection:** Replaced `Get-Process -ErrorAction SilentlyContinue` in `defaultInspectProcessWindows()` with `GovJobHelper.InspectProcessNative(pid)` using `OpenProcess(0x1000)` + `GetExitCodeProcess` + `QueryFullProcessImageNameW` + `GetProcessTimes`. Positively distinguishes `NOT_FOUND` (`ERROR_INVALID_PARAMETER = 87` or `exitCode != 259`), `EXISTS` (`STILL_ACTIVE = 259`), and `INSPECTION_ERROR` (`ACCESS_DENIED = 5`, `INVALID_HANDLE = 6`, or other Win32 errors) — verified on Windows 11 host against `process.pid`, `99999999`, and System PID `4`.
 3. **Finding C — Exact Creation-Time Identity Verification:** Removed the `2,000 ms` tolerance in `VerifyIdentityOnHandle()` and `identitiesMatch()`. `GovJobHelper.GetHandleCreationFileTimeTicks()` extracts the exact 64-bit `FILETIME` ticks from `GetProcessTimes` (`0` tick tolerance), and ISO `startTimeUtc` fallback requires exact UTC tick/millisecond equality (`0 ms` tolerance), rejecting `+500 ms` and `+1 ms` differences within 2 seconds.
+
+---
+
+## 9. R3 Targeted Remediation — Fail-Closed Incomplete Native Inspection
+
+- **`GovJobHelper.InspectProcessNative(pid)` (`runtime-supervisor.js`):** Hardened so `OpenProcess` + `STILL_ACTIVE` alone never return `EXISTS`. `QueryFullProcessImageNameW` must succeed and return a non-empty path (otherwise `INSPECTION_ERROR` with `WIN32_QUERY_IMAGE_NAME_FAILED` + immediate `Marshal.GetLastWin32Error()` or `EMPTY_IMAGE_PATH`), and `GetProcessTimes` is called **once** to derive both `creationFileTimeTicks` and `startTimeUtc` from the same `FILETIME` (otherwise `INSPECTION_ERROR` with `WIN32_GET_PROCESS_TIMES_FAILED` + immediate `Marshal.GetLastWin32Error()` or `INVALID_CREATION_FILETIME`).
+- **`normalizeNativeInspectionPayload()` (`runtime-supervisor.js`):** Enforces on the JS boundary that any `EXISTS` payload missing valid `pid`, non-empty `executablePath`, or creation time is reclassified to `INSPECTION_ERROR` (`INCOMPLETE_IDENTITY_FIELDS`) and never treated as `NOT_FOUND` or `CLEANUP_VERIFIED`.
+- **Verification:** Phase A suite **`25/25` passed** (`21/21` unit/mocked + `4/4` Windows Host Integration), including new R3 regression assertions for incomplete `EXISTS` payloads, `WIN32_QUERY_IMAGE_NAME_FAILED`, `WIN32_GET_PROCESS_TIMES_FAILED`, and `WIN32_GET_EXIT_CODE_FAILED`.

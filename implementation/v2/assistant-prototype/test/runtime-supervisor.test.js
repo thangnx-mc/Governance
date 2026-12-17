@@ -13,6 +13,7 @@ const {
   CLEANUP_OUTCOMES,
   identitiesMatch,
   verifyResumeThreadResult,
+  normalizeNativeInspectionPayload,
   defaultInspectProcessWindows,
   defaultTerminateVerifiedWindows,
   createRuntimeSupervisor,
@@ -191,6 +192,39 @@ describe('Unit Tests (Mocked): Finding B — 3-State Native Process Inspection',
     const malformed = defaultInspectProcessWindows(1234, () => '{corrupt-json');
     assert.equal(malformed.status, PROCESS_INSPECT_STATUS.INSPECTION_ERROR);
     assert.equal(malformed.errorCode, 'INSPECTION_COMMAND_FAILED');
+
+    // R3: incomplete EXISTS payloads (missing exe or creation time) must become INSPECTION_ERROR, never EXISTS or NOT_FOUND
+    const noExe = defaultInspectProcessWindows(1234, () =>
+      JSON.stringify({ status: 'EXISTS', exists: true, pid: 1234, executablePath: '', startTimeUtc: '2026-12-18T00:00:00.000Z', creationFileTimeTicks: '134000000000000000' })
+    );
+    assert.equal(noExe.status, PROCESS_INSPECT_STATUS.INSPECTION_ERROR);
+    assert.equal(noExe.errorCode, 'INCOMPLETE_IDENTITY_FIELDS');
+
+    const noTime = normalizeNativeInspectionPayload({ status: 'EXISTS', exists: true, pid: 1234, executablePath: 'C:\\gov\\mock.exe', startTimeUtc: null, creationFileTimeTicks: null });
+    assert.equal(noTime.status, PROCESS_INSPECT_STATUS.INSPECTION_ERROR);
+    assert.equal(noTime.errorCode, 'INCOMPLETE_IDENTITY_FIELDS');
+
+    // R3: native API failure error-mapping contracts (image-path query, creation-time query, exit-code query)
+    const imgFail = defaultInspectProcessWindows(1234, () =>
+      JSON.stringify({ status: 'INSPECTION_ERROR', exists: false, errorCode: 'WIN32_QUERY_IMAGE_NAME_FAILED', win32Error: 122 })
+    );
+    assert.equal(imgFail.status, PROCESS_INSPECT_STATUS.INSPECTION_ERROR);
+    assert.equal(imgFail.errorCode, 'WIN32_QUERY_IMAGE_NAME_FAILED');
+    assert.equal(imgFail.win32Error, 122);
+
+    const timeFail = defaultInspectProcessWindows(1234, () =>
+      JSON.stringify({ status: 'INSPECTION_ERROR', exists: false, errorCode: 'WIN32_GET_PROCESS_TIMES_FAILED', win32Error: 5 })
+    );
+    assert.equal(timeFail.status, PROCESS_INSPECT_STATUS.INSPECTION_ERROR);
+    assert.equal(timeFail.errorCode, 'WIN32_GET_PROCESS_TIMES_FAILED');
+    assert.equal(timeFail.win32Error, 5);
+
+    const exitFail = defaultInspectProcessWindows(1234, () =>
+      JSON.stringify({ status: 'INSPECTION_ERROR', exists: false, errorCode: 'WIN32_GET_EXIT_CODE_FAILED', win32Error: 6 })
+    );
+    assert.equal(exitFail.status, PROCESS_INSPECT_STATUS.INSPECTION_ERROR);
+    assert.equal(exitFail.errorCode, 'WIN32_GET_EXIT_CODE_FAILED');
+    assert.equal(exitFail.win32Error, 6);
   });
 
   test('7. Inspection failure during cleanup cannot produce CLEANUP_VERIFIED', async () => {
