@@ -1,0 +1,680 @@
+// Governance v2 Minimal MCP Gateway (GOV-P1-3)
+// Reuses GOV-P1-1 Core Foundation and GOV-P1-2 Local Evidence Collector without duplicating business logic.
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { sanitizeEvidenceValue, EVIDENCE_CATEGORIES } = require('../../core/src/evidence-collector');
+
+const PROTOCOL_VERSION = '2025-06-18';
+const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', PROTOCOL_VERSION]);
+const SERVER_NAME = 'governance-mcp-gateway';
+const SERVER_VERSION = '1.0.0';
+
+const DEFAULT_TOOL_TIMEOUT_MS = 25000;
+const MAX_TOOL_TIMEOUT_MS = 30000;
+const MAX_READ_FILE_BYTES = 128 * 1024; // 128 KB
+const MAX_LIST_ITEMS = 200;
+const MAX_RPC_LINE_BYTES = 256 * 1024;
+
+const TOOL_DEFINITIONS = Object.freeze([
+  {
+    name: 'list_projects',
+    description: 'List registered Governance projects and non-sensitive metadata (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['ACTIVE', 'ARCHIVED'] },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_LIST_ITEMS },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'get_project_context',
+    description: 'Return registered project summary, docs/README.md, active phase plan, and task/inbox counts (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 3, maxLength: 64 },
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'list_project_docs',
+    description: 'List readable documentation and report files under a registered project (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 3, maxLength: 64 },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_LIST_ITEMS },
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'read_project_file',
+    description: 'Read a bounded (<= 128 KB) UTF-8 text file inside a registered project allowedReadRoots (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 3, maxLength: 64 },
+        relativePath: { type: 'string', minLength: 1, maxLength: 500 },
+      },
+      required: ['projectId', 'relativePath'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'list_tasks',
+    description: 'List Governance tasks and Task Inbox submissions with optional filters (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 3, maxLength: 64 },
+        status: { type: 'string', minLength: 1, maxLength: 64 },
+        includeInbox: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_LIST_ITEMS },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'get_task_detail',
+    description: 'Return full task contract or Task Inbox submission detail for (projectId, taskId) (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 3, maxLength: 64 },
+        taskId: { type: 'string', minLength: 3, maxLength: 64 },
+      },
+      required: ['projectId', 'taskId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'list_reports',
+    description: 'List report files under reportsRoot for a registered project (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: { type: 'string', minLength: 3, maxLength: 64 },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_LIST_ITEMS },
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'get_local_evidence',
+    description: 'Return collected Local Evidence records and optional live runtime_state with freshness and integrity metadata (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        evidenceType: { type: 'string', enum: [...EVIDENCE_CATEGORIES] },
+        scope: { type: 'string', minLength: 1, maxLength: 100 },
+        target: { type: 'string', minLength: 1, maxLength: 100 },
+        includeRuntimeState: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: MAX_LIST_ITEMS },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: 'submit_task_inbox',
+    description: 'Validate and enqueue a structured task into the Task Inbox (INBOX_PENDING_OWNER_APPROVAL). Never approves or dispatches execution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', minLength: 3, maxLength: 64 },
+        projectId: { type: 'string', minLength: 3, maxLength: 64 },
+        phase: { type: 'string', minLength: 1, maxLength: 40 },
+        title: { type: 'string', minLength: 5, maxLength: 140 },
+        scope: { type: 'string', minLength: 1, maxLength: 4000 },
+        nonGoals: { type: 'array', items: { type: 'string' }, minItems: 1 },
+        dependencies: { type: 'array', items: { type: 'string' } },
+        deliverables: { type: 'array', items: { type: 'string' }, minItems: 1 },
+        acceptanceCriteria: { type: 'array', items: { type: 'string' }, minItems: 1 },
+      },
+      required: ['taskId', 'projectId', 'phase', 'title', 'scope', 'nonGoals', 'dependencies', 'deliverables', 'acceptanceCriteria'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false },
+  },
+]);
+
+function clampLimit(rawLimit) {
+  if (rawLimit === undefined) return MAX_LIST_ITEMS;
+  if (!Number.isInteger(rawLimit) || rawLimit < 1) return null;
+  return Math.min(rawLimit, MAX_LIST_ITEMS);
+}
+
+function validateAllowedArgs(args, allowedKeys, requiredKeys = []) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return { ok: false, code: 'INVALID_INPUT', message: 'Tool arguments must be a JSON object.' };
+  }
+  const allowedSet = new Set(allowedKeys);
+  for (const key of Object.keys(args)) {
+    if (!allowedSet.has(key)) {
+      return { ok: false, code: 'UNKNOWN_FIELD', message: `Unknown argument '${key}' is not allowed.` };
+    }
+  }
+  for (const req of requiredKeys) {
+    if (args[req] === undefined || args[req] === null || (typeof args[req] === 'string' && !args[req].trim())) {
+      return { ok: false, code: 'INVALID_INPUT', message: `Missing required argument '${req}'.` };
+    }
+  }
+  return { ok: true };
+}
+
+function readBoundedProjectText(registry, projectId, relativePath, maxBytes = MAX_READ_FILE_BYTES) {
+  const validated = registry.validateReadablePath(projectId, relativePath);
+  if (!validated.exists) {
+    return { ok: false, code: 'FILE_NOT_FOUND', message: `File not found: ${validated.relativePath}` };
+  }
+  const stat = fs.statSync(validated.resolvedPath);
+  if (!stat.isFile()) {
+    return { ok: false, code: 'INVALID_PATH', message: `Target is not a regular file: ${validated.relativePath}` };
+  }
+  const totalFileBytes = stat.size;
+  const readLen = Math.min(totalFileBytes, maxBytes);
+  const buf = Buffer.alloc(readLen);
+  let fd = null;
+  try {
+    if (readLen > 0) {
+      fd = fs.openSync(validated.resolvedPath, 'r');
+      fs.readSync(fd, buf, 0, readLen, 0);
+      fs.closeSync(fd);
+      fd = null;
+    }
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+  return {
+    ok: true,
+    projectId: validated.projectId,
+    relativePath: validated.relativePath.replace(/\\/g, '/'),
+    byteLength: readLen,
+    totalFileBytes,
+    truncated: totalFileBytes > maxBytes,
+    content: sanitizeEvidenceValue(buf.toString('utf8')),
+  };
+}
+
+function listFilesUnderProjectSubroots(registry, project, subRoots, limit) {
+  const results = [];
+  const queue = [];
+
+  for (const sub of subRoots) {
+    if (!sub || typeof sub !== 'string') continue;
+    const candidate = path.resolve(project.canonicalRootPath, sub);
+    if (fs.existsSync(candidate)) {
+      queue.push(sub);
+    }
+  }
+
+  while (queue.length > 0 && results.length < limit) {
+    const relDir = queue.shift();
+    let validatedDir;
+    try {
+      validatedDir = registry.validateReadablePath(project.projectId, relDir);
+    } catch {
+      continue;
+    }
+    if (!validatedDir.exists) continue;
+    let stat;
+    try {
+      stat = fs.statSync(validatedDir.resolvedPath);
+    } catch {
+      continue;
+    }
+    if (stat.isFile()) {
+      results.push({
+        relativePath: validatedDir.relativePath.replace(/\\/g, '/'),
+        byteLength: stat.size,
+      });
+      continue;
+    }
+    if (!stat.isDirectory()) continue;
+
+    let entries;
+    try {
+      entries = fs.readdirSync(validatedDir.resolvedPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (results.length >= limit) break;
+      const childRel = path.join(relDir, entry.name);
+      let validatedChild;
+      try {
+        validatedChild = registry.validateReadablePath(project.projectId, childRel);
+      } catch {
+        continue;
+      }
+      if (!validatedChild.exists) continue;
+      if (entry.isDirectory()) {
+        queue.push(childRel);
+      } else if (entry.isFile()) {
+        try {
+          const fstat = fs.statSync(validatedChild.resolvedPath);
+          results.push({
+            relativePath: validatedChild.relativePath.replace(/\\/g, '/'),
+            byteLength: fstat.size,
+          });
+        } catch {
+          // Skip unreadable files
+        }
+      }
+    }
+  }
+  return results;
+}
+
+function sanitizeEvidenceRecordForMcp(rec) {
+  if (!rec || typeof rec !== 'object') return rec;
+  const sanitizedSource = typeof rec.source === 'string' && path.isAbsolute(rec.source)
+    ? path.basename(rec.source)
+    : rec.source;
+  return {
+    ...rec,
+    source: sanitizedSource,
+  };
+}
+
+function createMcpGateway(core, options = {}) {
+  const tunnelId = typeof options.tunnelId === 'string' && options.tunnelId.trim()
+    ? options.tunnelId.trim()
+    : (typeof process.env.GOVERNANCE_TUNNEL_ID === 'string' && process.env.GOVERNANCE_TUNNEL_ID.trim()
+      ? process.env.GOVERNANCE_TUNNEL_ID.trim()
+      : null);
+  const submissionSource = tunnelId ? `chatgpt-web-tunnel:${tunnelId}` : 'mcp-stdio-local';
+
+  const rawTimeout = Number(options.toolTimeoutMs);
+  const effectiveTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
+    ? Math.min(Math.max(10, Math.floor(rawTimeout)), MAX_TOOL_TIMEOUT_MS)
+    : DEFAULT_TOOL_TIMEOUT_MS;
+
+  const toolOverrides = options._testToolOverrides && typeof options._testToolOverrides === 'object'
+    ? options._testToolOverrides
+    : {};
+
+  function executeToolSyncOrAsync(toolName, rawArgs, signal) {
+    if (typeof toolOverrides[toolName] === 'function') {
+      return toolOverrides[toolName](rawArgs, signal);
+    }
+
+    const args = rawArgs === undefined ? {} : rawArgs;
+
+    if (toolName === 'list_projects') {
+      const check = validateAllowedArgs(args, ['status', 'limit']);
+      if (!check.ok) return check;
+      if (args.status !== undefined && args.status !== 'ACTIVE' && args.status !== 'ARCHIVED') {
+        return { ok: false, code: 'INVALID_INPUT', message: "status must be 'ACTIVE' or 'ARCHIVED'." };
+      }
+      const limit = clampLimit(args.limit);
+      if (limit === null) return { ok: false, code: 'INVALID_INPUT', message: 'limit must be a positive integer.' };
+      const projects = core.registry.listProjects({ status: args.status }).slice(0, limit).map((p) => ({
+        projectId: p.projectId,
+        name: p.name,
+        docsRoot: p.docsRoot,
+        reportsRoot: p.reportsRoot,
+        allowedReadRoots: p.allowedReadRoots,
+        status: p.status,
+        registeredAtUtc: p.registeredAtUtc,
+        updatedAtUtc: p.updatedAtUtc,
+      }));
+      return { ok: true, count: projects.length, projects };
+    }
+
+    if (toolName === 'get_project_context') {
+      const check = validateAllowedArgs(args, ['projectId'], ['projectId']);
+      if (!check.ok) return check;
+      const project = core.registry.getProject(args.projectId.trim());
+      if (!project) {
+        return { ok: false, code: 'PROJECT_NOT_FOUND', message: `Unknown project: ${args.projectId}` };
+      }
+      const docsReadmePath = path.join(project.docsRoot || 'docs', 'README.md');
+      const phasePlanPath = path.join(project.docsRoot || 'docs', 'planning', 'PHASE-PLAN.md');
+
+      let docsReadme = null;
+      try {
+        const res = readBoundedProjectText(core.registry, project.projectId, docsReadmePath);
+        if (res.ok) docsReadme = res;
+      } catch {}
+
+      let phasePlan = null;
+      try {
+        const res = readBoundedProjectText(core.registry, project.projectId, phasePlanPath);
+        if (res.ok) phasePlan = res;
+      } catch {}
+
+      const tasksCol = core.store.readCollection('tasks');
+      const projectTasks = tasksCol.tasks.filter((t) => t.projectId === project.projectId);
+      const inboxItems = core.inbox.listSubmissions({ projectId: project.projectId });
+
+      return {
+        ok: true,
+        project: {
+          projectId: project.projectId,
+          name: project.name,
+          docsRoot: project.docsRoot,
+          reportsRoot: project.reportsRoot,
+          allowedReadRoots: project.allowedReadRoots,
+          status: project.status,
+          registeredAtUtc: project.registeredAtUtc,
+        },
+        docsReadme,
+        phasePlan,
+        counts: {
+          tasks: projectTasks.length,
+          inboxTotal: inboxItems.length,
+          inboxPendingOwnerApproval: inboxItems.filter((i) => i.status === 'INBOX_PENDING_OWNER_APPROVAL').length,
+        },
+      };
+    }
+
+    if (toolName === 'list_project_docs') {
+      const check = validateAllowedArgs(args, ['projectId', 'limit'], ['projectId']);
+      if (!check.ok) return check;
+      const limit = clampLimit(args.limit);
+      if (limit === null) return { ok: false, code: 'INVALID_INPUT', message: 'limit must be a positive integer.' };
+      const project = core.registry.getProject(args.projectId.trim());
+      if (!project) {
+        return { ok: false, code: 'PROJECT_NOT_FOUND', message: `Unknown project: ${args.projectId}` };
+      }
+      const subRoots = [project.docsRoot || 'docs', project.reportsRoot || 'reports'];
+      const files = listFilesUnderProjectSubroots(core.registry, project, subRoots, limit);
+      return { ok: true, projectId: project.projectId, count: files.length, files };
+    }
+
+    if (toolName === 'read_project_file') {
+      const check = validateAllowedArgs(args, ['projectId', 'relativePath'], ['projectId', 'relativePath']);
+      if (!check.ok) return check;
+      try {
+        return readBoundedProjectText(core.registry, args.projectId.trim(), args.relativePath);
+      } catch (err) {
+        return {
+          ok: false,
+          code: (err && err.code) || 'READ_FAILED',
+          message: sanitizeEvidenceValue((err && err.message) || 'Failed to read project file.'),
+        };
+      }
+    }
+
+    if (toolName === 'list_tasks') {
+      const check = validateAllowedArgs(args, ['projectId', 'status', 'includeInbox', 'limit']);
+      if (!check.ok) return check;
+      const limit = clampLimit(args.limit);
+      if (limit === null) return { ok: false, code: 'INVALID_INPUT', message: 'limit must be a positive integer.' };
+      const projectId = typeof args.projectId === 'string' && args.projectId.trim() ? args.projectId.trim() : undefined;
+      const status = typeof args.status === 'string' && args.status.trim() ? args.status.trim() : undefined;
+      const includeInbox = args.includeInbox !== false;
+
+      const tasksCol = core.store.readCollection('tasks');
+      const tasks = tasksCol.tasks
+        .filter((t) => (!projectId || t.projectId === projectId) && (!status || t.status === status))
+        .slice(0, limit);
+
+      const inbox = includeInbox
+        ? core.inbox.listSubmissions({ projectId, status }).slice(0, limit)
+        : [];
+
+      return {
+        ok: true,
+        tasks,
+        inbox,
+        counts: { tasks: tasks.length, inbox: inbox.length },
+      };
+    }
+
+    if (toolName === 'get_task_detail') {
+      const check = validateAllowedArgs(args, ['projectId', 'taskId'], ['projectId', 'taskId']);
+      if (!check.ok) return check;
+      const projectId = args.projectId.trim();
+      const taskId = args.taskId.trim();
+
+      const tasksCol = core.store.readCollection('tasks');
+      const task = tasksCol.tasks.find((t) => t.projectId === projectId && t.taskId === taskId) || null;
+      const inboxItem = core.inbox.listSubmissions({ projectId }).find((s) => s.taskId === taskId) || null;
+
+      if (!task && !inboxItem) {
+        return { ok: false, code: 'TASK_NOT_FOUND', message: `Task '${taskId}' not found for project '${projectId}'.` };
+      }
+      return { ok: true, projectId, taskId, task, inboxSubmission: inboxItem };
+    }
+
+    if (toolName === 'list_reports') {
+      const check = validateAllowedArgs(args, ['projectId', 'limit'], ['projectId']);
+      if (!check.ok) return check;
+      const limit = clampLimit(args.limit);
+      if (limit === null) return { ok: false, code: 'INVALID_INPUT', message: 'limit must be a positive integer.' };
+      const project = core.registry.getProject(args.projectId.trim());
+      if (!project) {
+        return { ok: false, code: 'PROJECT_NOT_FOUND', message: `Unknown project: ${args.projectId}` };
+      }
+      const files = listFilesUnderProjectSubroots(core.registry, project, [project.reportsRoot || 'reports'], limit);
+      return { ok: true, projectId: project.projectId, count: files.length, reports: files };
+    }
+
+    if (toolName === 'get_local_evidence') {
+      const check = validateAllowedArgs(args, ['evidenceType', 'scope', 'target', 'includeRuntimeState', 'limit']);
+      if (!check.ok) return check;
+      if (args.evidenceType !== undefined && !EVIDENCE_CATEGORIES.includes(args.evidenceType)) {
+        return { ok: false, code: 'INVALID_INPUT', message: `Unsupported evidenceType: ${String(args.evidenceType)}` };
+      }
+      const limit = clampLimit(args.limit);
+      if (limit === null) return { ok: false, code: 'INVALID_INPUT', message: 'limit must be a positive integer.' };
+
+      const stored = core.evidence
+        .listEvidence({
+          evidenceType: args.evidenceType,
+          scope: args.scope,
+          target: args.target,
+        })
+        .slice(-limit)
+        .map(sanitizeEvidenceRecordForMcp);
+
+      const runtimeState = args.includeRuntimeState === true
+        ? sanitizeEvidenceRecordForMcp(core.evidence.collectRuntimeState({ persist: false }))
+        : null;
+
+      return {
+        ok: true,
+        count: stored.length,
+        records: stored,
+        runtimeState,
+      };
+    }
+
+    if (toolName === 'submit_task_inbox') {
+      // Strictly delegates to GOV-P1-1 Task Inbox validator.
+      // Never trusts caller-supplied actor/timestamp/status/approval fields and never auto-approves.
+      return core.inbox.submitTask(args, {
+        submissionSource,
+        verifiedActor: 'UNKNOWN_ACTOR',
+      });
+    }
+
+    return { ok: false, code: 'TOOL_NOT_FOUND', message: `Unknown or unauthorized tool: ${String(toolName)}` };
+  }
+
+  async function callToolWithTimeout(toolName, rawArgs) {
+    const knownTool = TOOL_DEFINITIONS.some((t) => t.name === toolName);
+    if (!knownTool) {
+      return { ok: false, code: 'TOOL_NOT_FOUND', message: `Unknown or unauthorized tool: ${String(toolName)}` };
+    }
+
+    const controller = new AbortController();
+    let timer = null;
+    try {
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          resolve({
+            ok: false,
+            code: 'TOOL_TIMEOUT',
+            message: `Tool '${toolName}' exceeded bounded timeout (${effectiveTimeoutMs}ms).`,
+          });
+        }, effectiveTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+
+      const workPromise = Promise.resolve().then(() => executeToolSyncOrAsync(toolName, rawArgs, controller.signal));
+      const result = await Promise.race([workPromise, timeoutPromise]);
+
+      try {
+        core.store.appendAudit('mcp_tool_invoked', {
+          toolName,
+          ok: Boolean(result && result.ok),
+          code: result && result.code ? result.code : null,
+          submissionSource,
+        });
+      } catch {
+        // Audit failure must not crash protocol response
+      }
+
+      return result;
+    } catch (err) {
+      return {
+        ok: false,
+        code: (err && err.code) || 'INTERNAL_ERROR',
+        message: sanitizeEvidenceValue((err && err.message) || 'Internal MCP gateway error.'),
+      };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  async function handleJsonRpcMessage(msg) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+      return {
+        jsonrpc: '2.0',
+        id: msg && !Array.isArray(msg) && msg.id !== undefined ? msg.id : null,
+        error: { code: -32600, message: 'Invalid Request' },
+      };
+    }
+
+    const { id, method, params } = msg;
+    const isNotification = id === undefined;
+
+    if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
+      return null;
+    }
+
+    if (method === 'initialize') {
+      const requestedVersion = params && typeof params.protocolVersion === 'string' ? params.protocolVersion : PROTOCOL_VERSION;
+      const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion) ? requestedVersion : PROTOCOL_VERSION;
+      if (isNotification) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: negotiatedVersion,
+          capabilities: {
+            tools: { listChanged: false },
+          },
+          serverInfo: {
+            name: SERVER_NAME,
+            version: SERVER_VERSION,
+          },
+        },
+      };
+    }
+
+    if (method === 'ping') {
+      if (isNotification) return null;
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'tools/list') {
+      if (isNotification) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          tools: TOOL_DEFINITIONS,
+        },
+      };
+    }
+
+    if (method === 'tools/call') {
+      const toolName = params && typeof params.name === 'string' ? params.name : '';
+      const toolArgs = params ? params.arguments : undefined;
+      const payload = await callToolWithTimeout(toolName, toolArgs);
+      if (isNotification) return null;
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(payload),
+            },
+          ],
+          isError: payload && payload.ok === false,
+        },
+      };
+    }
+
+    if (isNotification) return null;
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `Method not found: ${method}` },
+    };
+  }
+
+  async function handleRawLine(line) {
+    if (typeof line !== 'string') {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
+    }
+    if (Buffer.byteLength(line, 'utf8') > MAX_RPC_LINE_BYTES) {
+      return { jsonrpc: '2.0', id: null, error: { code: -32600, message: `Request exceeds ${MAX_RPC_LINE_BYTES} byte limit.` } };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } };
+    }
+    return handleJsonRpcMessage(parsed);
+  }
+
+  return {
+    effectiveTimeoutMs,
+    submissionSource,
+    callToolWithTimeout,
+    handleJsonRpcMessage,
+    handleRawLine,
+  };
+}
+
+module.exports = {
+  PROTOCOL_VERSION,
+  SUPPORTED_PROTOCOL_VERSIONS,
+  SERVER_NAME,
+  SERVER_VERSION,
+  DEFAULT_TOOL_TIMEOUT_MS,
+  MAX_TOOL_TIMEOUT_MS,
+  MAX_READ_FILE_BYTES,
+  MAX_LIST_ITEMS,
+  MAX_RPC_LINE_BYTES,
+  TOOL_DEFINITIONS,
+  createMcpGateway,
+};
