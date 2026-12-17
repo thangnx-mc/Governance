@@ -40,3 +40,17 @@ Downloaded and SHA-256 verified outside the repository:
 node --test implementation/v2/cua-prototype/test/cua-proxy.test.js
 node implementation/v2/cua-prototype/scripts/run-integration-acceptance.mjs
 ```
+
+## Owner / Administrator Audit-Degraded Recovery
+
+If a post-execution or notification audit write fails, the proxy persists `<auditLog>.degraded.json` and refuses all subsequent `tools/call` operations (`AUDIT_DEGRADED`), even across restarts.
+
+1. Restore disk space or permissions on the configured audit log path.
+2. Run the explicit administrative CLI recovery command (not exposed as an MCP tool or notification):
+```powershell
+node implementation/v2/cua-prototype/src/governance-cua-mcp-proxy.js --recover-audit-degraded --audit-log "$env:LOCALAPPDATA\Governance\cua-prototype\audit\proxy-audit.jsonl"
+```
+3. Verify the command outputs `{"ok":true,...}`, appends `audit_degraded_recovered` preserving the original incident, and clears `.degraded.json` before restarting/reloading the MCP server.
+
+*Notification Audit Boundary:* `notifications/initialized` and `notifications/cancelled` are protocol-level lifecycle notifications intentionally outside operation audit coverage; all other notifications are refused (`NOTIFICATION_FORBIDDEN`), never forwarded, and audited (degrading the proxy if audit persistence fails).
+

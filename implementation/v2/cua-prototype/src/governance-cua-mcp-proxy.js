@@ -123,6 +123,13 @@ const RESULT_CLASSIFICATIONS = Object.freeze({
   ERROR: 'ERROR'
 });
 
+function getIncidentFilePath(auditLog) {
+  if (!auditLog || typeof auditLog !== 'string' || !auditLog.trim() || auditLog.includes('\0')) {
+    return null;
+  }
+  return `${auditLog}.degraded.json`;
+}
+
 function normalizeProcessName(name) {
   return String(name || '')
     .trim()
@@ -303,7 +310,6 @@ function classifyToolResult(toolName, args, upstreamResp, evidenceContext = {}) 
   }
 
   if (MUTATING_INTERACTION_TOOLS.has(toolName)) {
-    // Mutating actions alone only prove command acceptance; independent read-back is required for CONFIRMED.
     return RESULT_CLASSIFICATIONS.COMMAND_ACCEPTED;
   }
 
@@ -333,6 +339,7 @@ function classifyToolResult(toolName, args, upstreamResp, evidenceContext = {}) 
 function parseCliArgs(argv) {
   const opts = {
     mode: 'readonly',
+    recoverAuditDegraded: false,
     allowProcesses: ['GovernanceV2Desktop'],
     allowTitlePrefixes: ['Governance V2'],
     allowExecutables: [],
@@ -355,6 +362,8 @@ function parseCliArgs(argv) {
     const a = argv[i];
     if (a === '--mode' && argv[i + 1]) {
       opts.mode = argv[++i];
+    } else if (a === '--recover-audit-degraded') {
+      opts.recoverAuditDegraded = true;
     } else if (a === '--allow-process' && argv[i + 1]) {
       customProcs.push(argv[++i]);
     } else if (a === '--allow-title-prefix' && argv[i + 1]) {
@@ -393,6 +402,67 @@ function parseCliArgs(argv) {
   return opts;
 }
 
+function runOperationalAuditRecovery({ auditLog, auditFs = fs }) {
+  if (!auditLog || typeof auditLog !== 'string' || !auditLog.trim() || auditLog.includes('\0')) {
+    return { ok: false, errorCode: 'AUDIT_CONFIG_REQUIRED', detail: 'Valid --audit-log path is required for recovery.' };
+  }
+  const incidentPath = getIncidentFilePath(auditLog);
+  let preservedIncident = null;
+  let incidentFilePresent = false;
+  try {
+    if (auditFs.existsSync(incidentPath)) {
+      incidentFilePresent = true;
+      const raw = auditFs.readFileSync(incidentPath, 'utf8');
+      preservedIncident = JSON.parse(raw);
+    }
+  } catch (err) {
+    preservedIncident = {
+      corruptIncidentFile: true,
+      detail: err && err.message ? err.message : String(err)
+    };
+  }
+
+  try {
+    auditFs.mkdirSync(path.dirname(auditLog), { recursive: true });
+    const fd = auditFs.openSync(auditLog, 'a');
+    auditFs.closeSync(fd);
+    const record = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      auditLayer: 'proxy',
+      mode: 'operational-recovery',
+      phase: 'recovery',
+      auditRequestId: preservedIncident?.auditRequestId || null,
+      operation: 'audit_degraded_recovered',
+      tool: null,
+      policyDecision: 'INFO',
+      resultClassification: RESULT_CLASSIFICATIONS.CONFIRMED,
+      errorCode: null,
+      incidentFilePresent,
+      incident: preservedIncident
+    }) + '\n';
+    auditFs.appendFileSync(auditLog, record, 'utf8');
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: 'AUDIT_WRITE_FAILED',
+      detail: `Operational recovery failed; incident file preserved: ${err && err.message ? err.message : String(err)}`
+    };
+  }
+
+  if (incidentFilePresent) {
+    try {
+      auditFs.unlinkSync(incidentPath);
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'INCIDENT_CLEAR_FAILED',
+        detail: `Recovery record appended, but failed to clear incident marker: ${err && err.message ? err.message : String(err)}`
+      };
+    }
+  }
+  return { ok: true, recovered: incidentFilePresent, incident: preservedIncident };
+}
+
 class GovernanceCuaProxy {
   constructor(options) {
     this.mode = options.mode || 'readonly';
@@ -420,6 +490,8 @@ class GovernanceCuaProxy {
     this.auditInitialized = false;
     this.auditDegraded = false;
     this.pendingAuditIncident = null;
+    this.upstreamCorrupted = false;
+    this.upstreamCorruptionReason = null;
     this.stdoutBuf = '';
     this.onClientMessage = options.onClientMessage || ((msg) => {
       process.stdout.write(JSON.stringify(msg) + '\n');
@@ -434,6 +506,38 @@ class GovernanceCuaProxy {
 
   _hasValidAuditConfig() {
     return typeof this.auditLog === 'string' && this.auditLog.trim().length > 0 && !this.auditLog.includes('\0');
+  }
+
+  _loadPersistedIncidentOnStartup() {
+    const incidentPath = getIncidentFilePath(this.auditLog);
+    if (!incidentPath) return;
+    try {
+      if (this.auditFs.existsSync && this.auditFs.existsSync(incidentPath)) {
+        this.auditDegraded = true;
+        try {
+          const raw = this.auditFs.readFileSync(incidentPath, 'utf8');
+          this.pendingAuditIncident = JSON.parse(raw);
+        } catch {
+          this.pendingAuditIncident = { corruptIncidentFile: true, incidentPath };
+        }
+      }
+    } catch {
+      this.auditDegraded = true;
+      this.pendingAuditIncident = { unreadableIncidentFile: true, incidentPath };
+    }
+  }
+
+  _enterAuditDegraded(incident) {
+    this.auditDegraded = true;
+    this.pendingAuditIncident = incident;
+    const incidentPath = getIncidentFilePath(this.auditLog);
+    if (!incidentPath) return;
+    try {
+      this.auditFs.mkdirSync(path.dirname(incidentPath), { recursive: true });
+      this.auditFs.writeFileSync(incidentPath, JSON.stringify(incident, null, 2), 'utf8');
+    } catch {
+      // Remain degraded in memory even if incident marker write fails
+    }
   }
 
   validateAuditWritable() {
@@ -489,19 +593,45 @@ class GovernanceCuaProxy {
       operation: 'audit_degraded_recovered',
       tool: null,
       policyDecision: 'INFO',
-      resultClassification: 'CONFIRMED',
+      resultClassification: RESULT_CLASSIFICATIONS.CONFIRMED,
       errorCode: null,
       incident: this.pendingAuditIncident
     });
     if (!rec.ok) return rec;
+    const incidentPath = getIncidentFilePath(this.auditLog);
+    if (incidentPath) {
+      try {
+        if (this.auditFs.existsSync && this.auditFs.existsSync(incidentPath)) {
+          this.auditFs.unlinkSync(incidentPath);
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: 'INCIDENT_CLEAR_FAILED',
+          detail: err && err.message ? err.message : String(err)
+        };
+      }
+    }
     this.auditDegraded = false;
     this.pendingAuditIncident = null;
     return { ok: true, recovered: true };
   }
 
+  _failAllPendingUpstream(reason, detail) {
+    this.upstreamCorrupted = true;
+    this.upstreamCorruptionReason = reason;
+    const entries = [...this.pending.entries()];
+    this.pending.clear();
+    for (const [, entry] of entries) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`${reason}: ${detail}`));
+    }
+  }
+
   start() {
     if (this.child) return;
     if (this.auditLog) {
+      this._loadPersistedIncidentOnStartup();
       this.validateAuditWritable();
     }
     const env = {
@@ -532,11 +662,7 @@ class GovernanceCuaProxy {
       }
     });
     this.child.on('exit', (code, signal) => {
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error(`UPSTREAM_EXITED: Upstream cua-driver exited (code=${code}, signal=${signal})`));
-        this.pending.delete(id);
-      }
+      this._failAllPendingUpstream('UPSTREAM_EXITED', `Upstream cua-driver exited (code=${code}, signal=${signal})`);
     });
   }
 
@@ -557,15 +683,13 @@ class GovernanceCuaProxy {
       try {
         msg = JSON.parse(line);
       } catch {
-        // If a pending request is waiting and upstream emits malformed JSON, fail that pending request explicitly
-        const firstKey = this.pending.keys().next().value;
-        if (firstKey !== undefined) {
-          const entry = this.pending.get(firstKey);
-          this.pending.delete(firstKey);
-          clearTimeout(entry.timer);
-          entry.reject(new Error('MALFORMED_UPSTREAM_RESPONSE'));
-        }
-        continue;
+        // Fail-closed upstream protocol-corruption policy: never assign malformed JSON to an arbitrary single request
+        this._failAllPendingUpstream(
+          'MALFORMED_UPSTREAM_RESPONSE',
+          'Upstream stream emitted malformed JSON; correlation lost across pending operations.'
+        );
+        this.stop();
+        return;
       }
       if (msg.id !== undefined && this.pending.has(msg.id)) {
         const entry = this.pending.get(msg.id);
@@ -579,6 +703,9 @@ class GovernanceCuaProxy {
   }
 
   _sendUpstream(msg, timeoutMs = this.upstreamTimeoutMs) {
+    if (this.upstreamCorrupted) {
+      return Promise.reject(new Error(`UPSTREAM_STREAM_CORRUPTED: ${this.upstreamCorruptionReason}`));
+    }
     if (!this.child || this.child.killed) {
       return Promise.reject(new Error('UPSTREAM_EXITED: Upstream driver is not running'));
     }
@@ -860,18 +987,33 @@ class GovernanceCuaProxy {
   async handleClientMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
 
-    // Notifications (no id): in background-only mode, block anything outside the minimal MCP notification allowlist
+    // Notifications (no id): in background-only mode, only explicit protocol notifications are allowed.
+    // Allowed protocol notifications (notifications/initialized, notifications/cancelled) are intentionally
+    // outside operation audit coverage. Unauthorized notifications are refused, never forwarded, and audited;
+    // if audit persistence fails, the proxy transitions to auditDegraded.
     if (msg.id === undefined) {
       if (this.mode === 'background-only' && !ALLOWED_BACKGROUND_NOTIFICATIONS.has(msg.method)) {
-        this.writeAuditRecord({
+        const auditRequestId = crypto.randomUUID();
+        const op = `notification:${msg.method || 'unknown'}`;
+        const refAudit = this.writeAuditRecord({
           phase: 'refused',
-          auditRequestId: crypto.randomUUID(),
-          operation: `notification:${msg.method || 'unknown'}`,
+          auditRequestId,
+          operation: op,
           tool: msg.params && msg.params.name ? msg.params.name : null,
           policyDecision: 'REFUSE',
           resultClassification: RESULT_CLASSIFICATIONS.REFUSED,
           errorCode: 'NOTIFICATION_FORBIDDEN'
         });
+        if (!refAudit.ok) {
+          this._enterAuditDegraded({
+            auditRequestId,
+            operation: op,
+            tool: msg.params && msg.params.name ? msg.params.name : null,
+            failedAtUtc: new Date().toISOString(),
+            reason: 'NOTIFICATION_AUDIT_WRITE_FAILED',
+            detail: refAudit.detail
+          });
+        }
         return;
       }
       try {
@@ -887,7 +1029,6 @@ class GovernanceCuaProxy {
       const toolName = msg.params && msg.params.name;
       const args = (msg.params && msg.params.arguments) || {};
 
-      // Require valid audit configuration in background-only mode before anything else
       if (this.mode === 'background-only' && !this._hasValidAuditConfig()) {
         this.onClientMessage(this._errorResponse(
           msg.id,
@@ -900,15 +1041,40 @@ class GovernanceCuaProxy {
         return;
       }
 
-      // Fail-closed if previous post-audit failure put proxy into degraded state
+      // Check persisted degraded marker if not already flagged in memory
+      if (!this.auditDegraded && this.auditLog) {
+        this._loadPersistedIncidentOnStartup();
+      }
+
       if (this.auditDegraded) {
         this.onClientMessage(this._errorResponse(
           msg.id,
           -32007,
           RESULT_CLASSIFICATIONS.ERROR,
           'AUDIT_DEGRADED',
-          'Proxy is in audit-degraded state after a post-execution audit persistence failure; recoverAuditDegraded() is required.',
+          'Proxy is in audit-degraded state after an audit persistence failure; run --recover-audit-degraded before resuming.',
           { driverInvoked: false, auditDegraded: true, auditRequestId, incident: this.pendingAuditIncident }
+        ));
+        return;
+      }
+
+      if (this.upstreamCorrupted) {
+        this.writeAuditRecord({
+          phase: 'refused',
+          auditRequestId,
+          operation: `tools/call:${toolName}`,
+          tool: toolName,
+          policyDecision: 'REFUSE',
+          resultClassification: RESULT_CLASSIFICATIONS.ERROR,
+          errorCode: 'UPSTREAM_STREAM_CORRUPTED'
+        });
+        this.onClientMessage(this._errorResponse(
+          msg.id,
+          -32008,
+          RESULT_CLASSIFICATIONS.ERROR,
+          'UPSTREAM_STREAM_CORRUPTED',
+          `Upstream driver stream is desynchronized (${this.upstreamCorruptionReason}); restart proxy before sending new operations.`,
+          { driverInvoked: false, upstreamReason: this.upstreamCorruptionReason, auditRequestId }
         ));
         return;
       }
@@ -955,7 +1121,7 @@ class GovernanceCuaProxy {
           check = await this._validateTargetArgs(toolName, args);
         } catch (err) {
           const san = sanitizeErrorCodeAndDetail(err);
-          this.writeAuditRecord({
+          const term = this.writeAuditRecord({
             phase: 'terminal_error',
             auditRequestId,
             operation: `tools/call:${toolName}`,
@@ -967,6 +1133,12 @@ class GovernanceCuaProxy {
             errorCode: san.errorCode,
             errorDetail: san.detail
           });
+          if (!term.ok) {
+            this._enterAuditDegraded({
+              auditRequestId, tool: toolName, failedAtUtc: new Date().toISOString(),
+              originalClassification: RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN, detail: term.detail
+            });
+          }
           this.onClientMessage(this._errorResponse(
             msg.id, -32005, RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN, san.errorCode, san.detail,
             { driverInvoked: false, auditRequestId }
@@ -1003,7 +1175,6 @@ class GovernanceCuaProxy {
         }
       }
 
-      // Mandatory pre-execution audit BEFORE sending any allowed call to driver
       const hostBefore = this.probeHostStateFn();
       const preScreenshot = (toolName === 'get_window_state' && args.screenshot_out_file)
         ? snapshotFileEvidence(args.screenshot_out_file, this.evidenceFs)
@@ -1057,15 +1228,14 @@ class GovernanceCuaProxy {
           cursorAfter: hostAfterErr ? { x: hostAfterErr.cursorX, y: hostAfterErr.cursorY } : null
         });
         if (!termAudit.ok) {
-          this.auditDegraded = true;
-          this.pendingAuditIncident = {
+          this._enterAuditDegraded({
             auditRequestId,
             tool: toolName,
             failedAtUtc: new Date().toISOString(),
             originalClassification: RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
             upstreamError: san.errorCode,
             detail: termAudit.detail
-          };
+          });
           this.onClientMessage(this._errorResponse(
             msg.id,
             -32006,
@@ -1141,14 +1311,13 @@ class GovernanceCuaProxy {
         cursorAfter: hostAfter ? { x: hostAfter.cursorX, y: hostAfter.cursorY } : null
       });
       if (!postAudit.ok) {
-        this.auditDegraded = true;
-        this.pendingAuditIncident = {
+        this._enterAuditDegraded({
           auditRequestId,
           tool: toolName,
           failedAtUtc: new Date().toISOString(),
           originalClassification: classification,
           detail: postAudit.detail
-        };
+        });
         this.onClientMessage(this._errorResponse(
           msg.id,
           -32006,
@@ -1184,6 +1353,11 @@ class GovernanceCuaProxy {
 
 function runCli() {
   const opts = parseCliArgs(process.argv.slice(2));
+  if (opts.recoverAuditDegraded) {
+    const res = runOperationalAuditRecovery({ auditLog: opts.auditLog });
+    process.stdout.write(JSON.stringify(res) + '\n');
+    process.exit(res.ok ? 0 : 1);
+  }
   const proxy = new GovernanceCuaProxy(opts);
   proxy.start();
 
@@ -1232,6 +1406,8 @@ module.exports = {
   BACKGROUND_ONLY_TOOLS,
   RESULT_CLASSIFICATIONS,
   classifyToolResult,
+  getIncidentFilePath,
+  runOperationalAuditRecovery,
   parseCliArgs,
   parseWindowsFromToolResult,
   isPathInsideDir

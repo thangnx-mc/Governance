@@ -4,10 +4,18 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { GovernanceCuaProxy, RESULT_CLASSIFICATIONS, classifyToolResult } = require('../src/governance-cua-mcp-proxy');
+const {
+  GovernanceCuaProxy,
+  RESULT_CLASSIFICATIONS,
+  classifyToolResult,
+  getIncidentFilePath,
+  runOperationalAuditRecovery
+} = require('../src/governance-cua-mcp-proxy');
+const PROXY_JS = path.resolve(__dirname, '../src/governance-cua-mcp-proxy.js');
 
 const GOV_EXE = 'C:\\PROJECT\\Governance\\implementation\\v2\\desktop\\src\\Governance.V2.Desktop\\bin\\Release\\net10.0-windows\\GovernanceV2Desktop.exe';
 
@@ -591,4 +599,238 @@ test('R2-04: background-only requires auditLog and blocks unauthorized notificat
 
   pWithAudit.stop();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R3-01: operational CLI recovery persists incident across restarts, blocks until recovered, and leaves degraded on failure', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r3-01-'));
+  const auditFile = path.join(tmpDir, 'audit.jsonl');
+  const incidentFile = getIncidentFilePath(auditFile);
+  const counters = { toolCalls: 0, notifications: 0 };
+  const replies = [];
+
+  // Simulate a post-audit write failure on real filesystem using a wrapper fs where append fails once
+  let failAppend = true;
+  const flakyFs = {
+    existsSync: (p) => fs.existsSync(p),
+    readFileSync: (p, enc) => fs.readFileSync(p, enc),
+    writeFileSync: (p, data, enc) => fs.writeFileSync(p, data, enc),
+    unlinkSync: (p) => fs.unlinkSync(p),
+    mkdirSync: (p, opts) => fs.mkdirSync(p, opts),
+    openSync: (p, flags) => fs.openSync(p, flags),
+    closeSync: (fd) => fs.closeSync(fd),
+    appendFileSync: (p, data, enc) => {
+      if (failAppend && JSON.parse(data).phase === 'post_exec') {
+        const e = new Error('ENOSPC simulated');
+        e.code = 'ENOSPC';
+        throw e;
+      }
+      return fs.appendFileSync(p, data, enc);
+    }
+  };
+
+  const p1 = new GovernanceCuaProxy({
+    mode: 'background-only',
+    auditLog: auditFile,
+    auditFs: flakyFs,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    inspectProcessFn: defaultMockInspector,
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+    onClientMessage: (m) => replies.push(m)
+  });
+  p1.start();
+  await p1.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.equal(replies[0].error?.data?.reason, 'POST_AUDIT_WRITE_FAILED');
+  assert.equal(fs.existsSync(incidentFile), true, 'Degraded incident marker must be persisted on disk');
+  p1.stop();
+
+  // Restart a brand-new proxy instance: must load persisted incident and stay degraded
+  const replies2 = [];
+  const p2 = new GovernanceCuaProxy({
+    mode: 'background-only',
+    auditLog: auditFile,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    inspectProcessFn: defaultMockInspector,
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+    onClientMessage: (m) => replies2.push(m)
+  });
+  p2.start();
+  await p2.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.equal(replies2[0].error?.data?.reason, 'AUDIT_DEGRADED');
+  assert.equal(counters.toolCalls, 1, 'Restarted proxy must not invoke driver while incident is unresolved');
+  p2.stop();
+
+  // Recovery failure leaves incident marker intact
+  const failedRec = runOperationalAuditRecovery({
+    auditLog: auditFile,
+    auditFs: {
+      existsSync: (p) => fs.existsSync(p),
+      readFileSync: (p, e) => fs.readFileSync(p, e),
+      mkdirSync: () => {},
+      openSync: () => 1,
+      closeSync: () => {},
+      appendFileSync: () => { throw new Error('EACCES'); },
+      unlinkSync: () => { throw new Error('should not unlink'); }
+    }
+  });
+  assert.equal(failedRec.ok, false);
+  assert.equal(fs.existsSync(incidentFile), true);
+
+  // Operational CLI recovery succeeds and clears incident marker only after durable append
+  const cliOut = execFileSync(process.execPath, [PROXY_JS, '--recover-audit-degraded', '--audit-log', auditFile], { encoding: 'utf8' });
+  const cliRes = JSON.parse(cliOut.trim());
+  assert.equal(cliRes.ok, true);
+  assert.equal(cliRes.recovered, true);
+  assert.equal(fs.existsSync(incidentFile), false);
+  const auditLines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  assert.ok(auditLines.some((l) => l.operation === 'audit_degraded_recovered' && l.incident && l.incident.tool === 'list_windows'));
+
+  // New proxy instance after recovery resumes normally
+  const replies3 = [];
+  const p3 = new GovernanceCuaProxy({
+    mode: 'background-only',
+    auditLog: auditFile,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    inspectProcessFn: defaultMockInspector,
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+    onClientMessage: (m) => replies3.push(m)
+  });
+  p3.start();
+  await p3.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.ok(replies3[0].result);
+  assert.equal(counters.toolCalls, 2);
+  p3.stop();
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R3-02: concurrent pending requests on malformed JSON and child exit produce distinct OUTCOME_UNKNOWN records and block further calls', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r3-02-'));
+
+  // 1. Two concurrent pending requests when malformed JSON arrives
+  {
+    const auditFile = path.join(tmpDir, 'malformed-concurrent.jsonl');
+    const replies = [];
+    const counters = { toolCalls: 0, notifications: 0 };
+    const proxy = new GovernanceCuaProxy({
+      mode: 'background-only',
+      auditLog: auditFile,
+      driverPath: 'mock',
+      driverHome: 'mock',
+      policyFile: 'mock',
+      inspectProcessFn: defaultMockInspector,
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters, (req) => req.params?.name === 'click'), // hold clicks pending
+      onClientMessage: (m) => replies.push(m)
+    });
+    proxy.start();
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+
+    const pA = proxy.handleClientMessage({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+    const pB = proxy.handleClientMessage({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+    await new Promise((r) => setTimeout(r, 20));
+    proxy.child.stdout.write('{corrupt-json-line\n');
+    await Promise.all([pA, pB]);
+
+    const r10 = replies.find((r) => r.id === 10);
+    const r11 = replies.find((r) => r.id === 11);
+    assert.equal(r10.error?.data?.status, 'OUTCOME_UNKNOWN');
+    assert.equal(r11.error?.data?.status, 'OUTCOME_UNKNOWN');
+    assert.notEqual(r10.error.data.auditRequestId, r11.error.data.auditRequestId);
+
+    const lines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const termA = lines.filter((l) => l.auditRequestId === r10.error.data.auditRequestId && l.phase === 'terminal_error');
+    const termB = lines.filter((l) => l.auditRequestId === r11.error.data.auditRequestId && l.phase === 'terminal_error');
+    assert.equal(termA.length, 1);
+    assert.equal(termB.length, 1);
+
+    // Subsequent executable call must be blocked
+    const callsBefore = counters.toolCalls;
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    const r12 = replies.find((r) => r.id === 12);
+    assert.equal(r12.error?.data?.reason, 'UPSTREAM_STREAM_CORRUPTED');
+    assert.equal(counters.toolCalls, callsBefore);
+    proxy.stop();
+  }
+
+  // 2. Two concurrent pending requests when child exits unexpectedly
+  {
+    const auditFile = path.join(tmpDir, 'exit-concurrent.jsonl');
+    const replies = [];
+    const proxy = new GovernanceCuaProxy({
+      mode: 'background-only',
+      auditLog: auditFile,
+      driverPath: 'mock',
+      driverHome: 'mock',
+      policyFile: 'mock',
+      inspectProcessFn: defaultMockInspector,
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, null, (req) => req.params?.name === 'click'),
+      onClientMessage: (m) => replies.push(m)
+    });
+    proxy.start();
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+
+    const pA = proxy.handleClientMessage({ jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+    const pB = proxy.handleClientMessage({ jsonrpc: '2.0', id: 21, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+    await new Promise((r) => setTimeout(r, 20));
+    proxy.child.emit('exit', 1, null);
+    await Promise.all([pA, pB]);
+
+    const r20 = replies.find((r) => r.id === 20);
+    const r21 = replies.find((r) => r.id === 21);
+    assert.equal(r20.error?.data?.reason, 'UPSTREAM_EXITED');
+    assert.equal(r21.error?.data?.reason, 'UPSTREAM_EXITED');
+    const lines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(lines.filter((l) => l.auditRequestId === r20.error.data.auditRequestId && l.phase === 'terminal_error').length, 1);
+    assert.equal(lines.filter((l) => l.auditRequestId === r21.error.data.auditRequestId && l.phase === 'terminal_error').length, 1);
+    proxy.stop();
+  }
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R3-03: unauthorized notification audit failure transitions proxy to auditDegraded and blocks subsequent calls', async () => {
+  const counters = { toolCalls: 0, notifications: 0 };
+  const replies = [];
+  const written = [];
+
+  const failingAuditFs = {
+    existsSync: () => false,
+    mkdirSync: () => {},
+    openSync: () => 1,
+    closeSync: () => {},
+    writeFileSync: () => {},
+    appendFileSync: () => { throw new Error('ENOSPC notification audit'); }
+  };
+
+  const proxy = new GovernanceCuaProxy({
+    mode: 'background-only',
+    auditLog: 'C:\\ok\\notif-audit.jsonl',
+    auditFs: failingAuditFs,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    inspectProcessFn: defaultMockInspector,
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+    onClientMessage: (m) => replies.push(m)
+  });
+  proxy.start();
+
+  // Unauthorized notification triggers audit write failure -> must NOT forward and must degrade proxy
+  await proxy.handleClientMessage({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'launch_app', arguments: {} } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(counters.notifications, 0, 'Unauthorized notification must not reach driver');
+  assert.equal(proxy.auditDegraded, true);
+  assert.equal(proxy.pendingAuditIncident?.reason, 'NOTIFICATION_AUDIT_WRITE_FAILED');
+
+  // Subsequent executable call must be blocked
+  await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.equal(replies[0].error?.data?.reason, 'AUDIT_DEGRADED');
+  assert.equal(counters.toolCalls, 0);
+  proxy.stop();
+  void written;
 });

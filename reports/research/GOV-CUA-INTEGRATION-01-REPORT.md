@@ -128,3 +128,19 @@ Evidence: [acceptance-results.json](evidence/gov-cua-integration-01/acceptance-r
    - `background-only` mode requires a valid `auditLog` (`AUDIT_CONFIG_REQUIRED` if absent/empty).
    - Notifications (`msg.id === undefined`) are restricted to `notifications/initialized` and `notifications/cancelled`; unauthorized notifications (including notification-form `tools/call`) are blocked (`NOTIFICATION_FORBIDDEN`) and audited without reaching `cua-driver`.
    - *Exact Coverage Boundary:* All `tools/call` and unauthorized notification paths entering `governance-cua-mcp-proxy.js` in `background-only` mode are policy-gated and audited; direct OS-level execution bypassing the proxy remains outside proxy coverage.
+
+---
+
+## 9. `GOV-CUA-INTEGRATION-01-R3` Operational Recovery, Upstream Correlation & Notification Audit
+
+**R3 Baseline:** `d094eabfee055483d91bec95c4e5b42ef05d1fb8`
+
+1. **Operational Audit Recovery & Restart Persistence (P1):**
+   - Degraded incidents persist to `<auditLog>.degraded.json`; proxy startup loads this marker fail-closed so restarting never silently erases an unresolved incident.
+   - Added `--recover-audit-degraded --audit-log <path>` CLI recovery (not exposed as an MCP tool or notification). It preserves the original incident, verifies writability, durably appends `audit_degraded_recovered`, and only then removes `.degraded.json`. Failure leaves the proxy degraded.
+2. **Fail-Closed Upstream Protocol-Corruption Policy (P1):**
+   - `_onUpstreamData()` never assigns malformed JSON to an arbitrary single pending request. Instead, `_failAllPendingUpstream()` marks `upstreamCorrupted = true`, clears timers/pending entries **exactly once**, rejects all concurrent pending requests with `OUTCOME_UNKNOWN` (`MALFORMED_UPSTREAM_RESPONSE`), stops the desynchronized driver, and blocks subsequent calls (`UPSTREAM_STREAM_CORRUPTED`).
+   - Unexpected child exit (`child.on('exit')`) uses `_failAllPendingUpstream('UPSTREAM_EXITED', ...)` so all concurrent pending requests emit distinct correlated `terminal_error` records without duplicates.
+3. **Explicit Notification Audit Failure & Boundary (P2):**
+   - Allowed protocol notifications (`notifications/initialized`, `notifications/cancelled`) are intentionally outside operation audit coverage.
+   - Unauthorized notifications in `background-only` mode are never forwarded, and if `writeAuditRecord()` fails, `_enterAuditDegraded()` transitions the proxy into `AUDIT_DEGRADED` (`NOTIFICATION_AUDIT_WRITE_FAILED`) to block subsequent executable calls.
