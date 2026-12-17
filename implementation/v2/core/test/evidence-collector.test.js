@@ -14,6 +14,7 @@ const {
   createCoreStore,
   createEvidenceCollector,
   createGovernanceCore,
+  buildEvidenceRecord,
   computeEvidenceHash,
   verifyEvidenceRecord,
   evaluateEvidenceFreshness,
@@ -823,6 +824,71 @@ describe('GOV-P1-2-R3: Non-Directory Ancestor & Strict ISO-8601 UTC Validation',
       }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GOV-P1-2-R4: Evidence Builder Initial State Contract', () => {
+  test('rejects initial STALE, keeps PRESENT/ABSENT verifiable, and preserves expiry transitions', () => {
+    const nowMs = 1797900000000;
+
+    // 1. Builder rejects initial STALE
+    assert.throws(
+      () => buildEvidenceRecord({
+        evidenceType: 'runtime_state',
+        state: 'STALE',
+        source: 'test',
+        collectionMethod: 'test',
+        scope: 'governance-v2',
+        target: 'v2-core-store',
+        nowMs,
+      }),
+      (e) => e instanceof EvidenceCollectorError && e.code === 'INVALID_INITIAL_EVIDENCE_STATE'
+    );
+
+    // 2 & 3. PRESENT and ABSENT remain valid and evaluate into verifiable STALE after expiry
+    for (const initialState of ['PRESENT', 'ABSENT']) {
+      const rec = buildEvidenceRecord({
+        evidenceType: 'runtime_state',
+        state: initialState,
+        source: 'test',
+        collectionMethod: 'test',
+        scope: 'governance-v2',
+        target: 'v2-core-store',
+        ttlSeconds: 60,
+        nowMs,
+      });
+      assert.equal(rec.collectedState, initialState);
+      assert.equal(rec.freshness.isStale, false);
+      assert.equal(verifyEvidenceRecord(rec).ok, true);
+
+      const expired = evaluateEvidenceFreshness(rec, nowMs + 61000);
+      assert.equal(expired.state, 'STALE');
+      assert.equal(expired.collectedState, initialState);
+      assert.equal(expired.freshness.isStale, true);
+      assert.equal(verifyEvidenceRecord(expired).ok, true);
+    }
+
+    // 4. UNKNOWN and ERROR retain existing expiry semantics
+    for (const nonPresentState of ['UNKNOWN', 'ERROR']) {
+      const rec = buildEvidenceRecord({
+        evidenceType: 'service_health',
+        state: nonPresentState,
+        source: 'http://127.0.0.1:1/health',
+        collectionMethod: 'loopback_http_get',
+        scope: 'governance-services',
+        target: 'test-svc',
+        ttlSeconds: 60,
+        nowMs,
+        error: { code: 'TEST_ERR', message: 'test' },
+      });
+      assert.equal(verifyEvidenceRecord(rec).ok, true);
+
+      const expired = evaluateEvidenceFreshness(rec, nowMs + 61000);
+      assert.equal(expired.state, nonPresentState);
+      assert.equal(expired.collectedState, nonPresentState);
+      assert.equal(expired.freshness.isStale, true);
+      assert.equal(verifyEvidenceRecord(expired).ok, true);
     }
   });
 });

@@ -21,6 +21,7 @@ const COLLECTOR_VERSION = '1.0.0';
 const EVIDENCE_SCHEMA_VERSION = 1;
 
 const EVIDENCE_STATES = Object.freeze(['PRESENT', 'ABSENT', 'UNKNOWN', 'ERROR', 'STALE']);
+const COLLECTABLE_EVIDENCE_STATES = Object.freeze(['PRESENT', 'ABSENT', 'UNKNOWN', 'ERROR']);
 const EVIDENCE_CATEGORIES = Object.freeze([
   'runtime_state',
   'service_health',
@@ -179,6 +180,12 @@ function buildEvidenceRecord({
   if (!EVIDENCE_STATES.includes(state)) {
     throw new EvidenceCollectorError('INVALID_EVIDENCE_STATE', `Unsupported evidence state: ${String(state)}`);
   }
+  if (state === 'STALE') {
+    throw new EvidenceCollectorError(
+      'INVALID_INITIAL_EVIDENCE_STATE',
+      'STALE is a derived evaluation state and cannot be used as an initial collectedState.'
+    );
+  }
   const safeTtl = Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? Math.floor(ttlSeconds) : DEFAULT_TTL_SECONDS;
   const collectedAtUtc = new Date(nowMs).toISOString();
   const expiresAtUtc = new Date(nowMs + safeTtl * 1000).toISOString();
@@ -201,7 +208,7 @@ function buildEvidenceRecord({
     freshness: {
       ttlSeconds: safeTtl,
       expiresAtUtc,
-      isStale: state === 'STALE',
+      isStale: false,
       evaluatedAtUtc: collectedAtUtc,
     },
     summary: sanitizeEvidenceValue(String(summary || '')),
@@ -228,7 +235,7 @@ function verifyEvidenceRecord(record) {
   if (!EVIDENCE_CATEGORIES.includes(record.evidenceType)) {
     return { ok: false, code: 'EVIDENCE_MALFORMED', reason: `Invalid evidenceType: ${String(record.evidenceType)}` };
   }
-  if (!EVIDENCE_STATES.includes(record.state) || !EVIDENCE_STATES.includes(record.collectedState)) {
+  if (!EVIDENCE_STATES.includes(record.state) || !COLLECTABLE_EVIDENCE_STATES.includes(record.collectedState)) {
     return { ok: false, code: 'EVIDENCE_MALFORMED', reason: `Invalid evidence state or collectedState.` };
   }
   const collectedMs = parseStrictIsoUtc(record.collectedAtUtc);
@@ -1255,6 +1262,7 @@ module.exports = {
   COLLECTOR_VERSION,
   EVIDENCE_SCHEMA_VERSION,
   EVIDENCE_STATES,
+  COLLECTABLE_EVIDENCE_STATES,
   EVIDENCE_CATEGORIES,
   MAX_LOG_TAIL_BYTES,
   MAX_ARTIFACT_BYTES,

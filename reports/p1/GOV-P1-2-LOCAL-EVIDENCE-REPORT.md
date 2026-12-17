@@ -1,10 +1,11 @@
-# GOV-P1-2 — Local Evidence Collector Implementation Report (`GOV-P1-2-R3` Updated)
+# GOV-P1-2 — Local Evidence Collector Implementation Report (`GOV-P1-2-R4` Updated)
 
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`  
 **GOV-P1-2 Baseline:** `2959ada705a7906b70bd57d58f71a5ed10b76921` (`origin/main`)  
 **GOV-P1-2-R1 Baseline:** `8141c95c5c57bc4fcdc9c128f768faa8b6c36de7` (`origin/main`)  
 **GOV-P1-2-R2 Baseline:** `bcde394b32fd005a96a9627be5b41fa8662f27d3` (`origin/main`)  
 **GOV-P1-2-R3 Baseline:** `17368489367ab448cee8362f009d4770278adae0` (`origin/main`)  
+**GOV-P1-2-R4 Baseline:** `e412eb2e2e2379e08a731770ef9d3d56f3a32bfc` (`origin/main`)  
 **Last Updated:** `2026-12-17`
 
 ---
@@ -12,7 +13,7 @@
 ## 1. Implementation & File Changes
 - **Created:**
   - `implementation/v2/core/src/evidence-collector.js` — Read-only, bounded Local Evidence Collector (`createEvidenceCollector`) with zero external dependencies.
-  - `implementation/v2/core/test/evidence-collector.test.js` — 5 automated test suites covering all 5 evidence states, provenance/integrity, 64 KB log tailing & redaction, process allowlist, path/symlink/dangling-reparse rejection, and persistence/staleness.
+  - `implementation/v2/core/test/evidence-collector.test.js` — 5 `describe` suites (13 tests) covering all 5 evidence states, builder initial-state contract (`INVALID_INITIAL_EVIDENCE_STATE`), provenance/integrity, strict ISO-8601 UTC timestamps, 64 KB log tailing & redaction, process allowlist, path/symlink/dangling-reparse/non-directory-ancestor rejection, and persistence/staleness.
   - `reports/p1/GOV-P1-2-LOCAL-EVIDENCE-REPORT.md` — This implementation report.
 - **Updated:**
   - `implementation/v2/core/src/index.js` — Instantiates `evidence` in `createGovernanceCore()` and re-exports `evidence-collector.js` symbols.
@@ -30,7 +31,7 @@ The collector emits strictly:
 - `ABSENT`: Target/artifact/process was directly checked and confirmed not present (e.g., `ENOENT`, uninitialized store, 0 matching allowlisted processes).
 - `UNKNOWN`: Observation could not be completed (e.g., loopback endpoint unreachable/timed out, process CIM query unavailable/timed out). **Never** converted to `ABSENT`.
 - `ERROR`: Target was malformed, corrupt, inaccessible due to permission/integrity failure, or returned a non-200 HTTP health status.
-- `STALE`: Previously `PRESENT` or `ABSENT` record whose `collectedAtUtc + ttlSeconds` has elapsed at evaluation time (`freshness.isStale === true`, preserving `freshness.originalState`). Expired `UNKNOWN` or `ERROR` records remain `UNKNOWN` or `ERROR`.
+- `STALE`: Previously `PRESENT` or `ABSENT` record whose `collectedAtUtc + ttlSeconds` has elapsed at evaluation time (`freshness.isStale === true`, preserving `freshness.originalState`). `STALE` is strictly an evaluation-derived state: `buildEvidenceRecord({ state: 'STALE' })` rejects `STALE` with `INVALID_INITIAL_EVIDENCE_STATE`, and `verifyEvidenceRecord()` rejects `collectedState === 'STALE'`. Expired `UNKNOWN` or `ERROR` records remain `UNKNOWN` or `ERROR`.
 
 ### 2.2 Contract Ambiguity Resolution
 Prior canonical docs (`MVP-CONTRACTS-AND-CONNECTIVITY.md` Section 4, `PHASE-PLAN.md`) used `OBSERVED` / `NOT_OBSERVED` instead of `PRESENT` / `ABSENT`. Per `GOV-P1-2` authorization, the Local Evidence Collector uses `PRESENT`, `ABSENT`, `UNKNOWN`, `ERROR`, and `STALE` (`OBSERVED → PRESENT`, `NOT_OBSERVED → ABSENT`). `project-registry.js::checkProjectAccessibility()` was left unchanged to preserve `GOV-P1-1` compatibility.
@@ -66,8 +67,8 @@ Command:
 ```powershell
 node --test implementation/v2/core/test/core-foundation.test.js implementation/v2/core/test/evidence-collector.test.js implementation/browser-extension/test/extension.test.js
 ```
-- **Total:** `42` passed, `0` failed, `0` skipped, `0` cancelled (`17` suites).
-  - `evidence-collector.test.js`: `12/12` passed (including `GOV-P1-2-R3` tests for regular-file `dataDir`, regular-file intermediate ancestor `ANCESTOR_NOT_DIRECTORY`, valid-directory missing child `ABSENT`, dangling junction `ERROR`, ancestor `EACCES` `ERROR`, and strict ISO-8601 UTC timestamp validation against non-ISO, invalid-calendar, and missing timestamps).
+- **Total:** `43` passed, `0` failed, `0` skipped, `0` cancelled (`18` suites).
+  - `evidence-collector.test.js`: `13/13` passed across 5 `describe` suites (including `GOV-P1-2-R4` initial `STALE` rejection and `PRESENT`/`ABSENT`/`UNKNOWN`/`ERROR` expiry verification, `R3` `ANCESTOR_NOT_DIRECTORY` & strict ISO-8601 UTC tests, `R2` freshness consistency & dangling-parent tests, and `R1` integrity & process identity tests).
   - `core-foundation.test.js`: `17/17` passed (`GOV-P1-1` / `R1` / `R2` / `R3` regression).
   - `extension.test.js`: `13/13` passed (legacy sanity).
 
