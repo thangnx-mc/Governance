@@ -35,7 +35,7 @@ Implemented in [governance-v2-background-only.yaml](../../implementation/v2/cua-
 
 | Layer | File / Source | Coverage |
 | :--- | :--- | :--- |
-| **Proxy Audit (`auditLayer: "proxy"`)** | `proxy-audit.jsonl` | Covers **100%** of proxy-mediated `tools/call` operations (both `ALLOW` and `REFUSE`), recording `timestamp`, `operation`, `tool`, `targetProcessIdentity`, `targetWindowHandle`, `policyDecision`, `resultClassification`, `errorCode`, `verificationEvidenceRef`, `fgPidBefore`/`fgPidAfter`, and `cursorBefore`/`cursorAfter`. |
+| **Proxy Audit (`auditLayer: "proxy"`)** | `proxy-audit.jsonl` | Covers proxy-mediated `tools/call` operations (both `ALLOW` and `REFUSE`, plus `terminal_error` on upstream failure) and refused unauthorized notifications in `background-only` mode, recording `timestamp`, `auditRequestId`, `operation`, `tool`, `targetProcessIdentity`, `targetWindowHandle`, `policyDecision`, `resultClassification`, `errorCode`, `verificationEvidenceRef`, `fgPidBefore`/`fgPidAfter`, and `cursorBefore`/`cursorAfter`. Requires a valid `auditLog` in `background-only` mode (`AUDIT_CONFIG_REQUIRED`). |
 | **Driver-Level Audit** | `cua-driver.exe` stderr | Forwarded into proxy audit (`operation: "driver_stderr"`) without credentials. |
 | **Experiment Harness Audit** | `acceptance-results.json` | Records end-to-end test assertions (`T01`–`T14`). |
 
@@ -108,3 +108,23 @@ Evidence: [acceptance-results.json](evidence/gov-cua-integration-01/acceptance-r
    - `click` (`s00000002:5`, `Dashboard`) -> `get_window_state` read-back confirmed clean revert to `Dashboard` (`snapshot_id=s00000003`).
    - Foreground PID (`32056`) remained unchanged across all live MCP invocations, and `%LOCALAPPDATA%\Governance\cua-prototype\audit\proxy-audit.jsonl` recorded all 6 live operations.
    - *Reload Note:* Antigravity's already-running `governance-cua-background` child process (`node.exe` `10588`) was launched before `R1` edits; reloading MCP servers via **Additional Options (...) > MCP Servers** (or restarting Antigravity Desktop) will load the `R1` proxy code in-session.
+
+---
+
+## 8. `GOV-CUA-INTEGRATION-01-R2` Audit Lifecycle, Evidence Classification & Coverage Corrections
+
+**R2 Baseline:** `55c69529aedb2e7710af905e859dd3942b3d1063`
+
+1. **Complete Audit Lifecycle on Upstream Failure (P1):** Every `tools/call` generates a correlating `auditRequestId` (`crypto.randomUUID()`). Upstream timeouts (`UPSTREAM_TIMEOUT`), child exits (`UPSTREAM_EXITED`), broken pipes (`UPSTREAM_TRANSPORT_ERROR`), and malformed JSON-RPC responses (`MALFORMED_UPSTREAM_RESPONSE`) all produce a terminal `terminal_error` audit record classified as `OUTCOME_UNKNOWN` (never `REFUSED`), with sanitized error codes and no environment/credential leakage.
+2. **Pre-Audit vs. Post-Audit Failure & Audit-Degraded Mode (P1):**
+   - **Pre-audit failure (`AUDIT_WRITE_FAILED`):** Aborts before `_sendUpstream()`; driver is never invoked (`driverInvoked: false`).
+   - **Post-audit failure (`POST_AUDIT_WRITE_FAILED`):** Because an action that has already reached `cua-driver` **cannot be undone or rolled back by a failed post-execution audit write**, the proxy returns `OUTCOME_UNKNOWN` (`driverInvoked: true`, `auditDegraded: true`) and transitions into `auditDegraded` mode.
+   - **Degraded enforcement & explicit recovery:** While `auditDegraded === true`, all subsequent `tools/call` requests are refused before driver invocation (`AUDIT_DEGRADED`). Degraded mode clears only via `recoverAuditDegraded()` after durable audit persistence is restored and an `audit_degraded_recovered` incident record is written.
+3. **Request-Specific `CONFIRMED` Evidence (P2):**
+   - `get_window_state` with `screenshot_out_file` compares pre-call vs. post-call file metadata (`exists`, `size`, `mtimeMs`, `sha256`); stale pre-existing, empty, or missing screenshots remain `UNVERIFIABLE`.
+   - `verify_state` requires explicit structured `matched === true` or `verified === true` (removing `text.includes('verified')`, so `"not verified"` is `UNVERIFIABLE`).
+   - Empty or malformed tool responses are classified as `UNVERIFIABLE`.
+4. **Audit Coverage Contract (P2):**
+   - `background-only` mode requires a valid `auditLog` (`AUDIT_CONFIG_REQUIRED` if absent/empty).
+   - Notifications (`msg.id === undefined`) are restricted to `notifications/initialized` and `notifications/cancelled`; unauthorized notifications (including notification-form `tools/call`) are blocked (`NOTIFICATION_FORBIDDEN`) and audited without reaching `cua-driver`.
+   - *Exact Coverage Boundary:* All `tools/call` and unauthorized notification paths entering `governance-cua-mcp-proxy.js` in `background-only` mode are policy-gated and audited; direct OS-level execution bypassing the proxy remains outside proxy coverage.

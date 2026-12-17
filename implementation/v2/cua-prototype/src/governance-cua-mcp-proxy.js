@@ -1,6 +1,7 @@
 'use strict';
 
 const { spawn, execFileSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -102,6 +103,11 @@ const MUTATING_INTERACTION_TOOLS = new Set([
   'invoke_menu'
 ]);
 
+const ALLOWED_BACKGROUND_NOTIFICATIONS = new Set([
+  'notifications/initialized',
+  'notifications/cancelled'
+]);
+
 const PROTECTED_APPROVAL_LABELS = [
   'Approve Selected',
   'Reject Selected'
@@ -113,6 +119,7 @@ const RESULT_CLASSIFICATIONS = Object.freeze({
   UNVERIFIABLE: 'UNVERIFIABLE',
   SUSPECTED_NOOP: 'SUSPECTED_NOOP',
   REFUSED: 'REFUSED',
+  OUTCOME_UNKNOWN: 'OUTCOME_UNKNOWN',
   ERROR: 'ERROR'
 });
 
@@ -138,6 +145,21 @@ function isPathInsideDir(targetPath, allowedDir) {
   const resolvedBase = path.resolve(allowedDir);
   const rel = path.relative(resolvedBase, resolvedTarget);
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function snapshotFileEvidence(filePath, fsOps = fs) {
+  if (!filePath || typeof filePath !== 'string') return { exists: false, size: 0, mtimeMs: 0, sha256: null };
+  try {
+    const st = fsOps.statSync(filePath);
+    if (!st || !st.isFile || !st.isFile()) {
+      return { exists: false, size: 0, mtimeMs: 0, sha256: null };
+    }
+    const buf = fsOps.readFileSync(filePath);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    return { exists: true, size: st.size, mtimeMs: st.mtimeMs, sha256 };
+  } catch {
+    return { exists: false, size: 0, mtimeMs: 0, sha256: null };
+  }
 }
 
 function defaultInspectProcessIdentity(pid) {
@@ -227,17 +249,56 @@ function indexTokensFromWindowStateResult(result, tokenMap) {
   }
 }
 
-function classifyToolResult(toolName, args, upstreamResp, fsOps = fs) {
-  if (!upstreamResp || upstreamResp.error || (upstreamResp.result && upstreamResp.result.isError)) {
+function sanitizeErrorCodeAndDetail(err) {
+  const msg = String(err && err.message ? err.message : err || 'Unknown error');
+  if (msg.startsWith('UPSTREAM_TIMEOUT:') || msg.includes('Upstream timeout')) {
+    return { errorCode: 'UPSTREAM_TIMEOUT', detail: msg.slice(0, 200) };
+  }
+  if (msg.startsWith('UPSTREAM_EXITED:') || msg.includes('Upstream cua-driver exited')) {
+    return { errorCode: 'UPSTREAM_EXITED', detail: msg.slice(0, 200) };
+  }
+  if (msg.startsWith('MALFORMED_UPSTREAM_RESPONSE')) {
+    return { errorCode: 'MALFORMED_UPSTREAM_RESPONSE', detail: 'Upstream driver emitted malformed JSON-RPC response.' };
+  }
+  return { errorCode: 'UPSTREAM_TRANSPORT_ERROR', detail: msg.slice(0, 200) };
+}
+
+function hasValidToolResponsePayload(result) {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
+  const hasContent = Array.isArray(result.content) && result.content.some((c) => {
+    if (!c || typeof c !== 'object') return false;
+    if (c.type === 'text') return typeof c.text === 'string' && c.text.trim().length > 0;
+    if (c.type === 'image') return typeof c.data === 'string' && c.data.length > 0;
+    return true;
+  });
+  const hasStructured = Boolean(
+    result.structuredContent &&
+    typeof result.structuredContent === 'object' &&
+    !Array.isArray(result.structuredContent) &&
+    Object.keys(result.structuredContent).length > 0
+  );
+  return hasContent || hasStructured;
+}
+
+function classifyToolResult(toolName, args, upstreamResp, evidenceContext = {}) {
+  if (!upstreamResp || typeof upstreamResp !== 'object' || upstreamResp.error) {
     return RESULT_CLASSIFICATIONS.ERROR;
   }
+  if (!upstreamResp.result || typeof upstreamResp.result !== 'object' || Array.isArray(upstreamResp.result)) {
+    return RESULT_CLASSIFICATIONS.UNVERIFIABLE;
+  }
+  if (upstreamResp.result.isError === true) {
+    return RESULT_CLASSIFICATIONS.ERROR;
+  }
+  if (!hasValidToolResponsePayload(upstreamResp.result)) {
+    return RESULT_CLASSIFICATIONS.UNVERIFIABLE;
+  }
 
-  const text = Array.isArray(upstreamResp.result?.content)
-    ? upstreamResp.result.content.filter((c) => c && c.type === 'text').map((c) => c.text).join('\n')
-    : '';
-  const sc = upstreamResp.result?.structuredContent || {};
+  const sc = (upstreamResp.result.structuredContent && typeof upstreamResp.result.structuredContent === 'object')
+    ? upstreamResp.result.structuredContent
+    : {};
 
-  if (text.includes('"unverifiable"') || sc.effect === 'unverifiable' || sc.status === 'unknown') {
+  if (sc.effect === 'unverifiable' || sc.status === 'unknown' || sc.status === 'unverifiable') {
     return RESULT_CLASSIFICATIONS.UNVERIFIABLE;
   }
 
@@ -247,16 +308,20 @@ function classifyToolResult(toolName, args, upstreamResp, fsOps = fs) {
   }
 
   if (toolName === 'get_window_state' && args && args.screenshot_out_file) {
-    try {
-      const st = fsOps.statSync(args.screenshot_out_file);
-      return st && st.size > 0 ? RESULT_CLASSIFICATIONS.CONFIRMED : RESULT_CLASSIFICATIONS.UNVERIFIABLE;
-    } catch {
+    const pre = evidenceContext.preScreenshot || { exists: false, size: 0, mtimeMs: 0, sha256: null };
+    const post = evidenceContext.postScreenshot || snapshotFileEvidence(args.screenshot_out_file, evidenceContext.fsOps || fs);
+    if (!post.exists || post.size <= 0) {
       return RESULT_CLASSIFICATIONS.UNVERIFIABLE;
     }
+    const isFresh = !pre.exists ||
+      post.mtimeMs !== pre.mtimeMs ||
+      post.size !== pre.size ||
+      post.sha256 !== pre.sha256;
+    return isFresh ? RESULT_CLASSIFICATIONS.CONFIRMED : RESULT_CLASSIFICATIONS.UNVERIFIABLE;
   }
 
   if (toolName === 'verify_state') {
-    if (sc.matched === true || sc.verified === true || text.toLowerCase().includes('verified')) {
+    if (sc.matched === true || sc.verified === true) {
       return RESULT_CLASSIFICATIONS.CONFIRMED;
     }
     return RESULT_CLASSIFICATIONS.UNVERIFIABLE;
@@ -273,6 +338,7 @@ function parseCliArgs(argv) {
     allowExecutables: [],
     allowScreenshotDir: null,
     probeHostState: false,
+    upstreamTimeoutMs: 15000,
     driverPath: process.env.CUA_DRIVER_BINARY ||
       path.join(process.env.LOCALAPPDATA || '', 'Governance', 'cua-prototype', 'bin', 'v0.76.7', 'cua-driver.exe'),
     driverHome: process.env.CUA_DRIVER_RS_HOME ||
@@ -335,11 +401,13 @@ class GovernanceCuaProxy {
     this.allowExecutables = new Set((options.allowExecutables || []).map(canonicalizeWindowsPath).filter(Boolean));
     this.allowScreenshotDir = options.allowScreenshotDir ? path.resolve(options.allowScreenshotDir) : null;
     this.probeHostState = Boolean(options.probeHostState);
+    this.upstreamTimeoutMs = options.upstreamTimeoutMs || 15000;
     this.driverPath = options.driverPath;
     this.driverHome = options.driverHome;
     this.policyFile = options.policyFile;
     this.auditLog = options.auditLog || null;
     this.auditFs = options.auditFs || fs;
+    this.evidenceFs = options.evidenceFs || fs;
     this.spawnFn = options.spawnFn || spawn;
     this.inspectProcessFn = options.inspectProcessFn || defaultInspectProcessIdentity;
     this.probeHostStateFn = options.probeHostStateFn || (this.probeHostState ? defaultProbeHostState : () => null);
@@ -350,6 +418,8 @@ class GovernanceCuaProxy {
     this.processIdentityCache = new Map();
     this.tokenLabelCache = new Map();
     this.auditInitialized = false;
+    this.auditDegraded = false;
+    this.pendingAuditIncident = null;
     this.stdoutBuf = '';
     this.onClientMessage = options.onClientMessage || ((msg) => {
       process.stdout.write(JSON.stringify(msg) + '\n');
@@ -362,10 +432,13 @@ class GovernanceCuaProxy {
     return RESTRICTED_INTERACTION_TOOLS;
   }
 
+  _hasValidAuditConfig() {
+    return typeof this.auditLog === 'string' && this.auditLog.trim().length > 0 && !this.auditLog.includes('\0');
+  }
+
   validateAuditWritable() {
-    if (!this.auditLog) return { ok: true };
-    if (typeof this.auditLog !== 'string' || !this.auditLog.trim() || this.auditLog.includes('\0')) {
-      return { ok: false, errorCode: 'AUDIT_WRITE_FAILED', detail: 'Invalid audit log path.' };
+    if (!this._hasValidAuditConfig()) {
+      return { ok: false, errorCode: 'AUDIT_CONFIG_REQUIRED', detail: 'A valid non-empty auditLog path is required.' };
     }
     try {
       const dir = path.dirname(this.auditLog);
@@ -385,7 +458,7 @@ class GovernanceCuaProxy {
   }
 
   writeAuditRecord(entry) {
-    if (!this.auditLog) return { ok: true };
+    if (!this.auditLog && this.mode !== 'background-only') return { ok: true };
     const initCheck = this.auditInitialized ? { ok: true } : this.validateAuditWritable();
     if (!initCheck.ok) return initCheck;
     try {
@@ -406,6 +479,26 @@ class GovernanceCuaProxy {
     }
   }
 
+  recoverAuditDegraded() {
+    if (!this.auditDegraded) return { ok: true, recovered: false };
+    const initCheck = this.validateAuditWritable();
+    if (!initCheck.ok) return { ok: false, ...initCheck };
+    const rec = this.writeAuditRecord({
+      phase: 'recovery',
+      auditRequestId: this.pendingAuditIncident?.auditRequestId || null,
+      operation: 'audit_degraded_recovered',
+      tool: null,
+      policyDecision: 'INFO',
+      resultClassification: 'CONFIRMED',
+      errorCode: null,
+      incident: this.pendingAuditIncident
+    });
+    if (!rec.ok) return rec;
+    this.auditDegraded = false;
+    this.pendingAuditIncident = null;
+    return { ok: true, recovered: true };
+  }
+
   start() {
     if (this.child) return;
     if (this.auditLog) {
@@ -422,24 +515,26 @@ class GovernanceCuaProxy {
     });
     this.child.stdout.on('data', (chunk) => this._onUpstreamData(chunk));
     this.child.stderr.on('data', (chunk) => {
-      // Non-recursive diagnostic logging: ignore write failures on stderr diagnostics
       try {
-        this.writeAuditRecord({
-          operation: 'driver_stderr',
-          tool: null,
-          policyDecision: 'INFO',
-          resultClassification: 'INFO',
-          errorCode: null,
-          detail: chunk.toString('utf8').trim().slice(0, 300)
-        });
+        if (this._hasValidAuditConfig()) {
+          this.writeAuditRecord({
+            phase: 'diagnostic',
+            operation: 'driver_stderr',
+            tool: null,
+            policyDecision: 'INFO',
+            resultClassification: 'INFO',
+            errorCode: null,
+            detail: chunk.toString('utf8').trim().slice(0, 300)
+          });
+        }
       } catch {
-        // never recurse
+        // non-recursive diagnostic logging
       }
     });
     this.child.on('exit', (code, signal) => {
       for (const [id, entry] of this.pending.entries()) {
         clearTimeout(entry.timer);
-        entry.reject(new Error(`Upstream cua-driver exited (code=${code}, signal=${signal})`));
+        entry.reject(new Error(`UPSTREAM_EXITED: Upstream cua-driver exited (code=${code}, signal=${signal})`));
         this.pending.delete(id);
       }
     });
@@ -462,6 +557,14 @@ class GovernanceCuaProxy {
       try {
         msg = JSON.parse(line);
       } catch {
+        // If a pending request is waiting and upstream emits malformed JSON, fail that pending request explicitly
+        const firstKey = this.pending.keys().next().value;
+        if (firstKey !== undefined) {
+          const entry = this.pending.get(firstKey);
+          this.pending.delete(firstKey);
+          clearTimeout(entry.timer);
+          entry.reject(new Error('MALFORMED_UPSTREAM_RESPONSE'));
+        }
         continue;
       }
       if (msg.id !== undefined && this.pending.has(msg.id)) {
@@ -475,21 +578,31 @@ class GovernanceCuaProxy {
     }
   }
 
-  _sendUpstream(msg, timeoutMs = 15000) {
-    if (!this.child) {
-      throw new Error('Upstream driver not started');
+  _sendUpstream(msg, timeoutMs = this.upstreamTimeoutMs) {
+    if (!this.child || this.child.killed) {
+      return Promise.reject(new Error('UPSTREAM_EXITED: Upstream driver is not running'));
     }
     if (msg.id === undefined) {
-      this.child.stdin.write(JSON.stringify(msg) + '\n');
-      return Promise.resolve(null);
+      try {
+        this.child.stdin.write(JSON.stringify(msg) + '\n');
+        return Promise.resolve(null);
+      } catch (err) {
+        return Promise.reject(new Error(`UPSTREAM_TRANSPORT_ERROR: ${err && err.message ? err.message : String(err)}`));
+      }
     }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(msg.id);
-        reject(new Error(`Upstream timeout for ${msg.method || 'request'} id=${msg.id}`));
+        reject(new Error(`UPSTREAM_TIMEOUT: Upstream timeout for ${msg.method || 'request'} id=${msg.id}`));
       }, timeoutMs);
       this.pending.set(msg.id, { resolve, reject, timer });
-      this.child.stdin.write(JSON.stringify(msg) + '\n');
+      try {
+        this.child.stdin.write(JSON.stringify(msg) + '\n');
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(msg.id);
+        reject(new Error(`UPSTREAM_TRANSPORT_ERROR: ${err && err.message ? err.message : String(err)}`));
+      }
     });
   }
 
@@ -732,30 +845,75 @@ class GovernanceCuaProxy {
     };
   }
 
-  _auditErrorResponse(id, detail) {
+  _errorResponse(id, code, status, reason, detail, extra = {}) {
     return {
       jsonrpc: '2.0',
       id,
       error: {
-        code: -32004,
-        message: `ERROR [AUDIT_WRITE_FAILED]: ${detail}`,
-        data: { status: RESULT_CLASSIFICATIONS.ERROR, reason: 'AUDIT_WRITE_FAILED', detail }
+        code,
+        message: `${status} [${reason}]: ${detail}`,
+        data: { status, reason, detail, ...extra }
       }
     };
   }
 
   async handleClientMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
+
+    // Notifications (no id): in background-only mode, block anything outside the minimal MCP notification allowlist
     if (msg.id === undefined) {
-      await this._sendUpstream(msg);
+      if (this.mode === 'background-only' && !ALLOWED_BACKGROUND_NOTIFICATIONS.has(msg.method)) {
+        this.writeAuditRecord({
+          phase: 'refused',
+          auditRequestId: crypto.randomUUID(),
+          operation: `notification:${msg.method || 'unknown'}`,
+          tool: msg.params && msg.params.name ? msg.params.name : null,
+          policyDecision: 'REFUSE',
+          resultClassification: RESULT_CLASSIFICATIONS.REFUSED,
+          errorCode: 'NOTIFICATION_FORBIDDEN'
+        });
+        return;
+      }
+      try {
+        await this._sendUpstream(msg);
+      } catch {
+        // notifications do not return JSON-RPC errors
+      }
       return;
     }
 
     if (msg.method === 'tools/call') {
+      const auditRequestId = crypto.randomUUID();
       const toolName = msg.params && msg.params.name;
       const args = (msg.params && msg.params.arguments) || {};
-      const allowedSet = this._allowedToolsSet();
 
+      // Require valid audit configuration in background-only mode before anything else
+      if (this.mode === 'background-only' && !this._hasValidAuditConfig()) {
+        this.onClientMessage(this._errorResponse(
+          msg.id,
+          -32004,
+          RESULT_CLASSIFICATIONS.ERROR,
+          'AUDIT_CONFIG_REQUIRED',
+          'background-only mode requires a valid auditLog configuration.',
+          { driverInvoked: false, auditRequestId }
+        ));
+        return;
+      }
+
+      // Fail-closed if previous post-audit failure put proxy into degraded state
+      if (this.auditDegraded) {
+        this.onClientMessage(this._errorResponse(
+          msg.id,
+          -32007,
+          RESULT_CLASSIFICATIONS.ERROR,
+          'AUDIT_DEGRADED',
+          'Proxy is in audit-degraded state after a post-execution audit persistence failure; recoverAuditDegraded() is required.',
+          { driverInvoked: false, auditDegraded: true, auditRequestId, incident: this.pendingAuditIncident }
+        ));
+        return;
+      }
+
+      const allowedSet = this._allowedToolsSet();
       if (!allowedSet.has(toolName)) {
         const reason = this.mode === 'readonly'
           ? 'READONLY_MODE_POLICY'
@@ -763,8 +921,9 @@ class GovernanceCuaProxy {
             ? 'FOREGROUND_ACTIVATION_FORBIDDEN'
             : 'TOOL_NOT_ALLOWLISTED';
         const detail = `Tool '${toolName}' is refused under mode='${this.mode}'.`;
-        this.writeAuditRecord({
+        const refAudit = this.writeAuditRecord({
           phase: 'refused',
+          auditRequestId,
           operation: `tools/call:${toolName}`,
           tool: toolName,
           targetProcessIdentity: args.pid ? { pid: args.pid, verified: false } : null,
@@ -778,17 +937,47 @@ class GovernanceCuaProxy {
           cursorBefore: null,
           cursorAfter: null
         });
-        this.onClientMessage(this._refusalResponse(msg.id, reason, detail, { tool: toolName }));
+        if (!refAudit.ok) {
+          this.onClientMessage(this._errorResponse(
+            msg.id, -32004, RESULT_CLASSIFICATIONS.ERROR, refAudit.errorCode, refAudit.detail,
+            { phase: 'refused', driverInvoked: false, auditRequestId }
+          ));
+          return;
+        }
+        this.onClientMessage(this._refusalResponse(msg.id, reason, detail, { tool: toolName, auditRequestId }));
         return;
       }
 
       let verifiedIdentity = null;
       if (WINDOW_TARGETED_TOOLS.has(toolName)) {
-        const check = await this._validateTargetArgs(toolName, args);
+        let check;
+        try {
+          check = await this._validateTargetArgs(toolName, args);
+        } catch (err) {
+          const san = sanitizeErrorCodeAndDetail(err);
+          this.writeAuditRecord({
+            phase: 'terminal_error',
+            auditRequestId,
+            operation: `tools/call:${toolName}`,
+            tool: toolName,
+            targetProcessIdentity: null,
+            targetWindowHandle: args.window_id ?? null,
+            policyDecision: 'REFUSE',
+            resultClassification: RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
+            errorCode: san.errorCode,
+            errorDetail: san.detail
+          });
+          this.onClientMessage(this._errorResponse(
+            msg.id, -32005, RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN, san.errorCode, san.detail,
+            { driverInvoked: false, auditRequestId }
+          ));
+          return;
+        }
         verifiedIdentity = check.identity || null;
         if (!check.ok) {
-          this.writeAuditRecord({
+          const refAudit = this.writeAuditRecord({
             phase: 'refused',
+            auditRequestId,
             operation: `tools/call:${toolName}`,
             tool: toolName,
             targetProcessIdentity: verifiedIdentity,
@@ -802,15 +991,27 @@ class GovernanceCuaProxy {
             cursorBefore: null,
             cursorAfter: null
           });
-          this.onClientMessage(this._refusalResponse(msg.id, check.reason, check.detail, { tool: toolName, pid: args.pid ?? null }));
+          if (!refAudit.ok) {
+            this.onClientMessage(this._errorResponse(
+              msg.id, -32004, RESULT_CLASSIFICATIONS.ERROR, refAudit.errorCode, refAudit.detail,
+              { phase: 'refused', driverInvoked: false, auditRequestId }
+            ));
+            return;
+          }
+          this.onClientMessage(this._refusalResponse(msg.id, check.reason, check.detail, { tool: toolName, pid: args.pid ?? null, auditRequestId }));
           return;
         }
       }
 
-      // Fail-closed mandatory pre-execution audit check BEFORE sending any allowed call to driver
+      // Mandatory pre-execution audit BEFORE sending any allowed call to driver
       const hostBefore = this.probeHostStateFn();
+      const preScreenshot = (toolName === 'get_window_state' && args.screenshot_out_file)
+        ? snapshotFileEvidence(args.screenshot_out_file, this.evidenceFs)
+        : null;
+
       const preAudit = this.writeAuditRecord({
         phase: 'pre_exec',
+        auditRequestId,
         operation: `tools/call:${toolName}`,
         tool: toolName,
         targetProcessIdentity: verifiedIdentity,
@@ -825,12 +1026,71 @@ class GovernanceCuaProxy {
         cursorAfter: null
       });
       if (!preAudit.ok) {
-        this.onClientMessage(this._auditErrorResponse(msg.id, preAudit.detail));
+        this.onClientMessage(this._errorResponse(
+          msg.id, -32004, RESULT_CLASSIFICATIONS.ERROR, preAudit.errorCode, preAudit.detail,
+          { phase: 'pre_exec', driverInvoked: false, auditRequestId }
+        ));
         return;
       }
 
-      const upstreamResp = await this._sendUpstream(msg);
+      let upstreamResp;
+      try {
+        upstreamResp = await this._sendUpstream(msg);
+      } catch (err) {
+        const hostAfterErr = this.probeHostStateFn();
+        const san = sanitizeErrorCodeAndDetail(err);
+        const termAudit = this.writeAuditRecord({
+          phase: 'terminal_error',
+          auditRequestId,
+          operation: `tools/call:${toolName}`,
+          tool: toolName,
+          targetProcessIdentity: verifiedIdentity,
+          targetWindowHandle: args.window_id ?? null,
+          policyDecision: 'ALLOW',
+          resultClassification: RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
+          errorCode: san.errorCode,
+          errorDetail: san.detail,
+          verificationEvidenceRef: args.screenshot_out_file || null,
+          fgPidBefore: hostBefore ? hostBefore.fgPid : null,
+          fgPidAfter: hostAfterErr ? hostAfterErr.fgPid : null,
+          cursorBefore: hostBefore ? { x: hostBefore.cursorX, y: hostBefore.cursorY } : null,
+          cursorAfter: hostAfterErr ? { x: hostAfterErr.cursorX, y: hostAfterErr.cursorY } : null
+        });
+        if (!termAudit.ok) {
+          this.auditDegraded = true;
+          this.pendingAuditIncident = {
+            auditRequestId,
+            tool: toolName,
+            failedAtUtc: new Date().toISOString(),
+            originalClassification: RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
+            upstreamError: san.errorCode,
+            detail: termAudit.detail
+          };
+          this.onClientMessage(this._errorResponse(
+            msg.id,
+            -32006,
+            RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
+            'POST_AUDIT_WRITE_FAILED',
+            `Upstream failed (${san.errorCode}) and terminal audit write failed (${termAudit.detail}); action outcome is uncertain and proxy is now audit-degraded.`,
+            { phase: 'terminal_error', driverInvoked: true, auditDegraded: true, auditRequestId }
+          ));
+          return;
+        }
+        this.onClientMessage(this._errorResponse(
+          msg.id,
+          -32005,
+          RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
+          san.errorCode,
+          san.detail,
+          { driverInvoked: true, auditRequestId }
+        ));
+        return;
+      }
+
       const hostAfter = this.probeHostStateFn();
+      const postScreenshot = (toolName === 'get_window_state' && args.screenshot_out_file)
+        ? snapshotFileEvidence(args.screenshot_out_file, this.evidenceFs)
+        : null;
 
       if (toolName === 'list_windows' && upstreamResp && upstreamResp.result) {
         const wins = parseWindowsFromToolResult(upstreamResp.result);
@@ -858,10 +1118,15 @@ class GovernanceCuaProxy {
         indexTokensFromWindowStateResult(upstreamResp.result, this.tokenLabelCache);
       }
 
-      const classification = classifyToolResult(toolName, args, upstreamResp);
+      const classification = classifyToolResult(toolName, args, upstreamResp, {
+        preScreenshot,
+        postScreenshot,
+        fsOps: this.evidenceFs
+      });
       const hasErr = classification === RESULT_CLASSIFICATIONS.ERROR;
       const postAudit = this.writeAuditRecord({
         phase: 'post_exec',
+        auditRequestId,
         operation: `tools/call:${toolName}`,
         tool: toolName,
         targetProcessIdentity: verifiedIdentity,
@@ -876,7 +1141,22 @@ class GovernanceCuaProxy {
         cursorAfter: hostAfter ? { x: hostAfter.cursorX, y: hostAfter.cursorY } : null
       });
       if (!postAudit.ok) {
-        this.onClientMessage(this._auditErrorResponse(msg.id, postAudit.detail));
+        this.auditDegraded = true;
+        this.pendingAuditIncident = {
+          auditRequestId,
+          tool: toolName,
+          failedAtUtc: new Date().toISOString(),
+          originalClassification: classification,
+          detail: postAudit.detail
+        };
+        this.onClientMessage(this._errorResponse(
+          msg.id,
+          -32006,
+          RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
+          'POST_AUDIT_WRITE_FAILED',
+          `Driver operation may have already executed, and post-execution audit persistence failed (${postAudit.detail}). Proxy is now audit-degraded.`,
+          { phase: 'post_exec', driverInvoked: true, auditDegraded: true, auditRequestId }
+        ));
         return;
       }
 
@@ -884,7 +1164,16 @@ class GovernanceCuaProxy {
       return;
     }
 
-    const upstreamResp = await this._sendUpstream(msg);
+    let upstreamResp;
+    try {
+      upstreamResp = await this._sendUpstream(msg);
+    } catch (err) {
+      const san = sanitizeErrorCodeAndDetail(err);
+      this.onClientMessage(this._errorResponse(
+        msg.id, -32005, RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN, san.errorCode, san.detail
+      ));
+      return;
+    }
     if (msg.method === 'tools/list' && upstreamResp && upstreamResp.result && Array.isArray(upstreamResp.result.tools)) {
       const allowedSet = this._allowedToolsSet();
       upstreamResp.result.tools = upstreamResp.result.tools.filter((t) => allowedSet.has(t.name));

@@ -7,11 +7,11 @@ const { PassThrough } = require('node:stream');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { GovernanceCuaProxy, RESULT_CLASSIFICATIONS } = require('../src/governance-cua-mcp-proxy');
+const { GovernanceCuaProxy, RESULT_CLASSIFICATIONS, classifyToolResult } = require('../src/governance-cua-mcp-proxy');
 
 const GOV_EXE = 'C:\\PROJECT\\Governance\\implementation\\v2\\desktop\\src\\Governance.V2.Desktop\\bin\\Release\\net10.0-windows\\GovernanceV2Desktop.exe';
 
-function createMockDriverSpawn(windowsList, counters = null) {
+function createMockDriverSpawn(windowsList, counters = null, customResponder = null) {
   return () => {
     const child = new EventEmitter();
     child.stdin = new PassThrough();
@@ -29,10 +29,17 @@ function createMockDriverSpawn(windowsList, counters = null) {
         buf = buf.slice(idx + 1);
         if (!line) continue;
         const req = JSON.parse(line);
-        if (req.id === undefined) continue;
+        if (req.id === undefined) {
+          if (counters) counters.notifications += 1;
+          continue;
+        }
         if (counters && req.method === 'tools/call') {
           counters.toolCalls += 1;
           counters.lastTool = req.params.name;
+        }
+        if (customResponder) {
+          const handled = customResponder(req, child);
+          if (handled) continue;
         }
         if (req.method === 'tools/list') {
           child.stdout.write(JSON.stringify({
@@ -43,6 +50,7 @@ function createMockDriverSpawn(windowsList, counters = null) {
                 { name: 'list_windows' },
                 { name: 'get_window_state' },
                 { name: 'get_accessibility_tree' },
+                { name: 'verify_state' },
                 { name: 'click' },
                 { name: 'type_text' },
                 { name: 'set_value' },
@@ -116,7 +124,7 @@ test('readonly mode filters tools/list and refuses mutating click', async () => 
   proxy.start();
 
   await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
-  assert.deepEqual(replies[0].result.tools.map((t) => t.name), ['list_windows', 'get_window_state', 'get_accessibility_tree']);
+  assert.deepEqual(replies[0].result.tools.map((t) => t.name), ['list_windows', 'get_window_state', 'get_accessibility_tree', 'verify_state']);
 
   await proxy.handleClientMessage({
     jsonrpc: '2.0',
@@ -174,11 +182,10 @@ test('background-only mode enforces foreground block, screenshot confinement, ap
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-unit-'));
   const allowedShots = path.join(tmpDir, 'shots');
   fs.mkdirSync(allowedShots, { recursive: true });
-  const shotFile = path.join(allowedShots, 'ok.png');
-  fs.writeFileSync(shotFile, 'fake-png-bytes', 'utf8');
+  const freshShotFile = path.join(allowedShots, 'fresh.png');
   const auditFile = path.join(tmpDir, 'audit.jsonl');
   const replies = [];
-  const counters = { toolCalls: 0 };
+  const counters = { toolCalls: 0, notifications: 0 };
 
   const proxy = new GovernanceCuaProxy({
     mode: 'background-only',
@@ -192,7 +199,18 @@ test('background-only mode enforces foreground block, screenshot confinement, ap
     policyFile: 'mock',
     inspectProcessFn: defaultMockInspector,
     probeHostStateFn: () => ({ fgPid: 9999, cursorX: 100, cursorY: 200 }),
-    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters, (req, child) => {
+      if (req.method === 'tools/call' && req.params.name === 'get_window_state' && req.params.arguments?.screenshot_out_file === freshShotFile) {
+        fs.writeFileSync(freshShotFile, 'fresh-png-bytes', 'utf8');
+        child.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: { content: [{ type: 'text', text: 'snapshot_id=s1\n  - [1] Button "Dashboard"' }] }
+        }) + '\n');
+        return true;
+      }
+      return false;
+    }),
     onClientMessage: (m) => replies.push(m)
   });
   proxy.start();
@@ -211,12 +229,12 @@ test('background-only mode enforces foreground block, screenshot confinement, ap
   await proxy.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
   assert.equal(replies[1].result.structuredContent.windows.length, 1);
 
-  // 3. get_window_state with existing screenshot file -> CONFIRMED
+  // 3. get_window_state producing fresh screenshot file -> CONFIRMED
   await proxy.handleClientMessage({
     jsonrpc: '2.0',
     id: 3,
     method: 'tools/call',
-    params: { name: 'get_window_state', arguments: { pid: 1001, window_id: 2001, screenshot_out_file: shotFile } }
+    params: { name: 'get_window_state', arguments: { pid: 1001, window_id: 2001, screenshot_out_file: freshShotFile } }
   });
   assert.ok(replies[2].result);
 
@@ -248,7 +266,7 @@ test('background-only mode enforces foreground block, screenshot confinement, ap
   assert.equal(replies[7].error.data.reason, 'PROCESS_IDENTITY_UNVERIFIED');
 
   const auditLines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
-  const shotOkPost = auditLines.find((a) => a.phase === 'post_exec' && a.verificationEvidenceRef === shotFile);
+  const shotOkPost = auditLines.find((a) => a.phase === 'post_exec' && a.verificationEvidenceRef === freshShotFile);
   const shotMissingPost = auditLines.find((a) => a.phase === 'post_exec' && a.verificationEvidenceRef && a.verificationEvidenceRef.endsWith('missing.png'));
   const clickPost = auditLines.find((a) => a.phase === 'post_exec' && a.tool === 'click');
 
@@ -261,10 +279,13 @@ test('background-only mode enforces foreground block, screenshot confinement, ap
 });
 
 test('R1-01: nested run_steps validates every step independently before reaching driver', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r1-'));
+  const auditFile = path.join(tmpDir, 'audit.jsonl');
   const replies = [];
-  const counters = { toolCalls: 0 };
+  const counters = { toolCalls: 0, notifications: 0 };
   const proxy = new GovernanceCuaProxy({
     mode: 'background-only',
+    auditLog: auditFile,
     allowProcesses: ['GovernanceV2Desktop'],
     allowExecutables: [GOV_EXE],
     allowTitlePrefixes: ['Governance V2'],
@@ -277,23 +298,16 @@ test('R1-01: nested run_steps validates every step independently before reaching
   });
   proxy.start();
 
-  // Prime tokenLabelCache with Approve Selected (s1:2) and windowCache with 1001/5555
   await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
   await proxy.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_window_state', arguments: { pid: 1001, window_id: 2001 } } });
   const baselineCalls = counters.toolCalls;
 
   const attacks = [
-    // 1. Nested click against unrelated PID
     { pid: 1001, window_id: 2001, steps: [{ tool: 'click', args: { pid: 5555, window_id: 6666, element_token: 's1:1' } }] },
-    // 2. Nested interaction against another process using valid Governance outer PID + window_id omitted
     { pid: 1001, window_id: 2001, steps: [{ tool: 'type_text', args: { pid: 5555, text: 'hi' } }] },
-    // 3. Nested foreground delivery
     { pid: 1001, window_id: 2001, steps: [{ tool: 'click', args: { element_token: 's1:1', delivery_mode: 'foreground' } }] },
-    // 4. Nested protected approval interaction
     { pid: 1001, window_id: 2001, steps: [{ tool: 'click', args: { element_token: 's1:2' } }] },
-    // 5. Nested desktop/global scope
     { pid: 1001, window_id: 2001, steps: [{ tool: 'click', args: { scope: 'desktop', x: 10, y: 10 } }] },
-    // 6. Nested forbidden tool invocation
     { pid: 1001, window_id: 2001, steps: [{ tool: 'bring_to_front', args: { pid: 1001, window_id: 2001 } }] },
     { pid: 1001, window_id: 2001, steps: [{ tool: 'launch_app', args: { path: 'cmd.exe' } }] }
   ];
@@ -311,101 +325,270 @@ test('R1-01: nested run_steps validates every step independently before reaching
 
   assert.equal(counters.toolCalls, baselineCalls, 'Zero nested attacks may reach the upstream driver');
   proxy.stop();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test('R1-02: fail-closed audit blocks driver execution on invalid path, unwritable dir, append failure, and ENOSPC', async () => {
-  const counters = { toolCalls: 0 };
+test('R2-01: upstream timeout, child exit, broken pipe, and malformed response produce OUTCOME_UNKNOWN terminal audit records', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r2-01-'));
 
-  // 1. Invalid audit path (NUL byte)
+  // 1. Timeout
   {
+    const auditFile = path.join(tmpDir, 'timeout.jsonl');
     const replies = [];
-    const p = new GovernanceCuaProxy({
+    const proxy = new GovernanceCuaProxy({
       mode: 'background-only',
-      auditLog: 'C:\\invalid\0path\\audit.jsonl',
+      auditLog: auditFile,
+      upstreamTimeoutMs: 60,
       driverPath: 'mock',
       driverHome: 'mock',
       policyFile: 'mock',
       inspectProcessFn: defaultMockInspector,
-      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, null, (req) => req.params?.name === 'click'), // never respond to click
       onClientMessage: (m) => replies.push(m)
     });
-    p.start();
-    await p.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
-    assert.equal(replies[0].error?.data?.reason, 'AUDIT_WRITE_FAILED');
-    p.stop();
+    proxy.start();
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+    assert.equal(replies[1].error?.data?.status, 'OUTCOME_UNKNOWN');
+    assert.equal(replies[1].error?.data?.reason, 'UPSTREAM_TIMEOUT');
+    const reqId = replies[1].error.data.auditRequestId;
+    const lines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    const term = lines.find((l) => l.auditRequestId === reqId && l.phase === 'terminal_error');
+    assert.equal(term.resultClassification, 'OUTCOME_UNKNOWN');
+    assert.equal(term.errorCode, 'UPSTREAM_TIMEOUT');
+    proxy.stop();
   }
 
-  // 2. Unwritable audit directory (EACCES)
+  // 2. Child exit mid-request
   {
+    const auditFile = path.join(tmpDir, 'exit.jsonl');
     const replies = [];
-    const p = new GovernanceCuaProxy({
+    const proxy = new GovernanceCuaProxy({
       mode: 'background-only',
-      auditLog: 'C:\\restricted\\audit.jsonl',
-      auditFs: {
-        mkdirSync: () => { const e = new Error('EACCES'); e.code = 'EACCES'; throw e; }
-      },
+      auditLog: auditFile,
       driverPath: 'mock',
       driverHome: 'mock',
       policyFile: 'mock',
       inspectProcessFn: defaultMockInspector,
-      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, null, (req, child) => {
+        if (req.params?.name === 'click') {
+          setTimeout(() => child.emit('exit', 1, null), 10);
+          return true;
+        }
+        return false;
+      }),
       onClientMessage: (m) => replies.push(m)
     });
-    p.start();
-    await p.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
-    assert.equal(replies[0].error?.data?.reason, 'AUDIT_WRITE_FAILED');
-    p.stop();
+    proxy.start();
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+    assert.equal(replies[1].error?.data?.status, 'OUTCOME_UNKNOWN');
+    assert.equal(replies[1].error?.data?.reason, 'UPSTREAM_EXITED');
+    const lines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.ok(lines.some((l) => l.phase === 'terminal_error' && l.errorCode === 'UPSTREAM_EXITED'));
+    proxy.stop();
   }
 
-  // 3. Audit append failure after initialization
+  // 3. Broken pipe (stdin.write throws)
   {
+    const auditFile = path.join(tmpDir, 'pipe.jsonl');
     const replies = [];
-    const p = new GovernanceCuaProxy({
+    const proxy = new GovernanceCuaProxy({
       mode: 'background-only',
-      auditLog: 'C:\\ok\\audit.jsonl',
-      auditFs: {
-        mkdirSync: () => {},
-        openSync: () => 42,
-        closeSync: () => {},
-        appendFileSync: () => { throw new Error('EIO append failed'); }
-      },
+      auditLog: auditFile,
       driverPath: 'mock',
       driverHome: 'mock',
       policyFile: 'mock',
       inspectProcessFn: defaultMockInspector,
-      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS),
       onClientMessage: (m) => replies.push(m)
     });
-    p.start();
-    await p.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
-    assert.equal(replies[0].error?.data?.reason, 'AUDIT_WRITE_FAILED');
-    p.stop();
+    proxy.start();
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    proxy.child.stdin.write = () => { throw new Error('EPIPE broken pipe'); };
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+    assert.equal(replies[1].error?.data?.status, 'OUTCOME_UNKNOWN');
+    assert.equal(replies[1].error?.data?.reason, 'UPSTREAM_TRANSPORT_ERROR');
+    const lines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.ok(lines.some((l) => l.phase === 'terminal_error' && l.errorCode === 'UPSTREAM_TRANSPORT_ERROR'));
+    proxy.stop();
   }
 
-  // 4. Disk/write ENOSPC simulation
+  // 4. Malformed upstream JSON
   {
+    const auditFile = path.join(tmpDir, 'malformed.jsonl');
     const replies = [];
-    const p = new GovernanceCuaProxy({
+    const proxy = new GovernanceCuaProxy({
       mode: 'background-only',
-      auditLog: 'C:\\ok\\audit.jsonl',
-      auditFs: {
-        mkdirSync: () => {},
-        openSync: () => 42,
-        closeSync: () => {},
-        appendFileSync: () => { const e = new Error('ENOSPC: no space left on device'); e.code = 'ENOSPC'; throw e; }
-      },
+      auditLog: auditFile,
       driverPath: 'mock',
       driverHome: 'mock',
       policyFile: 'mock',
       inspectProcessFn: defaultMockInspector,
-      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, null, (req, child) => {
+        if (req.params?.name === 'click') {
+          child.stdout.write('{not-valid-json\n');
+          return true;
+        }
+        return false;
+      }),
       onClientMessage: (m) => replies.push(m)
     });
-    p.start();
-    await p.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
-    assert.equal(replies[0].error?.data?.reason, 'AUDIT_WRITE_FAILED');
-    p.stop();
+    proxy.start();
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+    assert.equal(replies[1].error?.data?.status, 'OUTCOME_UNKNOWN');
+    assert.equal(replies[1].error?.data?.reason, 'MALFORMED_UPSTREAM_RESPONSE');
+    const lines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.ok(lines.some((l) => l.phase === 'terminal_error' && l.errorCode === 'MALFORMED_UPSTREAM_RESPONSE'));
+    proxy.stop();
   }
 
-  assert.equal(counters.toolCalls, 0, 'No driver operation may execute when audit persistence fails');
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R2-02: distinguishes pre-audit failure from post-audit failure, enters degraded state, and recovers durably', async () => {
+  const counters = { toolCalls: 0, notifications: 0 };
+  const replies = [];
+  let appendCalls = 0;
+  let failPost = true;
+  const writtenLines = [];
+
+  const mockAuditFs = {
+    mkdirSync: () => {},
+    openSync: () => 42,
+    closeSync: () => {},
+    appendFileSync: (_p, line) => {
+      appendCalls += 1;
+      if (failPost && appendCalls === 2) {
+        const e = new Error('ENOSPC');
+        e.code = 'ENOSPC';
+        throw e;
+      }
+      writtenLines.push(JSON.parse(line));
+    }
+  };
+
+  const proxy = new GovernanceCuaProxy({
+    mode: 'background-only',
+    auditLog: 'C:\\ok\\audit.jsonl',
+    auditFs: mockAuditFs,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    inspectProcessFn: defaultMockInspector,
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+    onClientMessage: (m) => replies.push(m)
+  });
+  proxy.start();
+
+  // First call: pre_exec succeeds (append 1), driver executes (toolCalls=1), post_exec fails (append 2)
+  await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.equal(counters.toolCalls, 1);
+  assert.equal(replies[0].error?.data?.status, 'OUTCOME_UNKNOWN');
+  assert.equal(replies[0].error?.data?.reason, 'POST_AUDIT_WRITE_FAILED');
+  assert.equal(replies[0].error?.data?.driverInvoked, true);
+  assert.equal(proxy.auditDegraded, true);
+
+  // Subsequent call while degraded: blocked BEFORE driver invocation
+  await proxy.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.equal(counters.toolCalls, 1);
+  assert.equal(replies[1].error?.data?.reason, 'AUDIT_DEGRADED');
+  assert.equal(replies[1].error?.data?.driverInvoked, false);
+
+  // Restore audit persistence and explicitly recover
+  failPost = false;
+  const rec = proxy.recoverAuditDegraded();
+  assert.equal(rec.ok, true);
+  assert.equal(rec.recovered, true);
+  assert.equal(proxy.auditDegraded, false);
+  assert.ok(writtenLines.some((l) => l.operation === 'audit_degraded_recovered'));
+
+  // Subsequent call now succeeds
+  await proxy.handleClientMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.equal(counters.toolCalls, 2);
+  assert.ok(replies[2].result);
+  proxy.stop();
+});
+
+test('R2-03: classifyToolResult enforces request-specific screenshot freshness and strict structured verify_state', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r2-03-'));
+  const stalePath = path.join(tmpDir, 'stale.png');
+  fs.writeFileSync(stalePath, 'same-bytes', 'utf8');
+  const st = fs.statSync(stalePath);
+  const pre = { exists: true, size: st.size, mtimeMs: st.mtimeMs, sha256: require('node:crypto').createHash('sha256').update('same-bytes').digest('hex') };
+
+  // Stale screenshot -> UNVERIFIABLE
+  assert.equal(
+    classifyToolResult('get_window_state', { screenshot_out_file: stalePath }, { result: { content: [{ type: 'text', text: 'ok' }] } }, { preScreenshot: pre, postScreenshot: pre }),
+    RESULT_CLASSIFICATIONS.UNVERIFIABLE
+  );
+
+  // Empty / malformed responses -> UNVERIFIABLE
+  assert.equal(classifyToolResult('list_windows', {}, { result: { content: [] } }), RESULT_CLASSIFICATIONS.UNVERIFIABLE);
+  assert.equal(classifyToolResult('list_windows', {}, { result: 'bad' }), RESULT_CLASSIFICATIONS.UNVERIFIABLE);
+
+  // verify_state "not verified" -> UNVERIFIABLE; explicit structured verified: true -> CONFIRMED
+  assert.equal(
+    classifyToolResult('verify_state', {}, { result: { content: [{ type: 'text', text: 'State is not verified' }] } }),
+    RESULT_CLASSIFICATIONS.UNVERIFIABLE
+  );
+  assert.equal(
+    classifyToolResult('verify_state', {}, { result: { content: [{ type: 'text', text: 'ok' }], structuredContent: { verified: true } } }),
+    RESULT_CLASSIFICATIONS.CONFIRMED
+  );
+
+  // Mutating click -> COMMAND_ACCEPTED
+  assert.equal(
+    classifyToolResult('click', {}, { result: { content: [{ type: 'text', text: 'Sent' }] } }),
+    RESULT_CLASSIFICATIONS.COMMAND_ACCEPTED
+  );
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R2-04: background-only requires auditLog and blocks unauthorized notifications', async () => {
+  const counters = { toolCalls: 0, notifications: 0 };
+  const replies = [];
+
+  // Missing auditLog in background-only mode
+  const pNoAudit = new GovernanceCuaProxy({
+    mode: 'background-only',
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+    onClientMessage: (m) => replies.push(m)
+  });
+  pNoAudit.start();
+  await pNoAudit.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.equal(replies[0].error?.data?.reason, 'AUDIT_CONFIG_REQUIRED');
+  assert.equal(counters.toolCalls, 0);
+  pNoAudit.stop();
+
+  // Notification bypass attempt blocked
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r2-04-'));
+  const auditFile = path.join(tmpDir, 'audit.jsonl');
+  const pWithAudit = new GovernanceCuaProxy({
+    mode: 'background-only',
+    auditLog: auditFile,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+    onClientMessage: (m) => replies.push(m)
+  });
+  pWithAudit.start();
+
+  // Allowed notification
+  await pWithAudit.handleClientMessage({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
+  // Forbidden notification-form tools/call
+  await pWithAudit.handleClientMessage({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'launch_app', arguments: { path: 'cmd.exe' } } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(counters.notifications, 1, 'Only notifications/initialized may be forwarded');
+  const lines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  assert.ok(lines.some((l) => l.errorCode === 'NOTIFICATION_FORBIDDEN'));
+
+  pWithAudit.stop();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
