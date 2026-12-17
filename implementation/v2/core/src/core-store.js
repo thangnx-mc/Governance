@@ -250,20 +250,57 @@ function createCoreStore(options = {}) {
       if (recFd !== null) {
         try { fs.closeSync(recFd); } catch {}
       }
-      if (err && err.code === 'EEXIST') {
-        const recEntry = readLockInfo(paths.lockRecover);
-        const recDead = recEntry.exists && recEntry.readable && (
-          (recEntry.valid && Number.isInteger(recEntry.info.pid) && !isProcessAlive(recEntry.info.pid)) ||
-          (!recEntry.valid && recEntry.stat && Date.now() - recEntry.stat.mtimeMs > 2000)
-        );
-        if (recDead) {
-          try { fs.unlinkSync(paths.lockRecover); } catch {}
+      if (!err || err.code !== 'EEXIST') {
+        throw err;
+      }
+
+      // Never unlink or replace an existing .store.lock.recover from a contender:
+      // only the creator that opened it via O_CREAT|O_EXCL may release it.
+      const recEntry = readLockInfo(paths.lockRecover);
+      if (!recEntry.exists || !recEntry.readable) {
+        return false;
+      }
+      if (recEntry.valid && Number.isInteger(recEntry.info.pid) && recEntry.info.pid > 0) {
+        if (isProcessAlive(recEntry.info.pid)) {
+          // Live recovery owner: never evict regardless of elapsed time; wait up to timeoutMs.
+          return false;
         }
+        if (typeof options.onRecoveryLockObserved === 'function') {
+          options.onRecoveryLockObserved({
+            reason: 'DEAD_PID',
+            pid: recEntry.info.pid,
+            token: typeof recEntry.info.token === 'string' ? recEntry.info.token : null,
+          });
+        }
+        throw new CoreStoreError(
+          'STORE_RECOVERY_LOCK_STALE',
+          `Stale recovery lock (.store.lock.recover) owned by dead PID ${recEntry.info.pid}; automatic reclamation is disabled to avoid displacing a replacement lock. Verify no Governance process is running and remove .store.lock.recover manually before retrying.`,
+          {
+            lockPath: paths.lockRecover,
+            pid: recEntry.info.pid,
+            token: typeof recEntry.info.token === 'string' ? recEntry.info.token : null,
+          }
+        );
+      }
+
+      const corruptGraceMs = typeof options.corruptRecoveryGraceMs === 'number' ? options.corruptRecoveryGraceMs : 500;
+      if (recEntry.stat && Date.now() - recEntry.stat.mtimeMs > corruptGraceMs) {
+        if (typeof options.onRecoveryLockObserved === 'function') {
+          options.onRecoveryLockObserved({ reason: 'CORRUPT_RECOVERY_LOCK' });
+        }
+        throw new CoreStoreError(
+          'STORE_RECOVERY_LOCK_CORRUPT',
+          'Corrupt or partially written recovery lock (.store.lock.recover); failing closed without deleting to avoid displacing a live owner.',
+          { lockPath: paths.lockRecover }
+        );
       }
       return false;
     }
 
     try {
+      if (typeof options.onRecoveryCriticalSection === 'function') {
+        options.onRecoveryCriticalSection({ recToken, observedStale });
+      }
       const recheck = isLockStale(paths.lock);
       if (!recheck.stale) {
         return false;

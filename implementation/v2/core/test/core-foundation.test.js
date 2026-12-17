@@ -992,3 +992,259 @@ describe('GOV-P1-1-R2: Lock Safety, Dangling Symlinks & Filesystem Owner Verific
     }
   });
 });
+
+describe('GOV-P1-1-R3: Recovery Lock Ownership & Fail-Closed Reclamation', () => {
+  test('1. Process A observes dead recovery owner and B replaces it -> A fails closed without deleting B lock', () => {
+    const tmp = makeTmpDir('gov-r3-replace-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const baseStore = createCoreStore({ dataDir });
+      baseStore.initialize();
+
+      const deadProc = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid = Number.parseInt(deadProc.stdout.trim(), 10);
+
+      fs.writeFileSync(baseStore.paths.lock, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-main-lock',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+      }), 'utf8');
+      fs.writeFileSync(baseStore.paths.lockRecover, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-recovery-lock',
+        acquiredAtMs: Date.now(),
+      }), 'utf8');
+
+      const storeA = createCoreStore({
+        dataDir,
+        lockTimeoutMs: 200,
+        onRecoveryLockObserved: () => {
+          // Process B replaces .store.lock.recover with a live recovery lock
+          fs.writeFileSync(baseStore.paths.lockRecover, JSON.stringify({
+            pid: process.pid,
+            token: 'process-b-recovery',
+            acquiredAtMs: Date.now(),
+          }), 'utf8');
+        },
+      });
+
+      assert.throws(
+        () => storeA.withLock(() => {}),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_RECOVERY_LOCK_STALE'
+      );
+      assert.equal(fs.existsSync(baseStore.paths.lockRecover), true);
+      const currentRec = JSON.parse(fs.readFileSync(baseStore.paths.lockRecover, 'utf8'));
+      assert.equal(currentRec.token, 'process-b-recovery', 'Process A must never delete or displace Process B recovery lock');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('2. Multiple simultaneous recovery-lock reclaimers -> at most one enters the critical section', async () => {
+    const tmp = makeTmpDir('gov-r3-critsec-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const baseStore = createCoreStore({ dataDir });
+      baseStore.initialize();
+
+      const deadProc = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid = Number.parseInt(deadProc.stdout.trim(), 10);
+      fs.writeFileSync(baseStore.paths.lock, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-main-for-critsec',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+      }), 'utf8');
+
+      const csProbe = path.join(dataDir, '.cs-active');
+      const workerScript = `
+        const fs = require('node:fs');
+        const { createCoreStore, sleepSync } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        let entered = 0;
+        const s = createCoreStore({
+          dataDir: ${JSON.stringify(dataDir)},
+          lockTimeoutMs: 4000,
+          onRecoveryCriticalSection: () => {
+            entered += 1;
+            const fd = fs.openSync(${JSON.stringify(csProbe)}, 'wx');
+            fs.closeSync(fd);
+            sleepSync(45);
+            fs.unlinkSync(${JSON.stringify(csProbe)});
+          },
+        });
+        s.withLock(() => {});
+        console.log(JSON.stringify({ ok: true, entered }));
+      `;
+
+      const results = await Promise.all([1, 2, 3, 4].map(() => runChildScript(workerScript)));
+      for (const r of results) {
+        assert.equal(r.code, 0, r.stderr);
+      }
+      const parsed = results.map((r) => JSON.parse(r.stdout));
+      const totalEntered = parsed.reduce((acc, r) => acc + r.entered, 0);
+      assert.equal(totalEntered, 1, 'Exactly one reclaimer should enter the recovery critical section');
+      assert.equal(fs.existsSync(baseStore.paths.lock), false);
+      assert.equal(fs.existsSync(baseStore.paths.lockRecover), false);
+      assert.equal(fs.existsSync(csProbe), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('3. Live recovery owner beyond configured threshold is never evicted', () => {
+    const tmp = makeTmpDir('gov-r3-live-rec-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const store = createCoreStore({ dataDir, lockTimeoutMs: 120, lockStaleAfterMs: 50 });
+      store.initialize();
+
+      const deadProc = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid = Number.parseInt(deadProc.stdout.trim(), 10);
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-main-lock',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+      }), 'utf8');
+      fs.writeFileSync(store.paths.lockRecover, JSON.stringify({
+        pid: process.pid,
+        token: 'live-old-recovery',
+        acquiredAtMs: Date.now() - 120000,
+      }), 'utf8');
+
+      assert.throws(
+        () => store.withLock(() => {}, { timeoutMs: 120, staleAfterMs: 50 }),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_LOCK_TIMEOUT'
+      );
+      const recAfter = JSON.parse(fs.readFileSync(store.paths.lockRecover, 'utf8'));
+      assert.equal(recAfter.token, 'live-old-recovery');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('4. Crashed recovery owner fails closed and recovers cleanly after documented manual removal', () => {
+    const tmp = makeTmpDir('gov-r3-crash-rec-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const store = createCoreStore({ dataDir, lockTimeoutMs: 200 });
+      store.initialize();
+
+      const deadProc = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid = Number.parseInt(deadProc.stdout.trim(), 10);
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-main-lock',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+      }), 'utf8');
+      fs.writeFileSync(store.paths.lockRecover, JSON.stringify({
+        pid: deadPid,
+        token: 'crashed-recovery-owner',
+        acquiredAtMs: Date.now(),
+      }), 'utf8');
+
+      // Fails closed without deleting .store.lock.recover
+      assert.throws(
+        () => store.withLock(() => {}),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_RECOVERY_LOCK_STALE'
+      );
+      assert.equal(fs.existsSync(store.paths.lockRecover), true);
+
+      // Documented offline recovery: remove .store.lock.recover after verifying no Governance process is running
+      fs.unlinkSync(store.paths.lockRecover);
+      let completed = false;
+      store.withLock(() => {
+        completed = true;
+      });
+      assert.equal(completed, true);
+      assert.equal(fs.existsSync(store.paths.lock), false);
+      assert.equal(fs.existsSync(store.paths.lockRecover), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('5. Main lock replaced between initial stale inspection and final reclamation remains intact', () => {
+    const tmp = makeTmpDir('gov-r3-main-replace-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const baseStore = createCoreStore({ dataDir });
+      baseStore.initialize();
+
+      const deadProc = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid = Number.parseInt(deadProc.stdout.trim(), 10);
+      fs.writeFileSync(baseStore.paths.lock, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-main-initial',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+      }), 'utf8');
+
+      let swapped = false;
+      const store = createCoreStore({
+        dataDir,
+        lockTimeoutMs: 150,
+        beforeStaleReclaim: () => {
+          if (!swapped) {
+            swapped = true;
+            fs.writeFileSync(baseStore.paths.lock, JSON.stringify({
+              pid: process.pid,
+              token: 'r3-main-replacement',
+              acquiredAtUtc: new Date().toISOString(),
+              acquiredAtMs: Date.now(),
+            }), 'utf8');
+          }
+        },
+      });
+
+      assert.throws(
+        () => store.withLock(() => {}),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_LOCK_TIMEOUT'
+      );
+      const mainAfter = JSON.parse(fs.readFileSync(baseStore.paths.lock, 'utf8'));
+      assert.equal(mainAfter.token, 'r3-main-replacement');
+      assert.equal(fs.existsSync(baseStore.paths.lockRecover), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('6. Corrupt or partially written recovery lock fails closed without deleting', () => {
+    const tmp = makeTmpDir('gov-r3-corrupt-rec-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const store = createCoreStore({ dataDir, lockTimeoutMs: 120, corruptRecoveryGraceMs: 500 });
+      store.initialize();
+
+      const deadProc = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid = Number.parseInt(deadProc.stdout.trim(), 10);
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-main-lock',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+      }), 'utf8');
+
+      // Subcase A: fresh partial write -> times out without deleting
+      fs.writeFileSync(store.paths.lockRecover, '{"pid":', 'utf8');
+      assert.throws(
+        () => store.withLock(() => {}),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_LOCK_TIMEOUT'
+      );
+      assert.equal(fs.existsSync(store.paths.lockRecover), true);
+
+      // Subcase B: aged corrupt recovery lock -> STORE_RECOVERY_LOCK_CORRUPT without deleting
+      const oldDate = new Date(Date.now() - 3000);
+      fs.utimesSync(store.paths.lockRecover, oldDate, oldDate);
+      assert.throws(
+        () => store.withLock(() => {}),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_RECOVERY_LOCK_CORRUPT'
+      );
+      assert.equal(fs.existsSync(store.paths.lockRecover), true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

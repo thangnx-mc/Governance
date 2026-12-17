@@ -1,22 +1,23 @@
-# GOV-P1-1 — Core Foundation Implementation Report (`GOV-P1-1-R2` Updated)
+# GOV-P1-1 — Core Foundation Implementation Report (`GOV-P1-1-R3` Updated)
 
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`  
 **GOV-P1-1 Baseline:** `0e8f6f5e67fb548cdd02997b4caa307351eba6e8` (`origin/main`)  
 **GOV-P1-1-R1 Baseline:** `7074aeeef42d05711baf9104c715eebf7e3059de` (`origin/main`)  
 **GOV-P1-1-R2 Baseline:** `617685e3f12419666878b2bf3418f34eb4bbf32b` (`origin/main`)  
+**GOV-P1-1-R3 Baseline:** `6c7e4e77db64cd6e4b7f1d6442036fdcd69bb619` (`origin/main`)  
 **Last Updated:** `2026-12-17`
 
 ---
 
 ## 1. Files Created / Modified
 - **Core Implementation (`implementation/v2/core/` — zero external npm dependencies):**
-  - `implementation/v2/core/README.md` (updated in `R1`/`R2` with locking guarantees and limitations)
+  - `implementation/v2/core/README.md` (updated in `R1`/`R2`/`R3` with locking/recovery guarantees and limitations)
   - `implementation/v2/core/src/index.js`
-  - `implementation/v2/core/src/core-store.js` (updated in `R1`/`R2`: `.store.lock` cross-process lock, dead-PID-only stale reclamation via `.store.lock.recover`, orphan temp cleanup, persisted `rateLimitTimestamps` schema)
+  - `implementation/v2/core/src/core-store.js` (updated in `R1`/`R2`/`R3`: `.store.lock` cross-process lock, creator-only `.store.lock.recover` ownership & fail-closed stale/corrupt recovery, orphan temp cleanup, persisted `rateLimitTimestamps` schema)
   - `implementation/v2/core/src/project-registry.js` (updated in `R1`/`R2`: `..` segment rejection, `lstatSync`-based nearest-existing-ancestor & dangling-symlink detection, `allowedReadRoots` symlink validation, protected root-segment checks, lock-wrapped registration)
   - `implementation/v2/core/src/owner-sid.js` (updated in `R1`/`R2`: filesystem owner SID verification + `Owner + SYSTEM FullControl` ACL verification, lock-wrapped enrollment, documented `confirm: true` API limitation)
   - `implementation/v2/core/src/task-inbox.js` (updated in `R1`: lock-serialized `submitTask`/`approveInboxTask`, persisted `10/min` rate limit in `inbox.json`)
-  - `implementation/v2/core/test/core-foundation.test.js` (expanded in `R1`/`R2` to 11 tests)
+  - `implementation/v2/core/test/core-foundation.test.js` (expanded in `R1`/`R2`/`R3` to 17 tests)
 - **Updated Docs:**
   - `docs/planning/PHASE-PLAN.md` (updated `GOV-P1-1-R1` status; removed stale `GOV-P1-R6` pending-approval wording)
 - **Report:**
@@ -26,8 +27,8 @@
 - Default root: `%LOCALAPPDATA%\Governance\v2\` (overridable for isolated tests).
 - Manages `store-meta.json` (`schemaVersion: 1`), `projects.json`, `tasks.json`, `inbox.json` (with persisted `rateLimitTimestamps: []`), `evidence.json`, and `audit.jsonl`.
 - **Cross-Process Lock (`withLock`):** Uses exclusive `O_CREAT | O_EXCL` (`wx`) `.store.lock` containing `{ pid, token, acquiredAtUtc, acquiredAtMs, staleAfterMs }`, with in-process re-entrancy (`lockDepth`) and `5000ms` default `timeoutMs` (`STORE_LOCK_TIMEOUT` / HTTP `409`).
-- **Stale-Lock & Crash Recovery (`R2`):** Never evicts a lock solely because a lease expired while its recorded PID is still alive. Reclaims `.store.lock` only if the recorded PID is confirmed dead (`process.kill(pid, 0) === ESRCH`) or a corrupt lockfile ages past `2000ms`. Reclamation is serialized via `.store.lock.recover` and re-verifies PID and `token` before atomically renaming/unlinking `.store.lock`, preventing contenders from breaking a replacement lock. Release verifies the lock `token` before unlinking.
-- **Lock & Transaction Limitations:** Does not protect against OS-level PID reuse if a dead holder's PID is reassigned before inspection, does not defend against malicious same-account processes (`R6`), and does not claim immunity to all OS/filesystem failures; machine sleep does not trigger false live-PID eviction. `writeJsonAtomic()` provides locked read-modify-write + atomic single-file replacement, **not** multi-file ACID transactions across separate collection/audit files.
+- **Stale-Lock & Recovery-Lock Ownership Protocol (`R2`/`R3`):** Never evicts a live PID on `.store.lock` or `.store.lock.recover` merely because a time threshold expires. Reclamation of `.store.lock` is serialized via `.store.lock.recover` (`O_CREAT | O_EXCL` / `wx`) and revalidates `.store.lock` PID and `token` immediately before renaming/unlinking. **Only the creator of `.store.lock.recover` may release it**; contenders never auto-delete or displace `.store.lock.recover`. If `.store.lock.recover` belongs to a dead PID or is corrupt past the `500ms` grace window, `withLock` fails closed (`STORE_RECOVERY_LOCK_STALE` / `STORE_RECOVERY_LOCK_CORRUPT`); fresh partial writes fail closed with `STORE_LOCK_TIMEOUT` without deletion. Manual/offline recovery: verify no Governance process is running and remove `.store.lock.recover` before retrying.
+- **Lock & Transaction Limitations:** Pure Node.js/Windows `fs` lacks an atomic check-and-unlink primitive; does not protect against OS-level PID reuse if a dead holder's PID is reassigned before inspection, does not defend against malicious same-account processes (`R6`), and does not claim immunity to all OS/filesystem failures. `writeJsonAtomic()` provides locked read-modify-write + atomic single-file replacement, **not** multi-file ACID transactions across separate collection/audit files.
 
 ## 3. Project Registry Validation & Symlink Hardening (`project-registry.js`)
 - Registers projects by canonical absolute path (`path.resolve` + `fs.realpathSync`) without copying or moving external source trees; `registerProject()` is serialized via `coreStore.withLock()`.
@@ -50,8 +51,8 @@
 
 ## 6. Automated Test Results
 Command: `node --test implementation/v2/core/test/core-foundation.test.js implementation/browser-extension/test/extension.test.js`
-- **Total:** `24` passed, `0` failed, `0` skipped, `0` cancelled.
-  - `core-foundation.test.js`: `11/11` passed (including multi-process child `spawn` concurrency tests, live-PID expired-lease protection, dead-PID valid-lease reclamation, simultaneous stale-lock reclaimers, replacement-lock protection, real Windows dangling directory junctions, `fsOps` dangling/file-symlink tests, and real Windows `SetAccessControl` + filesystem owner SID tests).
+- **Total:** `30` passed, `0` failed, `0` skipped, `0` cancelled.
+  - `core-foundation.test.js`: `17/17` passed (including all 6 `R3` deterministic interleaving/ownership/fail-closed recovery-lock tests, `R2` lock/dangling-symlink/file-owner tests, and `R1` concurrency/symlink/ACL tests).
   - `extension.test.js`: `13/13` passed (legacy sanity).
 
 ## 7. Protected Data & Scope Confirmation
