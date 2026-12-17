@@ -2,7 +2,7 @@
 
 **Owner:** Project Owner  
 **Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`[PROPOSED — PENDING REVIEW & OWNER APPROVAL]`).  
-**Status:** `AUTHORITATIVE — P1-R4 TARGET ARCHITECTURE`  
+**Status:** `AUTHORITATIVE — P1-R5 TARGET ARCHITECTURE`  
 **Last Updated:** `2026-12-17`
 
 ---
