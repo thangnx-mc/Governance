@@ -39,41 +39,48 @@ const DEFAULT_TTL_SECONDS = 300;
 const DEFAULT_HTTP_TIMEOUT_MS = 3000;
 const MAX_HTTP_TIMEOUT_MS = 5000;
 
+const DEFAULT_AUTHORIZED_PROCESS_ROOTS = Object.freeze(
+  [
+    path.resolve(__dirname, '../../../../'),
+    process.env.LOCALAPPDATA ? path.join(path.resolve(process.env.LOCALAPPDATA), 'Governance') : null,
+  ].filter(Boolean)
+);
+
 const DEFAULT_PROCESS_ALLOWLIST = Object.freeze({
   broker: Object.freeze({
     targetId: 'broker',
     processName: 'node.exe',
-    expectedScriptSuffix: 'broker.js',
+    expectedScriptRelPath: path.join('implementation', 'broker', 'src', 'broker.js'),
     description: 'Governance Broker service',
   }),
   'desktop-host': Object.freeze({
     targetId: 'desktop-host',
     processName: 'GovernanceHost.exe',
-    expectedExecutableSuffix: 'GovernanceHost.exe',
+    expectedExecutableName: 'GovernanceHost.exe',
     description: 'Governance Desktop Host',
   }),
   'owner-console': Object.freeze({
     targetId: 'owner-console',
     processName: 'node.exe',
-    expectedScriptSuffix: 'server.js',
+    expectedScriptRelPath: path.join('implementation', 'owner-console', 'src', 'server.js'),
     description: 'Owner Console backend',
   }),
   'extension-host': Object.freeze({
     targetId: 'extension-host',
     processName: 'node.exe',
-    expectedScriptSuffix: 'host.js',
+    expectedScriptRelPath: path.join('implementation', 'extension-host', 'src', 'host.js'),
     description: 'Extension Native Messaging Host',
   }),
   'tunnel-client': Object.freeze({
     targetId: 'tunnel-client',
     processName: 'tunnel-client-runtime.exe',
-    expectedExecutableSuffix: 'tunnel-client-runtime.exe',
+    expectedExecutableName: 'tunnel-client-runtime.exe',
     description: 'OpenAI Secure MCP Tunnel client',
   }),
   'mcp-stdio-server': Object.freeze({
     targetId: 'mcp-stdio-server',
     processName: 'node.exe',
-    expectedScriptSuffix: 'mcp-stdio-server.js',
+    expectedScriptRelPath: path.join('implementation', 'v2', 'mcp', 'src', 'mcp-stdio-server.js'),
     description: 'Governance MCP stdio server',
   }),
 });
@@ -116,13 +123,20 @@ function computeEvidenceHash(record) {
     schemaVersion: record.schemaVersion,
     evidenceId: record.evidenceId,
     evidenceType: record.evidenceType,
-    state: record.state,
+    collectedState: record.collectedState,
     source: record.source,
     collectionMethod: record.collectionMethod,
     collectedAtUtc: record.collectedAtUtc,
     scope: record.scope,
     target: record.target,
-    collector: record.collector,
+    collector: {
+      name: record.collector && record.collector.name,
+      version: record.collector && record.collector.version,
+    },
+    freshness: {
+      ttlSeconds: record.freshness && record.freshness.ttlSeconds,
+      expiresAtUtc: record.freshness && record.freshness.expiresAtUtc,
+    },
     summary: record.summary,
     data: record.data,
     error: record.error,
@@ -158,6 +172,7 @@ function buildEvidenceRecord({
     evidenceId: `ev_${crypto.randomBytes(12).toString('hex')}`,
     evidenceType,
     state,
+    collectedState: state,
     source: sanitizeEvidenceValue(String(source || 'unknown')),
     collectionMethod: String(collectionMethod || 'unknown'),
     collectedAtUtc,
@@ -197,18 +212,50 @@ function verifyEvidenceRecord(record) {
   if (!EVIDENCE_CATEGORIES.includes(record.evidenceType)) {
     return { ok: false, code: 'EVIDENCE_MALFORMED', reason: `Invalid evidenceType: ${String(record.evidenceType)}` };
   }
-  if (!EVIDENCE_STATES.includes(record.state)) {
-    return { ok: false, code: 'EVIDENCE_MALFORMED', reason: `Invalid evidence state: ${String(record.state)}` };
+  if (!EVIDENCE_STATES.includes(record.state) || !EVIDENCE_STATES.includes(record.collectedState)) {
+    return { ok: false, code: 'EVIDENCE_MALFORMED', reason: `Invalid evidence state or collectedState.` };
   }
-  if (typeof record.evidenceId !== 'string' || !record.evidenceId || typeof record.collectedAtUtc !== 'string' || Number.isNaN(Date.parse(record.collectedAtUtc))) {
+  const collectedMs = typeof record.collectedAtUtc === 'string' ? Date.parse(record.collectedAtUtc) : Number.NaN;
+  if (typeof record.evidenceId !== 'string' || !record.evidenceId || Number.isNaN(collectedMs)) {
     return { ok: false, code: 'EVIDENCE_MALFORMED', reason: 'Missing or invalid evidenceId / collectedAtUtc.' };
   }
-  if (!record.collector || typeof record.collector.name !== 'string' || typeof record.collector.version !== 'string') {
+  if (
+    !record.collector ||
+    typeof record.collector.name !== 'string' ||
+    !record.collector.name ||
+    typeof record.collector.version !== 'string' ||
+    !record.collector.version
+  ) {
     return { ok: false, code: 'EVIDENCE_MALFORMED', reason: 'Missing collector provenance metadata.' };
   }
-  if (!record.freshness || typeof record.freshness.ttlSeconds !== 'number' || record.freshness.ttlSeconds <= 0) {
-    return { ok: false, code: 'EVIDENCE_MALFORMED', reason: 'Missing or invalid freshness metadata.' };
+  if (
+    !record.freshness ||
+    !Number.isInteger(record.freshness.ttlSeconds) ||
+    record.freshness.ttlSeconds <= 0 ||
+    typeof record.freshness.expiresAtUtc !== 'string'
+  ) {
+    return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Missing or invalid freshness metadata.' };
   }
+  const expiresMs = Date.parse(record.freshness.expiresAtUtc);
+  if (Number.isNaN(expiresMs) || expiresMs !== collectedMs + record.freshness.ttlSeconds * 1000) {
+    return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Freshness expiresAtUtc is inconsistent with collectedAtUtc and ttlSeconds.' };
+  }
+
+  if (record.freshness.isStale === true) {
+    const evalMs = typeof record.freshness.evaluatedAtUtc === 'string' ? Date.parse(record.freshness.evaluatedAtUtc) : Number.NaN;
+    if (Number.isNaN(evalMs) || evalMs <= expiresMs) {
+      return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Stale record evaluatedAtUtc must be strictly after expiresAtUtc.' };
+    }
+    const expectedEvaluatedState = (record.collectedState === 'PRESENT' || record.collectedState === 'ABSENT')
+      ? 'STALE'
+      : record.collectedState;
+    if (record.state !== expectedEvaluatedState) {
+      return { ok: false, code: 'EVIDENCE_STATE_MISMATCH', reason: `Evaluated state '${record.state}' does not match expected '${expectedEvaluatedState}'.` };
+    }
+  } else if (record.state !== record.collectedState) {
+    return { ok: false, code: 'EVIDENCE_STATE_MISMATCH', reason: `Non-stale state '${record.state}' does not match collectedState '${record.collectedState}'.` };
+  }
+
   if (!record.integrity || record.integrity.algorithm !== 'sha256' || record.integrity.complete !== true || typeof record.integrity.contentHash !== 'string') {
     return { ok: false, code: 'EVIDENCE_INCOMPLETE', reason: 'Evidence integrity metadata is missing or incomplete.' };
   }
@@ -251,18 +298,51 @@ function evaluateEvidenceFreshness(record, nowMs = Date.now()) {
     };
   }
 
-  // Only PRESENT / ABSENT transition to STALE; UNKNOWN and ERROR remain honest unavailability/error states.
-  const nextState = record.state === 'PRESENT' || record.state === 'ABSENT' ? 'STALE' : record.state;
+  // Only PRESENT / ABSENT transition to STALE; collectedState remains immutable so contentHash stays verifiable.
+  const nextState = record.collectedState === 'PRESENT' || record.collectedState === 'ABSENT'
+    ? 'STALE'
+    : record.collectedState;
   return {
     ...record,
     state: nextState,
     freshness: {
       ...record.freshness,
       isStale: true,
-      originalState: record.freshness.originalState || record.state,
+      originalState: record.collectedState,
       evaluatedAtUtc,
     },
   };
+}
+
+function inspectPathExistence(targetPath, fsOps = fs) {
+  const lstatSync = typeof fsOps.lstatSync === 'function' ? fsOps.lstatSync.bind(fsOps) : fs.lstatSync;
+  const realpathSync = typeof fsOps.realpathSync === 'function' ? fsOps.realpathSync.bind(fsOps) : fs.realpathSync;
+  let lstat;
+  try {
+    lstat = lstatSync(targetPath);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { status: 'ABSENT' };
+    }
+    return {
+      status: 'ERROR',
+      code: (err && err.code) || 'PATH_INACCESSIBLE',
+      message: (err && err.message) || 'Failed to inspect target path.',
+    };
+  }
+
+  if (lstat && typeof lstat.isSymbolicLink === 'function' && lstat.isSymbolicLink()) {
+    try {
+      realpathSync(targetPath);
+    } catch (err) {
+      return {
+        status: 'ERROR',
+        code: 'DANGLING_SYMLINK_BLOCKED',
+        message: `Unresolvable or dangling symlink detected: ${targetPath}`,
+      };
+    }
+  }
+  return { status: 'PRESENT', lstat };
 }
 
 function validateAuthorizedFilePath(filePath, allowedRoots, fsOps = fs) {
@@ -375,24 +455,98 @@ function defaultHttpGetLoopback(urlString, timeoutMs) {
   });
 }
 
+function parseCommandLineTokens(commandLine) {
+  const str = String(commandLine || '');
+  const tokens = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (!inQuotes && /\s/.test(ch)) {
+      if (cur.length > 0) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.length > 0) {
+    tokens.push(cur);
+  }
+  return tokens;
+}
+
+const NODE_VALUE_FLAGS = new Set([
+  '-r', '--require', '-e', '--eval', '-p', '--print', '--import', '--loader',
+  '--experimental-loader', '--env-file', '--title', '--max-old-space-size',
+  '--inspect', '--inspect-brk', '--conditions', '-C',
+]);
+
+function extractNodeScriptArgument(commandLine) {
+  const tokens = parseCommandLineTokens(commandLine);
+  if (tokens.length < 2) return null;
+  let i = 1; // skip executable token
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (tok === '--') {
+      return tokens[i + 1] || null;
+    }
+    if (tok.startsWith('-')) {
+      if (!tok.includes('=') && NODE_VALUE_FLAGS.has(tok)) {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    return tok;
+  }
+  return null;
+}
+
 function defaultQueryWindowsProcesses(allowlistEntry) {
   if (process.platform !== 'win32') {
     return { ok: false, unavailable: true, code: 'PLATFORM_UNSUPPORTED', message: 'Process CIM inspection is only supported on win32.' };
   }
   const safeName = String(allowlistEntry.processName || '').replace(/'/g, "''");
+  const scriptBase = allowlistEntry.expectedScriptRelPath
+    ? path.basename(allowlistEntry.expectedScriptRelPath).toLowerCase().replace(/'/g, "''")
+    : '';
+  const exeBase = allowlistEntry.expectedExecutableName
+    ? allowlistEntry.expectedExecutableName.toLowerCase().replace(/'/g, "''")
+    : '';
+
+  // Filter identity in PowerShell BEFORE applying MAX_PROCESS_MATCHES so unrelated node.exe
+  // processes cannot crowd out valid Governance targets, while tracking incomplete identities.
   const script = [
     "$ErrorActionPreference = 'Stop'",
-    `$procs = @(Get-CimInstance Win32_Process -Filter "Name='${safeName}'" | Select-Object -First ${MAX_PROCESS_MATCHES} ProcessId, Name, ExecutablePath, CommandLine, CreationDate)`,
-    '$out = @($procs | ForEach-Object {',
-    '  [ordered]@{',
-    '    pid = [int]$_.ProcessId',
-    '    processName = [string]$_.Name',
-    '    executablePath = if ($_.ExecutablePath) { [string]$_.ExecutablePath } else { $null }',
-    '    commandLine = if ($_.CommandLine) { [string]$_.CommandLine } else { $null }',
-    '    startedAtUtc = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString("o") } else { $null }',
-    '  }',
-    '})',
-    '$out | ConvertTo-Json -Compress',
+    `$procs = @(Get-CimInstance Win32_Process -Filter "Name='${safeName}'" | Select-Object ProcessId, Name, ExecutablePath, CommandLine, CreationDate)`,
+    '$incomplete = 0',
+    '$candidates = New-Object System.Collections.ArrayList',
+    `$scriptBase = '${scriptBase}'`,
+    `$exeBase = '${exeBase}'`,
+    'foreach ($p in $procs) {',
+    '  $exe = if ($p.ExecutablePath) { [string]$p.ExecutablePath } else { $null }',
+    '  $cmd = if ($p.CommandLine) { [string]$p.CommandLine } else { $null }',
+    '  if (-not $exe -or ($scriptBase -and -not $cmd)) { $incomplete++; continue }',
+    '  if ($scriptBase -and ($cmd.ToLowerInvariant().IndexOf($scriptBase) -lt 0)) { continue }',
+    '  if ($exeBase -and ($exe.ToLowerInvariant().IndexOf($exeBase) -lt 0)) { continue }',
+    '  [void]$candidates.Add([ordered]@{',
+    '    pid = [int]$p.ProcessId',
+    '    processName = [string]$p.Name',
+    '    executablePath = $exe',
+    '    commandLine = $cmd',
+    '    startedAtUtc = if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().ToString("o") } else { $null }',
+    '  })',
+    '}',
+    `$truncated = $candidates.Count -gt ${MAX_PROCESS_MATCHES}`,
+    `$selected = @($candidates | Select-Object -First ${MAX_PROCESS_MATCHES})`,
+    '[ordered]@{ complete = (-not $truncated); incompleteIdentityCount = $incomplete; processes = $selected } | ConvertTo-Json -Depth 4 -Compress',
   ].join('; ');
 
   const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
@@ -409,11 +563,17 @@ function defaultQueryWindowsProcesses(allowlistEntry) {
   }
   const raw = (res.stdout || '').trim();
   if (!raw) {
-    return { ok: true, processes: [] };
+    return { ok: false, malformed: true, code: 'PROCESS_QUERY_EMPTY', message: 'Process query returned empty output.' };
   }
   try {
     const parsed = JSON.parse(raw);
-    return { ok: true, processes: Array.isArray(parsed) ? parsed : [parsed] };
+    const procs = Array.isArray(parsed.processes) ? parsed.processes : (parsed.processes ? [parsed.processes] : []);
+    return {
+      ok: true,
+      complete: parsed.complete !== false,
+      incompleteIdentityCount: Number.isInteger(parsed.incompleteIdentityCount) ? parsed.incompleteIdentityCount : 0,
+      processes: procs,
+    };
   } catch {
     return { ok: false, malformed: true, code: 'PROCESS_QUERY_MALFORMED', message: 'Process query returned malformed JSON.' };
   }
@@ -436,6 +596,10 @@ function createEvidenceCollector(coreStore, options = {}) {
   const processAllowlist = options.processAllowlist && typeof options.processAllowlist === 'object'
     ? options.processAllowlist
     : DEFAULT_PROCESS_ALLOWLIST;
+
+  const authorizedProcessRoots = Array.isArray(options.authorizedProcessRoots) && options.authorizedProcessRoots.length > 0
+    ? options.authorizedProcessRoots.map((r) => path.resolve(r))
+    : [...DEFAULT_AUTHORIZED_PROCESS_ROOTS];
 
   function persistEvidence(record) {
     const verification = verifyEvidenceRecord(record);
@@ -475,9 +639,37 @@ function createEvidenceCollector(coreStore, options = {}) {
 
   function collectRuntimeState({ scope = 'governance-v2', ttlSeconds = DEFAULT_TTL_SECONDS, persist = false } = {}) {
     const nowMs = nowMsFn();
+    const metaCheck = inspectPathExistence(coreStore.paths.meta, fsOps);
+    const ownerPolicyCheck = inspectPathExistence(coreStore.paths.ownerPolicy, fsOps);
     let record;
 
-    if (!fsOps.existsSync(coreStore.paths.meta)) {
+    if (metaCheck.status === 'ERROR') {
+      record = buildEvidenceRecord({
+        evidenceType: 'runtime_state',
+        state: 'ERROR',
+        source: coreStore.paths.dataDir,
+        collectionMethod: 'core_store_integrity_check',
+        scope,
+        target: 'v2-core-store',
+        ttlSeconds,
+        nowMs,
+        summary: `Governance v2 store metadata inspection failed: ${metaCheck.code}`,
+        error: { code: metaCheck.code, message: metaCheck.message },
+      });
+    } else if (ownerPolicyCheck.status === 'ERROR') {
+      record = buildEvidenceRecord({
+        evidenceType: 'runtime_state',
+        state: 'ERROR',
+        source: coreStore.paths.dataDir,
+        collectionMethod: 'core_store_integrity_check',
+        scope,
+        target: 'v2-core-store',
+        ttlSeconds,
+        nowMs,
+        summary: `Governance v2 owner-policy inspection failed: ${ownerPolicyCheck.code}`,
+        error: { code: ownerPolicyCheck.code, message: ownerPolicyCheck.message },
+      });
+    } else if (metaCheck.status === 'ABSENT') {
       record = buildEvidenceRecord({
         evidenceType: 'runtime_state',
         state: 'ABSENT',
@@ -488,7 +680,7 @@ function createEvidenceCollector(coreStore, options = {}) {
         ttlSeconds,
         nowMs,
         summary: 'Governance v2 store has not been initialized.',
-        data: { initialized: false, ownerPolicyPresent: false },
+        data: { initialized: false, ownerPolicyPresent: ownerPolicyCheck.status === 'PRESENT' },
       });
     } else {
       try {
@@ -507,7 +699,7 @@ function createEvidenceCollector(coreStore, options = {}) {
             initialized: true,
             schemaVersion: integrity.schemaVersion,
             counts: integrity.counts,
-            ownerPolicyPresent: fsOps.existsSync(coreStore.paths.ownerPolicy),
+            ownerPolicyPresent: ownerPolicyCheck.status === 'PRESENT',
           },
         });
       } catch (err) {
@@ -634,9 +826,10 @@ function createEvidenceCollector(coreStore, options = {}) {
     const validated = validateAuthorizedFilePath(logPath, allowedLogRoots, fsOps);
     const boundedMax = Math.min(Math.max(1, Number(maxBytes) || MAX_LOG_TAIL_BYTES), MAX_LOG_TAIL_BYTES);
     const nowMs = nowMsFn();
+    const existence = inspectPathExistence(validated.realTarget, fsOps);
 
     let record;
-    if (!fsOps.existsSync(validated.realTarget)) {
+    if (existence.status === 'ABSENT') {
       record = buildEvidenceRecord({
         evidenceType: 'log_tail',
         state: 'ABSENT',
@@ -648,6 +841,19 @@ function createEvidenceCollector(coreStore, options = {}) {
         nowMs,
         summary: 'Log file does not exist.',
         data: { exists: false, maxBytes: boundedMax },
+      });
+    } else if (existence.status === 'ERROR') {
+      record = buildEvidenceRecord({
+        evidenceType: 'log_tail',
+        state: 'ERROR',
+        source: validated.realTarget,
+        collectionMethod: 'bounded_file_tail',
+        scope,
+        target: path.basename(validated.realTarget),
+        ttlSeconds,
+        nowMs,
+        summary: `Failed to inspect log file: ${existence.code}`,
+        error: { code: existence.code, message: existence.message },
       });
     } else {
       let fd = null;
@@ -716,9 +922,10 @@ function createEvidenceCollector(coreStore, options = {}) {
   } = {}) {
     const validated = validateAuthorizedFilePath(artifactPath, allowedArtifactRoots, fsOps);
     const nowMs = nowMsFn();
+    const existence = inspectPathExistence(validated.realTarget, fsOps);
 
     let record;
-    if (!fsOps.existsSync(validated.realTarget)) {
+    if (existence.status === 'ABSENT') {
       record = buildEvidenceRecord({
         evidenceType: 'build_test_result',
         state: 'ABSENT',
@@ -730,6 +937,19 @@ function createEvidenceCollector(coreStore, options = {}) {
         nowMs,
         summary: 'Build/test result artifact does not exist.',
         data: { exists: false },
+      });
+    } else if (existence.status === 'ERROR') {
+      record = buildEvidenceRecord({
+        evidenceType: 'build_test_result',
+        state: 'ERROR',
+        source: validated.realTarget,
+        collectionMethod: 'verification_artifact_read',
+        scope,
+        target: path.basename(validated.realTarget),
+        ttlSeconds,
+        nowMs,
+        summary: `Failed to inspect build/test artifact: ${existence.code}`,
+        error: { code: existence.code, message: existence.message },
       });
     } else {
       try {
@@ -844,24 +1064,59 @@ function createEvidenceCollector(coreStore, options = {}) {
       });
     } else {
       const matched = [];
+      let unverifiableCount = Number.isInteger(qRes.incompleteIdentityCount) ? qRes.incompleteIdentityCount : 0;
+
       for (const proc of qRes.processes) {
-        if (!proc || typeof proc !== 'object') continue;
+        if (!proc || typeof proc !== 'object') {
+          unverifiableCount += 1;
+          continue;
+        }
         const nameMatch = String(proc.processName || '').toLowerCase() === String(allowlistEntry.processName || '').toLowerCase();
         if (!nameMatch) continue;
 
-        if (allowlistEntry.expectedExecutableSuffix) {
-          const exe = String(proc.executablePath || '').toLowerCase();
-          if (!exe.endsWith(allowlistEntry.expectedExecutableSuffix.toLowerCase())) continue;
+        if (typeof proc.executablePath !== 'string' || !proc.executablePath.trim()) {
+          unverifiableCount += 1;
+          continue;
         }
-        if (allowlistEntry.expectedScriptSuffix) {
-          const cmd = String(proc.commandLine || '').toLowerCase();
-          if (!cmd.includes(allowlistEntry.expectedScriptSuffix.toLowerCase())) continue;
+        const exeResolved = path.resolve(proc.executablePath.trim());
+
+        if (allowlistEntry.expectedScriptRelPath) {
+          if (typeof proc.commandLine !== 'string' || !proc.commandLine.trim()) {
+            unverifiableCount += 1;
+            continue;
+          }
+          if (path.basename(exeResolved).toLowerCase() !== 'node.exe') {
+            continue;
+          }
+          const scriptArg = extractNodeScriptArgument(proc.commandLine);
+          if (!scriptArg || !path.isAbsolute(scriptArg)) {
+            continue;
+          }
+          const scriptResolved = path.resolve(scriptArg);
+          const inAuthorizedRoot = authorizedProcessRoots.some((rootDir) => isInsideRoot(rootDir, scriptResolved));
+          if (!inAuthorizedRoot) {
+            continue;
+          }
+          const expectedSuffix = `${path.sep}${allowlistEntry.expectedScriptRelPath.toLowerCase()}`;
+          if (!scriptResolved.toLowerCase().endsWith(expectedSuffix)) {
+            continue;
+          }
+        } else if (allowlistEntry.expectedExecutableName) {
+          if (path.basename(exeResolved).toLowerCase() !== allowlistEntry.expectedExecutableName.toLowerCase()) {
+            continue;
+          }
+          const inAuthorizedRoot = authorizedProcessRoots.some((rootDir) => isInsideRoot(rootDir, exeResolved));
+          if (!inAuthorizedRoot) {
+            continue;
+          }
+        } else {
+          continue;
         }
 
         matched.push({
           pid: Number.isInteger(proc.pid) ? proc.pid : null,
           processName: String(proc.processName),
-          executablePath: proc.executablePath ? String(proc.executablePath) : null,
+          executablePath: exeResolved,
           startedAtUtc: proc.startedAtUtc ? String(proc.startedAtUtc) : null,
           matchedTargetId: targetId,
         });
@@ -883,18 +1138,52 @@ function createEvidenceCollector(coreStore, options = {}) {
       }
 
       if (boundedMatches.length === 0) {
-        record = buildEvidenceRecord({
-          evidenceType: 'process_status',
-          state: 'ABSENT',
-          source: `win32-cim:${allowlistEntry.processName}`,
-          collectionMethod: 'allowlisted_process_inspection',
-          scope,
-          target: targetId,
-          ttlSeconds,
-          nowMs,
-          summary: `No matching allowlisted process observed for '${targetId}'.`,
-          data: { matchCount: 0, processes: [], truncated: false },
-        });
+        if (qRes.complete === false) {
+          record = buildEvidenceRecord({
+            evidenceType: 'process_status',
+            state: 'UNKNOWN',
+            source: `win32-cim:${allowlistEntry.processName}`,
+            collectionMethod: 'allowlisted_process_inspection',
+            scope,
+            target: targetId,
+            ttlSeconds,
+            nowMs,
+            summary: `Process query for '${targetId}' was incomplete; absence cannot be established.`,
+            error: {
+              code: 'PROCESS_QUERY_INCOMPLETE',
+              message: 'Process query did not establish completeness.',
+            },
+          });
+        } else if (unverifiableCount > 0) {
+          record = buildEvidenceRecord({
+            evidenceType: 'process_status',
+            state: 'UNKNOWN',
+            source: `win32-cim:${allowlistEntry.processName}`,
+            collectionMethod: 'allowlisted_process_inspection',
+            scope,
+            target: targetId,
+            ttlSeconds,
+            nowMs,
+            summary: `Process identity incomplete for ${unverifiableCount} candidate(s) matching '${allowlistEntry.processName}'.`,
+            error: {
+              code: 'PROCESS_IDENTITY_INCOMPLETE',
+              message: 'One or more candidate processes lacked ExecutablePath or CommandLine.',
+            },
+          });
+        } else {
+          record = buildEvidenceRecord({
+            evidenceType: 'process_status',
+            state: 'ABSENT',
+            source: `win32-cim:${allowlistEntry.processName}`,
+            collectionMethod: 'allowlisted_process_inspection',
+            scope,
+            target: targetId,
+            ttlSeconds,
+            nowMs,
+            summary: `No matching allowlisted process observed for '${targetId}'.`,
+            data: { matchCount: 0, processes: [], truncated: false },
+          });
+        }
       } else {
         record = buildEvidenceRecord({
           evidenceType: 'process_status',
@@ -939,6 +1228,7 @@ module.exports = {
   MAX_STORED_EVIDENCE_RECORDS,
   DEFAULT_TTL_SECONDS,
   DEFAULT_HTTP_TIMEOUT_MS,
+  DEFAULT_AUTHORIZED_PROCESS_ROOTS,
   DEFAULT_PROCESS_ALLOWLIST,
   EvidenceCollectorError,
   sanitizeEvidenceValue,
@@ -946,6 +1236,9 @@ module.exports = {
   buildEvidenceRecord,
   verifyEvidenceRecord,
   evaluateEvidenceFreshness,
+  inspectPathExistence,
+  parseCommandLineTokens,
+  extractNodeScriptArgument,
   validateAuthorizedFilePath,
   createEvidenceCollector,
 };

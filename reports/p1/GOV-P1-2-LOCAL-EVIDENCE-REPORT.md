@@ -1,7 +1,8 @@
-# GOV-P1-2 — Local Evidence Collector Implementation Report
+# GOV-P1-2 — Local Evidence Collector Implementation Report (`GOV-P1-2-R1` Updated)
 
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`  
-**Baseline:** `2959ada705a7906b70bd57d58f71a5ed10b76921` (`origin/main`)  
+**GOV-P1-2 Baseline:** `2959ada705a7906b70bd57d58f71a5ed10b76921` (`origin/main`)  
+**GOV-P1-2-R1 Baseline:** `8141c95c5c57bc4fcdc9c128f768faa8b6c36de7` (`origin/main`)  
 **Last Updated:** `2026-12-17`
 
 ---
@@ -32,20 +33,26 @@ The collector emits strictly:
 ### 2.2 Contract Ambiguity Resolution
 Prior canonical docs (`MVP-CONTRACTS-AND-CONNECTIVITY.md` Section 4, `PHASE-PLAN.md`) used `OBSERVED` / `NOT_OBSERVED` instead of `PRESENT` / `ABSENT`. Per `GOV-P1-2` authorization, the Local Evidence Collector uses `PRESENT`, `ABSENT`, `UNKNOWN`, `ERROR`, and `STALE` (`OBSERVED → PRESENT`, `NOT_OBSERVED → ABSENT`). `project-registry.js::checkProjectAccessibility()` was left unchanged to preserve `GOV-P1-1` compatibility.
 
-### 2.3 Provenance & Integrity Record
+### 2.3 Provenance, Integrity & Freshness Semantics (`GOV-P1-2-R1`)
 Every record includes:
-- `schemaVersion` (`1`), `evidenceId`, `evidenceType` (`runtime_state | service_health | log_tail | build_test_result | process_status`), `state`
+- `schemaVersion` (`1`), `evidenceId`, `evidenceType` (`runtime_state | service_health | log_tail | build_test_result | process_status`), `state` (current/evaluated), and immutable `collectedState`
 - `source`, `collectionMethod`, `collectedAtUtc` (ISO-8601 UTC), `scope`, `target`
 - `collector`: `{ name: "governance-local-evidence-collector", version: "1.0.0" }`
-- `freshness`: `{ ttlSeconds, expiresAtUtc, isStale, evaluatedAtUtc }`
+- `freshness`: immutable `{ ttlSeconds, expiresAtUtc }` (`expiresAtUtc === collectedAtUtc + ttlSeconds * 1000`) plus derived evaluation fields `{ isStale, evaluatedAtUtc, originalState }`
 - `summary`, `data`, `error` (all sanitized)
-- `integrity`: `{ algorithm: "sha256", contentHash, complete: true }` — `verifyEvidenceRecord()` and `evaluateEvidenceFreshness()` recompute `contentHash` and fail closed (`state: "ERROR"`, `EVIDENCE_INTEGRITY_MISMATCH`) if tampered or incomplete.
+- `integrity`: `{ algorithm: "sha256", contentHash, complete: true }`
+
+**Integrity Guarantees & Limitations:**
+- `computeEvidenceHash()` hashes `schemaVersion`, `evidenceId`, `evidenceType`, `collectedState`, `source`, `collectionMethod`, `collectedAtUtc`, `scope`, `target`, `collector.{name,version}`, `freshness.{ttlSeconds,expiresAtUtc}`, `summary`, `data`, and `error`.
+- `verifyEvidenceRecord()` validates `expiresAtUtc === collectedAtUtc + ttlSeconds * 1000`, `collectedState`/`state`/`isStale` consistency (an evaluated `STALE` record keeps `collectedState` unchanged and `evaluatedAtUtc > expiresAtUtc`, so it remains verifiable across JSON persistence and reload), and `contentHash`.
+- **Limitation:** SHA-256 content hashing detects accidental corruption and unsynchronized edits to provenance, freshness, state, or payload, **not** cryptographic authenticity against an attacker able to rewrite both the record and its hash.
 
 ---
 
 ## 3. Collection Boundaries & Security Controls
 - **Read-Only:** Never modifies config, source files, or runtime state; never signals/terminates processes. Persistence (`persistEvidence()`) is opt-in (`persist: true`), uses `coreStore.withLock()`, caps `evidence.json` at `500` records, and logs metadata-only `evidence_collected` audit events.
-- **Process Allowlist:** `collectProcessStatus()` accepts only explicit Governance `targetId` keys (`broker`, `desktop-host`, `owner-console`, `extension-host`, `tunnel-client`, `mcp-stdio-server`). Arbitrary PIDs or process names are rejected (`PROCESS_TARGET_NOT_ALLOWLISTED`). Raw command-line arguments are never included in emitted records; snapshots are capped at `50` matches / `32 KB`.
+- **Process Allowlist, Identity & Completeness (`GOV-P1-2-R1`):** `collectProcessStatus()` accepts only explicit Governance `targetId` keys (`broker`, `desktop-host`, `owner-console`, `extension-host`, `tunnel-client`, `mcp-stdio-server`). Arbitrary PIDs or process names are rejected (`PROCESS_TARGET_NOT_ALLOWLISTED`). `defaultQueryWindowsProcesses()` filters identity in PowerShell **before** applying the `50`-match cap so >50 unrelated `node.exe` processes cannot crowd out Governance targets. Script targets are parsed via `extractNodeScriptArgument()` and must match both an authorized root (`DEFAULT_AUTHORIZED_PROCESS_ROOTS` / `options.authorizedProcessRoots`) and exact `expectedScriptRelPath` (no arbitrary substring matching). If any candidate lacks `ExecutablePath`/`CommandLine` or the query reports `complete: false` with 0 matches, `collectProcessStatus()` returns `UNKNOWN` (`PROCESS_IDENTITY_INCOMPLETE` / `PROCESS_QUERY_INCOMPLETE`) rather than `ABSENT`. Raw command-line arguments are omitted from emitted records; snapshots are capped at `50` matches / `32 KB`.
+- **Confirmed `ENOENT` vs. Inspection Failure (`GOV-P1-2-R1`):** `inspectPathExistence()` uses `lstatSync` + `realpathSync` so `collectRuntimeState()`, `collectLogTail()`, and `collectBuildTestResult()` classify targets as `ABSENT` **only** on confirmed `ENOENT`, and fail closed with `ERROR` on `EACCES`, `DANGLING_SYMLINK_BLOCKED`, or other filesystem inspection errors (including `owner-policy.json` inspection).
 - **Loopback-Only Service Health:** `collectServiceHealth()` rejects non-`http:` or non-loopback (`127.0.0.1` / `localhost`) URLs (`UNAUTHORIZED_SCOPE`), caps timeout at `5000ms`, and caps response bodies at `16 KB`.
 - **Path Jail & Size Bounds:** `collectLogTail()` and `collectBuildTestResult()` enforce `hasTraversalSegment()`, `resolveNearestExistingAncestor()` (`lstatSync`-based symlink/dangling-reparse detection), authorized root containment, and forbidden segment/file denial (`.git`, `credentials`, `state`, `*.dpapi.json`, `.env*`). Log tails and build/test artifacts are strictly capped at `64 KB` (`65536` bytes).
 - **Redaction:** `sanitizeEvidenceValue()` redacts `Bearer` tokens, `(own|wrk|pet|ext)_...`, `sk-...`, `CONTROL_PLANE_API_KEY=...`, `OPENAI_ADMIN_KEY=...`, PEM private key blocks, and secret-named object keys before return or persistence.
@@ -57,8 +64,8 @@ Command:
 ```powershell
 node --test implementation/v2/core/test/core-foundation.test.js implementation/v2/core/test/evidence-collector.test.js implementation/browser-extension/test/extension.test.js
 ```
-- **Total:** `35` passed, `0` failed, `0` skipped, `0` cancelled (`14` suites).
-  - `evidence-collector.test.js`: `5/5` passed (real loopback `node:http` server, real Windows directory junction & dangling junction, real `fs` 64 KB truncation + secret redaction, `runtime_state`, `build_test_result`, and `process_status` allowlist/unavailable/malformed fixtures).
+- **Total:** `38` passed, `0` failed, `0` skipped, `0` cancelled (`15` suites).
+  - `evidence-collector.test.js`: `8/8` passed (including `GOV-P1-2-R1` tests for `collector.version` / `freshness.{ttlSeconds,expiresAtUtc}` tampering, evaluated `STALE` round-trip verification, >50 unrelated `node.exe`, substring/untrusted-path rejection, missing `ExecutablePath`/`CommandLine` -> `UNKNOWN`, incomplete query -> `UNKNOWN`, and `EACCES`/dangling-symlink -> `ERROR`).
   - `core-foundation.test.js`: `17/17` passed (`GOV-P1-1` / `R1` / `R2` / `R3` regression).
   - `extension.test.js`: `13/13` passed (legacy sanity).
 

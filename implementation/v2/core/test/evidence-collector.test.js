@@ -348,3 +348,216 @@ describe('GOV-P1-2: Local Evidence Collector', () => {
     }
   });
 });
+
+describe('GOV-P1-2-R1: Integrity, Process Identity & Existence Inspection', () => {
+  test('1. Integrity covers collector.version, freshness.ttlSeconds, freshness.expiresAtUtc, STALE evaluation, and consistency', () => {
+    const tmp = makeTmpDir('gov-p1-2-r1-int-');
+    try {
+      const nowMs = 1797600000000;
+      const store = createCoreStore({ dataDir: path.join(tmp, 'v2'), nowFn: () => new Date(nowMs).toISOString() });
+      store.initialize();
+      const collector = createEvidenceCollector(store, { nowMsFn: () => nowMs });
+      const base = collector.collectRuntimeState({ ttlSeconds: 60 });
+      assert.equal(base.collectedState, 'PRESENT');
+      assert.equal(verifyEvidenceRecord(base).ok, true);
+
+      // 1. Tampered collector.version
+      const badVer = structuredClone(base);
+      badVer.collector.version = '9.9.9';
+      assert.equal(verifyEvidenceRecord(badVer).ok, false);
+      assert.equal(verifyEvidenceRecord(badVer).code, 'EVIDENCE_INTEGRITY_MISMATCH');
+
+      // 2. Tampered freshness.ttlSeconds
+      const badTtl = structuredClone(base);
+      badTtl.freshness.ttlSeconds = 9999;
+      assert.equal(verifyEvidenceRecord(badTtl).ok, false);
+
+      // 3. Tampered freshness.expiresAtUtc
+      const badExp = structuredClone(base);
+      badExp.freshness.expiresAtUtc = new Date(nowMs + 9999000).toISOString();
+      assert.equal(verifyEvidenceRecord(badExp).ok, false);
+
+      // 4 & 5. Valid record evaluated into STALE remains verifiable across JSON round-trip
+      const staleEval = evaluateEvidenceFreshness(base, nowMs + 61000);
+      assert.equal(staleEval.state, 'STALE');
+      assert.equal(staleEval.collectedState, 'PRESENT');
+      assert.equal(staleEval.freshness.isStale, true);
+      const reloadedStale = JSON.parse(JSON.stringify(staleEval));
+      assert.equal(verifyEvidenceRecord(reloadedStale).ok, true);
+
+      // Tampering state or data on evaluated STALE record fails closed
+      const tamperedStaleState = structuredClone(reloadedStale);
+      tamperedStaleState.state = 'PRESENT';
+      assert.equal(verifyEvidenceRecord(tamperedStaleState).ok, false);
+      assert.equal(verifyEvidenceRecord(tamperedStaleState).code, 'EVIDENCE_STATE_MISMATCH');
+
+      // 6. Tampered data / error / state on fresh record
+      const badData = structuredClone(base);
+      badData.data.initialized = false;
+      assert.equal(verifyEvidenceRecord(badData).code, 'EVIDENCE_INTEGRITY_MISMATCH');
+
+      const badState = structuredClone(base);
+      badState.state = 'ABSENT';
+      assert.equal(verifyEvidenceRecord(badState).code, 'EVIDENCE_STATE_MISMATCH');
+
+      // 7. Inconsistent freshness metadata (isStale=true before expiresAtUtc)
+      const forgedStale = structuredClone(base);
+      forgedStale.state = 'STALE';
+      forgedStale.freshness.isStale = true;
+      forgedStale.freshness.evaluatedAtUtc = new Date(nowMs + 1000).toISOString();
+      assert.equal(verifyEvidenceRecord(forgedStale).code, 'EVIDENCE_FRESHNESS_INCONSISTENT');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('2. Process identity handles >50 unrelated node.exe, rejects substring/untrusted paths, and returns UNKNOWN on incomplete identity/query', () => {
+    const tmp = makeTmpDir('gov-p1-2-r1-proc-');
+    try {
+      const authRoot = path.join(tmp, 'GovRepo');
+      const validBrokerScript = path.join(authRoot, 'implementation', 'broker', 'src', 'broker.js');
+      const validExe = 'C:\\Program Files\\nodejs\\node.exe';
+
+      let mockResponse = null;
+      const core = createGovernanceCore({
+        dataDir: path.join(tmp, 'v2'),
+        authorizedProcessRoots: [authRoot],
+        queryProcessesFn: () => mockResponse,
+      });
+
+      // 1. >50 unrelated node.exe preceding valid Governance broker.js -> PRESENT
+      const manyUnrelated = Array.from({ length: 60 }, (_, idx) => ({
+        pid: 1000 + idx,
+        processName: 'node.exe',
+        executablePath: validExe,
+        commandLine: `node C:\\OtherApp\\worker-${idx}.js`,
+        startedAtUtc: '2026-12-17T00:00:00Z',
+      }));
+      manyUnrelated.push({
+        pid: 33704,
+        processName: 'node.exe',
+        executablePath: validExe,
+        commandLine: `"${validExe}" "${validBrokerScript}"`,
+        startedAtUtc: '2026-12-17T00:00:00Z',
+      });
+      mockResponse = { ok: true, complete: true, incompleteIdentityCount: 0, processes: manyUnrelated };
+      const presentAfter60 = core.evidence.collectProcessStatus({ targetId: 'broker' });
+      assert.equal(presentAfter60.state, 'PRESENT');
+      assert.equal(presentAfter60.data.matchCount, 1);
+      assert.equal(presentAfter60.data.processes[0].pid, 33704);
+
+      // 2 & 3. Substring spoofing (fake-broker.js, --note=broker.js) and untrusted root -> ABSENT (no match)
+      mockResponse = {
+        ok: true,
+        complete: true,
+        incompleteIdentityCount: 0,
+        processes: [
+          { pid: 2001, processName: 'node.exe', executablePath: validExe, commandLine: `node ${path.join(authRoot, 'fake-broker.js')}` },
+          { pid: 2002, processName: 'node.exe', executablePath: validExe, commandLine: `node ${path.join(authRoot, 'other.js')} --note=broker.js` },
+          { pid: 2003, processName: 'node.exe', executablePath: validExe, commandLine: `node C:\\Untrusted\\implementation\\broker\\src\\broker.js` },
+        ],
+      };
+      const rejectedFake = core.evidence.collectProcessStatus({ targetId: 'broker' });
+      assert.equal(rejectedFake.state, 'ABSENT');
+      assert.equal(rejectedFake.data.matchCount, 0);
+
+      // 4. Missing ExecutablePath or CommandLine -> UNKNOWN (never ABSENT)
+      mockResponse = {
+        ok: true,
+        complete: true,
+        incompleteIdentityCount: 0,
+        processes: [
+          { pid: 3001, processName: 'node.exe', executablePath: null, commandLine: `"${validExe}" "${validBrokerScript}"` },
+        ],
+      };
+      const missingExe = core.evidence.collectProcessStatus({ targetId: 'broker' });
+      assert.equal(missingExe.state, 'UNKNOWN');
+      assert.equal(missingExe.error.code, 'PROCESS_IDENTITY_INCOMPLETE');
+
+      mockResponse = {
+        ok: true,
+        complete: true,
+        incompleteIdentityCount: 1,
+        processes: [],
+      };
+      const missingCmd = core.evidence.collectProcessStatus({ targetId: 'broker' });
+      assert.equal(missingCmd.state, 'UNKNOWN');
+      assert.equal(missingCmd.error.code, 'PROCESS_IDENTITY_INCOMPLETE');
+
+      // 5. Genuinely absent after complete successful query -> ABSENT
+      mockResponse = { ok: true, complete: true, incompleteIdentityCount: 0, processes: [] };
+      const genuineAbsent = core.evidence.collectProcessStatus({ targetId: 'broker' });
+      assert.equal(genuineAbsent.state, 'ABSENT');
+
+      // 6. Incomplete query -> UNKNOWN
+      mockResponse = { ok: true, complete: false, incompleteIdentityCount: 0, processes: [] };
+      const incompleteQuery = core.evidence.collectProcessStatus({ targetId: 'broker' });
+      assert.equal(incompleteQuery.state, 'UNKNOWN');
+      assert.equal(incompleteQuery.error.code, 'PROCESS_QUERY_INCOMPLETE');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('3. Runtime state and file existence distinguish confirmed ENOENT (ABSENT) from EACCES/dangling symlinks (ERROR)', () => {
+    const tmp = makeTmpDir('gov-p1-2-r1-exist-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const store = createCoreStore({ dataDir });
+
+      // 1. Confirmed ENOENT -> ABSENT
+      const collector = createEvidenceCollector(store);
+      assert.equal(collector.collectRuntimeState().state, 'ABSENT');
+
+      // 2. Access denied (EACCES) on store-meta.json -> ERROR (never ABSENT)
+      const eaccesCollector = createEvidenceCollector(store, {
+        fsOps: {
+          ...fs,
+          lstatSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(store.paths.meta).toLowerCase()) {
+              const err = new Error('Permission denied');
+              err.code = 'EACCES';
+              throw err;
+            }
+            return fs.lstatSync(p);
+          },
+        },
+      });
+      const eaccesRes = eaccesCollector.collectRuntimeState();
+      assert.equal(eaccesRes.state, 'ERROR');
+      assert.equal(eaccesRes.error.code, 'EACCES');
+
+      // 3. Dangling symlink on store-meta.json -> fail closed ERROR (DANGLING_SYMLINK_BLOCKED)
+      const danglingCollector = createEvidenceCollector(store, {
+        fsOps: {
+          ...fs,
+          lstatSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(store.paths.meta).toLowerCase()) {
+              return { isSymbolicLink: () => true };
+            }
+            return fs.lstatSync(p);
+          },
+          realpathSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(store.paths.meta).toLowerCase()) {
+              const err = new Error('ENOENT');
+              err.code = 'ENOENT';
+              throw err;
+            }
+            return fs.realpathSync(p);
+          },
+        },
+      });
+      const danglingRes = danglingCollector.collectRuntimeState();
+      assert.equal(danglingRes.state, 'ERROR');
+      assert.equal(danglingRes.error.code, 'DANGLING_SYMLINK_BLOCKED');
+
+      // 4. Existing valid store -> PRESENT
+      store.initialize();
+      const presentRes = collector.collectRuntimeState();
+      assert.equal(presentRes.state, 'PRESENT');
+      assert.equal(presentRes.data.initialized, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
