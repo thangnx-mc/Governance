@@ -43,14 +43,16 @@ node implementation/v2/cua-prototype/scripts/run-integration-acceptance.mjs
 
 ## Owner / Administrator Audit-Degraded Recovery
 
-If a post-execution or notification audit write fails, the proxy persists `<auditLog>.degraded.json` and refuses all subsequent `tools/call` operations (`AUDIT_DEGRADED`), even across restarts.
+If a post-execution or notification audit write fails, the proxy transitions into `AUDIT_DEGRADED_PERSISTED` (when `<auditLog>.degraded.json` is durably written) or `AUDIT_DEGRADED_PERSISTENCE_UNAVAILABLE` (when both audit append and marker write fail) and refuses all subsequent `tools/call` operations (`AUDIT_DEGRADED`). On startup, the proxy inspects **both** `<auditLog>.degraded.json` (including corrupt/inaccessible markers) and unresolved `pre_exec` IDs in `<auditLog>` so restarting never silently clears an unresolved `tools/call` incident. *(Unavoidable storage boundary: if total storage failure prevents both notification-refusal audit append and marker write, no on-disk artifact exists for a subsequent fresh process to detect that notification-only incident.)*
 
 1. Restore disk space or permissions on the configured audit log path.
 2. Run the explicit administrative CLI recovery command (not exposed as an MCP tool or notification):
 ```powershell
 node implementation/v2/cua-prototype/src/governance-cua-mcp-proxy.js --recover-audit-degraded --audit-log "$env:LOCALAPPDATA\Governance\cua-prototype\audit\proxy-audit.jsonl"
 ```
-3. Verify the command outputs `{"ok":true,...}`, appends `audit_degraded_recovered` preserving the original incident, and clears `.degraded.json` before restarting/reloading the MCP server.
+3. Verify the command outputs `"status":"RECOVERED"` (or `"NO_INCIDENT_PRESENT"` if clean; `"RECOVERY_BLOCKED"` preserves all evidence untouched), appends `audit_degraded_recovered` (with `markerSha256` if the marker was corrupt), and clears `.degraded.json` only after durable append succeeds.
+
+*Late & Unknown Upstream Responses:* Timed-out client and internal `_refreshWindows()` IDs are tracked in a bounded `expiredRequests` table; late or unknown responses are never forwarded to the MCP client, and 3 repeated unknown response IDs terminate the stream (`UPSTREAM_PROTOCOL_ANOMALY`).
 
 *Notification Audit Boundary:* `notifications/initialized` and `notifications/cancelled` are protocol-level lifecycle notifications intentionally outside operation audit coverage; all other notifications are refused (`NOTIFICATION_FORBIDDEN`), never forwarded, and audited (degrading the proxy if audit persistence fails).
 

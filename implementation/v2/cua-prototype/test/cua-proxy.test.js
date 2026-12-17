@@ -11,6 +11,8 @@ const path = require('node:path');
 const {
   GovernanceCuaProxy,
   RESULT_CLASSIFICATIONS,
+  AUDIT_DEGRADED_STATES,
+  RECOVERY_STATUSES,
   classifyToolResult,
   getIncidentFilePath,
   runOperationalAuditRecovery
@@ -462,17 +464,23 @@ test('R2-02: distinguishes pre-audit failure from post-audit failure, enters deg
   let failPost = true;
   const writtenLines = [];
 
+  const files = new Map();
   const mockAuditFs = {
+    existsSync: (p) => files.has(p),
+    readFileSync: (p) => files.get(p) || '',
+    writeFileSync: (p, d) => files.set(p, d),
+    unlinkSync: (p) => files.delete(p),
     mkdirSync: () => {},
     openSync: () => 42,
     closeSync: () => {},
-    appendFileSync: (_p, line) => {
+    appendFileSync: (p, line) => {
       appendCalls += 1;
       if (failPost && appendCalls === 2) {
         const e = new Error('ENOSPC');
         e.code = 'ENOSPC';
         throw e;
       }
+      files.set(p, (files.get(p) || '') + line);
       writtenLines.push(JSON.parse(line));
     }
   };
@@ -833,4 +841,304 @@ test('R3-03: unauthorized notification audit failure transitions proxy to auditD
   assert.equal(counters.toolCalls, 0);
   proxy.stop();
   void written;
+});
+
+test('R4-01: distinguishes AUDIT_DEGRADED_PERSISTED vs AUDIT_DEGRADED_PERSISTENCE_UNAVAILABLE and blocks restart on unresolved pre_exec, corrupt, or inaccessible marker', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r4-01-'));
+
+  // 1. Audit append fails with ENOSPC, incident marker succeeds -> AUDIT_DEGRADED_PERSISTED
+  {
+    const auditFile = path.join(tmpDir, 'a1.jsonl');
+    const replies = [];
+    const proxy = new GovernanceCuaProxy({
+      mode: 'background-only',
+      auditLog: auditFile,
+      auditFs: {
+        existsSync: (p) => fs.existsSync(p),
+        readFileSync: (p, e) => fs.readFileSync(p, e),
+        writeFileSync: (p, d, e) => fs.writeFileSync(p, d, e),
+        mkdirSync: (p, o) => fs.mkdirSync(p, o),
+        openSync: (p, f) => fs.openSync(p, f),
+        closeSync: (fd) => fs.closeSync(fd),
+        appendFileSync: (p, d, e) => {
+          if (JSON.parse(d).phase === 'post_exec') throw new Error('ENOSPC');
+          return fs.appendFileSync(p, d, e);
+        }
+      },
+      driverPath: 'mock',
+      driverHome: 'mock',
+      policyFile: 'mock',
+      inspectProcessFn: defaultMockInspector,
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS),
+      onClientMessage: (m) => replies.push(m)
+    });
+    proxy.start();
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    assert.equal(replies[0].error?.data?.auditDegradedState, AUDIT_DEGRADED_STATES.PERSISTED);
+    proxy.stop();
+  }
+
+  // 2 & 3. Both audit append and marker write fail -> AUDIT_DEGRADED_PERSISTENCE_UNAVAILABLE; restart detects unresolved pre_exec
+  {
+    const auditFile = path.join(tmpDir, 'a2.jsonl');
+    const replies = [];
+    const counters = { toolCalls: 0, notifications: 0 };
+    const proxy = new GovernanceCuaProxy({
+      mode: 'background-only',
+      auditLog: auditFile,
+      auditFs: {
+        existsSync: (p) => fs.existsSync(p),
+        readFileSync: (p, e) => fs.readFileSync(p, e),
+        writeFileSync: () => { throw new Error('ENOSPC marker'); },
+        mkdirSync: (p, o) => fs.mkdirSync(p, o),
+        openSync: (p, f) => fs.openSync(p, f),
+        closeSync: (fd) => fs.closeSync(fd),
+        appendFileSync: (p, d, e) => {
+          if (JSON.parse(d).phase === 'post_exec') throw new Error('ENOSPC audit');
+          return fs.appendFileSync(p, d, e);
+        }
+      },
+      driverPath: 'mock',
+      driverHome: 'mock',
+      policyFile: 'mock',
+      inspectProcessFn: defaultMockInspector,
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+      onClientMessage: (m) => replies.push(m)
+    });
+    proxy.start();
+    await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    assert.equal(replies[0].error?.data?.auditDegradedState, AUDIT_DEGRADED_STATES.PERSISTENCE_UNAVAILABLE);
+    assert.equal(fs.existsSync(getIncidentFilePath(auditFile)), false);
+    proxy.stop();
+
+    // Restart: no marker file exists, but a2.jsonl has unresolved pre_exec -> must stay degraded!
+    const repliesRestart = [];
+    const proxyRestart = new GovernanceCuaProxy({
+      mode: 'background-only',
+      auditLog: auditFile,
+      driverPath: 'mock',
+      driverHome: 'mock',
+      policyFile: 'mock',
+      inspectProcessFn: defaultMockInspector,
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, counters),
+      onClientMessage: (m) => repliesRestart.push(m)
+    });
+    proxyRestart.start();
+    await proxyRestart.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    assert.equal(repliesRestart[0].error?.data?.reason, 'AUDIT_DEGRADED');
+    assert.equal(repliesRestart[0].error?.data?.auditDegradedState, AUDIT_DEGRADED_STATES.PERSISTENCE_UNAVAILABLE);
+    assert.equal(counters.toolCalls, 1);
+    proxyRestart.stop();
+  }
+
+  // 4 & 5. Startup with corrupt marker and inaccessible marker both block executable operations
+  {
+    const auditFile = path.join(tmpDir, 'a3.jsonl');
+    fs.writeFileSync(getIncidentFilePath(auditFile), '{corrupt-marker-bytes', 'utf8');
+    const replies = [];
+    const pCorrupt = new GovernanceCuaProxy({
+      mode: 'background-only',
+      auditLog: auditFile,
+      driverPath: 'mock',
+      driverHome: 'mock',
+      policyFile: 'mock',
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS),
+      onClientMessage: (m) => replies.push(m)
+    });
+    pCorrupt.start();
+    await pCorrupt.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    assert.equal(replies[0].error?.data?.reason, 'AUDIT_DEGRADED');
+    pCorrupt.stop();
+
+    const repliesInacc = [];
+    const pInacc = new GovernanceCuaProxy({
+      mode: 'background-only',
+      auditLog: auditFile,
+      auditFs: {
+        existsSync: () => true,
+        readFileSync: () => { throw new Error('EACCES'); },
+        mkdirSync: () => {},
+        openSync: () => 1,
+        closeSync: () => {},
+        appendFileSync: () => {}
+      },
+      driverPath: 'mock',
+      driverHome: 'mock',
+      policyFile: 'mock',
+      spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS),
+      onClientMessage: (m) => repliesInacc.push(m)
+    });
+    pInacc.start();
+    await pInacc.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+    assert.equal(repliesInacc[0].error?.data?.reason, 'AUDIT_DEGRADED');
+    pInacc.stop();
+  }
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R4-02: isolates late client responses, late internal responses, and unknown response IDs without leaking to client', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r4-02-'));
+  const auditFile = path.join(tmpDir, 'late.jsonl');
+  const replies = [];
+
+  const proxy = new GovernanceCuaProxy({
+    mode: 'background-only',
+    auditLog: auditFile,
+    upstreamTimeoutMs: 50,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    inspectProcessFn: defaultMockInspector,
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, null, (req) => {
+      if (req.params?.name === 'click') return true; // simulate timeout for client click
+      if (req.id >= 900000) return true; // simulate timeout for internal _refreshWindows
+      return false;
+    }),
+    onClientMessage: (m) => replies.push(m)
+  });
+  proxy.start();
+
+  // 1. Valid pending request still routes normally
+  await proxy.handleClientMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_windows', arguments: {} } });
+  assert.ok(replies[0].result);
+
+  // 2. Client request times out, then late response arrives -> never forwarded to client
+  await proxy.handleClientMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+  assert.equal(replies[1].error?.data?.reason, 'UPSTREAM_TIMEOUT');
+  const countBeforeLate = replies.length;
+  proxy.child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: 'late' }] } }) + '\n');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(replies.length, countBeforeLate, 'Late client response must never be forwarded to client');
+
+  // 3. Internal _refreshWindows() times out, then late internal response arrives -> never forwarded to client
+  proxy.windowCache.clear();
+  await proxy.handleClientMessage({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'click', arguments: { pid: 1001, window_id: 2001, element_token: 's1:1' } } });
+  assert.equal(replies[replies.length - 1].error?.data?.reason, 'UPSTREAM_TIMEOUT');
+  const countBeforeInternalLate = replies.length;
+  proxy.child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 900001, result: { content: [{ type: 'text', text: 'internal late' }] } }) + '\n');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(replies.length, countBeforeInternalLate, 'Late internal response must never leak to client');
+
+  // 4. Unknown response IDs are never forwarded, and 3 repeated anomalies terminate stream
+  const countBeforeUnknown = replies.length;
+  proxy.child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 777001, result: {} }) + '\n');
+  proxy.child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 777002, result: {} }) + '\n');
+  proxy.child.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 777003, result: {} }) + '\n');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(replies.length, countBeforeUnknown, 'Unknown response IDs must never be forwarded');
+  assert.equal(proxy.upstreamCorrupted, true);
+  assert.equal(proxy.upstreamCorruptionReason, 'UPSTREAM_PROTOCOL_ANOMALY');
+
+  const lines = fs.readFileSync(auditFile, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  assert.ok(lines.some((l) => l.operation === 'late_upstream_response' && l.expiredKind === 'client' && l.auditRequestId));
+  assert.ok(lines.some((l) => l.operation === 'late_upstream_response' && l.expiredKind === 'internal'));
+  assert.ok(lines.some((l) => l.operation === 'unknown_upstream_response' && l.errorCode === 'UNKNOWN_UPSTREAM_RESPONSE_ID'));
+
+  proxy.stop();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R4-03: runOperationalAuditRecovery preserves corrupt/unreadable evidence and distinguishes RECOVERED, NO_INCIDENT_PRESENT, and RECOVERY_BLOCKED', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r4-03-'));
+
+  // 1. No marker & no incident -> NO_INCIDENT_PRESENT
+  {
+    const a = path.join(tmpDir, 'clean.jsonl');
+    const r = runOperationalAuditRecovery({ auditLog: a });
+    assert.equal(r.ok, true);
+    assert.equal(r.status, RECOVERY_STATUSES.NO_INCIDENT_PRESENT);
+  }
+
+  // 2. Corrupt marker with readable bytes -> RECOVERED with SHA-256 preserved
+  {
+    const a = path.join(tmpDir, 'corrupt.jsonl');
+    const m = getIncidentFilePath(a);
+    const rawCorrupt = '{broken-json-evidence';
+    fs.writeFileSync(m, rawCorrupt, 'utf8');
+    const expectedHash = require('node:crypto').createHash('sha256').update(rawCorrupt).digest('hex');
+    const r = runOperationalAuditRecovery({ auditLog: a });
+    assert.equal(r.ok, true);
+    assert.equal(r.status, RECOVERY_STATUSES.RECOVERED);
+    assert.equal(r.corruptIncidentFile, true);
+    assert.equal(r.markerSha256, expectedHash);
+    assert.equal(fs.existsSync(m), false);
+    const recLine = JSON.parse(fs.readFileSync(a, 'utf8').trim());
+    assert.equal(recLine.markerSha256, expectedHash);
+    assert.equal(recLine.corruptIncidentFile, true);
+  }
+
+  // 3. Inaccessible marker -> RECOVERY_BLOCKED, marker retained
+  {
+    const a = path.join(tmpDir, 'inacc.jsonl');
+    const r = runOperationalAuditRecovery({
+      auditLog: a,
+      auditFs: {
+        existsSync: () => true,
+        readFileSync: () => { throw new Error('EACCES'); }
+      }
+    });
+    assert.equal(r.ok, false);
+    assert.equal(r.status, RECOVERY_STATUSES.RECOVERY_BLOCKED);
+    assert.equal(r.errorCode, 'INCIDENT_MARKER_UNREADABLE');
+  }
+
+  // 4. Audit append failure -> RECOVERY_BLOCKED, marker preserved
+  {
+    const a = path.join(tmpDir, 'appendfail.jsonl');
+    const m = getIncidentFilePath(a);
+    fs.writeFileSync(m, JSON.stringify({ auditRequestId: 'req-1' }), 'utf8');
+    let unlinked = false;
+    const r = runOperationalAuditRecovery({
+      auditLog: a,
+      auditFs: {
+        existsSync: (p) => fs.existsSync(p),
+        readFileSync: (p, e) => fs.readFileSync(p, e),
+        mkdirSync: () => {},
+        openSync: () => 1,
+        closeSync: () => {},
+        appendFileSync: () => { throw new Error('ENOSPC'); },
+        unlinkSync: () => { unlinked = true; }
+      }
+    });
+    assert.equal(r.ok, false);
+    assert.equal(r.status, RECOVERY_STATUSES.RECOVERY_BLOCKED);
+    assert.equal(unlinked, false);
+    assert.equal(fs.existsSync(m), true);
+  }
+
+  // 5. Marker removal failure -> RECOVERY_BLOCKED (INCIDENT_CLEAR_FAILED)
+  {
+    const a = path.join(tmpDir, 'unlinkfail.jsonl');
+    const m = getIncidentFilePath(a);
+    fs.writeFileSync(m, JSON.stringify({ auditRequestId: 'req-2' }), 'utf8');
+    const r = runOperationalAuditRecovery({
+      auditLog: a,
+      auditFs: {
+        existsSync: (p) => fs.existsSync(p),
+        readFileSync: (p, e) => fs.readFileSync(p, e),
+        mkdirSync: (p, o) => fs.mkdirSync(p, o),
+        openSync: (p, f) => fs.openSync(p, f),
+        closeSync: (fd) => fs.closeSync(fd),
+        appendFileSync: (p, d, e) => fs.appendFileSync(p, d, e),
+        unlinkSync: () => { throw new Error('EPERM unlink'); }
+      }
+    });
+    assert.equal(r.ok, false);
+    assert.equal(r.status, RECOVERY_STATUSES.RECOVERY_BLOCKED);
+    assert.equal(r.errorCode, 'INCIDENT_CLEAR_FAILED');
+    assert.equal(fs.existsSync(m), true);
+  }
+
+  // 6. Missing marker but unresolved pre_exec in auditLog -> RECOVERED (not NO_INCIDENT_PRESENT)
+  {
+    const a = path.join(tmpDir, 'unresolved-only.jsonl');
+    fs.writeFileSync(a, JSON.stringify({ phase: 'pre_exec', auditRequestId: 'orphan-req-99' }) + '\n', 'utf8');
+    const r = runOperationalAuditRecovery({ auditLog: a });
+    assert.equal(r.ok, true);
+    assert.equal(r.status, RECOVERY_STATUSES.RECOVERED);
+    assert.deepEqual(r.recoveredPreExecIds, ['orphan-req-99']);
+  }
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

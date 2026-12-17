@@ -144,3 +144,19 @@ Evidence: [acceptance-results.json](evidence/gov-cua-integration-01/acceptance-r
 3. **Explicit Notification Audit Failure & Boundary (P2):**
    - Allowed protocol notifications (`notifications/initialized`, `notifications/cancelled`) are intentionally outside operation audit coverage.
    - Unauthorized notifications in `background-only` mode are never forwarded, and if `writeAuditRecord()` fails, `_enterAuditDegraded()` transitions the proxy into `AUDIT_DEGRADED` (`NOTIFICATION_AUDIT_WRITE_FAILED`) to block subsequent executable calls.
+
+---
+
+## 10. `GOV-CUA-INTEGRATION-01-R4` Durable Incident Guarantees & Late Response Isolation
+
+**R4 Baseline:** `1e12274bf436c37b9663eb4f5fff01e599369e3b`
+
+1. **Incident Marker Persistence & Fail-Closed Startup Scan (P1):**
+   - Explicitly distinguishes `AUDIT_DEGRADED_PERSISTED` (marker written) from `AUDIT_DEGRADED_PERSISTENCE_UNAVAILABLE` (marker write also failed, error recorded in memory rather than silently swallowed).
+   - Startup (`_loadPersistedIncidentOnStartup()`) inspects **both** `<auditLog>.degraded.json` (blocking on valid, corrupt, or inaccessible markers) and `findUnresolvedAuditPreExecs(auditLog)` (blocking if any `pre_exec` lacks a matching `post_exec`/`terminal_error`/`recovery`, even when marker creation failed under `ENOSPC`).
+   - *Unavoidable Total-Storage-Failure Boundary:* If total storage failure prevents both notification-refusal audit append and marker write, no on-disk artifact exists for a subsequent fresh process to detect that notification-only incident.
+2. **Late & Unknown Upstream Response Isolation (P2):**
+   - Tracks timed-out client and internal (`_refreshWindows()`) IDs in a bounded `expiredRequests` map (`256` entries). Late responses are never forwarded to the MCP client and are logged as `late_upstream_response` diagnostics preserving `auditRequestId` and `expiredKind`.
+   - Unknown response IDs are never forwarded to the client, are logged as `unknown_upstream_response`, and trigger `UPSTREAM_PROTOCOL_ANOMALY` stream termination after `3` occurrences.
+3. **Corrupt & Unverifiable Incident Evidence Preservation During Recovery (P2):**
+   - `runOperationalAuditRecovery()` reads raw marker bytes first, computes `markerSha256` + `markerBytes` + bounded preview (`<= 512` bytes) for corrupt JSON, retains inaccessible markers (`RECOVERY_BLOCKED`: `INCIDENT_MARKER_UNREADABLE`), never deletes the marker before durable append succeeds, checks `findUnresolvedAuditPreExecs()` so missing-marker unresolved `pre_exec`s still recover (`RECOVERED`) rather than falsely reporting `NO_INCIDENT_PRESENT`, and returns explicit `RECOVERED` / `NO_INCIDENT_PRESENT` / `RECOVERY_BLOCKED` statuses.

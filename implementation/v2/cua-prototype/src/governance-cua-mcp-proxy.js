@@ -123,6 +123,20 @@ const RESULT_CLASSIFICATIONS = Object.freeze({
   ERROR: 'ERROR'
 });
 
+const AUDIT_DEGRADED_STATES = Object.freeze({
+  PERSISTED: 'AUDIT_DEGRADED_PERSISTED',
+  PERSISTENCE_UNAVAILABLE: 'AUDIT_DEGRADED_PERSISTENCE_UNAVAILABLE'
+});
+
+const RECOVERY_STATUSES = Object.freeze({
+  RECOVERED: 'RECOVERED',
+  NO_INCIDENT_PRESENT: 'NO_INCIDENT_PRESENT',
+  RECOVERY_BLOCKED: 'RECOVERY_BLOCKED'
+});
+
+const MAX_EXPIRED_TRACKING = 256;
+const MAX_UNKNOWN_UPSTREAM_RESPONSES = 3;
+
 function getIncidentFilePath(auditLog) {
   if (!auditLog || typeof auditLog !== 'string' || !auditLog.trim() || auditLog.includes('\0')) {
     return null;
@@ -166,6 +180,111 @@ function snapshotFileEvidence(filePath, fsOps = fs) {
     return { exists: true, size: st.size, mtimeMs: st.mtimeMs, sha256 };
   } catch {
     return { exists: false, size: 0, mtimeMs: 0, sha256: null };
+  }
+}
+
+function findUnresolvedAuditPreExecs(auditLog, auditFs = fs) {
+  if (!auditLog || typeof auditLog !== 'string' || !auditLog.trim() || auditLog.includes('\0')) {
+    return { ok: true, unresolvedIds: [] };
+  }
+  try {
+    if (!auditFs.existsSync || !auditFs.existsSync(auditLog)) {
+      return { ok: true, unresolvedIds: [] };
+    }
+    const raw = auditFs.readFileSync(auditLog, 'utf8');
+    const preIds = new Set();
+    const resolvedIds = new Set();
+    const lines = String(raw || '').split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec;
+      try {
+        rec = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (rec.phase === 'pre_exec' && rec.auditRequestId) {
+        preIds.add(rec.auditRequestId);
+      } else if ((rec.phase === 'post_exec' || rec.phase === 'terminal_error') && rec.auditRequestId) {
+        resolvedIds.add(rec.auditRequestId);
+      } else if (rec.phase === 'recovery') {
+        if (rec.auditRequestId) resolvedIds.add(rec.auditRequestId);
+        if (Array.isArray(rec.recoveredPreExecIds)) {
+          for (const id of rec.recoveredPreExecIds) resolvedIds.add(id);
+        }
+      }
+    }
+    const unresolvedIds = [...preIds].filter((id) => !resolvedIds.has(id));
+    return { ok: true, unresolvedIds };
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: 'AUDIT_LOG_UNREADABLE',
+      detail: err && err.message ? err.message : String(err),
+      unresolvedIds: []
+    };
+  }
+}
+
+function inspectIncidentMarker(incidentPath, auditFs = fs) {
+  if (!incidentPath) return { present: false, readable: true, valid: false, incident: null };
+  try {
+    if (!auditFs.existsSync || !auditFs.existsSync(incidentPath)) {
+      return { present: false, readable: true, valid: false, incident: null };
+    }
+  } catch (err) {
+    return {
+      present: true,
+      readable: false,
+      valid: false,
+      errorCode: 'INCIDENT_MARKER_UNREADABLE',
+      detail: err && err.message ? err.message : String(err)
+    };
+  }
+
+  let rawBytes;
+  try {
+    rawBytes = auditFs.readFileSync(incidentPath);
+  } catch (err) {
+    return {
+      present: true,
+      readable: false,
+      valid: false,
+      errorCode: 'INCIDENT_MARKER_UNREADABLE',
+      detail: err && err.message ? err.message : String(err)
+    };
+  }
+
+  const buf = Buffer.isBuffer(rawBytes) ? rawBytes : Buffer.from(String(rawBytes), 'utf8');
+  const markerSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+  const markerBytes = buf.length;
+  const rawText = buf.toString('utf8');
+  try {
+    const parsed = JSON.parse(rawText);
+    return {
+      present: true,
+      readable: true,
+      valid: true,
+      markerSha256,
+      markerBytes,
+      incident: parsed
+    };
+  } catch (err) {
+    return {
+      present: true,
+      readable: true,
+      valid: false,
+      markerSha256,
+      markerBytes,
+      incident: {
+        corruptIncidentFile: true,
+        markerSha256,
+        markerBytes,
+        corruptPreview: rawText.slice(0, 512),
+        parseError: err && err.message ? err.message : String(err)
+      }
+    };
   }
 }
 
@@ -266,6 +385,9 @@ function sanitizeErrorCodeAndDetail(err) {
   }
   if (msg.startsWith('MALFORMED_UPSTREAM_RESPONSE')) {
     return { errorCode: 'MALFORMED_UPSTREAM_RESPONSE', detail: 'Upstream driver emitted malformed JSON-RPC response.' };
+  }
+  if (msg.startsWith('UPSTREAM_PROTOCOL_ANOMALY')) {
+    return { errorCode: 'UPSTREAM_PROTOCOL_ANOMALY', detail: msg.slice(0, 200) };
   }
   return { errorCode: 'UPSTREAM_TRANSPORT_ERROR', detail: msg.slice(0, 200) };
 }
@@ -404,21 +526,42 @@ function parseCliArgs(argv) {
 
 function runOperationalAuditRecovery({ auditLog, auditFs = fs }) {
   if (!auditLog || typeof auditLog !== 'string' || !auditLog.trim() || auditLog.includes('\0')) {
-    return { ok: false, errorCode: 'AUDIT_CONFIG_REQUIRED', detail: 'Valid --audit-log path is required for recovery.' };
+    return {
+      ok: false,
+      status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
+      errorCode: 'AUDIT_CONFIG_REQUIRED',
+      detail: 'Valid --audit-log path is required for recovery.'
+    };
   }
+
   const incidentPath = getIncidentFilePath(auditLog);
-  let preservedIncident = null;
-  let incidentFilePresent = false;
-  try {
-    if (auditFs.existsSync(incidentPath)) {
-      incidentFilePresent = true;
-      const raw = auditFs.readFileSync(incidentPath, 'utf8');
-      preservedIncident = JSON.parse(raw);
-    }
-  } catch (err) {
-    preservedIncident = {
-      corruptIncidentFile: true,
-      detail: err && err.message ? err.message : String(err)
+  const marker = inspectIncidentMarker(incidentPath, auditFs);
+  if (marker.present && !marker.readable) {
+    return {
+      ok: false,
+      status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
+      errorCode: marker.errorCode,
+      detail: `Incident marker is unreadable; retaining marker untouched: ${marker.detail}`
+    };
+  }
+
+  const logScan = findUnresolvedAuditPreExecs(auditLog, auditFs);
+  if (!logScan.ok) {
+    return {
+      ok: false,
+      status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
+      errorCode: logScan.errorCode,
+      detail: `Audit log unreadable; recovery blocked: ${logScan.detail}`
+    };
+  }
+
+  const hasUnresolvedPreExecs = logScan.unresolvedIds.length > 0;
+  if (!marker.present && !hasUnresolvedPreExecs) {
+    return {
+      ok: true,
+      status: RECOVERY_STATUSES.NO_INCIDENT_PRESENT,
+      recovered: false,
+      incident: null
     };
   }
 
@@ -431,36 +574,51 @@ function runOperationalAuditRecovery({ auditLog, auditFs = fs }) {
       auditLayer: 'proxy',
       mode: 'operational-recovery',
       phase: 'recovery',
-      auditRequestId: preservedIncident?.auditRequestId || null,
+      auditRequestId: marker.incident?.auditRequestId || logScan.unresolvedIds[0] || null,
       operation: 'audit_degraded_recovered',
       tool: null,
       policyDecision: 'INFO',
       resultClassification: RESULT_CLASSIFICATIONS.CONFIRMED,
       errorCode: null,
-      incidentFilePresent,
-      incident: preservedIncident
+      incidentFilePresent: marker.present,
+      corruptIncidentFile: marker.present && !marker.valid,
+      markerSha256: marker.markerSha256 || null,
+      markerBytes: marker.markerBytes ?? null,
+      recoveredPreExecIds: logScan.unresolvedIds,
+      incident: marker.incident
     }) + '\n';
     auditFs.appendFileSync(auditLog, record, 'utf8');
   } catch (err) {
     return {
       ok: false,
+      status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
       errorCode: 'AUDIT_WRITE_FAILED',
-      detail: `Operational recovery failed; incident file preserved: ${err && err.message ? err.message : String(err)}`
+      detail: `Operational recovery failed; incident evidence preserved: ${err && err.message ? err.message : String(err)}`
     };
   }
 
-  if (incidentFilePresent) {
+  if (marker.present) {
     try {
       auditFs.unlinkSync(incidentPath);
     } catch (err) {
       return {
         ok: false,
+        status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
         errorCode: 'INCIDENT_CLEAR_FAILED',
         detail: `Recovery record appended, but failed to clear incident marker: ${err && err.message ? err.message : String(err)}`
       };
     }
   }
-  return { ok: true, recovered: incidentFilePresent, incident: preservedIncident };
+
+  return {
+    ok: true,
+    status: RECOVERY_STATUSES.RECOVERED,
+    recovered: true,
+    corruptIncidentFile: marker.present && !marker.valid,
+    markerSha256: marker.markerSha256 || null,
+    recoveredPreExecIds: logScan.unresolvedIds,
+    incident: marker.incident
+  };
 }
 
 class GovernanceCuaProxy {
@@ -483,12 +641,15 @@ class GovernanceCuaProxy {
     this.probeHostStateFn = options.probeHostStateFn || (this.probeHostState ? defaultProbeHostState : () => null);
     this.child = null;
     this.pending = new Map();
+    this.expiredRequests = new Map();
+    this.unknownResponseCount = 0;
     this.internalIdCounter = 900000;
     this.windowCache = new Map();
     this.processIdentityCache = new Map();
     this.tokenLabelCache = new Map();
     this.auditInitialized = false;
     this.auditDegraded = false;
+    this.auditDegradedState = null;
     this.pendingAuditIncident = null;
     this.upstreamCorrupted = false;
     this.upstreamCorruptionReason = null;
@@ -509,21 +670,36 @@ class GovernanceCuaProxy {
   }
 
   _loadPersistedIncidentOnStartup() {
+    if (!this.auditLog) return;
     const incidentPath = getIncidentFilePath(this.auditLog);
-    if (!incidentPath) return;
-    try {
-      if (this.auditFs.existsSync && this.auditFs.existsSync(incidentPath)) {
-        this.auditDegraded = true;
-        try {
-          const raw = this.auditFs.readFileSync(incidentPath, 'utf8');
-          this.pendingAuditIncident = JSON.parse(raw);
-        } catch {
-          this.pendingAuditIncident = { corruptIncidentFile: true, incidentPath };
-        }
-      }
-    } catch {
+    const marker = inspectIncidentMarker(incidentPath, this.auditFs);
+    const logScan = findUnresolvedAuditPreExecs(this.auditLog, this.auditFs);
+
+    if (marker.present) {
       this.auditDegraded = true;
-      this.pendingAuditIncident = { unreadableIncidentFile: true, incidentPath };
+      this.auditDegradedState = AUDIT_DEGRADED_STATES.PERSISTED;
+      if (!marker.readable) {
+        this.pendingAuditIncident = { unreadableIncidentFile: true, errorCode: marker.errorCode, detail: marker.detail };
+      } else {
+        this.pendingAuditIncident = marker.incident;
+      }
+      return;
+    }
+
+    if (!logScan.ok) {
+      this.auditDegraded = true;
+      this.auditDegradedState = AUDIT_DEGRADED_STATES.PERSISTENCE_UNAVAILABLE;
+      this.pendingAuditIncident = { errorCode: logScan.errorCode, detail: logScan.detail };
+      return;
+    }
+
+    if (logScan.unresolvedIds.length > 0) {
+      this.auditDegraded = true;
+      this.auditDegradedState = AUDIT_DEGRADED_STATES.PERSISTENCE_UNAVAILABLE;
+      this.pendingAuditIncident = {
+        detectedFromAuditLog: true,
+        unresolvedPreExecIds: logScan.unresolvedIds
+      };
     }
   }
 
@@ -531,12 +707,20 @@ class GovernanceCuaProxy {
     this.auditDegraded = true;
     this.pendingAuditIncident = incident;
     const incidentPath = getIncidentFilePath(this.auditLog);
-    if (!incidentPath) return;
+    if (!incidentPath) {
+      this.auditDegradedState = AUDIT_DEGRADED_STATES.PERSISTENCE_UNAVAILABLE;
+      return { persisted: false, state: this.auditDegradedState, error: 'Missing incident marker path.' };
+    }
     try {
       this.auditFs.mkdirSync(path.dirname(incidentPath), { recursive: true });
       this.auditFs.writeFileSync(incidentPath, JSON.stringify(incident, null, 2), 'utf8');
-    } catch {
-      // Remain degraded in memory even if incident marker write fails
+      this.auditDegradedState = AUDIT_DEGRADED_STATES.PERSISTED;
+      return { persisted: true, state: this.auditDegradedState };
+    } catch (err) {
+      const errMsg = err && err.message ? err.message : String(err);
+      this.auditDegradedState = AUDIT_DEGRADED_STATES.PERSISTENCE_UNAVAILABLE;
+      this.pendingAuditIncident = { ...incident, markerPersistError: errMsg };
+      return { persisted: false, state: this.auditDegradedState, error: errMsg };
     }
   }
 
@@ -584,37 +768,26 @@ class GovernanceCuaProxy {
   }
 
   recoverAuditDegraded() {
-    if (!this.auditDegraded) return { ok: true, recovered: false };
-    const initCheck = this.validateAuditWritable();
-    if (!initCheck.ok) return { ok: false, ...initCheck };
-    const rec = this.writeAuditRecord({
-      phase: 'recovery',
-      auditRequestId: this.pendingAuditIncident?.auditRequestId || null,
-      operation: 'audit_degraded_recovered',
-      tool: null,
-      policyDecision: 'INFO',
-      resultClassification: RESULT_CLASSIFICATIONS.CONFIRMED,
-      errorCode: null,
-      incident: this.pendingAuditIncident
-    });
-    if (!rec.ok) return rec;
-    const incidentPath = getIncidentFilePath(this.auditLog);
-    if (incidentPath) {
-      try {
-        if (this.auditFs.existsSync && this.auditFs.existsSync(incidentPath)) {
-          this.auditFs.unlinkSync(incidentPath);
-        }
-      } catch (err) {
-        return {
-          ok: false,
-          errorCode: 'INCIDENT_CLEAR_FAILED',
-          detail: err && err.message ? err.message : String(err)
-        };
-      }
+    if (!this.auditDegraded) {
+      return { ok: true, status: RECOVERY_STATUSES.NO_INCIDENT_PRESENT, recovered: false };
     }
+    const res = runOperationalAuditRecovery({ auditLog: this.auditLog, auditFs: this.auditFs });
+    if (!res.ok) return res;
     this.auditDegraded = false;
+    this.auditDegradedState = null;
     this.pendingAuditIncident = null;
-    return { ok: true, recovered: true };
+    return res;
+  }
+
+  _recordExpiredRequest(id, meta) {
+    if (this.expiredRequests.size >= MAX_EXPIRED_TRACKING) {
+      const oldest = this.expiredRequests.keys().next().value;
+      if (oldest !== undefined) this.expiredRequests.delete(oldest);
+    }
+    this.expiredRequests.set(id, {
+      ...meta,
+      expiredAtUtc: new Date().toISOString()
+    });
   }
 
   _failAllPendingUpstream(reason, detail) {
@@ -622,8 +795,13 @@ class GovernanceCuaProxy {
     this.upstreamCorruptionReason = reason;
     const entries = [...this.pending.entries()];
     this.pending.clear();
-    for (const [, entry] of entries) {
+    for (const [id, entry] of entries) {
       clearTimeout(entry.timer);
+      this._recordExpiredRequest(id, {
+        kind: entry.isInternal ? 'internal' : 'client',
+        auditRequestId: entry.auditRequestId || null,
+        method: entry.method || null
+      });
       entry.reject(new Error(`${reason}: ${detail}`));
     }
   }
@@ -683,7 +861,6 @@ class GovernanceCuaProxy {
       try {
         msg = JSON.parse(line);
       } catch {
-        // Fail-closed upstream protocol-corruption policy: never assign malformed JSON to an arbitrary single request
         this._failAllPendingUpstream(
           'MALFORMED_UPSTREAM_RESPONSE',
           'Upstream stream emitted malformed JSON; correlation lost across pending operations.'
@@ -691,18 +868,74 @@ class GovernanceCuaProxy {
         this.stop();
         return;
       }
-      if (msg.id !== undefined && this.pending.has(msg.id)) {
-        const entry = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        entry.resolve(msg);
-      } else {
+
+      if (msg.id !== undefined) {
+        if (this.pending.has(msg.id)) {
+          const entry = this.pending.get(msg.id);
+          this.pending.delete(msg.id);
+          clearTimeout(entry.timer);
+          entry.resolve(msg);
+          continue;
+        }
+        if (this.expiredRequests.has(msg.id)) {
+          const expired = this.expiredRequests.get(msg.id);
+          this.expiredRequests.delete(msg.id);
+          try {
+            if (this._hasValidAuditConfig()) {
+              this.writeAuditRecord({
+                phase: 'diagnostic',
+                auditRequestId: expired.auditRequestId || null,
+                operation: 'late_upstream_response',
+                tool: expired.method || null,
+                policyDecision: 'INFO',
+                resultClassification: RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
+                errorCode: 'LATE_UPSTREAM_RESPONSE',
+                expiredKind: expired.kind,
+                responseId: msg.id
+              });
+            }
+          } catch {
+            // non-recursive diagnostic
+          }
+          continue;
+        }
+
+        // Unknown response ID: never forward to client; record anomaly and enforce threshold
+        this.unknownResponseCount += 1;
+        try {
+          if (this._hasValidAuditConfig()) {
+            this.writeAuditRecord({
+              phase: 'diagnostic',
+              operation: 'unknown_upstream_response',
+              tool: null,
+              policyDecision: 'REFUSE',
+              resultClassification: RESULT_CLASSIFICATIONS.ERROR,
+              errorCode: 'UNKNOWN_UPSTREAM_RESPONSE_ID',
+              responseId: msg.id,
+              unknownResponseCount: this.unknownResponseCount
+            });
+          }
+        } catch {
+          // non-recursive diagnostic
+        }
+        if (this.unknownResponseCount >= MAX_UNKNOWN_UPSTREAM_RESPONSES) {
+          this._failAllPendingUpstream(
+            'UPSTREAM_PROTOCOL_ANOMALY',
+            'Repeated unknown upstream response IDs observed; terminating desynchronized stream.'
+          );
+          this.stop();
+          return;
+        }
+        continue;
+      }
+
+      if (typeof msg.method === 'string') {
         this.onClientMessage(msg);
       }
     }
   }
 
-  _sendUpstream(msg, timeoutMs = this.upstreamTimeoutMs) {
+  _sendUpstream(msg, timeoutMs = this.upstreamTimeoutMs, meta = {}) {
     if (this.upstreamCorrupted) {
       return Promise.reject(new Error(`UPSTREAM_STREAM_CORRUPTED: ${this.upstreamCorruptionReason}`));
     }
@@ -717,12 +950,21 @@ class GovernanceCuaProxy {
         return Promise.reject(new Error(`UPSTREAM_TRANSPORT_ERROR: ${err && err.message ? err.message : String(err)}`));
       }
     }
+    const isInternal = Boolean(meta.isInternal);
+    const auditRequestId = meta.auditRequestId || null;
+    const methodLabel = meta.method || (msg.params && msg.params.name) || msg.method || null;
+
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(msg.id);
-        reject(new Error(`UPSTREAM_TIMEOUT: Upstream timeout for ${msg.method || 'request'} id=${msg.id}`));
+        this._recordExpiredRequest(msg.id, {
+          kind: isInternal ? 'internal' : 'client',
+          auditRequestId,
+          method: methodLabel
+        });
+        reject(new Error(`UPSTREAM_TIMEOUT: Upstream timeout for ${methodLabel || 'request'} id=${msg.id}`));
       }, timeoutMs);
-      this.pending.set(msg.id, { resolve, reject, timer });
+      this.pending.set(msg.id, { resolve, reject, timer, isInternal, auditRequestId, method: methodLabel });
       try {
         this.child.stdin.write(JSON.stringify(msg) + '\n');
       } catch (err) {
@@ -805,7 +1047,7 @@ class GovernanceCuaProxy {
       id: this.internalIdCounter,
       method: 'tools/call',
       params: { name: 'list_windows', arguments: {} }
-    }, 10000);
+    }, Math.min(10000, this.upstreamTimeoutMs), { isInternal: true, method: 'internal:list_windows' });
     if (resp && resp.result) {
       const wins = parseWindowsFromToolResult(resp.result);
       this._updateWindowCache(wins);
@@ -987,10 +1229,6 @@ class GovernanceCuaProxy {
   async handleClientMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
 
-    // Notifications (no id): in background-only mode, only explicit protocol notifications are allowed.
-    // Allowed protocol notifications (notifications/initialized, notifications/cancelled) are intentionally
-    // outside operation audit coverage. Unauthorized notifications are refused, never forwarded, and audited;
-    // if audit persistence fails, the proxy transitions to auditDegraded.
     if (msg.id === undefined) {
       if (this.mode === 'background-only' && !ALLOWED_BACKGROUND_NOTIFICATIONS.has(msg.method)) {
         const auditRequestId = crypto.randomUUID();
@@ -1041,7 +1279,6 @@ class GovernanceCuaProxy {
         return;
       }
 
-      // Check persisted degraded marker if not already flagged in memory
       if (!this.auditDegraded && this.auditLog) {
         this._loadPersistedIncidentOnStartup();
       }
@@ -1052,8 +1289,14 @@ class GovernanceCuaProxy {
           -32007,
           RESULT_CLASSIFICATIONS.ERROR,
           'AUDIT_DEGRADED',
-          'Proxy is in audit-degraded state after an audit persistence failure; run --recover-audit-degraded before resuming.',
-          { driverInvoked: false, auditDegraded: true, auditRequestId, incident: this.pendingAuditIncident }
+          `Proxy is in audit-degraded state (${this.auditDegradedState || AUDIT_DEGRADED_STATES.PERSISTENCE_UNAVAILABLE}); run --recover-audit-degraded before resuming.`,
+          {
+            driverInvoked: false,
+            auditDegraded: true,
+            auditDegradedState: this.auditDegradedState,
+            auditRequestId,
+            incident: this.pendingAuditIncident
+          }
         ));
         return;
       }
@@ -1206,7 +1449,11 @@ class GovernanceCuaProxy {
 
       let upstreamResp;
       try {
-        upstreamResp = await this._sendUpstream(msg);
+        upstreamResp = await this._sendUpstream(msg, this.upstreamTimeoutMs, {
+          isInternal: false,
+          auditRequestId,
+          method: toolName
+        });
       } catch (err) {
         const hostAfterErr = this.probeHostStateFn();
         const san = sanitizeErrorCodeAndDetail(err);
@@ -1228,7 +1475,7 @@ class GovernanceCuaProxy {
           cursorAfter: hostAfterErr ? { x: hostAfterErr.cursorX, y: hostAfterErr.cursorY } : null
         });
         if (!termAudit.ok) {
-          this._enterAuditDegraded({
+          const deg = this._enterAuditDegraded({
             auditRequestId,
             tool: toolName,
             failedAtUtc: new Date().toISOString(),
@@ -1241,8 +1488,14 @@ class GovernanceCuaProxy {
             -32006,
             RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
             'POST_AUDIT_WRITE_FAILED',
-            `Upstream failed (${san.errorCode}) and terminal audit write failed (${termAudit.detail}); action outcome is uncertain and proxy is now audit-degraded.`,
-            { phase: 'terminal_error', driverInvoked: true, auditDegraded: true, auditRequestId }
+            `Upstream failed (${san.errorCode}) and terminal audit write failed (${termAudit.detail}); proxy entered ${deg.state}.`,
+            {
+              phase: 'terminal_error',
+              driverInvoked: true,
+              auditDegraded: true,
+              auditDegradedState: deg.state,
+              auditRequestId
+            }
           ));
           return;
         }
@@ -1311,7 +1564,7 @@ class GovernanceCuaProxy {
         cursorAfter: hostAfter ? { x: hostAfter.cursorX, y: hostAfter.cursorY } : null
       });
       if (!postAudit.ok) {
-        this._enterAuditDegraded({
+        const deg = this._enterAuditDegraded({
           auditRequestId,
           tool: toolName,
           failedAtUtc: new Date().toISOString(),
@@ -1323,8 +1576,14 @@ class GovernanceCuaProxy {
           -32006,
           RESULT_CLASSIFICATIONS.OUTCOME_UNKNOWN,
           'POST_AUDIT_WRITE_FAILED',
-          `Driver operation may have already executed, and post-execution audit persistence failed (${postAudit.detail}). Proxy is now audit-degraded.`,
-          { phase: 'post_exec', driverInvoked: true, auditDegraded: true, auditRequestId }
+          `Driver operation may have already executed, and post-execution audit persistence failed (${postAudit.detail}); proxy entered ${deg.state}.`,
+          {
+            phase: 'post_exec',
+            driverInvoked: true,
+            auditDegraded: true,
+            auditDegradedState: deg.state,
+            auditRequestId
+          }
         ));
         return;
       }
@@ -1335,7 +1594,10 @@ class GovernanceCuaProxy {
 
     let upstreamResp;
     try {
-      upstreamResp = await this._sendUpstream(msg);
+      upstreamResp = await this._sendUpstream(msg, this.upstreamTimeoutMs, {
+        isInternal: false,
+        method: msg.method || null
+      });
     } catch (err) {
       const san = sanitizeErrorCodeAndDetail(err);
       this.onClientMessage(this._errorResponse(
@@ -1405,7 +1667,10 @@ module.exports = {
   RESTRICTED_INTERACTION_TOOLS,
   BACKGROUND_ONLY_TOOLS,
   RESULT_CLASSIFICATIONS,
+  AUDIT_DEGRADED_STATES,
+  RECOVERY_STATUSES,
   classifyToolResult,
+  findUnresolvedAuditPreExecs,
   getIncidentFilePath,
   runOperationalAuditRecovery,
   parseCliArgs,
