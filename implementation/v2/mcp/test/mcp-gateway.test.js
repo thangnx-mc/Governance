@@ -640,3 +640,83 @@ describe('GOV-P1-3-R2: Strict Entry Budget & Incomplete Scan Signaling', () => {
     }
   });
 });
+
+describe('GOV-P1-3-R3: Root Accessibility & Dangling Symlink Classification', () => {
+  test('R3.1: detects inaccessible top-level scan roots even when existsSync returns false, while skipping genuinely missing roots', async () => {
+    const tmp = makeTmpDir('gov-p1-3-r3-roots-');
+    try {
+      const { projRoot, core } = setupFixture(tmp);
+      const reportsDir = path.join(projRoot, 'reports');
+
+      // 1. Inaccessible top-level reports root where existsSync returns false and lstatSync throws EACCES
+      const inaccessibleGw = createMcpGateway(core, {
+        fsOps: {
+          ...fs,
+          existsSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(reportsDir).toLowerCase()) {
+              return false;
+            }
+            return fs.existsSync(p);
+          },
+          lstatSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(reportsDir).toLowerCase()) {
+              const err = new Error(`EACCES: ${p}`);
+              err.code = 'EACCES';
+              throw err;
+            }
+            return fs.lstatSync(p);
+          },
+        },
+      });
+      const incRes = await inaccessibleGw.callToolWithTimeout('list_reports', { projectId: 'gov-test' });
+      assert.equal(incRes.ok, true);
+      assert.equal(incRes.truncated, true);
+      assert.equal(incRes.truncationReason, 'SCAN_INCOMPLETE');
+      assert.equal(incRes.scanErrors.length, 1);
+      assert.equal(incRes.scanErrors[0].relativePath, 'reports');
+      assert.equal(incRes.scanErrors[0].code, 'PATH_INACCESSIBLE');
+
+      // 2. Genuinely missing optional reports root -> skipped cleanly with truncated=false, scanErrors=[]
+      const noReportsRoot = path.join(tmp, 'proj-no-reports');
+      fs.mkdirSync(path.join(noReportsRoot, 'docs'), { recursive: true });
+      fs.writeFileSync(path.join(noReportsRoot, 'docs', 'README.md'), '# Docs\n', 'utf8');
+      core.registry.registerProject({
+        projectId: 'no-reports-proj',
+        name: 'No Reports',
+        canonicalRootPath: noReportsRoot,
+        allowedReadRoots: ['docs', 'reports'],
+      });
+      const missingRes = await createMcpGateway(core).callToolWithTimeout('list_reports', { projectId: 'no-reports-proj' });
+      assert.equal(missingRes.ok, true);
+      assert.equal(missingRes.count, 0);
+      assert.equal(missingRes.truncated, false);
+      assert.equal(missingRes.truncationReason, null);
+      assert.deepEqual(missingRes.scanErrors, []);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('R3.2: treats DANGLING_SYMLINK_BLOCKED inside allowed root as intentional exclusion without SCAN_INCOMPLETE or target leakage', async () => {
+    const tmp = makeTmpDir('gov-p1-3-r3-dangling-');
+    try {
+      const { projRoot, core } = setupFixture(tmp);
+      const vanishTarget = path.join(tmp, 'secret-vanish-target');
+      fs.mkdirSync(vanishTarget, { recursive: true });
+      const danglingDoc = path.join(projRoot, 'docs', 'dangling-doc');
+      fs.symlinkSync(vanishTarget, danglingDoc, 'junction');
+      fs.rmdirSync(vanishTarget);
+
+      const gw = createMcpGateway(core);
+      const res = await gw.callToolWithTimeout('list_project_docs', { projectId: 'gov-test' });
+      assert.equal(res.ok, true);
+      assert.equal(res.truncated, false);
+      assert.equal(res.truncationReason, null);
+      assert.deepEqual(res.scanErrors, []);
+      assert.equal(res.files.some((f) => f.relativePath.includes('dangling-doc')), false);
+      assert.equal(JSON.stringify(res).includes(vanishTarget), false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

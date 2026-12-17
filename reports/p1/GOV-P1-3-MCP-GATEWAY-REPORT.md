@@ -1,18 +1,19 @@
-# GOV-P1-3 — Minimal MCP Gateway Implementation Report (`GOV-P1-3-R2` Updated)
+# GOV-P1-3 — Minimal MCP Gateway Implementation Report (`GOV-P1-3-R3` Updated)
 
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`  
 **GOV-P1-3 Baseline:** `36c571754999f1dce959f545698e7b266902f9ba` (`origin/main`)  
 **GOV-P1-3-R1 Baseline:** `a29a850f442425927f428fa02bbae7b5edda2ac4` (`origin/main`)  
 **GOV-P1-3-R2 Baseline:** `02ac45420a50e22be9b4cd74972eae0b06f356a0` (`origin/main`)  
+**GOV-P1-3-R3 Baseline:** `449b46495a5b043f9c584c5d19268c2851121374` (`origin/main`)  
 **Last Updated:** `2026-12-17`
 
 ---
 
 ## 1. Files Created / Modified
 - **Created (`implementation/v2/mcp/` — zero external npm dependencies):**
-  - `implementation/v2/mcp/src/mcp-gateway.js` — JSON-RPC 2.0 MCP Gateway (`createMcpGateway`) implementing `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, bounded tool timeouts, strict entry-budget directory traversal (`R1.1`/`R2.1`), incomplete-scan signaling (`R2.2`), aggregate `list_tasks` limit (`R1.2`), and the 9 allowlisted tools.
+  - `implementation/v2/mcp/src/mcp-gateway.js` — JSON-RPC 2.0 MCP Gateway (`createMcpGateway`) implementing `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, bounded tool timeouts, strict entry-budget directory traversal (`R1.1`/`R2.1`), incomplete-scan & top-level root inspection (`R2.2`/`R3.1`), `DANGLING_SYMLINK_BLOCKED` exclusion (`R3.2`), aggregate `list_tasks` limit (`R1.2`), and the 9 allowlisted tools.
   - `implementation/v2/mcp/src/mcp-stdio-server.js` — Stdio MCP server entrypoint (`startStdioServer`) compatible with `tunnel-client-runtime.exe run --mcp.command ... --mcp.stdio-failure-policy=exit`.
-  - `implementation/v2/mcp/test/mcp-gateway.test.js` — 9 automated test cases across 3 `describe` suites covering all 12 required areas plus `R1` and `R2` regressions.
+  - `implementation/v2/mcp/test/mcp-gateway.test.js` — 11 automated test cases across 4 `describe` suites covering all 12 required areas plus `R1`, `R2`, and `R3` regressions.
   - `implementation/v2/mcp/README.md` — Module overview and test command.
 - **Updated:**
   - `docs/operations/MCP-ACCESS-POLICY.md` — Updated Section 1 status to reflect implemented local Gateway/stdio server vs. pending `GOV-P1-4` tunnel & ChatGPT Web verification (`R1.4`).
@@ -48,7 +49,7 @@
 
 ## 4. Transport, Process Lifecycle & Timeout Limits
 - **Stdio Transport (`mcp-stdio-server.js`):** Newline-delimited JSON-RPC 2.0 (`2025-06-18`, `2025-03-26`, `2024-11-05`) over `stdin`/`stdout`. `stdout` is strictly reserved for JSON-RPC responses; diagnostics go to `stderr`. Graceful shutdown on `stdin` EOF, `SIGINT`, and `SIGTERM`.
-- **Bounds & Timeout Semantics (`R1.1`–`R1.3`, `R2.1`–`R2.2`):** `DEFAULT_TOOL_TIMEOUT_MS = 25000`, `MAX_TOOL_TIMEOUT_MS = 30000` (leaving `90 s` margin below the `120 s` hosted tunnel deadline; never assumes progress notifications extend it). The timeout enforces a response deadline via `Promise.race()` returning `{ ok: false, code: "TOOL_TIMEOUT" }` and passes an `AbortSignal` to cooperative async operations; synchronous filesystem syscalls cannot be preempted mid-syscall by `AbortController`. `MAX_READ_FILE_BYTES = 131072` (`128 KB`), `MAX_LIST_ITEMS = 200` (aggregate `tasks.length + inbox.length <= limit` on `list_tasks`), `DEFAULT_MAX_TRAVERSAL_DIRS = 100`, `DEFAULT_MAX_TRAVERSAL_ENTRIES = 2000` (strict `entriesScanned <= maxEntries` with no uncounted lookahead; exact exhaustion without EOF conservatively sets `truncated: true`), `MAX_SCAN_ERRORS = 20` (sanitized relative paths + error codes on `SCAN_INCOMPLETE`; intentionally excluded symlinks/prohibited paths are skipped without appearing in `scanErrors`), `MAX_RPC_LINE_BYTES = 262144` (`256 KB`).
+- **Bounds & Timeout Semantics (`R1.1`–`R1.3`, `R2.1`–`R2.2`, `R3.1`–`R3.2`):** `DEFAULT_TOOL_TIMEOUT_MS = 25000`, `MAX_TOOL_TIMEOUT_MS = 30000` (leaving `90 s` margin below the `120 s` hosted tunnel deadline; never assumes progress notifications extend it). The timeout enforces a response deadline via `Promise.race()` returning `{ ok: false, code: "TOOL_TIMEOUT" }` and passes an `AbortSignal` to cooperative async operations; synchronous filesystem syscalls cannot be preempted mid-syscall by `AbortController`. `MAX_READ_FILE_BYTES = 131072` (`128 KB`), `MAX_LIST_ITEMS = 200` (aggregate `tasks.length + inbox.length <= limit` on `list_tasks`), `DEFAULT_MAX_TRAVERSAL_DIRS = 100`, `DEFAULT_MAX_TRAVERSAL_ENTRIES = 2000` (strict `entriesScanned <= maxEntries` with no uncounted lookahead; exact exhaustion without EOF conservatively sets `truncated: true`), `MAX_SCAN_ERRORS = 20` (sanitized relative paths + error codes on `SCAN_INCOMPLETE`; top-level `subRoots` are inspected via `validateReadablePath` + `inspectPathExistence` so inaccessible roots report `SCAN_INCOMPLETE` while genuinely missing optional roots are skipped; intentionally excluded symlinks/prohibited paths including `DANGLING_SYMLINK_BLOCKED` are skipped without appearing in `scanErrors` or triggering `SCAN_INCOMPLETE`), `MAX_RPC_LINE_BYTES = 262144` (`256 KB`).
 - **Observability:** Logs metadata-only `mcp_tool_invoked` audit events (`toolName`, `ok`, `code`, `submissionSource`) via `core.store.appendAudit()`.
 
 ---
@@ -58,8 +59,8 @@ Command:
 ```powershell
 node --test implementation/v2/core/test/core-foundation.test.js implementation/v2/core/test/evidence-collector.test.js implementation/v2/mcp/test/mcp-gateway.test.js implementation/browser-extension/test/extension.test.js
 ```
-- **Total:** `52` passed, `0` failed, `0` skipped, `0` cancelled (`21` suites).
-  - `mcp-gateway.test.js`: `9/9` passed across 3 `describe` suites (including `GOV-P1-3-R2` strict `entriesScanned <= maxEntries` spy verification, conservative exact-exhaustion `truncated=true`, `SCAN_INCOMPLETE` + bounded relative-path `scanErrors` on `EACCES`/`EIO`, excluded symlinks, `R1` bounded traversal & aggregate `list_tasks` limits, and spawned `mcp-stdio-server.js` child-process `stdout`/`stderr` & EOF shutdown).
+- **Total:** `54` passed, `0` failed, `0` skipped, `0` cancelled (`22` suites).
+  - `mcp-gateway.test.js`: `11/11` passed across 4 `describe` suites (including `GOV-P1-3-R3` inaccessible top-level root `SCAN_INCOMPLETE` + genuinely missing root skip and `DANGLING_SYMLINK_BLOCKED` exclusion, `R2` entry-budget spy & `SCAN_INCOMPLETE`, `R1` bounded traversal & aggregate `list_tasks` limits, and spawned `mcp-stdio-server.js` child-process `stdout`/`stderr` & EOF shutdown).
   - `core-foundation.test.js`: `17/17` passed.
   - `evidence-collector.test.js`: `13/13` passed.
   - `extension.test.js`: `13/13` passed (legacy sanity).

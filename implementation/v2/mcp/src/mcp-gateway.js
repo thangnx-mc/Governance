@@ -4,7 +4,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { sanitizeEvidenceValue, EVIDENCE_CATEGORIES } = require('../../core/src/evidence-collector');
+const { sanitizeEvidenceValue, inspectPathExistence, EVIDENCE_CATEGORIES } = require('../../core/src/evidence-collector');
 
 const PROTOCOL_VERSION = '2025-06-18';
 const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', PROTOCOL_VERSION]);
@@ -24,6 +24,7 @@ const INTENTIONALLY_EXCLUDED_PATH_CODES = Object.freeze(new Set([
   'PROHIBITED_PATH',
   'PATH_OUTSIDE_ALLOWED_ROOTS',
   'SYMLINK_ESCAPE_BLOCKED',
+  'DANGLING_SYMLINK_BLOCKED',
   'PATH_TRAVERSAL_BLOCKED',
 ]));
 
@@ -236,7 +237,6 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
 
   const statSync = typeof fsOps.statSync === 'function' ? fsOps.statSync.bind(fsOps) : fs.statSync;
   const opendirSync = typeof fsOps.opendirSync === 'function' ? fsOps.opendirSync.bind(fsOps) : fs.opendirSync;
-  const existsSync = typeof fsOps.existsSync === 'function' ? fsOps.existsSync.bind(fsOps) : fs.existsSync;
 
   function recordScanError(relPath, code) {
     truncated = true;
@@ -253,15 +253,8 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
   }
 
   for (const sub of subRoots) {
-    if (!sub || typeof sub !== 'string') continue;
-    const candidate = path.resolve(project.canonicalRootPath, sub);
-    try {
-      if (existsSync(candidate)) {
-        queue.push(sub);
-      }
-    } catch (err) {
-      recordScanError(sub, (err && err.code) || 'PATH_INSPECTION_FAILED');
-    }
+    if (!sub || typeof sub !== 'string' || !sub.trim()) continue;
+    queue.push({ relPath: sub, isTopLevelRoot: true });
   }
 
   while (queue.length > 0) {
@@ -281,7 +274,7 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
       break;
     }
 
-    const relDir = queue.shift();
+    const { relPath: relDir, isTopLevelRoot } = queue.shift();
     let validatedDir;
     try {
       validatedDir = registry.validateReadablePath(project.projectId, relDir);
@@ -291,8 +284,17 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
       }
       continue;
     }
-    if (!validatedDir.exists) {
-      recordScanError(relDir, 'DISAPPEARED_DURING_SCAN');
+    const dirExistence = inspectPathExistence(validatedDir.resolvedPath, fsOps);
+    if (dirExistence.status === 'ABSENT') {
+      if (!isTopLevelRoot) {
+        recordScanError(relDir, 'DISAPPEARED_DURING_SCAN');
+      }
+      continue;
+    }
+    if (dirExistence.status === 'ERROR') {
+      if (!INTENTIONALLY_EXCLUDED_PATH_CODES.has(dirExistence.code)) {
+        recordScanError(relDir, dirExistence.code);
+      }
       continue;
     }
     let stat;
@@ -367,7 +369,7 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
         continue;
       }
       if (entry.isDirectory()) {
-        queue.push(childRel);
+        queue.push({ relPath: childRel, isTopLevelRoot: false });
       } else if (entry.isFile()) {
         try {
           const fstat = statSync(validatedChild.resolvedPath);
