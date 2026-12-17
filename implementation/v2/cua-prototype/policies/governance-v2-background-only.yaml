@@ -67,4 +67,5 @@ deny:
     - browser_pointer
     - page
     - zoom
+    # Deprecated upstream (cua-driver 0.76.7) and desktop-wide (no pid/window_id scoping):
     - get_accessibility_tree

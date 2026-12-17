@@ -21,6 +21,10 @@ Antigravity Desktop Agent (MCP Client)
   - Refuses `bring_to_front`, `set_window_frame`, `invoke_menu`, `delivery_mode: "foreground"`, `foreground_fallback: true`, and `scope: "desktop"|"global"`.
   - Confines `screenshot_out_file` to `--allow-screenshot-dir` (`FILESYSTEM_MUTATION_FORBIDDEN`).
   - Refuses clicks on protected Owner approval controls (`Approve Selected`, `Reject Selected`).
+  - Validates every nested step in `run_steps` independently (tool allowlist, OS process identity, window ownership, background safety args, and approval protection) and blocks `app`/`window` string overrides (`STEP_TARGET_OVERRIDE_FORBIDDEN`).
+  - Enforces fail-closed pre/post-execution audit persistence (`AUDIT_WRITE_FAILED` aborts before driver invocation).
+  - Separates `COMMAND_ACCEPTED` (mutating actions) from `CONFIRMED` (independent read-back/verified observation).
+  - Excludes `get_accessibility_tree` (deprecated upstream in `cua-driver 0.76.7` and desktop-wide without `pid`/`window_id` scoping).
   - Denies `launch_app`, `kill_app`, `run_script`, `get_desktop_state`, `clipboard_*`, `install_*`, `browser_*`.
 
 ## Runtime Binary Location (Not Committed to Git)

@@ -38,6 +38,8 @@ const RESTRICTED_INTERACTION_TOOLS = new Set([
   'run_steps'
 ]);
 
+// Note: get_accessibility_tree is intentionally excluded because in cua-driver 0.76.7
+// it is deprecated and desktop-wide (no pid/window_id parameters).
 const BACKGROUND_ONLY_TOOLS = new Set([
   'list_apps',
   'list_windows',
@@ -86,10 +88,33 @@ const WINDOW_TARGETED_TOOLS = new Set([
   'run_steps'
 ]);
 
+const MUTATING_INTERACTION_TOOLS = new Set([
+  'click',
+  'double_click',
+  'right_click',
+  'type_text',
+  'press_key',
+  'set_value',
+  'scroll',
+  'run_steps',
+  'bring_to_front',
+  'set_window_frame',
+  'invoke_menu'
+]);
+
 const PROTECTED_APPROVAL_LABELS = [
   'Approve Selected',
   'Reject Selected'
 ];
+
+const RESULT_CLASSIFICATIONS = Object.freeze({
+  COMMAND_ACCEPTED: 'COMMAND_ACCEPTED',
+  CONFIRMED: 'CONFIRMED',
+  UNVERIFIABLE: 'UNVERIFIABLE',
+  SUSPECTED_NOOP: 'SUSPECTED_NOOP',
+  REFUSED: 'REFUSED',
+  ERROR: 'ERROR'
+});
 
 function normalizeProcessName(name) {
   return String(name || '')
@@ -202,6 +227,44 @@ function indexTokensFromWindowStateResult(result, tokenMap) {
   }
 }
 
+function classifyToolResult(toolName, args, upstreamResp, fsOps = fs) {
+  if (!upstreamResp || upstreamResp.error || (upstreamResp.result && upstreamResp.result.isError)) {
+    return RESULT_CLASSIFICATIONS.ERROR;
+  }
+
+  const text = Array.isArray(upstreamResp.result?.content)
+    ? upstreamResp.result.content.filter((c) => c && c.type === 'text').map((c) => c.text).join('\n')
+    : '';
+  const sc = upstreamResp.result?.structuredContent || {};
+
+  if (text.includes('"unverifiable"') || sc.effect === 'unverifiable' || sc.status === 'unknown') {
+    return RESULT_CLASSIFICATIONS.UNVERIFIABLE;
+  }
+
+  if (MUTATING_INTERACTION_TOOLS.has(toolName)) {
+    // Mutating actions alone only prove command acceptance; independent read-back is required for CONFIRMED.
+    return RESULT_CLASSIFICATIONS.COMMAND_ACCEPTED;
+  }
+
+  if (toolName === 'get_window_state' && args && args.screenshot_out_file) {
+    try {
+      const st = fsOps.statSync(args.screenshot_out_file);
+      return st && st.size > 0 ? RESULT_CLASSIFICATIONS.CONFIRMED : RESULT_CLASSIFICATIONS.UNVERIFIABLE;
+    } catch {
+      return RESULT_CLASSIFICATIONS.UNVERIFIABLE;
+    }
+  }
+
+  if (toolName === 'verify_state') {
+    if (sc.matched === true || sc.verified === true || text.toLowerCase().includes('verified')) {
+      return RESULT_CLASSIFICATIONS.CONFIRMED;
+    }
+    return RESULT_CLASSIFICATIONS.UNVERIFIABLE;
+  }
+
+  return RESULT_CLASSIFICATIONS.CONFIRMED;
+}
+
 function parseCliArgs(argv) {
   const opts = {
     mode: 'readonly',
@@ -276,15 +339,17 @@ class GovernanceCuaProxy {
     this.driverHome = options.driverHome;
     this.policyFile = options.policyFile;
     this.auditLog = options.auditLog || null;
+    this.auditFs = options.auditFs || fs;
     this.spawnFn = options.spawnFn || spawn;
     this.inspectProcessFn = options.inspectProcessFn || defaultInspectProcessIdentity;
     this.probeHostStateFn = options.probeHostStateFn || (this.probeHostState ? defaultProbeHostState : () => null);
     this.child = null;
     this.pending = new Map();
     this.internalIdCounter = 900000;
-    this.windowCache = new Map(); // key: `${pid}:${window_id}` -> window metadata
-    this.processIdentityCache = new Map(); // key: pid -> { pid, processName, executablePath, creationDate, verifiedAtMs }
-    this.tokenLabelCache = new Map(); // key: `${snapshotId}:${idx}` -> line description
+    this.windowCache = new Map();
+    this.processIdentityCache = new Map();
+    this.tokenLabelCache = new Map();
+    this.auditInitialized = false;
     this.stdoutBuf = '';
     this.onClientMessage = options.onClientMessage || ((msg) => {
       process.stdout.write(JSON.stringify(msg) + '\n');
@@ -297,23 +362,55 @@ class GovernanceCuaProxy {
     return RESTRICTED_INTERACTION_TOOLS;
   }
 
-  audit(entry) {
-    if (!this.auditLog) return;
+  validateAuditWritable() {
+    if (!this.auditLog) return { ok: true };
+    if (typeof this.auditLog !== 'string' || !this.auditLog.trim() || this.auditLog.includes('\0')) {
+      return { ok: false, errorCode: 'AUDIT_WRITE_FAILED', detail: 'Invalid audit log path.' };
+    }
     try {
-      fs.mkdirSync(path.dirname(this.auditLog), { recursive: true });
-      fs.appendFileSync(this.auditLog, JSON.stringify({
+      const dir = path.dirname(this.auditLog);
+      this.auditFs.mkdirSync(dir, { recursive: true });
+      const fd = this.auditFs.openSync(this.auditLog, 'a');
+      this.auditFs.closeSync(fd);
+      this.auditInitialized = true;
+      return { ok: true };
+    } catch (err) {
+      this.auditInitialized = false;
+      return {
+        ok: false,
+        errorCode: 'AUDIT_WRITE_FAILED',
+        detail: `Audit path initialization failed: ${err && err.message ? err.message : String(err)}`
+      };
+    }
+  }
+
+  writeAuditRecord(entry) {
+    if (!this.auditLog) return { ok: true };
+    const initCheck = this.auditInitialized ? { ok: true } : this.validateAuditWritable();
+    if (!initCheck.ok) return initCheck;
+    try {
+      const line = JSON.stringify({
         timestamp: new Date().toISOString(),
         auditLayer: 'proxy',
         mode: this.mode,
         ...entry
-      }) + '\n', 'utf8');
-    } catch {
-      // Never crash proxy on audit append failure
+      }) + '\n';
+      this.auditFs.appendFileSync(this.auditLog, line, 'utf8');
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        errorCode: 'AUDIT_WRITE_FAILED',
+        detail: `Audit write failed: ${err && err.message ? err.message : String(err)}`
+      };
     }
   }
 
   start() {
     if (this.child) return;
+    if (this.auditLog) {
+      this.validateAuditWritable();
+    }
     const env = {
       ...process.env,
       CUA_DRIVER_RS_HOME: this.driverHome,
@@ -325,14 +422,19 @@ class GovernanceCuaProxy {
     });
     this.child.stdout.on('data', (chunk) => this._onUpstreamData(chunk));
     this.child.stderr.on('data', (chunk) => {
-      this.audit({
-        operation: 'driver_stderr',
-        tool: null,
-        policyDecision: 'INFO',
-        resultClassification: 'INFO',
-        errorCode: null,
-        detail: chunk.toString('utf8').trim().slice(0, 300)
-      });
+      // Non-recursive diagnostic logging: ignore write failures on stderr diagnostics
+      try {
+        this.writeAuditRecord({
+          operation: 'driver_stderr',
+          tool: null,
+          policyDecision: 'INFO',
+          resultClassification: 'INFO',
+          errorCode: null,
+          detail: chunk.toString('utf8').trim().slice(0, 300)
+        });
+      } catch {
+        // never recurse
+      }
     });
     this.child.on('exit', (code, signal) => {
       for (const [id, entry] of this.pending.entries()) {
@@ -473,6 +575,7 @@ class GovernanceCuaProxy {
   }
 
   _checkBackgroundSafetyArgs(toolName, args) {
+    if (!args || typeof args !== 'object') return { ok: true };
     const scope = String(args.scope || '').toLowerCase();
     if (scope === 'desktop' || scope === 'global') {
       return { ok: false, reason: 'DESKTOP_SCOPE_FORBIDDEN', detail: 'Desktop-wide pointer/keyboard scope is disallowed.' };
@@ -508,43 +611,23 @@ class GovernanceCuaProxy {
       }
     }
 
-    if (toolName === 'run_steps' && Array.isArray(args.steps)) {
-      const allowedSet = this._allowedToolsSet();
-      for (const step of args.steps) {
-        if (!step || !allowedSet.has(step.tool)) {
-          return { ok: false, reason: 'STEP_TOOL_FORBIDDEN', detail: `Nested step tool '${step && step.tool}' is not allowed in ${this.mode} mode.` };
-        }
-        if (step.args) {
-          const nestedCheck = this._checkBackgroundSafetyArgs(step.tool, step.args);
-          if (!nestedCheck.ok) return nestedCheck;
-        }
-      }
-    }
-
     return { ok: true };
   }
 
-  async _validateTargetArgs(toolName, args) {
-    const argCheck = this._checkBackgroundSafetyArgs(toolName, args);
-    if (!argCheck.ok) return argCheck;
-
-    const pid = args.pid !== undefined ? Number(args.pid) : null;
-    const wid = args.window_id !== undefined ? args.window_id : null;
+  async _validateSingleWindowTarget(toolName, pid, wid) {
     if (!Number.isFinite(pid)) {
       return { ok: false, reason: 'MISSING_TARGET_PID', detail: `Tool '${toolName}' requires an explicit allowlisted pid.` };
     }
 
-    // Step 1: Verify real OS process identity + executable path (fail-closed)
     const procCheck = this._verifyProcessIdentity(pid);
     if (!procCheck.ok) {
       return { ok: false, reason: procCheck.reason, detail: procCheck.detail, identity: procCheck.identity };
     }
 
-    // Step 2: Verify window ownership & title allowlist
-    let rec = wid !== null ? this.windowCache.get(`${pid}:${String(wid)}`) : null;
+    let rec = wid !== null && wid !== undefined ? this.windowCache.get(`${pid}:${String(wid)}`) : null;
     if (!rec) {
       await this._refreshWindows();
-      if (wid !== null) {
+      if (wid !== null && wid !== undefined) {
         rec = this.windowCache.get(`${pid}:${String(wid)}`);
       } else {
         for (const v of this.windowCache.values()) {
@@ -575,6 +658,68 @@ class GovernanceCuaProxy {
     return { ok: true, target: rec, identity: procCheck.identity };
   }
 
+  async _validateTargetArgs(toolName, args) {
+    const argCheck = this._checkBackgroundSafetyArgs(toolName, args);
+    if (!argCheck.ok) return argCheck;
+
+    const outerPid = args.pid !== undefined ? Number(args.pid) : null;
+    const outerWid = args.window_id !== undefined ? args.window_id : null;
+    const outerCheck = await this._validateSingleWindowTarget(toolName, outerPid, outerWid);
+    if (!outerCheck.ok) return outerCheck;
+
+    if (toolName === 'run_steps') {
+      if (args.app !== undefined || args.window !== undefined) {
+        return {
+          ok: false,
+          reason: 'STEP_TARGET_OVERRIDE_FORBIDDEN',
+          detail: 'run_steps app/window string target overrides are forbidden; specify explicit allowlisted pid/window_id.',
+          identity: outerCheck.identity
+        };
+      }
+      if (!Array.isArray(args.steps) || args.steps.length === 0) {
+        return { ok: false, reason: 'INVALID_RUN_STEPS', detail: 'run_steps requires a non-empty steps array.', identity: outerCheck.identity };
+      }
+      const allowedSet = this._allowedToolsSet();
+      for (let i = 0; i < args.steps.length; i += 1) {
+        const step = args.steps[i];
+        const stepTool = step && step.tool;
+        const stepArgs = (step && step.args && typeof step.args === 'object') ? step.args : {};
+        if (!stepTool || stepTool === 'run_steps' || !allowedSet.has(stepTool)) {
+          return {
+            ok: false,
+            reason: (this.mode === 'background-only' && FOREGROUND_ACTIVATION_TOOLS.has(stepTool))
+              ? 'FOREGROUND_ACTIVATION_FORBIDDEN'
+              : 'STEP_TOOL_FORBIDDEN',
+            detail: `Nested step[${i}] tool '${stepTool}' is not allowed in ${this.mode} mode.`,
+            identity: outerCheck.identity
+          };
+        }
+        if (stepArgs.app !== undefined || stepArgs.window !== undefined) {
+          return {
+            ok: false,
+            reason: 'STEP_TARGET_OVERRIDE_FORBIDDEN',
+            detail: `Nested step[${i}] app/window string overrides are forbidden.`,
+            identity: outerCheck.identity
+          };
+        }
+        const stepSafety = this._checkBackgroundSafetyArgs(stepTool, stepArgs);
+        if (!stepSafety.ok) {
+          return { ...stepSafety, identity: outerCheck.identity };
+        }
+        if (WINDOW_TARGETED_TOOLS.has(stepTool)) {
+          const effPid = stepArgs.pid !== undefined ? Number(stepArgs.pid) : outerPid;
+          const effWid = stepArgs.window_id !== undefined ? stepArgs.window_id : outerWid;
+          const stepTargetCheck = await this._validateSingleWindowTarget(stepTool, effPid, effWid);
+          if (!stepTargetCheck.ok) {
+            return stepTargetCheck;
+          }
+        }
+      }
+    }
+
+    return outerCheck;
+  }
+
   _refusalResponse(id, reason, detail, extra = {}) {
     return {
       jsonrpc: '2.0',
@@ -582,7 +727,19 @@ class GovernanceCuaProxy {
       error: {
         code: -32003,
         message: `REFUSED [${reason}]: ${detail}`,
-        data: { status: 'REFUSED', reason, detail, ...extra }
+        data: { status: RESULT_CLASSIFICATIONS.REFUSED, reason, detail, ...extra }
+      }
+    };
+  }
+
+  _auditErrorResponse(id, detail) {
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32004,
+        message: `ERROR [AUDIT_WRITE_FAILED]: ${detail}`,
+        data: { status: RESULT_CLASSIFICATIONS.ERROR, reason: 'AUDIT_WRITE_FAILED', detail }
       }
     };
   }
@@ -606,13 +763,14 @@ class GovernanceCuaProxy {
             ? 'FOREGROUND_ACTIVATION_FORBIDDEN'
             : 'TOOL_NOT_ALLOWLISTED';
         const detail = `Tool '${toolName}' is refused under mode='${this.mode}'.`;
-        this.audit({
+        this.writeAuditRecord({
+          phase: 'refused',
           operation: `tools/call:${toolName}`,
           tool: toolName,
           targetProcessIdentity: args.pid ? { pid: args.pid, verified: false } : null,
           targetWindowHandle: args.window_id ?? null,
           policyDecision: 'REFUSE',
-          resultClassification: 'REFUSED',
+          resultClassification: RESULT_CLASSIFICATIONS.REFUSED,
           errorCode: reason,
           verificationEvidenceRef: null,
           fgPidBefore: null,
@@ -629,13 +787,14 @@ class GovernanceCuaProxy {
         const check = await this._validateTargetArgs(toolName, args);
         verifiedIdentity = check.identity || null;
         if (!check.ok) {
-          this.audit({
+          this.writeAuditRecord({
+            phase: 'refused',
             operation: `tools/call:${toolName}`,
             tool: toolName,
             targetProcessIdentity: verifiedIdentity,
             targetWindowHandle: args.window_id ?? null,
             policyDecision: 'REFUSE',
-            resultClassification: 'REFUSED',
+            resultClassification: RESULT_CLASSIFICATIONS.REFUSED,
             errorCode: check.reason,
             verificationEvidenceRef: null,
             fgPidBefore: null,
@@ -648,7 +807,28 @@ class GovernanceCuaProxy {
         }
       }
 
+      // Fail-closed mandatory pre-execution audit check BEFORE sending any allowed call to driver
       const hostBefore = this.probeHostStateFn();
+      const preAudit = this.writeAuditRecord({
+        phase: 'pre_exec',
+        operation: `tools/call:${toolName}`,
+        tool: toolName,
+        targetProcessIdentity: verifiedIdentity,
+        targetWindowHandle: args.window_id ?? null,
+        policyDecision: 'ALLOW',
+        resultClassification: 'COMMAND_PENDING',
+        errorCode: null,
+        verificationEvidenceRef: args.screenshot_out_file || null,
+        fgPidBefore: hostBefore ? hostBefore.fgPid : null,
+        fgPidAfter: null,
+        cursorBefore: hostBefore ? { x: hostBefore.cursorX, y: hostBefore.cursorY } : null,
+        cursorAfter: null
+      });
+      if (!preAudit.ok) {
+        this.onClientMessage(this._auditErrorResponse(msg.id, preAudit.detail));
+        return;
+      }
+
       const upstreamResp = await this._sendUpstream(msg);
       const hostAfter = this.probeHostStateFn();
 
@@ -678,14 +858,16 @@ class GovernanceCuaProxy {
         indexTokensFromWindowStateResult(upstreamResp.result, this.tokenLabelCache);
       }
 
-      const hasErr = Boolean(upstreamResp && (upstreamResp.error || (upstreamResp.result && upstreamResp.result.isError)));
-      this.audit({
+      const classification = classifyToolResult(toolName, args, upstreamResp);
+      const hasErr = classification === RESULT_CLASSIFICATIONS.ERROR;
+      const postAudit = this.writeAuditRecord({
+        phase: 'post_exec',
         operation: `tools/call:${toolName}`,
         tool: toolName,
         targetProcessIdentity: verifiedIdentity,
         targetWindowHandle: args.window_id ?? null,
         policyDecision: 'ALLOW',
-        resultClassification: hasErr ? 'ERROR' : 'CONFIRMED',
+        resultClassification: classification,
         errorCode: hasErr ? (upstreamResp.error?.message || 'UPSTREAM_TOOL_ERROR') : null,
         verificationEvidenceRef: args.screenshot_out_file || null,
         fgPidBefore: hostBefore ? hostBefore.fgPid : null,
@@ -693,6 +875,11 @@ class GovernanceCuaProxy {
         cursorBefore: hostBefore ? { x: hostBefore.cursorX, y: hostBefore.cursorY } : null,
         cursorAfter: hostAfter ? { x: hostAfter.cursorX, y: hostAfter.cursorY } : null
       });
+      if (!postAudit.ok) {
+        this.onClientMessage(this._auditErrorResponse(msg.id, postAudit.detail));
+        return;
+      }
+
       this.onClientMessage(upstreamResp);
       return;
     }
@@ -754,6 +941,8 @@ module.exports = {
   READONLY_TOOLS,
   RESTRICTED_INTERACTION_TOOLS,
   BACKGROUND_ONLY_TOOLS,
+  RESULT_CLASSIFICATIONS,
+  classifyToolResult,
   parseCliArgs,
   parseWindowsFromToolResult,
   isPathInsideDir

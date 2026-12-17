@@ -86,3 +86,25 @@ Evidence: [acceptance-results.json](evidence/gov-cua-integration-01/acceptance-r
 - Minimized Governance V2 windows (`IsIconic`) cannot be captured by `WGC`.
 - Antigravity Desktop requires an MCP server reload or restart to pick up the newly added `governance-cua-background` entry in-session.
 - Same-user OS processes share the Owner's Windows security principal; proxy enforcement governs the MCP tool channel, not an agent with unrestricted OS shell access.
+
+---
+
+## 7. `GOV-CUA-INTEGRATION-01-R1` Corrective Hardening & Live MCP Verification
+
+**R1 Baseline:** `782512142592ea88692f628e0db103409a3e06ad`
+
+1. **Nested `run_steps` Independent Target Validation (P1):** Every step in `run_steps` now independently validates tool allowlist, OS process identity (`processName` + canonical `executablePath`), window ownership/title, background safety args, and protected Owner approval controls; nested `run_steps` recursion and `app`/`window` string target overrides are refused (`STEP_TARGET_OVERRIDE_FORBIDDEN`) before any call reaches `cua-driver`.
+2. **Fail-Closed Audit Persistence (P1):** `validateAuditWritable()` and `writeAuditRecord()` replace silent `catch {}` handling. Allowed `tools/call` operations write a `pre_exec` (`COMMAND_PENDING`) record *before* `_sendUpstream()` and a `post_exec` record *after*; any initialization, permission, append, or disk error returns `AUDIT_WRITE_FAILED` (`-32004`) and aborts driver execution.
+3. **Result Classification Separation (P1):**
+   - `COMMAND_ACCEPTED`: mutating actions (`click`, `double_click`, `right_click`, `type_text`, `press_key`, `set_value`, `scroll`, `run_steps`) upon upstream acceptance without independent read-back.
+   - `CONFIRMED`: read-only observations (`list_windows`, `get_window_state` with verified non-empty screenshot file, `verify_state` with matched/verified result).
+   - `UNVERIFIABLE`: missing screenshot evidence, `effect: "unverifiable"`, or `status: "unknown"`.
+   - `REFUSED` / `ERROR`: policy refusals (`-32003`) / upstream or audit errors (`-32004`).
+4. **Accessibility Tool Allowlist Decision (P2):** `get_accessibility_tree` remains **excluded** from `BACKGROUND_ONLY_TOOLS` and `governance-v2-background-only.yaml` because `cua-driver 0.76.7` marks it `DEPRECATED` and desktop-wide (`{ session }` only, no `pid`/`window_id` scoping).
+5. **Live Antigravity MCP Verification (P2):** Without interrupting the Owner's session, invoked the live registered `governance-cua-background` MCP server (`call_mcp_tool`) against an isolated `GovernanceV2Desktop.exe --data-dir <temp>` (`pid=33848`, `window_id=34015500`):
+   - `list_windows` -> discovered `GovernanceV2Desktop.exe`.
+   - `get_window_state` -> read Dashboard UIA tree (`snapshot_id=s00000001`).
+   - `click` (`s00000001:6`, `Projects`) -> `get_window_state` read-back confirmed `CUA Demo Project` / `cua-demo-proj` (`snapshot_id=s00000002`).
+   - `click` (`s00000002:5`, `Dashboard`) -> `get_window_state` read-back confirmed clean revert to `Dashboard` (`snapshot_id=s00000003`).
+   - Foreground PID (`32056`) remained unchanged across all live MCP invocations, and `%LOCALAPPDATA%\Governance\cua-prototype\audit\proxy-audit.jsonl` recorded all 6 live operations.
+   - *Reload Note:* Antigravity's already-running `governance-cua-background` child process (`node.exe` `10588`) was launched before `R1` edits; reloading MCP servers via **Additional Options (...) > MCP Servers** (or restarting Antigravity Desktop) will load the `R1` proxy code in-session.
