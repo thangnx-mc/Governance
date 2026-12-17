@@ -27,6 +27,8 @@ const SERVER_OWNED_FIELDS = new Set([
   'approvedPrincipal',
   'approvedBy',
   'approvedAtUtc',
+  'rejectedAtUtc',
+  'rejectionReason',
   'status',
   'payloadHash',
 ]);
@@ -356,11 +358,67 @@ function createTaskInbox(coreStore, projectRegistry, ownerSidManager, options = 
     }
   }
 
+  function rejectInboxTask(projectId, taskId, { confirm, approvalSource = 'owner-desktop', reason = '' } = {}) {
+    if (confirm !== true) {
+      return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit Owner confirmation is required.' };
+    }
+    if (approvalSource !== 'owner-desktop') {
+      return { ok: false, statusCode: 403, code: 'APPROVAL_CHANNEL_FORBIDDEN', error: 'Rejections are only permitted via local owner-desktop.' };
+    }
+
+    try {
+      return coreStore.withLock(() => {
+        let principal;
+        try {
+          principal = ownerSidManager.verifyLocalApprovalPrincipal();
+        } catch (err) {
+          coreStore.appendAudit('inbox_rejection_denied', { projectId, taskId, code: err.code || 'OWNER_SID_UNVERIFIED' });
+          return { ok: false, statusCode: 403, code: err.code || 'OWNER_SID_UNVERIFIED', error: err.message };
+        }
+
+        const col = coreStore.readCollection('inbox');
+        const item = col.submissions.find((s) => s.projectId === projectId && s.taskId === taskId);
+        if (!item) {
+          return { ok: false, statusCode: 404, code: 'SUBMISSION_NOT_FOUND', error: 'Task Inbox submission not found.' };
+        }
+        if (item.status !== 'INBOX_PENDING_OWNER_APPROVAL') {
+          return { ok: false, statusCode: 409, code: 'INVALID_STATUS_TRANSITION', error: `Cannot reject submission in status ${item.status}.` };
+        }
+
+        const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 500) : '';
+        item.status = 'REJECTED_BY_OWNER';
+        item.approvalSource = principal.approvalSource;
+        item.approvedPrincipal = principal.approvedPrincipal;
+        item.approvedBy = principal.approvedBy;
+        item.rejectedAtUtc = nowIsoFn();
+        item.rejectionReason = cleanReason || 'Rejected by Owner.';
+        coreStore.writeCollection('inbox', col);
+
+        coreStore.appendAudit('inbox_submission_rejected', {
+          projectId: item.projectId,
+          taskId: item.taskId,
+          approvalSource: item.approvalSource,
+          approvedPrincipal: item.approvedPrincipal,
+          approvedBy: item.approvedBy,
+          status: item.status,
+        });
+
+        return { ok: true, statusCode: 200, submission: item };
+      });
+    } catch (err) {
+      if (err && err.code === 'STORE_LOCK_TIMEOUT') {
+        return { ok: false, statusCode: 409, code: 'STORE_LOCK_TIMEOUT', error: err.message };
+      }
+      throw err;
+    }
+  }
+
   return {
     validateSubmissionPayload,
     submitTask,
     listSubmissions,
     approveInboxTask,
+    rejectInboxTask,
   };
 }
 

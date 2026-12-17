@@ -1,27 +1,27 @@
 # Target Architecture
 
 **Owner:** Project Owner  
-**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`[PROPOSED — PENDING REVIEW & OWNER APPROVAL]`).  
-**Status:** `AUTHORITATIVE — P1-R6 TARGET ARCHITECTURE`  
+**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3` approved, `P1-5` Desktop MVP implemented pending review).  
+**Status:** `AUTHORITATIVE — GOV-P1-R6 APPROVED`  
 **Last Updated:** `2026-12-17`
 
 ---
 
 > [!IMPORTANT]
-> This document describes the **target architecture** (not yet implemented). The current runnable system is the frozen v1 architecture in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
+> `GOV-P1-1` (Core), `GOV-P1-2` (Local Evidence), and `GOV-P1-3` (Minimal MCP Gateway) are implemented and Owner-approved; `GOV-P1-5` (`.NET 10 WPF` Desktop Workspace MVP under `implementation/v2/desktop/`) is implemented pending review. The frozen v1 runtime remains isolated in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
 
 ## 1. MVP Vertical Slice Topology (`P1`)
 
 ```text
 +-------------------------------------------------------------------+
-| Governance Desktop MVP (Windows, Direct Launch — No Login Screen) |
-|  - Projects & Docs | Task Kanban & Inbox | Local Evidence | MCP   |
+| Governance V2 Desktop MVP (.NET 10 WPF — Direct Launch, No Login) |
+|  - Dashboard | Projects | Docs | Tasks/Inbox | Evidence | MCP | Act|
 +---------------------------------+---------------------------------+
-                                  | Local In-Process / Loopback IPC
+                                  | Private Local Stdio Core Bridge
 +---------------------------------v---------------------------------+
 | Governance Core (`%LOCALAPPDATA%\Governance\v2\`)                 |
 |  - Project Registry (canonical paths) & Task Inbox Validator      |
-|  - Local Evidence Collector (OBSERVED/NOT_OBSERVED/UNKNOWN/STALE/ERROR)
+|  - Local Evidence Collector (PRESENT/ABSENT/UNKNOWN/STALE/ERROR)  |
 |  - Minimal MCP Gateway (Primary: stdio via tunnel-client run --mcp.command;
 |    Conditional Fallback: 127.0.0.1:<port>/mcp Streamable HTTP + OAuth)
 +----------------+---------------------------------+----------------+
