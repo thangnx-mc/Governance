@@ -10,7 +10,7 @@
 | Phase | Name | Goal | Status |
 |---|---|---|---|
 | **P0 / P0-C1** | **Reset, Complete Workspace Audit & Canonical Docs (`GOV-RESET-P0`, `GOV-RESET-P0-C1/R1/R2`)** | Inventory repo/runtime (`b111a67`..`dc78c64`), reconstruct canonical `docs/`, freeze legacy `implementation/`, archive legacy docs/reports, establish `.gitignore` | `APPROVED & CLOSED` |
-| **P1** | **MVP Architecture & Vertical Slice (Desktop MVP + Minimal MCP Gateway + Local Evidence)** | Direct-launch Desktop MVP, Project Registry, Task Inbox (server-derived identity/timestamp), Local Evidence (`OBSERVED`/`NOT_OBSERVED`/`UNKNOWN`/`STALE`/`ERROR`), Streamable HTTP MCP Gateway + OpenAI Secure MCP Tunnel (preferred, gated by `GOV-P1-0`) or HTTPS fallback | `ACTIVE (GOV-P1-R1 ARCHITECTURE)` |
+| **P1** | **MVP Architecture & Vertical Slice (Desktop MVP + Minimal MCP Gateway + Local Evidence)** | Direct-launch Desktop MVP, Project Registry, Task Inbox (server-derived `submissionSource`/`submittedBy`/`submittedAtUtc`), Local Evidence (`OBSERVED`/`NOT_OBSERVED`/`UNKNOWN`/`STALE`/`ERROR`), stdio MCP Gateway + OpenAI Secure MCP Tunnel (preferred, gated by `GOV-P1-0`) or HTTPS fallback | `ACTIVE (GOV-P1-R3 ARCHITECTURE)` |
 | **P2** | **Multi-Provider AI Workspace & Role Orchestration** | Multi-provider conversations, configurable roles (`Orchestrator`, `Planner`, `Researcher`, `Executor`, `Reviewer`, `Tester`, `Auditor`), CLI/Desktop adapters | `PLANNED` |
 | **P3** | **Token, Context, Quota & Cost Telemetry** | Usage aggregation, context-pressure alerts, quota/cost dashboards | `PLANNED` |
 | **P4** | **Policy Automation & Optional Notification Extension** | Policy-gated automation, Owner approval rules, optional wakeup-only Browser Extension | `PLANNED` |

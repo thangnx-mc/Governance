@@ -2,7 +2,7 @@
 
 **Owner:** Project Owner  
 **Purpose:** Authoritative technical contracts for the `GOV-P1` MVP vertical slice (Project Registry, Task Inbox, Minimal MCP Gateway, Local Evidence, ChatGPT Web connectivity, authentication, and threat model).  
-**Status:** `AUTHORITATIVE — P1-R1 ARCHITECTURE (PENDING REVIEW & OWNER APPROVAL)`  
+**Status:** `AUTHORITATIVE — P1-R3 ARCHITECTURE (PENDING REVIEW & OWNER APPROVAL)`  
 **Last Updated:** `2026-12-17`
 
 ---
@@ -47,10 +47,11 @@ ChatGPT Web submits proposed tasks to the Task Inbox; Governance validates the s
 | `acceptanceCriteria` | string[] | At least 1 verifiable criterion |
 
 ### 2.2 Server-Owned Fields (Never Trusted From Caller)
-- `submittedBy`: Derived strictly server-side from the authenticated principal (e.g., `chatgpt-web-tunnel:<tunnel_id>`, `chatgpt-web-oauth:<client_id>`, or `owner-desktop`). Callers can **never** claim Owner privileges via payload fields.
+- `submissionSource`: Identifies the **delivery channel/tunnel** (e.g., `chatgpt-web-tunnel:<tunnel_id>`, `chatgpt-web-oauth`, or `owner-desktop`). A `tunnel_id` identifies the routing tunnel only; it does **not** prove the identity of an individual ChatGPT user or Owner.
+- `submittedBy`: Records an authenticated individual actor **only when actually verified** (e.g., `owner-desktop` for local Desktop UI, or a verified OAuth subject on the public-HTTPS fallback). On the primary stdio `tunnel-client` path (which has no HTTP `Authorization`-header forwarding hop), individual human identity cannot be verified, so Governance sets `submittedBy = "UNKNOWN_ACTOR"`.
 - `submittedAtUtc`: Generated server-side in ISO-8601 UTC.
-- `status`: Always initialized server-side to `INBOX_PENDING_OWNER_APPROVAL` (never auto-executes).
-- **Strict Rejection Rule:** Any caller payload supplying `submittedBy`, `submittedAtUtc`, `status`, `approvedBy`, or any unknown field MUST be rejected fail-closed (`400 VALIDATION_FAILED`, field error code `FORBIDDEN_SERVER_OWNED_FIELD` or `UNKNOWN_FIELD`) and audit-logged.
+- `status`: Always initialized server-side to `INBOX_PENDING_OWNER_APPROVAL` (never auto-executes; Owner approval is mandatory before execution).
+- **Strict Rejection Rule:** Any caller payload supplying `submissionSource`, `submittedBy`, `submittedAtUtc`, `status`, `approvedBy`, or any unknown field MUST be rejected fail-closed (`400 VALIDATION_FAILED`, field error code `FORBIDDEN_SERVER_OWNED_FIELD` or `UNKNOWN_FIELD`) and audit-logged.
 
 ### 2.3 Limits & Idempotency
 - **Payload & Rate Limits:** Max request body `32 KB`; max `10` submissions/minute; max `50` pending `INBOX_PENDING_OWNER_APPROVAL` items.
@@ -62,7 +63,7 @@ ChatGPT Web submits proposed tasks to the Task Inbox; Governance validates the s
 
 ## 3. Minimal MCP Gateway Contract
 
-- **Primary Local Transport (OpenAI Secure MCP Tunnel):** **Stdio MCP** spawned by `tunnel-client-runtime.exe --mcp-command` (no listening localhost port and no local OAuth server required).
+- **Primary Local Transport (OpenAI Secure MCP Tunnel):** **Stdio MCP** spawned by `tunnel-client-runtime.exe` using runtime flag `--mcp.command` (or `MCP_COMMAND` env var) and `--mcp.stdio-failure-policy=exit` (no listening localhost port and no local OAuth server required). Note: `--mcp-command` is `init` profile-generation syntax only, not the runtime execution flag.
 - **Conditional Fallback Transport (Public HTTPS Tunnel Only):** **Streamable HTTP** (`POST`/`GET` at `/mcp`) bound strictly to `127.0.0.1:<port>` with OAuth 2.1 + PKCE.
 - **Allowlisted Tools (9 Total — Zero Arbitrary File Write/Delete, Zero Command Execution):**
 
@@ -99,7 +100,7 @@ Governance collects bounded local evidence explicitly (never fabricated or infer
 
 ### 5.1 Authoritative OpenAI Evidence
 - **Help Center (`https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt`):** Custom MCP servers on ChatGPT Web are available for **ChatGPT Business, Enterprise, and Edu** workspaces (admin permission `Create plugins with MCPs` / Developer Mode). Under **Connection**, ChatGPT Web supports **either** a public **HTTPS** MCP endpoint URL **or** **`Tunnel`** (OpenAI Secure MCP Tunnel via `tunnel_id`).
-- **Official Tunnel Client (`https://github.com/openai/tunnel-client`, `docs/onboarding.md`, `docs/permissions.md`, `docs/connectors.md`):** Customer-run outbound-only agent connecting local MCP servers (`--mcp-server-url` or `--mcp-command`) to `/v1/mcp/{tunnel_id}` over outbound HTTPS (`port 443` to `api.openai.com` / `mtls.api.openai.com`). Official Windows `amd64`/`arm64` binaries (`tunnel-client-runtime.exe`) exist.
+- **Official Tunnel Client (`https://github.com/openai/tunnel-client`, `docs/onboarding.md`, `docs/permissions.md`, `docs/connectors.md`):** Customer-run outbound-only agent connecting local MCP servers (`--mcp.server-url` / `--mcp.command` or `MCP_COMMAND` at runtime; `--mcp-command` during `init`) to `/v1/mcp/{tunnel_id}` over outbound HTTPS (`port 443` to `api.openai.com` / `mtls.api.openai.com`). Official Windows `amd64`/`arm64` binaries (`tunnel-client-runtime.exe`) exist.
 
 ### 5.2 Tunnel Options Comparison
 
@@ -114,15 +115,17 @@ Governance collects bounded local evidence explicitly (never fabricated or infer
 | **Security & Failure Modes** | No public URL exposed; OpenAI brokers access; fails closed on key expiry or network drop | Exposes public `/mcp` URL (requires Governance OAuth 2.1); Quick URL changes on restart | Exposes public `*.ts.net/mcp` (requires Governance OAuth 2.1) |
 
 ### 5.3 Pre-Implementation Feasibility Gate (`GOV-P1-0`)
-- **`GOV-P1-0` Dependency Scope:** `GOV-P1-0` is a prerequisite **only for `GOV-P1-4`** (ChatGPT Web E2E). Once `GOV-P1-R2` architecture is approved, `GOV-P1-1`, `GOV-P1-2`, `GOV-P1-3`, and `GOV-P1-5` may proceed without waiting for `GOV-P1-0`.
+- **`GOV-P1-0` Dependency Scope:** `GOV-P1-0` is a prerequisite **only for `GOV-P1-4`** (ChatGPT Web E2E). Once `GOV-P1-R3` architecture is approved, `GOV-P1-1`, `GOV-P1-2`, `GOV-P1-3`, and `GOV-P1-5` may proceed without waiting for `GOV-P1-0`.
 - **Gate Check:** Verify without disclosing API keys or credentials in Git, reports, or chat: (1) Owner's ChatGPT workspace supports custom MCP connectors (`Create plugins with MCPs` / Developer Mode), and (2) Owner's OpenAI Platform Organization supports `Tunnels Read + Manage` / `Use`.
 - **If `GOV-P1-0` Fails:** Do **not** block local Core/Gateway/Desktop work (`GOV-P1-1`–`P1-3`, `P1-5`). Mark **only `GOV-P1-4`** (ChatGPT Web E2E) as `BLOCKED` and retain Cloudflare/Tailscale fallback or Git-only exchange.
 
 ### 5.4 Concrete Local Transport & Authentication Design
 1. **MCP Protocol Auth & ChatGPT Connector Modes:** `Connection: Tunnel` uses OpenAI workspace/tunnel brokering; public `HTTPS` URL mode uses OAuth 2.1.
-2. **Primary Path — Stdio MCP via `openai/tunnel-client --mcp-command`:**
-   - **Process Ownership & Single-Instance Rule:** Governance Core supervises a single `tunnel-client-runtime.exe` per `tunnel_id` (`Recreate` stop-before-start semantics; **zero** overlapping instances, as required for stdio session state). `tunnel-client` spawns `node.exe mcp-stdio-server.js` with `--mcp.stdio-failure-policy=exit` so child crashes exit cleanly for bounded supervisor restart.
-   - **Working Directory & Environment:** Working directory `%LOCALAPPDATA%\Governance\v2\`. `CONTROL_PLANE_API_KEY` and `CONTROL_PLANE_TUNNEL_ID` are loaded from DPAPI (`CurrentUser`) into `tunnel-client` environment **only** and scrubbed from the child `mcp-stdio-server.js` environment (which receives only an explicit allowlist: `SystemRoot`, `PATH`, `LOCALAPPDATA`, `GOVERNANCE_V2_DIR`, non-secret `GOVERNANCE_TUNNEL_ID` for server-derived `submittedBy`).
+2. **Primary Path — Stdio MCP via `openai/tunnel-client` (`--mcp.command` / `MCP_COMMAND`):**
+   - **Process Tree & Runtime Invocation:** `Governance Core → tunnel-client-runtime.exe → MCP stdio child (node.exe mcp-stdio-server.js)`. Runtime invocation:
+     `tunnel-client-runtime.exe --mcp.command "node <canonical-path>\mcp-stdio-server.js" --mcp.stdio-failure-policy=exit` (or equivalent `MCP_COMMAND` and `MCP_STDIO_FAILURE_POLICY=exit`).
+   - **Single-Instance & Supervision:** Governance Core supervises **one** active `tunnel-client-runtime.exe` per `tunnel_id` (`Recreate` stop-before-start semantics; **zero** overlapping instances). `--mcp.stdio-failure-policy=exit` ensures child crashes exit cleanly for bounded supervisor restart.
+   - **Working Directory & Environment:** Working directory `%LOCALAPPDATA%\Governance\v2\`. `CONTROL_PLANE_API_KEY` and `CONTROL_PLANE_TUNNEL_ID` are loaded from DPAPI (`CurrentUser`) into `tunnel-client` environment **only** and scrubbed from the child `mcp-stdio-server.js` environment (which receives only an explicit allowlist: `SystemRoot`, `PATH`, `LOCALAPPDATA`, `GOVERNANCE_V2_DIR`, non-secret `GOVERNANCE_TUNNEL_ID` for server-derived `submissionSource`).
    - **Health & Readiness:** `tunnel-client` readiness, child PID, and last heartbeat are written atomically to `%LOCALAPPDATA%\Governance\v2\mcp-health.json` for Local Evidence inspection.
    - **No Local OAuth Server:** Not required on the primary stdio `tunnel-client` path.
 3. **Conditional Fallback — Loopback Streamable HTTP + OAuth 2.1 + PKCE (Public HTTPS Tunnel Only):**

@@ -2,7 +2,7 @@
 
 **Owner:** Project Owner  
 **Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`[PROPOSED — PENDING REVIEW & OWNER APPROVAL]`).  
-**Status:** `AUTHORITATIVE — P1-R1 TARGET ARCHITECTURE`  
+**Status:** `AUTHORITATIVE — P1-R3 TARGET ARCHITECTURE`  
 **Last Updated:** `2026-12-17`
 
 ---
@@ -22,7 +22,7 @@
 | Governance Core (`%LOCALAPPDATA%\Governance\v2\`)                 |
 |  - Project Registry (canonical paths) & Task Inbox Validator      |
 |  - Local Evidence Collector (OBSERVED/NOT_OBSERVED/UNKNOWN/STALE/ERROR)
-|  - Minimal MCP Gateway (Primary: stdio via tunnel-client --mcp-command;
+|  - Minimal MCP Gateway (Primary: stdio via tunnel-client --mcp.command;
 |    Conditional Fallback: 127.0.0.1:<port>/mcp Streamable HTTP + OAuth)
 +----------------+---------------------------------+----------------+
                  |                                 |
