@@ -118,6 +118,22 @@ function sanitizeEvidenceValue(value) {
   return base;
 }
 
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+
+function parseStrictIsoUtc(value) {
+  if (typeof value !== 'string' || !ISO_UTC_RE.test(value)) {
+    return Number.NaN;
+  }
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) {
+    return Number.NaN;
+  }
+  if (new Date(ms).toISOString() !== value) {
+    return Number.NaN;
+  }
+  return ms;
+}
+
 function computeEvidenceHash(record) {
   const canonicalPayload = JSON.stringify({
     schemaVersion: record.schemaVersion,
@@ -215,7 +231,7 @@ function verifyEvidenceRecord(record) {
   if (!EVIDENCE_STATES.includes(record.state) || !EVIDENCE_STATES.includes(record.collectedState)) {
     return { ok: false, code: 'EVIDENCE_MALFORMED', reason: `Invalid evidence state or collectedState.` };
   }
-  const collectedMs = typeof record.collectedAtUtc === 'string' ? Date.parse(record.collectedAtUtc) : Number.NaN;
+  const collectedMs = parseStrictIsoUtc(record.collectedAtUtc);
   if (typeof record.evidenceId !== 'string' || !record.evidenceId || Number.isNaN(collectedMs)) {
     return { ok: false, code: 'EVIDENCE_MALFORMED', reason: 'Missing or invalid evidenceId / collectedAtUtc.' };
   }
@@ -236,11 +252,11 @@ function verifyEvidenceRecord(record) {
   ) {
     return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Missing or invalid freshness metadata.' };
   }
-  const expiresMs = Date.parse(record.freshness.expiresAtUtc);
+  const expiresMs = parseStrictIsoUtc(record.freshness.expiresAtUtc);
   if (Number.isNaN(expiresMs) || expiresMs !== collectedMs + record.freshness.ttlSeconds * 1000) {
     return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Freshness expiresAtUtc is inconsistent with collectedAtUtc and ttlSeconds.' };
   }
-  const evalMs = typeof record.freshness.evaluatedAtUtc === 'string' ? Date.parse(record.freshness.evaluatedAtUtc) : Number.NaN;
+  const evalMs = parseStrictIsoUtc(record.freshness.evaluatedAtUtc);
   if (Number.isNaN(evalMs) || evalMs < collectedMs) {
     return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Freshness evaluatedAtUtc is missing, malformed, or earlier than collectedAtUtc.' };
   }
@@ -299,7 +315,7 @@ function evaluateEvidenceFreshness(record, nowMs = Date.now()) {
     };
   }
 
-  const collectedMs = Date.parse(record.collectedAtUtc);
+  const collectedMs = parseStrictIsoUtc(record.collectedAtUtc);
   const expiresMs = collectedMs + record.freshness.ttlSeconds * 1000;
   const expired = nowMs > expiresMs;
   const evaluatedAtUtc = new Date(nowMs).toISOString();
@@ -331,6 +347,7 @@ function evaluateEvidenceFreshness(record, nowMs = Date.now()) {
 }
 
 function inspectPathExistence(targetPath, fsOps = fs) {
+  const statSync = typeof fsOps.statSync === 'function' ? fsOps.statSync.bind(fsOps) : fs.statSync;
   let anc;
   try {
     anc = resolveNearestExistingAncestor(targetPath, fsOps);
@@ -342,6 +359,23 @@ function inspectPathExistence(targetPath, fsOps = fs) {
     };
   }
   if (anc.remainingSegments.length > 0) {
+    let ancStat;
+    try {
+      ancStat = statSync(anc.realExistingPath);
+    } catch (err) {
+      return {
+        status: 'ERROR',
+        code: (err && err.code) || 'PATH_INACCESSIBLE',
+        message: (err && err.message) || 'Failed to stat resolved ancestor.',
+      };
+    }
+    if (!ancStat || typeof ancStat.isDirectory !== 'function' || !ancStat.isDirectory()) {
+      return {
+        status: 'ERROR',
+        code: 'ANCESTOR_NOT_DIRECTORY',
+        message: `Existing ancestor is not a directory: ${anc.realExistingPath}`,
+      };
+    }
     return { status: 'ABSENT' };
   }
   return { status: 'PRESENT', realPath: anc.effectiveRealPath };
@@ -1233,6 +1267,7 @@ module.exports = {
   DEFAULT_AUTHORIZED_PROCESS_ROOTS,
   DEFAULT_PROCESS_ALLOWLIST,
   EvidenceCollectorError,
+  parseStrictIsoUtc,
   sanitizeEvidenceValue,
   computeEvidenceHash,
   buildEvidenceRecord,

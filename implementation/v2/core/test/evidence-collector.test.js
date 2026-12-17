@@ -14,8 +14,10 @@ const {
   createCoreStore,
   createEvidenceCollector,
   createGovernanceCore,
+  computeEvidenceHash,
   verifyEvidenceRecord,
   evaluateEvidenceFreshness,
+  parseStrictIsoUtc,
 } = require('../src');
 
 function makeTmpDir(prefix = 'gov-p1-2-ev-') {
@@ -698,6 +700,127 @@ describe('GOV-P1-2-R2: Freshness Consistency & Dangling Parent Symlink Inspectio
       const res6 = eaccesAncCollector.collectRuntimeState();
       assert.equal(res6.state, 'ERROR');
       assert.equal(res6.error.code, 'PATH_INACCESSIBLE');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GOV-P1-2-R3: Non-Directory Ancestor & Strict ISO-8601 UTC Validation', () => {
+  test('1. Rejects non-directory dataDir and regular-file intermediate ancestors fail-closed while preserving ABSENT/dangling/EACCES', () => {
+    const tmp = makeTmpDir('gov-p1-2-r3-enotdir-');
+    try {
+      // 1. Existing dataDir is a regular file -> ERROR (ANCESTOR_NOT_DIRECTORY), never ABSENT
+      const regularFileDir = path.join(tmp, 'file-as-datadir');
+      fs.writeFileSync(regularFileDir, 'not-a-directory', 'utf8');
+      const fileDirStore = createCoreStore({ dataDir: regularFileDir });
+      const res1 = createEvidenceCollector(fileDirStore).collectRuntimeState();
+      assert.equal(res1.state, 'ERROR');
+      assert.equal(res1.error.code, 'ANCESTOR_NOT_DIRECTORY');
+
+      // 2. Intermediate ancestor is a regular file -> ERROR (ANCESTOR_NOT_DIRECTORY), never ABSENT
+      const fileAncestorStore = createCoreStore({ dataDir: path.join(regularFileDir, 'sub', 'v2') });
+      const res2 = createEvidenceCollector(fileAncestorStore).collectRuntimeState();
+      assert.equal(res2.state, 'ERROR');
+      assert.equal(res2.error.code, 'ANCESTOR_NOT_DIRECTORY');
+
+      // 3. Ordinary missing child under a valid directory -> ABSENT
+      const validParent = path.join(tmp, 'valid-parent');
+      fs.mkdirSync(validParent, { recursive: true });
+      const missingChildStore = createCoreStore({ dataDir: path.join(validParent, 'v2') });
+      assert.equal(createEvidenceCollector(missingChildStore).collectRuntimeState().state, 'ABSENT');
+
+      // 4. Existing dangling junction -> ERROR (DANGLING_SYMLINK_BLOCKED)
+      const vanishDir = path.join(tmp, 'vanish-r3');
+      fs.mkdirSync(vanishDir, { recursive: true });
+      const danglingJunc = path.join(tmp, 'dangling-r3');
+      fs.symlinkSync(vanishDir, danglingJunc, 'junction');
+      fs.rmdirSync(vanishDir);
+      const danglingStore = createCoreStore({ dataDir: path.join(danglingJunc, 'v2') });
+      const res4 = createEvidenceCollector(danglingStore).collectRuntimeState();
+      assert.equal(res4.state, 'ERROR');
+      assert.equal(res4.error.code, 'DANGLING_SYMLINK_BLOCKED');
+
+      // 5. Ancestor inspection EACCES -> ERROR (PATH_INACCESSIBLE)
+      const eaccesStore = createCoreStore({ dataDir: path.join(validParent, 'sub', 'v2') });
+      const eaccesCol = createEvidenceCollector(eaccesStore, {
+        fsOps: {
+          ...fs,
+          lstatSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(validParent).toLowerCase()) {
+              const err = new Error('Access denied');
+              err.code = 'EACCES';
+              throw err;
+            }
+            return fs.lstatSync(p);
+          },
+        },
+      });
+      const res5 = eaccesCol.collectRuntimeState();
+      assert.equal(res5.state, 'ERROR');
+      assert.equal(res5.error.code, 'PATH_INACCESSIBLE');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('2. Enforces strict ISO-8601 UTC timestamp format and rejects non-ISO, invalid-calendar, and missing timestamps', () => {
+    const tmp = makeTmpDir('gov-p1-2-r3-ts-');
+    try {
+      const nowMs = 1797800000000;
+      const store = createCoreStore({ dataDir: path.join(tmp, 'v2'), nowFn: () => new Date(nowMs).toISOString() });
+      store.initialize();
+      const collector = createEvidenceCollector(store, { nowMsFn: () => nowMs });
+      const base = collector.collectRuntimeState({ ttlSeconds: 60 });
+
+      // Valid generated UTC timestamps pass
+      assert.equal(Number.isNaN(parseStrictIsoUtc(base.collectedAtUtc)), false);
+      assert.equal(verifyEvidenceRecord(base).ok, true);
+
+      // Existing fresh/stale JSON round-trip and expiry boundary preserved
+      const atBoundary = evaluateEvidenceFreshness(base, nowMs + 60000);
+      assert.equal(atBoundary.state, 'PRESENT');
+      assert.equal(verifyEvidenceRecord(JSON.parse(JSON.stringify(atBoundary))).ok, true);
+
+      const stale = evaluateEvidenceFreshness(base, nowMs + 61000);
+      assert.equal(stale.state, 'STALE');
+      assert.equal(verifyEvidenceRecord(JSON.parse(JSON.stringify(stale))).ok, true);
+
+      // Non-ISO JS-parseable strings, invalid calendar dates, and missing timestamps must fail closed
+      const badTimestamps = [
+        'Dec 17, 2026 00:00:00 GMT',
+        '2026-12-17',
+        '2026-12-17T00:00:00+00:00',
+        '2026-12-17 00:00:00.000Z',
+        '2026-02-30T00:00:00.000Z',
+        '2026-04-31T00:00:00.000Z',
+        '2026-13-01T00:00:00.000Z',
+        '',
+        null,
+        undefined,
+      ];
+
+      for (const badTs of badTimestamps) {
+        // Check collectedAtUtc
+        const recCol = structuredClone(base);
+        if (badTs === undefined) delete recCol.collectedAtUtc;
+        else recCol.collectedAtUtc = badTs;
+        recCol.integrity.contentHash = computeEvidenceHash(recCol);
+        assert.equal(verifyEvidenceRecord(recCol).ok, false, `collectedAtUtc=${String(badTs)} should fail`);
+
+        // Check expiresAtUtc
+        const recExp = structuredClone(base);
+        if (badTs === undefined) delete recExp.freshness.expiresAtUtc;
+        else recExp.freshness.expiresAtUtc = badTs;
+        recExp.integrity.contentHash = computeEvidenceHash(recExp);
+        assert.equal(verifyEvidenceRecord(recExp).ok, false, `expiresAtUtc=${String(badTs)} should fail`);
+
+        // Check evaluatedAtUtc
+        const recEval = structuredClone(base);
+        if (badTs === undefined) delete recEval.freshness.evaluatedAtUtc;
+        else recEval.freshness.evaluatedAtUtc = badTs;
+        assert.equal(verifyEvidenceRecord(recEval).ok, false, `evaluatedAtUtc=${String(badTs)} should fail`);
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
