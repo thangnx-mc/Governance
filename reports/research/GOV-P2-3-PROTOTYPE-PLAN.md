@@ -6,7 +6,8 @@
 **Baseline Commit:** `39144ad40f31b3fd71bc2442d4ab67ab47d066dd`  
 **Research Baselines:** `reports/research/GOV-HERMES-INTEGRATION-RESEARCH-01.md` (R3) & `reports/environment/GOV-ENV-01-LOCAL-AI-HARDWARE-AUDIT.md`  
 **Date:** `2026-12-18`  
-**Status:** `GOV-P2-3 PROTOTYPE PLAN COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`
+**Remediation Pass:** `GOV-P2-3-R1` (Baseline: `b53be41a5bb042b7707b6a3ebcd47ea80bf9cd65`)  
+**Status:** `GOV-P2-3 PLAN R1 COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`
 
 > [!IMPORTANT]
 > **Planning-Only Deliverable:** This document defines the bounded execution plan for the `GOV-P2-3` spike. No prototype code was written, no Hermes environment or model was installed/downloaded, and no canonical `docs/`, `PHASE-PLAN.md`, or existing `implementation/v2/` modules were modified.
@@ -49,6 +50,13 @@ Every telemetry sample MUST carry `{ value, unit, source, timestampUtc, status: 
 | **6. Shared GPU Memory (`MiB`)** | `Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory` (`SharedUsage`) | DXGI `QueryVideoMemoryInfo(NON_LOCAL)` | **Reported separately; NEVER added to dedicated VRAM.** |
 | **7. Process-Attributable Memory** | `GetProcessMemoryInfo` / `Get-Process` (Working Set + Private Bytes) for Governance, Hermes PID, `llama-server` PID | `nvidia-smi --query-compute-apps=pid,used_gpu_memory` | Tracked only for verified Governance-owned PIDs. |
 
+**Strict Memory-Separation Rules:**
+- Physical RAM must never include pagefile capacity.
+- Commit Charge and Commit Limit must be reported and evaluated separately from physical RAM.
+- Pagefile allocation and usage must remain diagnostic metrics only.
+- Dedicated VRAM and Shared GPU Memory must remain strictly separate.
+- **No aggregated RAM number** (e.g., physical RAM + pagefile, or dedicated VRAM + shared GPU memory) may be used for admission decisions.
+
 ### 3.2 Fail-Closed Rules for `UNKNOWN` Metrics
 - If `physicalAvailRamMiB` or `commitHeadroomMiB` is `UNKNOWN`/`ERROR` → fail closed (`RESOURCE_BLOCKED`, `METRIC_UNAVAILABLE`).
 - If `dedicatedVramFreeMiB` is `UNKNOWN`/`ERROR` → block GPU offload (`GPU_VRAM_UNAVAILABLE`); permit CPU fallback only if CPU RAM + commit headroom gates are `OBSERVED` and pass.
@@ -58,8 +66,8 @@ All numeric thresholds below are **`[ESTIMATE]` initial engineering thresholds (
 
 | Mode / Quant | Hard Minimum (Below = `RESOURCE_BLOCKED`) | Warning Range | Healthy Range |
 | :--- | :--- | :--- | :--- |
-| **GPU Q4 (`1.7B Q4_K_M`, 4K Q8 KV)** | `< 2,000 MiB` free VRAM OR `< 1,800 MiB` phys RAM OR `< 2,000 MiB` commit headroom | `2,000–2,399 MiB` VRAM or `1,800–2,399 MiB` phys RAM | `>= 2,400 MiB` VRAM, `>= 2,400 MiB` phys RAM, `>= 2,500 MiB` commit |
-| **GPU Q8 (`1.7B Q8_0`, 4K Q8 KV)** | `< 2,600 MiB` free VRAM OR `< 1,800 MiB` phys RAM OR `< 2,000 MiB` commit headroom | `2,600–2,899 MiB` VRAM or `1,800–2,399 MiB` phys RAM | `>= 2,900 MiB` VRAM, `>= 2,400 MiB` phys RAM, `>= 2,500 MiB` commit |
+| **GPU Q4 (`1.7B Q4_K_M`, 4K Q8 KV)** | `< 2,000 MiB` free VRAM OR `< 1,800 MiB` phys RAM OR `< 2,000 MiB` commit headroom | `2,000–2,399 MiB` VRAM or `1,800–2,399 MiB` phys RAM or `2,000–2,499 MiB` commit headroom | `>= 2,400 MiB` VRAM, `>= 2,400 MiB` phys RAM, `>= 2,500 MiB` commit |
+| **GPU Q8 (`1.7B Q8_0`, 4K Q8 KV)** | `< 2,600 MiB` free VRAM OR `< 1,800 MiB` phys RAM OR `< 2,000 MiB` commit headroom | `2,600–2,899 MiB` VRAM or `1,800–2,399 MiB` phys RAM or `2,000–2,499 MiB` commit headroom | `>= 2,900 MiB` VRAM, `>= 2,400 MiB` phys RAM, `>= 2,500 MiB` commit |
 | **CPU Q4 (`-ngl 0`, `1.7B Q4_K_M`)** | `< 3,200 MiB` phys RAM OR `< 3,200 MiB` commit headroom | `3,200–3,599 MiB` phys RAM or commit | `>= 3,600 MiB` phys RAM AND `>= 3,600 MiB` commit |
 | **CPU Q8 (`-ngl 0`, `1.7B Q8_0`)** | `< 4,000 MiB` phys RAM OR `< 4,000 MiB` commit headroom | `4,000–4,399 MiB` phys RAM or commit | `>= 4,400 MiB` phys RAM AND `>= 4,400 MiB` commit |
 
@@ -70,6 +78,15 @@ All numeric thresholds below are **`[ESTIMATE]` initial engineering thresholds (
 2. **Mid-Startup Recheck:** Run after model weights + KV cache load and before declaring `READY`; if breached, abort cleanly and terminate **only** Governance-owned Job Object children (verified by PID + start time + executable path). **Never terminate or suspend Owner applications.**
 3. **Active Operation Guard:** Recheck before each inference turn; reject new work (`RESOURCE_BLOCKED_ACTIVE`) and cleanly unload Governance-owned children if safety floors breach.
 4. **Reclamation Honesty:** Stopping processes frees active private working sets and CUDA allocations, without claiming immediate reclamation of Windows Standby List / file-system cache.
+
+### 3.5 UI & Reporting Contract
+Every Resource Admission Controller evaluation and UI/diagnostic payload MUST emit structured, non-aggregated telemetry using the contract below:
+
+- **Per-Metric Envelope:** `{ value: number | null, unit: "MiB" | "pct" | "bool", source: string, timestampUtc: string, status: "OBSERVED" | "UNKNOWN" | "ERROR", errorCode: string | null, diagnosticOnly: boolean }`
+  - `value` MUST be `null` whenever `status` is `UNKNOWN` or `ERROR` (never fabricated or coerced to `0`).
+- **Admission Report Envelope:** `{ decision: "HEALTHY" | "WARNING" | "RESOURCE_BLOCKED", profile: string, evaluatedAtUtc: string, metrics: { physicalAvailRam, commitLimit, commitTotal, commitHeadroom, pagefileStatus, dedicatedVramFree, sharedGpuMemory, processMemory }, failedConditions: string[], warningConditions: string[] }`
+  - `pagefileStatus` and `sharedGpuMemory` MUST carry `diagnosticOnly: true`.
+  - UI views and JSON reports MUST render physical RAM, commit limit/charge/headroom, pagefile, dedicated VRAM, and shared GPU memory as distinct labeled fields and MUST NOT combine them into an aggregated RAM or VRAM total.
 
 ---
 
