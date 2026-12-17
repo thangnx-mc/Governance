@@ -95,6 +95,7 @@ function evaluateProfileSnapshot({
   nowMs,
   maxAgeMs = DEFAULT_MAX_AGE_MS,
   recoveryBuffers = null,
+  allowApproximateWmiCommit = false,
 }) {
   const spec = PROVISIONAL_THRESHOLDS[profile];
   if (!spec) {
@@ -126,6 +127,12 @@ function evaluateProfileSnapshot({
   const commitCheck = isValidObservedMetric(snapshot && snapshot.commitHeadroom, nowMs, maxAgeMs);
   if (!commitCheck.ok) {
     failedConditions.push(`commitHeadroom:${commitCheck.reason}`);
+  } else if (
+    !allowApproximateWmiCommit &&
+    snapshot.commitHeadroom &&
+    snapshot.commitHeadroom.semantics === 'wmi_approximate_not_exact_getperformanceinfo'
+  ) {
+    failedConditions.push('commitHeadroom:APPROXIMATE_WMI_COMMIT_NOT_AUTHORITATIVE');
   } else {
     const minReq = spec.commitMinMiB + ramBuf;
     if (commitCheck.value < minReq) {
@@ -222,6 +229,7 @@ function createResourceAdmissionController({
   maxAgeMs = DEFAULT_MAX_AGE_MS,
   allowOnWarning = true,
   allowCpuFallback = false,
+  allowApproximateWmiCommit = false,
   hysteresisConfig = {},
 } = {}) {
   if (typeof telemetryProvider !== 'function') {
@@ -260,6 +268,7 @@ function createResourceAdmissionController({
       nowMs,
       maxAgeMs,
       recoveryBuffers,
+      allowApproximateWmiCommit,
     });
     let activeProfile = profile;
     let fallbackFromProfile = null;
@@ -278,6 +287,7 @@ function createResourceAdmissionController({
         nowMs,
         maxAgeMs,
         recoveryBuffers,
+        allowApproximateWmiCommit,
       });
       if (cpuEval.decision !== HEALTH_DECISIONS.RESOURCE_BLOCKED) {
         fallbackFromProfile = profile;

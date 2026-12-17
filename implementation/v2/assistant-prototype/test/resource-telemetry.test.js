@@ -96,14 +96,17 @@ describe('Unit Tests (Mocked): Resource Telemetry', () => {
     assert.equal(isMetricFresh({ timestampUtc: 'not-a-date' }, nowMs, 15000), false);
   });
 
-  test('pagefile is diagnosticOnly and dedicated vs shared GPU / DXGI semantics are separated', () => {
+  test('pagefile is diagnosticOnly in verified MiB (Win32_PageFileUsage megabytes) and dedicated vs shared GPU / DXGI semantics are separated', () => {
     const pf = parsePagefileStatus({
       rawPagefiles: [{ Name: 'C:\\pagefile.sys', AllocatedBaseSize: 18432, CurrentUsage: 3500, PeakUsage: 5000 }],
       timestampUtc: TS,
     });
     assert.equal(pf.diagnosticOnly, true);
+    assert.equal(pf.unit, 'MiB');
+    assert.equal(pf.semantics, 'wmi_win32_pagefileusage_megabytes_verified');
     assert.equal(pf.totalAllocatedMiB, 18432);
     assert.equal(pf.totalCurrentUsageMiB, 3500);
+    assert.equal(pf.files[0].peakUsageMiB, 5000);
 
     const nv = parseDedicatedVram({
       nvidiaSmiStdout: 'NVIDIA GeForce RTX 3050 Ti Laptop GPU, 4096, 1004, 2959\n',
@@ -151,7 +154,7 @@ describe('Unit Tests (Mocked): Resource Telemetry', () => {
 });
 
 describe('Windows Host Integration: Live Telemetry', { skip: process.platform !== 'win32' }, () => {
-  test('collectWindowsTelemetry observes live Win32 RAM, Commit, Pagefile, GPU, and current Node PID', () => {
+  test('collectWindowsTelemetry prefers primary Win32 APIs and observes realistic pagefile MiB', () => {
     const snap = collectWindowsTelemetry({ trackedPids: [process.pid] });
     assert.equal(snap.physicalAvailRam.status, METRIC_STATUS.OBSERVED);
     assert.equal(snap.physicalAvailRam.source, 'win32:GlobalMemoryStatusEx');
@@ -163,6 +166,12 @@ describe('Windows Host Integration: Live Telemetry', { skip: process.platform !=
     assert.equal(snap.commitHeadroom.source, 'win32:GetPerformanceInfo');
 
     assert.equal(snap.pagefileStatus.diagnosticOnly, true);
+    assert.equal(snap.pagefileStatus.unit, 'MiB');
+    if (snap.pagefileStatus.status === METRIC_STATUS.OBSERVED && snap.physicalAvailRam.totalPhysicalMiB) {
+      // Cross-check: CommitLimit ≈ PhysicalTotal + PagefileAllocatedBaseSize (MiB)
+      const expectedPagefileMiB = snap.commitLimit.value - snap.physicalAvailRam.totalPhysicalMiB;
+      assert.ok(Math.abs(snap.pagefileStatus.totalAllocatedMiB - expectedPagefileMiB) < 512);
+    }
     assert.equal(snap.sharedGpuMemory.diagnosticOnly, true);
 
     assert.equal(snap.processMemory.status, METRIC_STATUS.OBSERVED);
@@ -170,5 +179,20 @@ describe('Windows Host Integration: Live Telemetry', { skip: process.platform !=
     assert.equal(snap.processMemory.processes[0].pid, process.pid);
     assert.ok(snap.processMemory.processes[0].workingSetMiB > 0);
     assert.ok(snap.processMemory.processes[0].privateBytesMiB > 0);
+  });
+
+  test('collectWindowsTelemetry actually invokes WMI fallback when primary Win32 memory APIs fail', () => {
+    const snap = collectWindowsTelemetry({
+      trackedPids: [process.pid],
+      forcePrimaryMemoryFailure: true,
+    });
+    assert.equal(snap.physicalAvailRam.status, METRIC_STATUS.OBSERVED);
+    assert.equal(snap.physicalAvailRam.source, 'wmi:Win32_OperatingSystem.FreePhysicalMemory');
+    assert.ok(snap.physicalAvailRam.value > 0);
+
+    assert.equal(snap.commitHeadroom.status, METRIC_STATUS.OBSERVED);
+    assert.equal(snap.commitHeadroom.source, 'wmi:Win32_OperatingSystem.FreeVirtualMemory');
+    assert.equal(snap.commitHeadroom.semantics, 'wmi_approximate_not_exact_getperformanceinfo');
+    assert.ok(snap.commitHeadroom.value > 0);
   });
 });

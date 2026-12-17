@@ -2,6 +2,7 @@
 
 const { spawn, execFileSync } = require('node:child_process');
 const path = require('node:path');
+const readline = require('node:readline');
 
 const SUPERVISOR_STATES = Object.freeze({
   STOPPED: 'STOPPED',
@@ -12,18 +13,32 @@ const SUPERVISOR_STATES = Object.freeze({
   FAILED: 'FAILED',
 });
 
+const PROCESS_INSPECT_STATUS = Object.freeze({
+  EXISTS: 'EXISTS',
+  NOT_FOUND: 'NOT_FOUND',
+  INSPECTION_ERROR: 'INSPECTION_ERROR',
+});
+
 const CLEANUP_OUTCOMES = Object.freeze({
   WORK_BLOCKED: 'WORK_BLOCKED',
   GRACEFUL_STOP_REQUESTED: 'GRACEFUL_STOP_REQUESTED',
   FORCED_TERMINATION: 'FORCED_TERMINATION',
   CLEANUP_VERIFIED: 'CLEANUP_VERIFIED',
   CLEANUP_FAILED: 'CLEANUP_FAILED',
+  CLEANUP_VERIFICATION_FAILED: 'CLEANUP_VERIFICATION_FAILED',
   IDENTITY_MISMATCH_REFUSED: 'IDENTITY_MISMATCH_REFUSED',
 });
 
+// Win32 P/Invoke helper for:
+// 1. Handle-bound identity verification + termination (no TOCTOU PID reopen without handle check)
+// 2. Real Windows Job Object creation, CREATE_SUSPENDED spawn, AssignProcessToJobObject, IsProcessInJob,
+//    and retained handle lifecycle (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+// Note: Job Objects provide process lifecycle & cleanup only, NOT an OS security sandbox.
 const WIN32_JOB_CS = `
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 
 public static class GovJobHelper {
   [StructLayout(LayoutKind.Sequential)]
@@ -59,6 +74,42 @@ public static class GovJobHelper {
     public UIntPtr PeakJobMemoryUsed;
   }
 
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct STARTUPINFOW {
+    public uint cb;
+    public string lpReserved;
+    public string lpDesktop;
+    public string lpTitle;
+    public uint dwX;
+    public uint dwY;
+    public uint dwXSize;
+    public uint dwYSize;
+    public uint dwXCountChars;
+    public uint dwYCountChars;
+    public uint dwFillAttribute;
+    public uint dwFlags;
+    public short wShowWindow;
+    public short cbReserved2;
+    public IntPtr lpReserved2;
+    public IntPtr hStdInput;
+    public IntPtr hStdOutput;
+    public IntPtr hStdError;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct PROCESS_INFORMATION {
+    public IntPtr hProcess;
+    public IntPtr hThread;
+    public uint dwProcessId;
+    public uint dwThreadId;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct FILETIME {
+    public uint dwLowDateTime;
+    public uint dwHighDateTime;
+  }
+
   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
   public static extern IntPtr CreateJobObjectW(IntPtr lpJobAttributes, string lpName);
 
@@ -69,7 +120,42 @@ public static class GovJobHelper {
   public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
 
   [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool IsProcessInJob(IntPtr ProcessHandle, IntPtr JobHandle, out bool Result);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern bool CreateProcessW(
+    string lpApplicationName,
+    StringBuilder lpCommandLine,
+    IntPtr lpProcessAttributes,
+    IntPtr lpThreadAttributes,
+    bool bInheritHandles,
+    uint dwCreationFlags,
+    IntPtr lpEnvironment,
+    string lpCurrentDirectory,
+    ref STARTUPINFOW lpStartupInfo,
+    out PROCESS_INFORMATION lpProcessInformation
+  );
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern uint ResumeThread(IntPtr hThread);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
   public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  public static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref uint lpdwSize);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME lpCreationTime, out FILETIME lpExitTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetExitCodeProcess(IntPtr hHandle, out uint lpExitCode);
 
   [DllImport("kernel32.dll", SetLastError = true)]
   public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
@@ -77,11 +163,62 @@ public static class GovJobHelper {
   [DllImport("kernel32.dll", SetLastError = true)]
   public static extern bool CloseHandle(IntPtr hObject);
 
-  public static bool VerifyAndTerminate(uint pid, string expectedExePath) {
-    IntPtr hProc = OpenProcess(0x0001 | 0x0400 | 0x1000, false, pid);
-    if (hProc == IntPtr.Zero) return false;
+  public static string GetHandleExePath(IntPtr hProc) {
+    var sb = new StringBuilder(1024);
+    uint cap = (uint)sb.Capacity;
+    if (!QueryFullProcessImageNameW(hProc, 0, sb, ref cap)) return null;
+    return sb.ToString();
+  }
+
+  public static string GetHandleStartTimeUtc(IntPtr hProc) {
+    FILETIME cr, ex, kr, us;
+    if (!GetProcessTimes(hProc, out cr, out ex, out kr, out us)) return null;
+    long ft = ((long)cr.dwHighDateTime << 32) | (uint)cr.dwLowDateTime;
+    return DateTime.FromFileTimeUtc(ft).ToString("o");
+  }
+
+  public static bool VerifyIdentityOnHandle(IntPtr hProc, string expectedExePath, string expectedStartTimeUtc) {
+    if (string.IsNullOrEmpty(expectedExePath) || string.IsNullOrEmpty(expectedStartTimeUtc)) return false;
+    string liveExe = GetHandleExePath(hProc);
+    string liveStart = GetHandleStartTimeUtc(hProc);
+    if (string.IsNullOrEmpty(liveExe) || string.IsNullOrEmpty(liveStart)) return false;
+    if (!string.Equals(Path.GetFullPath(expectedExePath), Path.GetFullPath(liveExe), StringComparison.OrdinalIgnoreCase)) return false;
+    DateTime tExp, tLive;
+    if (!DateTime.TryParse(expectedStartTimeUtc, null, System.Globalization.DateTimeStyles.RoundtripKind, out tExp)) return false;
+    if (!DateTime.TryParse(liveStart, null, System.Globalization.DateTimeStyles.RoundtripKind, out tLive)) return false;
+    return Math.Abs((tExp.ToUniversalTime() - tLive.ToUniversalTime()).TotalMilliseconds) <= 2000.0;
+  }
+
+  public static bool LaunchSuspended(string cmdLine, string cwd, out PROCESS_INFORMATION pi, out int win32Error) {
+    var si = new STARTUPINFOW();
+    si.cb = (uint)Marshal.SizeOf(typeof(STARTUPINFOW));
+    var sb = new StringBuilder(cmdLine, Math.Max(cmdLine.Length + 64, 512));
+    string dir = string.IsNullOrEmpty(cwd) ? null : cwd;
+    bool ok = CreateProcessW(null, sb, IntPtr.Zero, IntPtr.Zero, false, 0x08000004, IntPtr.Zero, dir, ref si, out pi);
+    win32Error = ok ? 0 : Marshal.GetLastWin32Error();
+    return ok;
+  }
+
+  public static string VerifyAndTerminateByPidHandle(uint pid, string expectedExePath, string expectedStartTimeUtc) {
+    // Open process handle once and perform BOTH identity verification and termination on that same handle.
+    IntPtr hProc = OpenProcess(0x0001 | 0x1000 | 0x00100000, false, pid);
+    if (hProc == IntPtr.Zero) {
+      int err = Marshal.GetLastWin32Error();
+      return err == 87 ? "NOT_FOUND" : "OPEN_FAILED_" + err;
+    }
     try {
-      return TerminateProcess(hProc, 1);
+      uint exitCode;
+      if (GetExitCodeProcess(hProc, out exitCode) && exitCode != 259) {
+        return "ALREADY_EXITED";
+      }
+      if (!VerifyIdentityOnHandle(hProc, expectedExePath, expectedStartTimeUtc)) {
+        return "IDENTITY_MISMATCH_REFUSED";
+      }
+      if (!TerminateProcess(hProc, 1)) {
+        return "TERMINATE_FAILED_" + Marshal.GetLastWin32Error();
+      }
+      WaitForSingleObject(hProc, 3000);
+      return "TERMINATED";
     } finally {
       CloseHandle(hProc);
     }
@@ -96,81 +233,276 @@ function canonicalPath(p) {
 
 function defaultInspectProcessWindows(pid, execFileSyncFn = execFileSync) {
   if (!Number.isInteger(pid) || pid <= 0) {
-    return { exists: false };
+    return { status: PROCESS_INSPECT_STATUS.INSPECTION_ERROR, exists: false, errorCode: 'INVALID_PID' };
   }
-  const cmd = `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if (-not $p) { '{"exists":false}' } else { $st=$null; try { $st=$p.StartTime.ToUniversalTime().ToString('o') } catch {}; $exe=$null; try { $exe=$p.Path } catch {}; @{ exists=$true; pid=[int]$p.Id; executablePath=$exe; startTimeUtc=$st } | ConvertTo-Json -Compress }`;
+  const cmd = [
+    `$ErrorActionPreference = 'Stop';`,
+    `try {`,
+    `  $p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue;`,
+    `  if (-not $p) { '{"status":"NOT_FOUND","exists":false}' }`,
+    `  else {`,
+    `    $st = $null; $exe = $null;`,
+    `    try { $st = $p.StartTime.ToUniversalTime().ToString('o') } catch {};`,
+    `    try { $exe = $p.Path } catch {};`,
+    `    @{ status='EXISTS'; exists=$true; pid=[int]$p.Id; executablePath=$exe; startTimeUtc=$st } | ConvertTo-Json -Compress`,
+    `  }`,
+    `} catch {`,
+    `  @{ status='INSPECTION_ERROR'; exists=$false; errorCode='POWERSHELL_INSPECT_EXCEPTION'; error=$_.Exception.Message } | ConvertTo-Json -Compress`,
+    `}`,
+  ].join(' ');
   try {
     const out = execFileSyncFn(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
       { encoding: 'utf8', timeout: 5000, windowsHide: true }
     );
-    return JSON.parse(String(out || '').trim());
+    const parsed = JSON.parse(String(out || '').trim());
+    if (!parsed || typeof parsed !== 'object' || !Object.values(PROCESS_INSPECT_STATUS).includes(parsed.status)) {
+      return {
+        status: PROCESS_INSPECT_STATUS.INSPECTION_ERROR,
+        exists: false,
+        errorCode: 'MALFORMED_INSPECT_PAYLOAD',
+      };
+    }
+    return parsed;
   } catch (err) {
-    return { exists: false, error: err.message };
+    return {
+      status: PROCESS_INSPECT_STATUS.INSPECTION_ERROR,
+      exists: false,
+      errorCode: err && err.code === 'ENOENT' ? 'POWERSHELL_NOT_FOUND' : 'INSPECTION_COMMAND_FAILED',
+      error: err ? err.message : 'unknown',
+    };
   }
 }
 
 function defaultTerminateVerifiedWindows(pid, expectedIdentity, execFileSyncFn = execFileSync) {
-  const live = defaultInspectProcessWindows(pid, execFileSyncFn);
-  if (!live || !live.exists) {
-    return { terminated: true, alreadyExited: true };
+  if (!expectedIdentity || !expectedIdentity.executablePath || !expectedIdentity.startTimeUtc) {
+    return { terminated: false, outcome: CLEANUP_OUTCOMES.IDENTITY_MISMATCH_REFUSED, reason: 'INCOMPLETE_EXPECTED_IDENTITY' };
   }
-  if (!identitiesMatch(expectedIdentity, live)) {
-    return {
-      terminated: false,
-      outcome: CLEANUP_OUTCOMES.IDENTITY_MISMATCH_REFUSED,
-      liveIdentity: live,
-    };
-  }
-  const psCmd = `Add-Type -TypeDefinition @"\n${WIN32_JOB_CS}\n"@; [GovJobHelper]::VerifyAndTerminate(${pid}, '')`;
+  const exeB64 = Buffer.from(String(expectedIdentity.executablePath), 'utf8').toString('base64');
+  const startB64 = Buffer.from(String(expectedIdentity.startTimeUtc), 'utf8').toString('base64');
+  const psCmd = [
+    `Add-Type -TypeDefinition @"\n${WIN32_JOB_CS}\n"@`,
+    `$exe = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${exeB64}'))`,
+    `$st = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${startB64}'))`,
+    `[GovJobHelper]::VerifyAndTerminateByPidHandle(${pid}, $exe, $st)`,
+  ].join('; ');
+
   try {
     const out = execFileSyncFn(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
-      { encoding: 'utf8', timeout: 5000, windowsHide: true }
+      { encoding: 'utf8', timeout: 6000, windowsHide: true }
     );
-    const ok = String(out || '').trim().toLowerCase() === 'true';
-    return { terminated: ok, outcome: ok ? CLEANUP_OUTCOMES.FORCED_TERMINATION : CLEANUP_OUTCOMES.CLEANUP_FAILED };
+    const verdict = String(out || '').trim();
+    if (verdict === 'TERMINATED' || verdict === 'ALREADY_EXITED' || verdict === 'NOT_FOUND') {
+      return { terminated: true, outcome: CLEANUP_OUTCOMES.FORCED_TERMINATION, verdict };
+    }
+    if (verdict === 'IDENTITY_MISMATCH_REFUSED') {
+      return { terminated: false, outcome: CLEANUP_OUTCOMES.IDENTITY_MISMATCH_REFUSED, verdict };
+    }
+    return { terminated: false, outcome: CLEANUP_OUTCOMES.CLEANUP_FAILED, verdict };
   } catch (err) {
-    return { terminated: false, outcome: CLEANUP_OUTCOMES.CLEANUP_FAILED, error: err.message };
+    return {
+      terminated: false,
+      outcome: CLEANUP_OUTCOMES.CLEANUP_FAILED,
+      errorCode: err && err.code === 'ENOENT' ? 'POWERSHELL_NOT_FOUND' : 'TERMINATE_COMMAND_FAILED',
+      error: err ? err.message : 'unknown',
+    };
   }
 }
 
 function identitiesMatch(expected, live) {
-  if (!expected || !live || !live.exists) return false;
+  if (!expected || !live) return false;
+  if (live.status !== PROCESS_INSPECT_STATUS.EXISTS && live.exists !== true) return false;
   if (expected.pid !== live.pid) return false;
-  if (expected.executablePath && live.executablePath) {
-    if (canonicalPath(expected.executablePath) !== canonicalPath(live.executablePath)) {
-      return false;
-    }
-  } else if (expected.executablePath || live.executablePath) {
+  if (!expected.executablePath || !live.executablePath) return false;
+  if (canonicalPath(expected.executablePath) !== canonicalPath(live.executablePath)) {
     return false;
   }
-  if (expected.startTimeUtc && live.startTimeUtc) {
-    const t1 = Date.parse(expected.startTimeUtc);
-    const t2 = Date.parse(live.startTimeUtc);
-    if (!Number.isFinite(t1) || !Number.isFinite(t2) || Math.abs(t1 - t2) > 2000) {
-      return false;
-    }
+  if (!expected.startTimeUtc || !live.startTimeUtc) return false;
+  const t1 = Date.parse(expected.startTimeUtc);
+  const t2 = Date.parse(live.startTimeUtc);
+  if (!Number.isFinite(t1) || !Number.isFinite(t2) || Math.abs(t1 - t2) > 2000) {
+    return false;
   }
   return true;
 }
 
-function defaultSpawnChild(command, args = [], options = {}) {
-  return spawn(command, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-    ...options,
-  });
+function quoteWinArg(arg) {
+  const s = String(arg);
+  if (!/[\s"]/g.test(s) && s.length > 0) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+}
+
+// Default Windows Job-Object host: spawns child CREATE_SUSPENDED, assigns to Job Object
+// (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) before ResumeThread, verifies IsProcessInJob,
+// retains hJob + hProcess for the complete lifecycle, and verifies identity on the retained handle.
+function createWindowsJobProcessLauncher({ spawnFn = spawn } = {}) {
+  return async function launchWithWindowsJobObject(command, args = [], spawnOptions = {}) {
+    const cmdLine = [quoteWinArg(command), ...args.map(quoteWinArg)].join(' ');
+    const cmdB64 = Buffer.from(cmdLine, 'utf8').toString('base64');
+    const cwdB64 = spawnOptions.cwd ? Buffer.from(String(spawnOptions.cwd), 'utf8').toString('base64') : '';
+
+    const psHostScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+${WIN32_JOB_CS}
+"@
+$cmdLine = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cmdB64}'))
+$cwd = if ('${cwdB64}' -ne '') { [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${cwdB64}')) } else { $null }
+$hJob = [GovJobHelper]::CreateJobObjectW([IntPtr]::Zero, $null)
+if ($hJob -eq [IntPtr]::Zero) {
+  @{ event='ERROR'; code='JOB_CREATE_FAILED' } | ConvertTo-Json -Compress
+  exit 1
+}
+$info = New-Object GovJobHelper+JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+$info.BasicLimitInformation.LimitFlags = 0x2000
+$sz = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($info)
+if (-not [GovJobHelper]::SetInformationJobObject($hJob, 9, [ref]$info, $sz)) {
+  [GovJobHelper]::CloseHandle($hJob) | Out-Null
+  @{ event='ERROR'; code='JOB_SET_LIMIT_FAILED' } | ConvertTo-Json -Compress
+  exit 1
+}
+$pi = New-Object GovJobHelper+PROCESS_INFORMATION
+$launchErr = 0
+if (-not [GovJobHelper]::LaunchSuspended($cmdLine, $cwd, [ref]$pi, [ref]$launchErr)) {
+  [GovJobHelper]::CloseHandle($hJob) | Out-Null
+  @{ event='ERROR'; code=('CREATE_PROCESS_FAILED_' + $launchErr) } | ConvertTo-Json -Compress
+  exit 1
+}
+$assigned = [GovJobHelper]::AssignProcessToJobObject($hJob, $pi.hProcess)
+$inJob = $false
+if ($assigned) { [GovJobHelper]::IsProcessInJob($pi.hProcess, $hJob, [ref]$inJob) | Out-Null }
+if (-not $assigned -or -not $inJob) {
+  [GovJobHelper]::TerminateProcess($pi.hProcess, 1) | Out-Null
+  [GovJobHelper]::CloseHandle($pi.hThread) | Out-Null
+  [GovJobHelper]::CloseHandle($pi.hProcess) | Out-Null
+  [GovJobHelper]::CloseHandle($hJob) | Out-Null
+  @{ event='ERROR'; code='JOB_ASSIGN_FAILED' } | ConvertTo-Json -Compress
+  exit 1
+}
+$exePath = [GovJobHelper]::GetHandleExePath($pi.hProcess)
+$startUtc = [GovJobHelper]::GetHandleStartTimeUtc($pi.hProcess)
+if ([string]::IsNullOrEmpty($exePath) -or [string]::IsNullOrEmpty($startUtc)) {
+  [GovJobHelper]::TerminateProcess($pi.hProcess, 1) | Out-Null
+  [GovJobHelper]::CloseHandle($pi.hThread) | Out-Null
+  [GovJobHelper]::CloseHandle($pi.hProcess) | Out-Null
+  [GovJobHelper]::CloseHandle($hJob) | Out-Null
+  @{ event='ERROR'; code='IDENTITY_UNVERIFIED' } | ConvertTo-Json -Compress
+  exit 1
+}
+[GovJobHelper]::ResumeThread($pi.hThread) | Out-Null
+[GovJobHelper]::CloseHandle($pi.hThread) | Out-Null
+@{ event='STARTED'; pid=[int]$pi.dwProcessId; executablePath=$exePath; startTimeUtc=$startUtc; jobObjectAttached=$true; inJobVerified=$true } | ConvertTo-Json -Compress
+[Console]::Out.Flush()
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  if ($line -eq 'TERMINATE') {
+    $verified = [GovJobHelper]::VerifyIdentityOnHandle($pi.hProcess, $exePath, $startUtc)
+    if ($verified) {
+      [GovJobHelper]::TerminateJobObject($hJob, 1) | Out-Null
+      [GovJobHelper]::WaitForSingleObject($pi.hProcess, 3000) | Out-Null
+    }
+    $exCode = [uint32]0
+    $gotExit = [GovJobHelper]::GetExitCodeProcess($pi.hProcess, [ref]$exCode)
+    $exited = ($gotExit -and $exCode -ne 259)
+    [GovJobHelper]::CloseHandle($pi.hProcess) | Out-Null
+    [GovJobHelper]::CloseHandle($hJob) | Out-Null
+    @{ event='TERMINATED'; exited=$exited; verifiedOnHandle=$verified } | ConvertTo-Json -Compress
+    [Console]::Out.Flush()
+    exit 0
+  }
+}
+[GovJobHelper]::CloseHandle($pi.hProcess) | Out-Null
+[GovJobHelper]::CloseHandle($hJob) | Out-Null
+`;
+
+    const host = spawnFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psHostScript],
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+    );
+
+    const rl = readline.createInterface({ input: host.stdout });
+    const started = await new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (!settled) {
+          settled = true;
+          resolve(val);
+        }
+      };
+      rl.once('line', (line) => {
+        try {
+          done(JSON.parse(line.trim()));
+        } catch {
+          done({ event: 'ERROR', code: 'MALFORMED_JOB_HOST_OUTPUT' });
+        }
+      });
+      host.once('exit', (code) => done({ event: 'ERROR', code: `JOB_HOST_EXITED_${code}` }));
+      setTimeout(() => done({ event: 'ERROR', code: 'JOB_HOST_TIMEOUT' }), 8000);
+    });
+
+    if (!started || started.event !== 'STARTED') {
+      try { host.kill('SIGKILL'); } catch { /* ignore */ }
+      rl.close();
+      return {
+        error: started ? started.code : 'JOB_LAUNCH_FAILED',
+      };
+    }
+
+    const terminateViaRetainedHandle = () => new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => {
+        if (!settled) {
+          settled = true;
+          rl.close();
+          resolve(val);
+        }
+      };
+      rl.once('line', (line) => {
+        try {
+          done(JSON.parse(line.trim()));
+        } catch {
+          done({ event: 'TERMINATED', exited: false, verifiedOnHandle: false });
+        }
+      });
+      host.once('exit', () => done({ event: 'TERMINATED', exited: true, verifiedOnHandle: true }));
+      try {
+        host.stdin.write('TERMINATE\n');
+      } catch {
+        done({ event: 'TERMINATED', exited: false, verifiedOnHandle: false });
+      }
+      setTimeout(() => done({ event: 'TERMINATED', exited: false, verifiedOnHandle: false }), 5000);
+    });
+
+    return {
+      pid: started.pid,
+      executablePath: started.executablePath,
+      startTimeUtc: started.startTimeUtc,
+      jobObjectAttached: true,
+      inJobVerified: Boolean(started.inJobVerified),
+      kill: () => {
+        try { host.stdin.write('TERMINATE\n'); } catch { /* ignore */ }
+        return true;
+      },
+      terminateViaRetainedHandle,
+      hostProcess: host,
+      once: (ev, fn) => host.once(ev, fn),
+      removeListener: (ev, fn) => host.removeListener(ev, fn),
+    };
+  };
 }
 
 function createRuntimeSupervisor({
   admissionController,
-  spawnFn = defaultSpawnChild,
+  spawnFn = null,
   inspectProcessFn = (pid) => defaultInspectProcessWindows(pid),
   attachJobObjectFn = null,
   terminateProcessFn = (pid, expected) => defaultTerminateVerifiedWindows(pid, expected),
+  requireJobObject = process.platform === 'win32',
   gracefulStopTimeoutMs = 3000,
   nowMsFn = () => Date.now(),
   auditSink = null,
@@ -178,6 +510,9 @@ function createRuntimeSupervisor({
   if (!admissionController) {
     throw new Error('admissionController is required');
   }
+
+  const useDefaultWinJobLauncher = !spawnFn && process.platform === 'win32';
+  const winJobLauncher = useDefaultWinJobLauncher ? createWindowsJobProcessLauncher() : null;
 
   let state = SUPERVISOR_STATES.STOPPED;
   let ownedChild = null;
@@ -210,31 +545,64 @@ function createRuntimeSupervisor({
     const handle = ownedChildHandle;
     const steps = [];
 
+    // Retained-handle Win32 Job Object termination path (zero PID-reopen TOCTOU)
+    if (handle && typeof handle.terminateViaRetainedHandle === 'function') {
+      steps.push(CLEANUP_OUTCOMES.GRACEFUL_STOP_REQUESTED);
+      recordAudit('JOB_HANDLE_TERMINATE_REQUESTED', { pid: identity.pid, reason });
+      const res = await handle.terminateViaRetainedHandle();
+      const post = inspectProcessFn(identity.pid);
+      if (post && post.status === PROCESS_INSPECT_STATUS.INSPECTION_ERROR) {
+        state = SUPERVISOR_STATES.FAILED;
+        recordAudit('CLEANUP_VERIFICATION_FAILED', { pid: identity.pid, post, res });
+        return { outcome: CLEANUP_OUTCOMES.CLEANUP_VERIFICATION_FAILED, steps, post };
+      }
+      if (res && res.exited && (!post || post.status === PROCESS_INSPECT_STATUS.NOT_FOUND)) {
+        ownedChild = null;
+        ownedChildHandle = null;
+        state = SUPERVISOR_STATES.STOPPED;
+        recordAudit('CLEANUP_VERIFIED', { pid: identity.pid, via: 'retained_job_handle' });
+        return { outcome: CLEANUP_OUTCOMES.CLEANUP_VERIFIED, steps };
+      }
+      state = SUPERVISOR_STATES.FAILED;
+      recordAudit('CLEANUP_FAILED', { pid: identity.pid, res, post });
+      return { outcome: CLEANUP_OUTCOMES.CLEANUP_FAILED, steps, pid: identity.pid };
+    }
+
     if (graceful && handle && typeof handle.kill === 'function') {
       steps.push(CLEANUP_OUTCOMES.GRACEFUL_STOP_REQUESTED);
       recordAudit('GRACEFUL_STOP_REQUESTED', { pid: identity.pid, reason });
       try {
         handle.kill('SIGTERM');
       } catch {
-        // Proceed to identity-verified inspection
+        // Proceed to inspection
       }
 
       const deadline = Date.now() + gracefulStopTimeoutMs;
       while (Date.now() < deadline) {
         const live = inspectProcessFn(identity.pid);
-        if (!live || !live.exists) {
+        if (live && live.status === PROCESS_INSPECT_STATUS.NOT_FOUND) {
           ownedChild = null;
           ownedChildHandle = null;
           state = SUPERVISOR_STATES.STOPPED;
           recordAudit('CLEANUP_VERIFIED', { pid: identity.pid, via: 'graceful' });
           return { outcome: CLEANUP_OUTCOMES.CLEANUP_VERIFIED, steps };
         }
+        if (live && live.status === PROCESS_INSPECT_STATUS.INSPECTION_ERROR) {
+          state = SUPERVISOR_STATES.FAILED;
+          recordAudit('CLEANUP_VERIFICATION_FAILED', { pid: identity.pid, live });
+          return { outcome: CLEANUP_OUTCOMES.CLEANUP_VERIFICATION_FAILED, steps, live };
+        }
         await new Promise((r) => setTimeout(r, 50));
       }
     }
 
     const liveBeforeForce = inspectProcessFn(identity.pid);
-    if (!liveBeforeForce || !liveBeforeForce.exists) {
+    if (!liveBeforeForce || liveBeforeForce.status === PROCESS_INSPECT_STATUS.INSPECTION_ERROR) {
+      state = SUPERVISOR_STATES.FAILED;
+      recordAudit('CLEANUP_VERIFICATION_FAILED', { pid: identity.pid, live: liveBeforeForce });
+      return { outcome: CLEANUP_OUTCOMES.CLEANUP_VERIFICATION_FAILED, steps, live: liveBeforeForce };
+    }
+    if (liveBeforeForce.status === PROCESS_INSPECT_STATUS.NOT_FOUND) {
       ownedChild = null;
       ownedChildHandle = null;
       state = SUPERVISOR_STATES.STOPPED;
@@ -272,7 +640,12 @@ function createRuntimeSupervisor({
     }
 
     const postLive = inspectProcessFn(identity.pid);
-    if (!postLive || !postLive.exists) {
+    if (!postLive || postLive.status === PROCESS_INSPECT_STATUS.INSPECTION_ERROR) {
+      state = SUPERVISOR_STATES.FAILED;
+      recordAudit('CLEANUP_VERIFICATION_FAILED', { pid: identity.pid, postLive, termRes });
+      return { outcome: CLEANUP_OUTCOMES.CLEANUP_VERIFICATION_FAILED, steps, postLive };
+    }
+    if (postLive.status === PROCESS_INSPECT_STATUS.NOT_FOUND) {
       ownedChild = null;
       ownedChildHandle = null;
       state = SUPERVISOR_STATES.STOPPED;
@@ -320,36 +693,73 @@ function createRuntimeSupervisor({
 
     let child;
     try {
-      child = spawnFn(command, args, spawnOptions);
+      child = winJobLauncher
+        ? await winJobLauncher(command, args, spawnOptions)
+        : spawnFn(command, args, spawnOptions);
     } catch (err) {
       state = SUPERVISOR_STATES.FAILED;
       recordAudit('SPAWN_FAILED', { error: err.message });
       return { ok: false, reason: 'SPAWN_FAILED', error: err.message };
     }
 
-    if (!child || !Number.isInteger(child.pid) || child.pid <= 0) {
+    if (!child || child.error || !Number.isInteger(child.pid) || child.pid <= 0) {
       state = SUPERVISOR_STATES.FAILED;
-      recordAudit('SPAWN_INVALID_PID', {});
-      return { ok: false, reason: 'SPAWN_FAILED' };
+      recordAudit('SPAWN_FAILED', { error: child ? child.error : 'INVALID_PID' });
+      return { ok: false, reason: child && child.error ? child.error : 'SPAWN_FAILED' };
     }
 
-    const inspected = inspectProcessFn(child.pid);
+    let verifiedExe = child.executablePath || null;
+    let verifiedStart = child.startTimeUtc || null;
+    if (!verifiedExe || !verifiedStart) {
+      const inspected = inspectProcessFn(child.pid);
+      if (inspected && inspected.status === PROCESS_INSPECT_STATUS.EXISTS) {
+        verifiedExe = inspected.executablePath || null;
+        verifiedStart = inspected.startTimeUtc || null;
+      }
+    }
+
+    // Never fabricate identity when executablePath or startTimeUtc is unavailable.
+    if (!verifiedExe || !verifiedStart) {
+      ownedChild = { pid: child.pid, executablePath: verifiedExe, startTimeUtc: verifiedStart };
+      ownedChildHandle = child;
+      if (typeof child.terminateViaRetainedHandle === 'function') {
+        await child.terminateViaRetainedHandle();
+      } else if (typeof child.kill === 'function') {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+      ownedChild = null;
+      ownedChildHandle = null;
+      state = SUPERVISOR_STATES.FAILED;
+      recordAudit('IDENTITY_UNVERIFIED', { pid: child.pid });
+      return { ok: false, reason: 'IDENTITY_UNVERIFIED' };
+    }
+
     ownedChild = {
       pid: child.pid,
-      executablePath: (inspected && inspected.executablePath) || command,
-      startTimeUtc: (inspected && inspected.startTimeUtc) || new Date(nowMsFn()).toISOString(),
+      executablePath: verifiedExe,
+      startTimeUtc: verifiedStart,
       startedAtMs: nowMsFn(),
-      jobObjectAttached: false,
+      jobObjectAttached: Boolean(child.jobObjectAttached),
+      inJobVerified: Boolean(child.inJobVerified),
     };
     ownedChildHandle = child;
 
-    if (typeof attachJobObjectFn === 'function') {
+    if (!ownedChild.jobObjectAttached && typeof attachJobObjectFn === 'function') {
       try {
         const attached = await Promise.resolve(attachJobObjectFn(child.pid));
         ownedChild.jobObjectAttached = Boolean(attached);
+        ownedChild.inJobVerified = Boolean(attached);
       } catch (err) {
+        ownedChild.jobObjectAttached = false;
         recordAudit('JOB_OBJECT_ATTACH_FAILED', { pid: child.pid, error: err.message });
       }
+    }
+
+    if (requireJobObject && !ownedChild.jobObjectAttached) {
+      const cleanup = await cleanupOwnedChild({ reason: 'job_object_required_failed' });
+      state = SUPERVISOR_STATES.FAILED;
+      recordAudit('JOB_OBJECT_REQUIRED_FAILED', { pid: child.pid, cleanup });
+      return { ok: false, reason: 'JOB_OBJECT_REQUIRED_FAILED', cleanup };
     }
 
     let exitedEarly = false;
@@ -416,7 +826,7 @@ function createRuntimeSupervisor({
       }
 
       state = SUPERVISOR_STATES.READY;
-      recordAudit('RUNTIME_READY', { pid: ownedChild.pid, profile });
+      recordAudit('RUNTIME_READY', { pid: ownedChild.pid, profile, jobObjectAttached: ownedChild.jobObjectAttached });
       return { ok: true, pid: ownedChild.pid, identity: { ...ownedChild }, report: recheckReport };
     } finally {
       if (signal && typeof signal.removeEventListener === 'function') {
@@ -437,7 +847,6 @@ function createRuntimeSupervisor({
       trackedPids: [process.pid, ownedChild.pid],
     });
     if (!report.admitted) {
-      // Blocking new work is distinct from stopping/unloading and does not itself free memory.
       workBlocked = true;
       state = SUPERVISOR_STATES.WORK_BLOCKED;
       recordAudit('WORK_BLOCKED_RESOURCE_PRESSURE', { profile, report });
@@ -476,9 +885,11 @@ function createRuntimeSupervisor({
 
 module.exports = {
   SUPERVISOR_STATES,
+  PROCESS_INSPECT_STATUS,
   CLEANUP_OUTCOMES,
   identitiesMatch,
   defaultInspectProcessWindows,
   defaultTerminateVerifiedWindows,
+  createWindowsJobProcessLauncher,
   createRuntimeSupervisor,
 };

@@ -374,6 +374,8 @@ function parsePagefileStatus({ rawPagefiles, timestampUtc }) {
       files: [],
     });
   }
+  // Microsoft Learn Win32_PageFileUsage: AllocatedBaseSize, CurrentUsage, PeakUsage have CIM qualifier units("megabytes") (MiB).
+  // Verified on host: CommitLimit (34540.5 MiB) - PhysicalTotal (16108.5 MiB) = 18432.0 MiB == AllocatedBaseSize (18432).
   return buildMetricEnvelope({
     value: roundMiB(totalCurrentUsageMiB),
     unit: 'MiB',
@@ -381,6 +383,7 @@ function parsePagefileStatus({ rawPagefiles, timestampUtc }) {
     timestampUtc,
     status: METRIC_STATUS.OBSERVED,
     diagnosticOnly: true,
+    semantics: 'wmi_win32_pagefileusage_megabytes_verified',
     totalAllocatedMiB: roundMiB(totalAllocatedMiB),
     totalCurrentUsageMiB: roundMiB(totalCurrentUsageMiB),
     files,
@@ -527,6 +530,7 @@ function collectWindowsTelemetry({
   execFileSyncFn = execFileSync,
   nowMsFn = () => Date.now(),
   platform = process.platform,
+  forcePrimaryMemoryFailure = false,
 } = {}) {
   const nowMs = nowMsFn();
   const timestampUtc = toUtcIso(nowMs);
@@ -558,17 +562,21 @@ function collectWindowsTelemetry({
     .filter((id) => Number.isInteger(id) && id > 0);
   const pidCsv = pidList.join(',');
 
+  const forceFailFlag = forcePrimaryMemoryFailure ? '$true' : '$false';
   const psScript = [
     `$ErrorActionPreference = 'SilentlyContinue'`,
     `Add-Type -TypeDefinition @"\n${WIN32_TELEMETRY_CS}\n"@`,
-    `$mem = [GovPhaseATelemetry]::SampleMemory()`,
+    `$forceFail = ${forceFailFlag}`,
+    `$mem = if ($forceFail) { @{ okMs = $false; errMs = 999; ullTotalPhys = -1; ullAvailPhys = -1; okPi = $false; errPi = 999; pageSize = -1; commitTotalPages = -1; commitLimitPages = -1 } } else { [GovPhaseATelemetry]::SampleMemory() }`,
+    `$wmiOs = $null`,
+    `if (-not $mem.okMs -or -not $mem.okPi) { $os = Get-CimInstance Win32_OperatingSystem; if ($os) { $wmiOs = @{ freePhysicalMemoryKiB = [double]$os.FreePhysicalMemory; totalVirtualMemoryKiB = [double]$os.TotalVirtualMemorySize; freeVirtualMemoryKiB = [double]$os.FreeVirtualMemory } } }`,
     `$pf = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object { @{ Name = $_.Name; AllocatedBaseSize = [double]$_.AllocatedBaseSize; CurrentUsage = [double]$_.CurrentUsage; PeakUsage = [double]$_.PeakUsage } })`,
     `$gpuShared = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | Measure-Object -Property SharedUsage -Sum`,
     `$sharedMiB = if ($gpuShared -and $null -ne $gpuShared.Sum) { [double]$gpuShared.Sum / 1048576.0 } else { $null }`,
     `$pids = @(${pidCsv})`,
     `$procs = @()`,
     `foreach ($id in $pids) { $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) { $st = $null; try { $st = $p.StartTime.ToUniversalTime().ToString('o') } catch {}; $exe = $null; try { $exe = $p.Path } catch {}; $procs += @{ pid = [int]$p.Id; processName = $p.ProcessName; executablePath = $exe; startTimeUtc = $st; workingSetBytes = [double]$p.WorkingSet64; privateBytes = [double]$p.PrivateMemorySize64 } } }`,
-    `@{ mem = $mem; pagefiles = $pf; sharedGpuMiB = $sharedMiB; processes = $procs } | ConvertTo-Json -Depth 5 -Compress`,
+    `@{ mem = $mem; wmiOs = $wmiOs; pagefiles = $pf; sharedGpuMiB = $sharedMiB; processes = $procs } | ConvertTo-Json -Depth 5 -Compress`,
   ].join('; ');
 
   let psParsed = null;
@@ -618,8 +626,9 @@ function collectWindowsTelemetry({
   }
 
   const rawMem = psParsed && psParsed.mem ? psParsed.mem : (psError ? { okMs: false, okPi: false } : null);
-  const physicalAvailRam = parsePhysicalRam({ rawWin32: rawMem, timestampUtc });
-  const { commitLimit, commitTotal, commitHeadroom } = parseCommitMetrics({ rawWin32: rawMem, timestampUtc });
+  const rawWmi = psParsed && psParsed.wmiOs ? psParsed.wmiOs : null;
+  const physicalAvailRam = parsePhysicalRam({ rawWin32: rawMem, rawWmi, timestampUtc });
+  const { commitLimit, commitTotal, commitHeadroom } = parseCommitMetrics({ rawWin32: rawMem, rawWmi, timestampUtc });
   const pagefileStatus = parsePagefileStatus({
     rawPagefiles: psParsed ? psParsed.pagefiles : null,
     timestampUtc,

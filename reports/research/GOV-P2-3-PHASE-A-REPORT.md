@@ -1,7 +1,7 @@
 # GOV-P2-3 — Phase A Implementation Report: Resource Admission Controller & Runtime Supervision
 
 **Task ID:** `GOV-P2-3` (Phase A Only)  
-**Baseline SHA:** `dbd9dc14f6a732d19bfc9fc5340208d9eb034cef`  
+**Baseline SHA:** `8dbdebac7fd806861a03d82c3d7d9f7a3faa11d7` (R1 Remediation; Phase A Baseline: `dbd9dc14f6a732d19bfc9fc5340208d9eb034cef`)  
 **Approved Plan:** `reports/research/GOV-P2-3-PROTOTYPE-PLAN.md` (`R1`, `dbd9dc14f6a732d19bfc9fc5340208d9eb034cef`)  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-18`  
@@ -52,11 +52,12 @@ All thresholds remain provisional `[ESTIMATE]` engineering values pending Phase 
 
 ## 4. Test & Build Verification Results
 
-- **Phase A Tests (`implementation/v2/assistant-prototype/test/*.test.js`):** **`16/16` passed** (`5` suites, `0` failed, `0` skipped):
-  - **Unit / Mocked (`14/14` passed):** Physical RAM & commit conversions, underflow/invalid API errors, WMI/DXGI semantic separation, `UNKNOWN`/`ERROR` `value: null` & stale timestamps, Working Set vs Private Bytes, GPU/CPU Q4/Q8 thresholds, CPU fallback gating, `WARNING` vs `allowOnWarning` policy separation, hysteresis (`+300/+250 MiB`, 2 polls `5s` apart, `15s` cooldown), startup/timeout/cancellation/abnormal exit, identity-mismatch refusal, cleanup failure & pressure work-blocking.
-  - **Windows Host Integration (`2/2` passed on Windows 11 Build 26300):**
-    1. Live `collectWindowsTelemetry()` observed `win32:GlobalMemoryStatusEx`, `win32:GetPerformanceInfo`, `wmi:Win32_PageFileUsage`, `nvidia-smi`, `sharedGpuMemory`, and live `node.exe` PID memory.
-    2. Live `createRuntimeSupervisor` spawned a harmless `node` child, verified live Windows PID identity, cleanly terminated only the owned child (`CLEANUP_VERIFIED`), and left an independent non-owned sibling process untouched.
+- **Phase A Tests (`implementation/v2/assistant-prototype/test/*.test.js`):** **`17/17` passed** (`5` suites, `0` failed, `0` skipped):
+  - **Unit / Mocked (`14/14` passed):** Physical RAM & commit conversions, underflow/invalid API errors, WMI/DXGI semantic separation, `UNKNOWN`/`ERROR` `value: null` & stale timestamps, Working Set vs Private Bytes, GPU/CPU Q4/Q8 thresholds, CPU fallback gating, `WARNING` vs `allowOnWarning` policy separation, approximate WMI commit fail-closed rejection, hysteresis (`+300/+250 MiB`, 2 polls `5s` apart, `15s` cooldown), 3-state inspection errors (PowerShell unavailable, access denied, malformed JSON), Job Object attach failure & missing identity failing startup closed, PID reuse / exe mismatch / start-time mismatch / already exited / cleanup verification failure.
+  - **Windows Host Integration (`3/3` passed on Windows 11 Build 26300):**
+    1. Live `collectWindowsTelemetry()` preferred primary `win32:GlobalMemoryStatusEx` and `win32:GetPerformanceInfo`, observed `Win32_PageFileUsage` in verified MiB matching `CommitLimit - PhysicalTotal`, `nvidia-smi`, `sharedGpuMemory`, and live `node.exe` PID memory.
+    2. Live `collectWindowsTelemetry({ forcePrimaryMemoryFailure: true })` actually invoked `Win32_OperatingSystem` WMI fallback (`wmi:Win32_OperatingSystem.FreePhysicalMemory` and `wmi_approximate_not_exact_getperformanceinfo`).
+    3. Default `createRuntimeSupervisor()` spawned a real harmless `node` child via `createWindowsJobProcessLauncher()`, verified `jobObjectAttached: true` and `inJobVerified: true` (`IsProcessInJob`), verified handle-bound identity mismatch refusal against an independent sibling, cleanly terminated only the owned child (`CLEANUP_VERIFIED` + `NOT_FOUND`), and left the sibling untouched (`EXISTS`).
 - **Existing V2 Node Regressions:** **`59/59` passed** (`19` suites, `0` failed, `0` skipped) across `core-foundation.test.js`, `evidence-collector.test.js`, `mcp-gateway.test.js`, `desktop-bridge.test.js`, and `cua-proxy.test.js`.
 - **`.NET 10` Desktop Build & Test (`dotnet test implementation/v2/desktop/Governance.V2.Desktop.sln --nologo`):** **`5/5` passed** (`0` failed, `0` skipped).
 
@@ -77,3 +78,12 @@ All thresholds remain provisional `[ESTIMATE]` engineering values pending Phase 
   - Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) manage lifecycle/cleanup only — **not** an OS security sandbox.
   - Telemetry collection spawns short-lived `powershell.exe` + `nvidia-smi` per on-demand check (~`2–4s` cold PowerShell/Add-Type overhead); continuous high-frequency polling is intentionally avoided.
   - All thresholds remain provisional `[ESTIMATE]` values until Phase B live inference calibration.
+
+---
+
+## 7. R1 Remediation Summary (Findings & Resolutions)
+
+1. **Critical Fix A — Real Default Windows Job Object Integration:** Replaced the optional/mock-only `attachJobObjectFn` path with `createWindowsJobProcessLauncher()` as the default Windows launch path in `createRuntimeSupervisor()`. Spawns child `CREATE_SUSPENDED | CREATE_NO_WINDOW`, creates Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, calls `AssignProcessToJobObject` + `IsProcessInJob` before `ResumeThread`, retains `hJob` + `hProcess` for the complete lifecycle, and fails startup closed (`JOB_OBJECT_REQUIRED_FAILED`) if Job Object attachment fails.
+2. **Critical Fix B — Fail-Closed 3-State Process Inspection & Handle-Bound Cleanup:** Implemented `PROCESS_INSPECT_STATUS` (`EXISTS | NOT_FOUND | INSPECTION_ERROR`). `defaultInspectProcessWindows()` preserves PowerShell unavailability, access denied, and malformed JSON as `INSPECTION_ERROR`. Startup fails closed (`IDENTITY_UNVERIFIED`) without fabricating `executablePath` or `startTimeUtc`. Cleanup reports `CLEANUP_VERIFIED` **only** on confirmed `NOT_FOUND` (reporting `CLEANUP_VERIFICATION_FAILED` on `INSPECTION_ERROR`), and `VerifyAndTerminateByPidHandle()` opens `hProcess` once and verifies both `QueryFullProcessImageNameW` and `GetProcessTimes` on that exact same handle before `TerminateProcess`.
+3. **High Fix C — `Win32_PageFileUsage` Units Empirical Verification:** Verified against Microsoft Learn (`Win32_PageFileUsage`: CIM qualifier `units("megabytes")`) and live host telemetry (`CommitLimit 34,540.5 MiB - PhysicalTotal 16,108.5 MiB = 18,432.0 MiB == Win32_PageFileUsage.AllocatedBaseSize 18432`) that `Win32_PageFileUsage` properties are already in **MiB**, not KiB (unlike `Win32_OperatingSystem.FreePhysicalMemory` / `TotalVirtualMemorySize`, which are in KiB and divided by `1024`). Tagged `pagefileStatus` with `semantics: 'wmi_win32_pagefileusage_megabytes_verified'`, `diagnosticOnly: true`, and cross-checked it in a live Windows integration test.
+4. **High Fix D — Live WMI Fallback Collection & Fail-Closed Approximate Commit:** Connected `Win32_OperatingSystem` WMI fallback (`FreePhysicalMemory`, `TotalVirtualMemorySize`, `FreeVirtualMemory`) inside `collectWindowsTelemetry()` when primary Win32 APIs fail (verified live via `forcePrimaryMemoryFailure: true`), preserving `wmi_approximate_not_exact_getperformanceinfo`, and updated `resource-admission.js` (`allowApproximateWmiCommit: false` default) to fail closed (`APPROXIMATE_WMI_COMMIT_NOT_AUTHORITATIVE`) on approximate WMI commit data.

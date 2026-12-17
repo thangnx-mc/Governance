@@ -178,4 +178,26 @@ describe('Unit Tests (Mocked): Resource Admission Controller', () => {
     assert.ok(formatted.includes('Shared GPU Memory (Diagnostic Only):'));
     assert.equal(formatted.includes('total available memory'), false);
   });
+
+  test('approximate WMI commit headroom fails closed by default', () => {
+    const nowMs = 1797500000000;
+    const ts = new Date(nowMs).toISOString();
+    const current = makeSnapshot(nowMs, {
+      commitHeadroom: buildMetricEnvelope({
+        value: 8000,
+        source: 'wmi:Win32_OperatingSystem.FreeVirtualMemory',
+        timestampUtc: ts,
+        status: METRIC_STATUS.OBSERVED,
+        semantics: 'wmi_approximate_not_exact_getperformanceinfo',
+      }),
+    });
+    const ctrl = createResourceAdmissionController({
+      telemetryProvider: () => current,
+      nowMsFn: () => nowMs,
+    });
+    const r = ctrl.evaluatePreStart({ profile: PROFILES.GPU_Q4 });
+    assert.equal(r.decision, HEALTH_DECISIONS.RESOURCE_BLOCKED);
+    assert.equal(r.admitted, false);
+    assert.ok(r.failedConditions.includes('commitHeadroom:APPROXIMATE_WMI_COMMIT_NOT_AUTHORITATIVE'));
+  });
 });
