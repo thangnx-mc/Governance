@@ -15,9 +15,9 @@
 ## 2. Target MVP MCP Gateway Policy (ChatGPT Web & External MCP Clients)
 Full technical contract: [MVP Contracts & Connectivity](../architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md).
 - **Transport & Auth:**
-  - **Primary:** Stdio MCP via **OpenAI Secure MCP Tunnel (`openai/tunnel-client` runtime `--mcp.command` / `MCP_COMMAND`)** (no public URL; workspace-brokered; no HTTP `Authorization`-header forwarding hop).
+  - **Primary:** Stdio MCP via **OpenAI Secure MCP Tunnel (`openai/tunnel-client` runtime `run --mcp.command` / `MCP_COMMAND`)** (no public URL; workspace-brokered; no HTTP `Authorization`-header forwarding hop).
   - **Conditional Fallback:** Public HTTPS tunnel (`cloudflared` / Tailscale Funnel) with **OAuth 2.1 + PKCE**.
-- **Allowlist:** 8 read-only tools (`list_projects`, `get_project_context`, `list_project_docs`, `read_project_file`, `list_tasks`, `get_task_detail`, `list_reports`, `get_local_evidence`) + 1 write-only tool (`submit_task_inbox` → `INBOX_PENDING_OWNER_APPROVAL`, server-derived `submissionSource`, `submittedBy` [`UNKNOWN_ACTOR` on stdio], and `submittedAtUtc`).
+- **Allowlist:** 8 read-only tools (`list_projects`, `get_project_context`, `list_project_docs`, `read_project_file`, `list_tasks`, `get_task_detail`, `list_reports`, `get_local_evidence`) + 1 write-only tool (`submit_task_inbox` → `INBOX_PENDING_OWNER_APPROVAL`, server-derived `submissionSource`, `submittedBy` [`UNKNOWN_ACTOR` on stdio and direct-launch Desktop], and `submittedAtUtc`).
 
 | Capability | Policy |
 |---|---|
