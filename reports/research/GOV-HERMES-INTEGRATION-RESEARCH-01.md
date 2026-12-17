@@ -6,8 +6,8 @@
 **Governance Baseline Commit:** `0ce28dea6d64f1d99634c84ec312b149dd0ab829`  
 **Upstream Audited Repository:** `https://github.com/NousResearch/hermes-agent` (`main`, commit `bdec71028897427c0ac284bfadabf0449737725c`, `2026-12-17T18:31:41Z`; latest release `v1.0.6`, `2026-12-16T23:03:13Z`)  
 **Audit Date:** `2026-12-18`  
-**Remediation Pass:** `GOV-HERMES-INTEGRATION-RESEARCH-01-R2` (Baseline: `5c447ded34de8aaa60315d67338dee8a2f1e6a0a`; reconciles R0 record with R1)  
-**Status:** `REPORT CONSISTENCY REMEDIATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`
+**Remediation Pass:** `GOV-HERMES-INTEGRATION-RESEARCH-01-R3` (Baseline: `d592ce7a90f02a7a7a4f68830cc848af77610c4b`; incorporates R1/R2)  
+**Status:** `FINAL RESEARCH REPORT COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`
 
 > [!IMPORTANT]
 > **Evidence & Claim Discipline:** Throughout this report:
@@ -29,7 +29,10 @@
 3. **R1 Security Boundary & Import Side-Effect Correction:**
    - **Job Object is NOT a Sandbox:** `[FACT]` Windows Job Objects provide process lifecycle, child-tree cleanup, and resource caps only — **not** OS security isolation. A normal child process under the Owner's Windows SID shares same-user filesystem, network, and `CurrentUser` DPAPI authority (see Section 11.1–11.2).
    - **Import-Time Autodiscovery (`[FACT]`):** Source inspection of `run_agent.py` and `tools/schemas.py` at `bdec71028897427c0ac284bfadabf0449737725c` proves `import run_agent` unconditionally triggers `discover_builtin_tools()`, `discover_plugins()`, `load_hermes_dotenv()`, and `terminal_backends.lifecycle` at import time. Strategy B therefore requires pre-import interception (or a minimal upstream patch) + `ToolRegistry` sealing, raising the realistic wrapper/test effort from the historical R0 estimate to **`600–1,000+ LOC`** `[ESTIMATE]` (Section 11.3, 11.5).
-4. **R1 Reassessed Resource Admission & Fallback Gate:** `[RECOMMENDATION]` All admission thresholds below are **initial engineering estimates** (not measured guarantees). Raise the fail-closed physical free-RAM gate to **`>= 1,800 MiB`** (`>= 2,400 MiB` healthy) and **`>= 2,000 MiB` available commit charge** for Full GPU Offload, and **`>= 3,200 MiB` free physical RAM** for CPU fallback. Stopping the sidecar and `llama-server.exe` yields **`0 MB` active process private working set / CUDA VRAM allocation**, which does **not** imply zero Windows standby/file-cache retention or instantaneous OS page reclamation (Section 11.4).
+4. **R1 Reassessed Resource Admission & Fallback Gate:** `[RECOMMENDATION]` All admission thresholds below are **`[ESTIMATE]` initial engineering thresholds** (not measured guarantees), pending empirical calibration in `GOV-P2-7`. Raise the fail-closed gates to:
+   - **Full GPU Offload:** `>= 1,800 MiB` free physical RAM (`>= 2,400 MiB` healthy) and `>= 2,000 MiB` available commit headroom (`>= 2,500 MiB` healthy), plus `>= 2,000 MiB` free VRAM (`1.7B Q4_K_M`) or `>= 2,600 MiB` free VRAM (`1.7B Q8_0`).
+   - **CPU Fallback (`-ngl 0`):** Requires **both** free physical RAM and commit headroom — **`>= 3,200 MiB`** free physical RAM and **`>= 3,200 MiB`** commit headroom (`>= 3,600 MiB` healthy) for `1.7B Q4_K_M`, or **`>= 4,000 MiB`** free physical RAM and **`>= 4,000 MiB`** commit headroom (`>= 4,400 MiB` healthy) for `1.7B Q8_0`.
+   - Stopping the sidecar and `llama-server.exe` yields **`0 MB` active process private working set / CUDA VRAM allocation**, which does **not** imply zero Windows standby/file-cache retention or instantaneous OS page reclamation (Section 11.4).
 5. **Fallback Decision Gate:** `[RECOMMENDATION]` If the bounded `GOV-P2-3` prototype reveals brittle monkeypatching, unhandled coupling when builtin tools are stubbed, or excessive Python sidecar RAM (`> 200 MiB`), pivot to a **minimal Governance-native OpenAI-compatible tool loop** against `llama-server.exe` (reusing Hermes prompt/`SKILL.md` patterns without importing `run_agent.py`).
 
 ---
@@ -84,11 +87,11 @@
 ## 4. Governance Trust-Boundary Analysis (Research C)
 
 > [!CAUTION]
-> **Hard Security Rule:** Prompt instructions and hiding tool schemas from the LLM are **NOT** security enforcement. Every model output, skill text, and external tool result is **untrusted input**. Application-level code containment is enforced in MVP, while OS-level sandboxing remains `[REQUIRES PROTOTYPE]` (see §11.1).
+> **Hard Security Rule:** Prompt instructions and hiding tool schemas from the LLM are **NOT** security enforcement. Every model output, skill text, and external tool result is **untrusted input**. Application-level code containment is a **proposed mandatory implementation baseline** (not yet implemented or runtime-verified), while OS-level sandboxing remains `[REQUIRES PROTOTYPE]` (see §11.1).
 
 ### 4.1 Exhaustive Execution-Path Enforcement Table
 
-| Hermes Execution Path | Upstream Location | Risk if Left Active | Mandatory Code/OS Enforcement in Sidecar |
+| Hermes Execution Path | Upstream Location | Risk if Left Active | Proposed Code-Level Enforcement in Sidecar (Not Yet Implemented) |
 | :--- | :--- | :--- | :--- |
 | **1. Built-in Tools** | `tools/registry.py`, `tools/schemas.py` | Arbitrary `terminal`, `write_file`, `patch`, `browser_*`, `execute_code` | `[R1 Correction — §11.3]` `import run_agent` unconditionally invokes `tools/schemas.py::discover_builtin_tools()` and `discover_plugins()`. Sidecar must intercept/stub discovery **before** importing `run_agent` (or apply a minimal env guard) and register **only** Governance's 9 stdio-bridge tools. |
 | **2. Dynamically Registered Tools** | `ToolRegistry.register()` | Runtime/imported module injects new tool handler | Seal `ToolRegistry` immediately after registering the 9 Governance tools (`_sealed = True`; any later `register()` raises `PermissionError`). |
@@ -196,7 +199,9 @@ Using `GOV-PA-RESEARCH-01` as baseline (`llama.cpp` `llama-server.exe` `win-cuda
 2. **Stage 2 (`GOV-P2-3` — Updated):** Implement `llama-server.exe` (CUDA 12.4) supervisor **plus** a **time-boxed prototype spike** for the locked-down Python 3.14 `governance_hermes_sidecar.py` wrapper (pre-import autodiscovery guard, sealed 9-tool `ToolRegistry`, `sys.addaudithook` loopback guard, Job Object lifecycle, OS isolation check; with explicit pivot criteria to a Governance-native OpenAI-compatible tool loop if brittle/heavy).
 3. **Stage 3 (`GOV-P2-4` — Updated):** Implement Resource Monitor with **revised `>= 1,800 MiB` free physical RAM + `>= 2,000 MiB` commit headroom** initial admission gates and coordinated dual-process (`llama-server` + Hermes sidecar) unload (`<= 5s`).
 4. **Stage 4 (`GOV-P2-5`, `GOV-P2-6`):** Wire Governance Desktop Chat UI (`DESKTOP` / `TELEGRAM` / `AUTO`) and Core-owned Telegram long polling + DPAPI secret + Owner pairing (unchanged).
-5. **Stage 5 (`GOV-P2-7` — Updated):** Execute the 40+ case Vietnamese/JSON/security benchmark *through* the locked-down Hermes sidecar (`Qwen3-1.7B Q8_0`/`Q4_K_M` vs `Qwen3-4B Q4_K_M`), verifying `0%` trust-boundary bypass and calibrating admission thresholds.
+5. **Stage 5 (`GOV-P2-7` — Updated):** Execute separate evaluation suites through the locked-down Hermes sidecar (`Qwen3-1.7B Q8_0`/`Q4_K_M` vs `Qwen3-4B Q4_K_M`) and empirically calibrate admission thresholds:
+   - **Functional Benchmark:** Vietnamese conversation quality, structured JSON output, and Governance tool-call accuracy.
+   - **Security Tests:** Unauthorized tool registration, unauthorized tool dispatch, path escape, network egress, prompt injection, malformed IPC, and attempts to bypass Core approval — reported strictly as tested cases, pass/fail outcomes, coverage, and known limitations (finite tests never prove zero possible bypasses).
 
 ---
 
