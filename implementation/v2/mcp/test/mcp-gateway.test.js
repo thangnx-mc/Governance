@@ -15,6 +15,7 @@ const {
   DEFAULT_TOOL_TIMEOUT_MS,
   MAX_TOOL_TIMEOUT_MS,
   MAX_READ_FILE_BYTES,
+  MAX_SCAN_ERRORS,
   TOOL_DEFINITIONS,
   createMcpGateway,
 } = require('../src/mcp-gateway');
@@ -476,6 +477,164 @@ describe('GOV-P1-3-R1: Bounded Traversal & Aggregate Task Limits', () => {
       assert.equal(mixed.inbox.length, 15);
       assert.equal(mixed.tasks.length + mixed.inbox.length, 25);
       assert.equal(mixed.truncated, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GOV-P1-3-R2: Strict Entry Budget & Incomplete Scan Signaling', () => {
+  test('R2.1: actual entries inspected never exceed maxEntries and exact exhaustion conservatively sets truncated=true', async () => {
+    const tmp = makeTmpDir('gov-p1-3-r2-budget-');
+    try {
+      const { projRoot, core } = setupFixture(tmp);
+      const manyDir = path.join(projRoot, 'reports', 'batch');
+      fs.mkdirSync(manyDir, { recursive: true });
+      for (let i = 1; i <= 12; i++) {
+        fs.writeFileSync(path.join(manyDir, `r-${i}.md`), `# R${i}\n`, 'utf8');
+      }
+
+      // 1. Spy on opendirSync/readSync to count actual dirents read (12 files in batch + 1 in p1 = 13+, budget=5)
+      let actualDirentsRead = 0;
+      const countingFsOps = {
+        ...fs,
+        opendirSync: (dirPath) => {
+          const realHandle = fs.opendirSync(dirPath);
+          return {
+            readSync: () => {
+              const d = realHandle.readSync();
+              if (d) actualDirentsRead += 1;
+              return d;
+            },
+            closeSync: () => realHandle.closeSync(),
+          };
+        },
+      };
+      const gw5 = createMcpGateway(core, { maxTraversalEntries: 5, fsOps: countingFsOps });
+      const res5 = await gw5.callToolWithTimeout('list_reports', { projectId: 'gov-test' });
+      assert.equal(res5.ok, true);
+      assert.equal(actualDirentsRead, 5, 'Must never read an uncounted lookahead entry');
+      assert.equal(res5.traversalStats.entriesScanned, 5);
+      assert.equal(res5.truncated, true);
+      assert.equal(res5.truncationReason, 'MAX_ENTRIES_SCANNED');
+
+      // 2. Exact budget exhaustion (5 total entries in docs/: README.md, big/none, planning, etc.)
+      // Create isolated project with exact 5 entries in docs/
+      const exactRoot = path.join(tmp, 'exact-proj');
+      fs.mkdirSync(path.join(exactRoot, 'docs'), { recursive: true });
+      for (let i = 1; i <= 5; i++) {
+        fs.writeFileSync(path.join(exactRoot, 'docs', `doc-${i}.md`), `# D${i}\n`, 'utf8');
+      }
+      core.registry.registerProject({
+        projectId: 'exact-proj',
+        name: 'Exact Budget',
+        canonicalRootPath: exactRoot,
+        allowedReadRoots: ['docs'],
+      });
+      let exactReads = 0;
+      const exactGw = createMcpGateway(core, {
+        maxTraversalEntries: 5,
+        fsOps: {
+          ...fs,
+          opendirSync: (dirPath) => {
+            const realHandle = fs.opendirSync(dirPath);
+            return {
+              readSync: () => {
+                const d = realHandle.readSync();
+                if (d) exactReads += 1;
+                return d;
+              },
+              closeSync: () => realHandle.closeSync(),
+            };
+          },
+        },
+      });
+      const exactRes = await exactGw.callToolWithTimeout('list_project_docs', { projectId: 'exact-proj' });
+      assert.equal(exactReads, 5);
+      assert.equal(exactRes.traversalStats.entriesScanned, 5);
+      assert.equal(exactRes.truncated, true, 'Exact budget exhaustion without EOF must conservatively mark truncated=true');
+      assert.equal(exactRes.truncationReason, 'MAX_ENTRIES_SCANNED');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('R2.2: signals SCAN_INCOMPLETE with bounded sanitized scanErrors on dir/file failures while preserving excluded symlinks and clean small dirs', async () => {
+    const tmp = makeTmpDir('gov-p1-3-r2-inc-');
+    try {
+      const { projRoot, outsideDir, core } = setupFixture(tmp);
+
+      // 7. Normal fully accessible small directory -> truncated=false, scanErrors=[]
+      const cleanGw = createMcpGateway(core);
+      const cleanRes = await cleanGw.callToolWithTimeout('list_project_docs', { projectId: 'gov-test' });
+      assert.equal(cleanRes.ok, true);
+      assert.equal(cleanRes.truncated, false);
+      assert.equal(cleanRes.truncationReason, null);
+      assert.deepEqual(cleanRes.scanErrors, []);
+      assert.equal(cleanRes.scanErrorsTruncated, false);
+
+      // 5. Intentionally rejected outside-root symlink stays excluded without SCAN_INCOMPLETE or exposing target
+      fs.symlinkSync(outsideDir, path.join(projRoot, 'docs', 'outside-link'), 'junction');
+      const symRes = await cleanGw.callToolWithTimeout('list_project_docs', { projectId: 'gov-test' });
+      assert.equal(symRes.ok, true);
+      assert.equal(symRes.truncated, false);
+      assert.deepEqual(symRes.scanErrors, []);
+      assert.equal(JSON.stringify(symRes).includes(outsideDir), false);
+
+      // 3. Inaccessible directory (opendirSync throws EACCES) -> truncated=true, SCAN_INCOMPLETE
+      const lockedSub = path.join(projRoot, 'docs', 'locked-dir');
+      fs.mkdirSync(lockedSub, { recursive: true });
+      const dirErrGw = createMcpGateway(core, {
+        fsOps: {
+          ...fs,
+          opendirSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(lockedSub).toLowerCase()) {
+              const err = new Error(`EACCES: ${p}`);
+              err.code = 'EACCES';
+              throw err;
+            }
+            return fs.opendirSync(p);
+          },
+        },
+      });
+      const dirErrRes = await dirErrGw.callToolWithTimeout('list_project_docs', { projectId: 'gov-test' });
+      assert.equal(dirErrRes.ok, true);
+      assert.equal(dirErrRes.truncated, true);
+      assert.equal(dirErrRes.truncationReason, 'SCAN_INCOMPLETE');
+      assert.equal(dirErrRes.scanErrors.length, 1);
+      assert.equal(dirErrRes.scanErrors[0].code, 'EACCES');
+      assert.equal(dirErrRes.scanErrors[0].relativePath, 'docs/locked-dir');
+
+      // 4 & 6. File metadata inspection failures (>20 files) -> bounded scanErrors (<=20), scanErrorsTruncated=true, no absolute paths
+      const errReportsDir = path.join(projRoot, 'reports', 'failing');
+      fs.mkdirSync(errReportsDir, { recursive: true });
+      for (let i = 1; i <= 25; i++) {
+        fs.writeFileSync(path.join(errReportsDir, `bad-${i}.md`), `# ${i}\n`, 'utf8');
+      }
+      const fileErrGw = createMcpGateway(core, {
+        fsOps: {
+          ...fs,
+          statSync: (p) => {
+            if (path.basename(p).startsWith('bad-')) {
+              const err = new Error(`EIO: ${p}`);
+              err.code = 'EIO';
+              throw err;
+            }
+            return fs.statSync(p);
+          },
+        },
+      });
+      const fileErrRes = await fileErrGw.callToolWithTimeout('list_reports', { projectId: 'gov-test' });
+      assert.equal(fileErrRes.ok, true);
+      assert.equal(fileErrRes.truncated, true);
+      assert.equal(fileErrRes.truncationReason, 'SCAN_INCOMPLETE');
+      assert.equal(fileErrRes.scanErrors.length, MAX_SCAN_ERRORS);
+      assert.equal(fileErrRes.scanErrorsTruncated, true);
+      for (const se of fileErrRes.scanErrors) {
+        assert.equal(se.code, 'EIO');
+        assert.equal(path.isAbsolute(se.relativePath), false);
+        assert.equal(se.relativePath.includes(tmp), false);
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

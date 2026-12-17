@@ -1,17 +1,18 @@
-# GOV-P1-3 — Minimal MCP Gateway Implementation Report (`GOV-P1-3-R1` Updated)
+# GOV-P1-3 — Minimal MCP Gateway Implementation Report (`GOV-P1-3-R2` Updated)
 
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`  
 **GOV-P1-3 Baseline:** `36c571754999f1dce959f545698e7b266902f9ba` (`origin/main`)  
 **GOV-P1-3-R1 Baseline:** `a29a850f442425927f428fa02bbae7b5edda2ac4` (`origin/main`)  
+**GOV-P1-3-R2 Baseline:** `02ac45420a50e22be9b4cd74972eae0b06f356a0` (`origin/main`)  
 **Last Updated:** `2026-12-17`
 
 ---
 
 ## 1. Files Created / Modified
 - **Created (`implementation/v2/mcp/` — zero external npm dependencies):**
-  - `implementation/v2/mcp/src/mcp-gateway.js` — JSON-RPC 2.0 MCP Gateway (`createMcpGateway`) implementing `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, bounded tool timeouts, bounded directory traversal (`R1.1`), aggregate `list_tasks` limit (`R1.2`), and the 9 allowlisted tools.
+  - `implementation/v2/mcp/src/mcp-gateway.js` — JSON-RPC 2.0 MCP Gateway (`createMcpGateway`) implementing `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`, bounded tool timeouts, strict entry-budget directory traversal (`R1.1`/`R2.1`), incomplete-scan signaling (`R2.2`), aggregate `list_tasks` limit (`R1.2`), and the 9 allowlisted tools.
   - `implementation/v2/mcp/src/mcp-stdio-server.js` — Stdio MCP server entrypoint (`startStdioServer`) compatible with `tunnel-client-runtime.exe run --mcp.command ... --mcp.stdio-failure-policy=exit`.
-  - `implementation/v2/mcp/test/mcp-gateway.test.js` — 7 automated test cases across 2 `describe` suites covering all 12 required areas plus `GOV-P1-3-R1` bounded traversal and aggregate `list_tasks` limit regressions.
+  - `implementation/v2/mcp/test/mcp-gateway.test.js` — 9 automated test cases across 3 `describe` suites covering all 12 required areas plus `R1` and `R2` regressions.
   - `implementation/v2/mcp/README.md` — Module overview and test command.
 - **Updated:**
   - `docs/operations/MCP-ACCESS-POLICY.md` — Updated Section 1 status to reflect implemented local Gateway/stdio server vs. pending `GOV-P1-4` tunnel & ChatGPT Web verification (`R1.4`).
@@ -27,11 +28,11 @@
 |---|---|---|---|
 | `list_projects` | Read-only | `{ status?: 'ACTIVE'|'ARCHIVED', limit?: 1..200 }`; omits raw host `canonicalRootPath` | `core.registry.listProjects` |
 | `get_project_context` | Read-only | `{ projectId }` (required); reads `docs/README.md` & `docs/planning/PHASE-PLAN.md` (`<= 128 KB`, sanitized) + task/inbox counts | `core.registry.getProject`, `validateReadablePath`, `core.store`, `core.inbox` |
-| `list_project_docs` | Read-only | `{ projectId, limit?: 1..200 }`; walks `docsRoot` & `reportsRoot` via `opendirSync` + `validateReadablePath` with `maxDirs=100`, `maxEntries=2000`, explicit `truncated`/`truncationReason`/`traversalStats` | `core.registry.validateReadablePath` |
+| `list_project_docs` | Read-only | `{ projectId, limit?: 1..200 }`; walks `docsRoot` & `reportsRoot` via `opendirSync` + `validateReadablePath` with strict `maxDirs=100`, `maxEntries=2000` (no uncounted lookahead), `truncated`/`truncationReason` (`MAX_*` or `SCAN_INCOMPLETE`), bounded `scanErrors` (`<= 20`, relative paths), & `traversalStats` | `core.registry.validateReadablePath` |
 | `read_project_file` | Read-only | `{ projectId, relativePath }` (required); `<= 128 KB`, sanitized | `core.registry.validateReadablePath` |
 | `list_tasks` | Read-only | `{ projectId?, status?, includeInbox?, limit?: 1..200 }`; aggregate limit `tasks.length + inbox.length <= limit` with `truncated` & `counts` | `core.store.readCollection('tasks')`, `core.inbox.listSubmissions` |
 | `get_task_detail` | Read-only | `{ projectId, taskId }` (required) | `core.store.readCollection('tasks')`, `core.inbox.listSubmissions` |
-| `list_reports` | Read-only | `{ projectId, limit?: 1..200 }`; walks `reportsRoot` via `opendirSync` + `validateReadablePath` with `maxDirs=100`, `maxEntries=2000`, explicit `truncated`/`truncationReason`/`traversalStats` | `core.registry.validateReadablePath` |
+| `list_reports` | Read-only | `{ projectId, limit?: 1..200 }`; walks `reportsRoot` via `opendirSync` + `validateReadablePath` with strict `maxDirs=100`, `maxEntries=2000` (no uncounted lookahead), `truncated`/`truncationReason` (`MAX_*` or `SCAN_INCOMPLETE`), bounded `scanErrors` (`<= 20`, relative paths), & `traversalStats` | `core.registry.validateReadablePath` |
 | `get_local_evidence` | Read-only | `{ evidenceType?, scope?, target?, includeRuntimeState?, limit?: 1..200 }`; preserves `PRESENT`/`ABSENT`/`UNKNOWN`/`ERROR`/`STALE`, freshness & SHA-256 integrity; strips absolute host dir prefix from `source` | `core.evidence.listEvidence`, `collectRuntimeState` |
 | `submit_task_inbox` | Write-only | Strict 9-field Task Inbox schema (`taskId`, `projectId`, `phase`, `title`, `scope`, `nonGoals`, `dependencies`, `deliverables`, `acceptanceCriteria`); `additionalProperties: false` | `core.inbox.submitTask` |
 
@@ -47,7 +48,7 @@
 
 ## 4. Transport, Process Lifecycle & Timeout Limits
 - **Stdio Transport (`mcp-stdio-server.js`):** Newline-delimited JSON-RPC 2.0 (`2025-06-18`, `2025-03-26`, `2024-11-05`) over `stdin`/`stdout`. `stdout` is strictly reserved for JSON-RPC responses; diagnostics go to `stderr`. Graceful shutdown on `stdin` EOF, `SIGINT`, and `SIGTERM`.
-- **Bounds & Timeout Semantics (`R1.1`–`R1.3`):** `DEFAULT_TOOL_TIMEOUT_MS = 25000`, `MAX_TOOL_TIMEOUT_MS = 30000` (leaving `90 s` margin below the `120 s` hosted tunnel deadline; never assumes progress notifications extend it). The timeout enforces a response deadline via `Promise.race()` returning `{ ok: false, code: "TOOL_TIMEOUT" }` and passes an `AbortSignal` to cooperative async operations; synchronous filesystem syscalls cannot be preempted mid-syscall by `AbortController`. `MAX_READ_FILE_BYTES = 131072` (`128 KB`), `MAX_LIST_ITEMS = 200` (aggregate `tasks.length + inbox.length <= limit` on `list_tasks`), `DEFAULT_MAX_TRAVERSAL_DIRS = 100`, `DEFAULT_MAX_TRAVERSAL_ENTRIES = 2000`, `MAX_RPC_LINE_BYTES = 262144` (`256 KB`).
+- **Bounds & Timeout Semantics (`R1.1`–`R1.3`, `R2.1`–`R2.2`):** `DEFAULT_TOOL_TIMEOUT_MS = 25000`, `MAX_TOOL_TIMEOUT_MS = 30000` (leaving `90 s` margin below the `120 s` hosted tunnel deadline; never assumes progress notifications extend it). The timeout enforces a response deadline via `Promise.race()` returning `{ ok: false, code: "TOOL_TIMEOUT" }` and passes an `AbortSignal` to cooperative async operations; synchronous filesystem syscalls cannot be preempted mid-syscall by `AbortController`. `MAX_READ_FILE_BYTES = 131072` (`128 KB`), `MAX_LIST_ITEMS = 200` (aggregate `tasks.length + inbox.length <= limit` on `list_tasks`), `DEFAULT_MAX_TRAVERSAL_DIRS = 100`, `DEFAULT_MAX_TRAVERSAL_ENTRIES = 2000` (strict `entriesScanned <= maxEntries` with no uncounted lookahead; exact exhaustion without EOF conservatively sets `truncated: true`), `MAX_SCAN_ERRORS = 20` (sanitized relative paths + error codes on `SCAN_INCOMPLETE`; intentionally excluded symlinks/prohibited paths are skipped without appearing in `scanErrors`), `MAX_RPC_LINE_BYTES = 262144` (`256 KB`).
 - **Observability:** Logs metadata-only `mcp_tool_invoked` audit events (`toolName`, `ok`, `code`, `submissionSource`) via `core.store.appendAudit()`.
 
 ---
@@ -57,8 +58,8 @@ Command:
 ```powershell
 node --test implementation/v2/core/test/core-foundation.test.js implementation/v2/core/test/evidence-collector.test.js implementation/v2/mcp/test/mcp-gateway.test.js implementation/browser-extension/test/extension.test.js
 ```
-- **Total:** `50` passed, `0` failed, `0` skipped, `0` cancelled (`20` suites).
-  - `mcp-gateway.test.js`: `7/7` passed across 2 `describe` suites (including `GOV-P1-3-R1` bounded traversal dir/entry limits, truncation metadata, aggregate `list_tasks` limit across 200+200 records, and spawned `mcp-stdio-server.js` child-process `stdout`/`stderr` & EOF shutdown).
+- **Total:** `52` passed, `0` failed, `0` skipped, `0` cancelled (`21` suites).
+  - `mcp-gateway.test.js`: `9/9` passed across 3 `describe` suites (including `GOV-P1-3-R2` strict `entriesScanned <= maxEntries` spy verification, conservative exact-exhaustion `truncated=true`, `SCAN_INCOMPLETE` + bounded relative-path `scanErrors` on `EACCES`/`EIO`, excluded symlinks, `R1` bounded traversal & aggregate `list_tasks` limits, and spawned `mcp-stdio-server.js` child-process `stdout`/`stderr` & EOF shutdown).
   - `core-foundation.test.js`: `17/17` passed.
   - `evidence-collector.test.js`: `13/13` passed.
   - `extension.test.js`: `13/13` passed (legacy sanity).

@@ -18,6 +18,14 @@ const MAX_LIST_ITEMS = 200;
 const MAX_RPC_LINE_BYTES = 256 * 1024;
 const DEFAULT_MAX_TRAVERSAL_DIRS = 100;
 const DEFAULT_MAX_TRAVERSAL_ENTRIES = 2000;
+const MAX_SCAN_ERRORS = 20;
+
+const INTENTIONALLY_EXCLUDED_PATH_CODES = Object.freeze(new Set([
+  'PROHIBITED_PATH',
+  'PATH_OUTSIDE_ALLOWED_ROOTS',
+  'SYMLINK_ESCAPE_BLOCKED',
+  'PATH_TRAVERSAL_BLOCKED',
+]));
 
 const TOOL_DEFINITIONS = Object.freeze([
   {
@@ -216,19 +224,43 @@ function readBoundedProjectText(registry, projectId, relativePath, maxBytes = MA
   };
 }
 
-function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { maxDirs = DEFAULT_MAX_TRAVERSAL_DIRS, maxEntries = DEFAULT_MAX_TRAVERSAL_ENTRIES } = {}) {
+function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { maxDirs = DEFAULT_MAX_TRAVERSAL_DIRS, maxEntries = DEFAULT_MAX_TRAVERSAL_ENTRIES, fsOps = fs } = {}) {
   const results = [];
   const queue = [];
+  const scanErrors = [];
+  let scanErrorsTruncated = false;
   let dirsVisited = 0;
   let entriesScanned = 0;
   let truncated = false;
   let truncationReason = null;
 
+  const statSync = typeof fsOps.statSync === 'function' ? fsOps.statSync.bind(fsOps) : fs.statSync;
+  const opendirSync = typeof fsOps.opendirSync === 'function' ? fsOps.opendirSync.bind(fsOps) : fs.opendirSync;
+  const existsSync = typeof fsOps.existsSync === 'function' ? fsOps.existsSync.bind(fsOps) : fs.existsSync;
+
+  function recordScanError(relPath, code) {
+    truncated = true;
+    truncationReason = truncationReason || 'SCAN_INCOMPLETE';
+    const safeRel = String(relPath || '').replace(/\\/g, '/');
+    if (scanErrors.length < MAX_SCAN_ERRORS) {
+      scanErrors.push({
+        relativePath: path.isAbsolute(safeRel) ? path.basename(safeRel) : safeRel,
+        code: String(code || 'SCAN_ERROR'),
+      });
+    } else {
+      scanErrorsTruncated = true;
+    }
+  }
+
   for (const sub of subRoots) {
     if (!sub || typeof sub !== 'string') continue;
     const candidate = path.resolve(project.canonicalRootPath, sub);
-    if (fs.existsSync(candidate)) {
-      queue.push(sub);
+    try {
+      if (existsSync(candidate)) {
+        queue.push(sub);
+      }
+    } catch (err) {
+      recordScanError(sub, (err && err.code) || 'PATH_INSPECTION_FAILED');
     }
   }
 
@@ -240,12 +272,12 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
     }
     if (dirsVisited >= maxDirs) {
       truncated = true;
-      truncationReason = 'MAX_DIRS_REACHED';
+      truncationReason = truncationReason || 'MAX_DIRS_REACHED';
       break;
     }
     if (entriesScanned >= maxEntries) {
       truncated = true;
-      truncationReason = 'MAX_ENTRIES_SCANNED';
+      truncationReason = truncationReason || 'MAX_ENTRIES_SCANNED';
       break;
     }
 
@@ -253,14 +285,21 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
     let validatedDir;
     try {
       validatedDir = registry.validateReadablePath(project.projectId, relDir);
-    } catch {
+    } catch (err) {
+      if (!INTENTIONALLY_EXCLUDED_PATH_CODES.has(err && err.code)) {
+        recordScanError(relDir, (err && err.code) || 'PATH_INSPECTION_FAILED');
+      }
       continue;
     }
-    if (!validatedDir.exists) continue;
+    if (!validatedDir.exists) {
+      recordScanError(relDir, 'DISAPPEARED_DURING_SCAN');
+      continue;
+    }
     let stat;
     try {
-      stat = fs.statSync(validatedDir.resolvedPath);
-    } catch {
+      stat = statSync(validatedDir.resolvedPath);
+    } catch (err) {
+      recordScanError(relDir, (err && err.code) || 'STAT_FAILED');
       continue;
     }
     if (stat.isFile()) {
@@ -276,21 +315,20 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
     const remainingBudget = maxEntries - entriesScanned;
     const collected = [];
     let dirHandle = null;
+    let reachedEof = false;
     try {
-      dirHandle = fs.opendirSync(validatedDir.resolvedPath);
+      dirHandle = opendirSync(validatedDir.resolvedPath);
       while (collected.length < remainingBudget) {
         const dirent = dirHandle.readSync();
-        if (!dirent) break;
-        collected.push(dirent);
-      }
-      if (collected.length === remainingBudget) {
-        const lookahead = dirHandle.readSync();
-        if (lookahead) {
-          truncated = true;
-          truncationReason = 'MAX_ENTRIES_SCANNED';
+        if (!dirent) {
+          reachedEof = true;
+          break;
         }
+        collected.push(dirent);
+        entriesScanned += 1;
       }
-    } catch {
+    } catch (err) {
+      recordScanError(relDir, (err && err.code) || 'READDIR_FAILED');
       continue;
     } finally {
       if (dirHandle !== null) {
@@ -298,7 +336,12 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
       }
     }
 
-    entriesScanned += collected.length;
+    if (!reachedEof && collected.length === remainingBudget) {
+      // Budget exhausted without observing EOF: conservatively mark truncated without an uncounted lookahead.
+      truncated = true;
+      truncationReason = truncationReason || 'MAX_ENTRIES_SCANNED';
+    }
+
     // Sort only the bounded collected slice for deterministic output.
     collected.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -313,21 +356,27 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
       let validatedChild;
       try {
         validatedChild = registry.validateReadablePath(project.projectId, childRel);
-      } catch {
+      } catch (err) {
+        if (!INTENTIONALLY_EXCLUDED_PATH_CODES.has(err && err.code)) {
+          recordScanError(childRel, (err && err.code) || 'PATH_INSPECTION_FAILED');
+        }
         continue;
       }
-      if (!validatedChild.exists) continue;
+      if (!validatedChild.exists) {
+        recordScanError(childRel, 'DISAPPEARED_DURING_SCAN');
+        continue;
+      }
       if (entry.isDirectory()) {
         queue.push(childRel);
       } else if (entry.isFile()) {
         try {
-          const fstat = fs.statSync(validatedChild.resolvedPath);
+          const fstat = statSync(validatedChild.resolvedPath);
           results.push({
             relativePath: validatedChild.relativePath.replace(/\\/g, '/'),
             byteLength: fstat.size,
           });
-        } catch {
-          // Skip unreadable files
+        } catch (err) {
+          recordScanError(childRel, (err && err.code) || 'STAT_FAILED');
         }
       }
     }
@@ -337,6 +386,8 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { max
     files: results,
     truncated,
     truncationReason,
+    scanErrors,
+    scanErrorsTruncated,
     traversalStats: {
       dirsVisited,
       entriesScanned,
@@ -376,6 +427,7 @@ function createMcpGateway(core, options = {}) {
   const maxTraversalEntries = Number.isInteger(options.maxTraversalEntries) && options.maxTraversalEntries > 0
     ? Math.min(options.maxTraversalEntries, DEFAULT_MAX_TRAVERSAL_ENTRIES)
     : DEFAULT_MAX_TRAVERSAL_ENTRIES;
+  const fsOps = options.fsOps || fs;
 
   const toolOverrides = options._testToolOverrides && typeof options._testToolOverrides === 'object'
     ? options._testToolOverrides
@@ -469,6 +521,7 @@ function createMcpGateway(core, options = {}) {
       const scan = listFilesUnderProjectSubroots(core.registry, project, subRoots, limit, {
         maxDirs: maxTraversalDirs,
         maxEntries: maxTraversalEntries,
+        fsOps,
       });
       return {
         ok: true,
@@ -477,6 +530,8 @@ function createMcpGateway(core, options = {}) {
         files: scan.files,
         truncated: scan.truncated,
         truncationReason: scan.truncationReason,
+        scanErrors: scan.scanErrors,
+        scanErrorsTruncated: scan.scanErrorsTruncated,
         traversalStats: scan.traversalStats,
       };
     }
@@ -559,6 +614,7 @@ function createMcpGateway(core, options = {}) {
       const scan = listFilesUnderProjectSubroots(core.registry, project, [project.reportsRoot || 'reports'], limit, {
         maxDirs: maxTraversalDirs,
         maxEntries: maxTraversalEntries,
+        fsOps,
       });
       return {
         ok: true,
@@ -567,6 +623,8 @@ function createMcpGateway(core, options = {}) {
         reports: scan.files,
         truncated: scan.truncated,
         truncationReason: scan.truncationReason,
+        scanErrors: scan.scanErrors,
+        scanErrorsTruncated: scan.scanErrorsTruncated,
         traversalStats: scan.traversalStats,
       };
     }
@@ -777,6 +835,7 @@ module.exports = {
   MAX_RPC_LINE_BYTES,
   DEFAULT_MAX_TRAVERSAL_DIRS,
   DEFAULT_MAX_TRAVERSAL_ENTRIES,
+  MAX_SCAN_ERRORS,
   TOOL_DEFINITIONS,
   createMcpGateway,
 };
