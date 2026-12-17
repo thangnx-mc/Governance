@@ -525,7 +525,7 @@ describe('GOV-P1-2-R1: Integrity, Process Identity & Existence Inspection', () =
       });
       const eaccesRes = eaccesCollector.collectRuntimeState();
       assert.equal(eaccesRes.state, 'ERROR');
-      assert.equal(eaccesRes.error.code, 'EACCES');
+      assert.equal(eaccesRes.error.code, 'PATH_INACCESSIBLE');
 
       // 3. Dangling symlink on store-meta.json -> fail closed ERROR (DANGLING_SYMLINK_BLOCKED)
       const danglingCollector = createEvidenceCollector(store, {
@@ -556,6 +556,148 @@ describe('GOV-P1-2-R1: Integrity, Process Identity & Existence Inspection', () =
       const presentRes = collector.collectRuntimeState();
       assert.equal(presentRes.state, 'PRESENT');
       assert.equal(presentRes.data.initialized, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GOV-P1-2-R2: Freshness Consistency & Dangling Parent Symlink Inspection', () => {
+  test('1. Enforces strict freshness consistency across STALE, boundary, round-trip, and tampering cases', () => {
+    const tmp = makeTmpDir('gov-p1-2-r2-fresh-');
+    try {
+      const nowMs = 1797700000000;
+      const store = createCoreStore({ dataDir: path.join(tmp, 'v2'), nowFn: () => new Date(nowMs).toISOString() });
+      store.initialize();
+      const collector = createEvidenceCollector(store, { nowMsFn: () => nowMs });
+
+      const fresh = collector.collectRuntimeState({ ttlSeconds: 60, persist: true });
+      const expiresMs = nowMs + 60000;
+
+      // 5. Valid fresh record round-trip
+      const freshReloaded = JSON.parse(JSON.stringify(fresh));
+      assert.equal(verifyEvidenceRecord(freshReloaded).ok, true);
+
+      // 6. Valid stale record round-trip
+      const stale = evaluateEvidenceFreshness(fresh, expiresMs + 1000);
+      const staleReloaded = JSON.parse(JSON.stringify(stale));
+      assert.equal(staleReloaded.state, 'STALE');
+      assert.equal(staleReloaded.freshness.isStale, true);
+      assert.equal(staleReloaded.freshness.originalState, 'PRESENT');
+      assert.equal(verifyEvidenceRecord(staleReloaded).ok, true);
+
+      // 1. Tamper isStale from true to false on expired record
+      const tamperIsStale = structuredClone(staleReloaded);
+      tamperIsStale.freshness.isStale = false;
+      assert.equal(verifyEvidenceRecord(tamperIsStale).ok, false);
+      assert.equal(verifyEvidenceRecord(tamperIsStale).code, 'EVIDENCE_FRESHNESS_INCONSISTENT');
+
+      // 2. Tamper evaluatedAtUtc to make an expired STALE record appear fresh
+      const tamperEvalTs = structuredClone(staleReloaded);
+      tamperEvalTs.freshness.evaluatedAtUtc = new Date(nowMs + 1000).toISOString();
+      assert.equal(verifyEvidenceRecord(tamperEvalTs).ok, false);
+      assert.equal(verifyEvidenceRecord(tamperEvalTs).code, 'EVIDENCE_FRESHNESS_INCONSISTENT');
+
+      // Also verify evaluatedAtUtc < collectedAtUtc fails closed
+      const tamperBeforeCollected = structuredClone(freshReloaded);
+      tamperBeforeCollected.freshness.evaluatedAtUtc = new Date(nowMs - 1000).toISOString();
+      assert.equal(verifyEvidenceRecord(tamperBeforeCollected).code, 'EVIDENCE_FRESHNESS_INCONSISTENT');
+
+      // 3. Tamper originalState
+      const tamperOrigState = structuredClone(staleReloaded);
+      tamperOrigState.freshness.originalState = 'ABSENT';
+      assert.equal(verifyEvidenceRecord(tamperOrigState).ok, false);
+      assert.equal(verifyEvidenceRecord(tamperOrigState).code, 'EVIDENCE_FRESHNESS_INCONSISTENT');
+
+      // 4. Tamper evaluated state independently (on both fresh and stale)
+      const tamperFreshState = structuredClone(freshReloaded);
+      tamperFreshState.state = 'STALE';
+      assert.equal(verifyEvidenceRecord(tamperFreshState).code, 'EVIDENCE_STATE_MISMATCH');
+
+      const tamperStaleState = structuredClone(staleReloaded);
+      tamperStaleState.state = 'PRESENT';
+      assert.equal(verifyEvidenceRecord(tamperStaleState).code, 'EVIDENCE_STATE_MISMATCH');
+
+      // 7. Boundary condition: evaluation time === expiration time -> still fresh (PRESENT, isStale=false)
+      const atBoundary = evaluateEvidenceFreshness(fresh, expiresMs);
+      assert.equal(atBoundary.state, 'PRESENT');
+      assert.equal(atBoundary.freshness.isStale, false);
+      assert.equal(verifyEvidenceRecord(atBoundary).ok, true);
+
+      // 8. Invalid or missing evaluatedAtUtc
+      for (const badEval of [undefined, null, 'not-a-timestamp']) {
+        const badEvalRec = structuredClone(freshReloaded);
+        if (badEval === undefined) {
+          delete badEvalRec.freshness.evaluatedAtUtc;
+        } else {
+          badEvalRec.freshness.evaluatedAtUtc = badEval;
+        }
+        assert.equal(verifyEvidenceRecord(badEvalRec).ok, false);
+        assert.equal(verifyEvidenceRecord(badEvalRec).code, 'EVIDENCE_FRESHNESS_INCONSISTENT');
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('2. Detects dangling symlinks/junctions in store dataDir and ancestor directories during runtime inspection', () => {
+    const tmp = makeTmpDir('gov-p1-2-r2-anc-');
+    try {
+      // 1. Missing store metadata under a genuinely absent directory -> ABSENT
+      const absentDirStore = createCoreStore({ dataDir: path.join(tmp, 'nonexistent-parent', 'v2') });
+      assert.equal(createEvidenceCollector(absentDirStore).collectRuntimeState().state, 'ABSENT');
+
+      // 2 & 5. Existing ancestor with ordinary missing child -> ABSENT; existing store -> PRESENT
+      const realV2 = path.join(tmp, 'real-v2');
+      fs.mkdirSync(realV2, { recursive: true });
+      const realStore = createCoreStore({ dataDir: realV2 });
+      const realCollector = createEvidenceCollector(realStore);
+      assert.equal(realCollector.collectRuntimeState().state, 'ABSENT');
+      realStore.initialize();
+      assert.equal(realCollector.collectRuntimeState().state, 'PRESENT');
+
+      // 3. Real Windows dangling directory junction used as store dataDir -> ERROR (DANGLING_SYMLINK_BLOCKED)
+      const vanishTarget1 = path.join(tmp, 'vanish-1');
+      fs.mkdirSync(vanishTarget1, { recursive: true });
+      const danglingDataDir = path.join(tmp, 'dangling-v2');
+      fs.symlinkSync(vanishTarget1, danglingDataDir, 'junction');
+      fs.rmdirSync(vanishTarget1);
+      const danglingDataStore = createCoreStore({ dataDir: danglingDataDir });
+      const res3 = createEvidenceCollector(danglingDataStore).collectRuntimeState();
+      assert.equal(res3.state, 'ERROR');
+      assert.equal(res3.error.code, 'DANGLING_SYMLINK_BLOCKED');
+
+      // 4. Real Windows dangling ancestor directory with missing metadata beneath it -> ERROR (DANGLING_SYMLINK_BLOCKED)
+      const vanishTarget2 = path.join(tmp, 'vanish-2');
+      fs.mkdirSync(vanishTarget2, { recursive: true });
+      const danglingAncestor = path.join(tmp, 'dangling-parent');
+      fs.symlinkSync(vanishTarget2, danglingAncestor, 'junction');
+      fs.rmdirSync(vanishTarget2);
+      const nestedUnderDangling = createCoreStore({ dataDir: path.join(danglingAncestor, 'sub', 'v2') });
+      const res4 = createEvidenceCollector(nestedUnderDangling).collectRuntimeState();
+      assert.equal(res4.state, 'ERROR');
+      assert.equal(res4.error.code, 'DANGLING_SYMLINK_BLOCKED');
+
+      // 6. EACCES while inspecting an ancestor directory -> ERROR (PATH_INACCESSIBLE)
+      const blockedAncestor = path.join(tmp, 'blocked-parent');
+      fs.mkdirSync(blockedAncestor, { recursive: true });
+      const nestedBlockedStore = createCoreStore({ dataDir: path.join(blockedAncestor, 'sub', 'v2') });
+      const eaccesAncCollector = createEvidenceCollector(nestedBlockedStore, {
+        fsOps: {
+          ...fs,
+          lstatSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(blockedAncestor).toLowerCase()) {
+              const err = new Error('Access denied on ancestor');
+              err.code = 'EACCES';
+              throw err;
+            }
+            return fs.lstatSync(p);
+          },
+        },
+      });
+      const res6 = eaccesAncCollector.collectRuntimeState();
+      assert.equal(res6.state, 'ERROR');
+      assert.equal(res6.error.code, 'PATH_INACCESSIBLE');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

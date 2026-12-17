@@ -1,8 +1,9 @@
-# GOV-P1-2 — Local Evidence Collector Implementation Report (`GOV-P1-2-R1` Updated)
+# GOV-P1-2 — Local Evidence Collector Implementation Report (`GOV-P1-2-R2` Updated)
 
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`  
 **GOV-P1-2 Baseline:** `2959ada705a7906b70bd57d58f71a5ed10b76921` (`origin/main`)  
 **GOV-P1-2-R1 Baseline:** `8141c95c5c57bc4fcdc9c128f768faa8b6c36de7` (`origin/main`)  
+**GOV-P1-2-R2 Baseline:** `bcde394b32fd005a96a9627be5b41fa8662f27d3` (`origin/main`)  
 **Last Updated:** `2026-12-17`
 
 ---
@@ -42,9 +43,9 @@ Every record includes:
 - `summary`, `data`, `error` (all sanitized)
 - `integrity`: `{ algorithm: "sha256", contentHash, complete: true }`
 
-**Integrity Guarantees & Limitations:**
+**Integrity Guarantees & Limitations (`GOV-P1-2-R2`):**
 - `computeEvidenceHash()` hashes `schemaVersion`, `evidenceId`, `evidenceType`, `collectedState`, `source`, `collectionMethod`, `collectedAtUtc`, `scope`, `target`, `collector.{name,version}`, `freshness.{ttlSeconds,expiresAtUtc}`, `summary`, `data`, and `error`.
-- `verifyEvidenceRecord()` validates `expiresAtUtc === collectedAtUtc + ttlSeconds * 1000`, `collectedState`/`state`/`isStale` consistency (an evaluated `STALE` record keeps `collectedState` unchanged and `evaluatedAtUtc > expiresAtUtc`, so it remains verifiable across JSON persistence and reload), and `contentHash`.
+- `verifyEvidenceRecord()` validates `expiresAtUtc === collectedAtUtc + ttlSeconds * 1000`, requires `evaluatedAtUtc` to be a valid ISO-8601 timestamp `>= collectedAtUtc`, requires boolean `isStale === (evaluatedAtUtc > expiresAtUtc)`, enforces `originalState === collectedState` when stale (and if present when fresh), and enforces `state === 'STALE'` for expired `PRESENT`/`ABSENT` records (and `state === collectedState` when `evaluatedAtUtc <= expiresAtUtc`), then verifies `contentHash`. Evaluated fresh and `STALE` records remain consistently verifiable across JSON persistence and reload without two conflicting hash sources of truth.
 - **Limitation:** SHA-256 content hashing detects accidental corruption and unsynchronized edits to provenance, freshness, state, or payload, **not** cryptographic authenticity against an attacker able to rewrite both the record and its hash.
 
 ---
@@ -52,7 +53,7 @@ Every record includes:
 ## 3. Collection Boundaries & Security Controls
 - **Read-Only:** Never modifies config, source files, or runtime state; never signals/terminates processes. Persistence (`persistEvidence()`) is opt-in (`persist: true`), uses `coreStore.withLock()`, caps `evidence.json` at `500` records, and logs metadata-only `evidence_collected` audit events.
 - **Process Allowlist, Identity & Completeness (`GOV-P1-2-R1`):** `collectProcessStatus()` accepts only explicit Governance `targetId` keys (`broker`, `desktop-host`, `owner-console`, `extension-host`, `tunnel-client`, `mcp-stdio-server`). Arbitrary PIDs or process names are rejected (`PROCESS_TARGET_NOT_ALLOWLISTED`). `defaultQueryWindowsProcesses()` filters identity in PowerShell **before** applying the `50`-match cap so >50 unrelated `node.exe` processes cannot crowd out Governance targets. Script targets are parsed via `extractNodeScriptArgument()` and must match both an authorized root (`DEFAULT_AUTHORIZED_PROCESS_ROOTS` / `options.authorizedProcessRoots`) and exact `expectedScriptRelPath` (no arbitrary substring matching). If any candidate lacks `ExecutablePath`/`CommandLine` or the query reports `complete: false` with 0 matches, `collectProcessStatus()` returns `UNKNOWN` (`PROCESS_IDENTITY_INCOMPLETE` / `PROCESS_QUERY_INCOMPLETE`) rather than `ABSENT`. Raw command-line arguments are omitted from emitted records; snapshots are capped at `50` matches / `32 KB`.
-- **Confirmed `ENOENT` vs. Inspection Failure (`GOV-P1-2-R1`):** `inspectPathExistence()` uses `lstatSync` + `realpathSync` so `collectRuntimeState()`, `collectLogTail()`, and `collectBuildTestResult()` classify targets as `ABSENT` **only** on confirmed `ENOENT`, and fail closed with `ERROR` on `EACCES`, `DANGLING_SYMLINK_BLOCKED`, or other filesystem inspection errors (including `owner-policy.json` inspection).
+- **Confirmed `ENOENT` vs. Dangling Ancestor & Inspection Failure (`GOV-P1-2-R2`):** `inspectPathExistence()` delegates to `resolveNearestExistingAncestor()` from `project-registry.js`, inspecting both the target and its nearest existing ancestor. `collectRuntimeState()` (including `ownerPolicyPresent`), `collectLogTail()`, and `collectBuildTestResult()` classify targets as `ABSENT` **only** when `remainingSegments.length > 0` under a resolvable existing ancestor without any dangling symlink/reparse point, and fail closed with `ERROR` (`DANGLING_SYMLINK_BLOCKED`, `PATH_INACCESSIBLE`) on dangling target/ancestor junctions or `EACCES`.
 - **Loopback-Only Service Health:** `collectServiceHealth()` rejects non-`http:` or non-loopback (`127.0.0.1` / `localhost`) URLs (`UNAUTHORIZED_SCOPE`), caps timeout at `5000ms`, and caps response bodies at `16 KB`.
 - **Path Jail & Size Bounds:** `collectLogTail()` and `collectBuildTestResult()` enforce `hasTraversalSegment()`, `resolveNearestExistingAncestor()` (`lstatSync`-based symlink/dangling-reparse detection), authorized root containment, and forbidden segment/file denial (`.git`, `credentials`, `state`, `*.dpapi.json`, `.env*`). Log tails and build/test artifacts are strictly capped at `64 KB` (`65536` bytes).
 - **Redaction:** `sanitizeEvidenceValue()` redacts `Bearer` tokens, `(own|wrk|pet|ext)_...`, `sk-...`, `CONTROL_PLANE_API_KEY=...`, `OPENAI_ADMIN_KEY=...`, PEM private key blocks, and secret-named object keys before return or persistence.
@@ -64,8 +65,8 @@ Command:
 ```powershell
 node --test implementation/v2/core/test/core-foundation.test.js implementation/v2/core/test/evidence-collector.test.js implementation/browser-extension/test/extension.test.js
 ```
-- **Total:** `38` passed, `0` failed, `0` skipped, `0` cancelled (`15` suites).
-  - `evidence-collector.test.js`: `8/8` passed (including `GOV-P1-2-R1` tests for `collector.version` / `freshness.{ttlSeconds,expiresAtUtc}` tampering, evaluated `STALE` round-trip verification, >50 unrelated `node.exe`, substring/untrusted-path rejection, missing `ExecutablePath`/`CommandLine` -> `UNKNOWN`, incomplete query -> `UNKNOWN`, and `EACCES`/dangling-symlink -> `ERROR`).
+- **Total:** `40` passed, `0` failed, `0` skipped, `0` cancelled (`16` suites).
+  - `evidence-collector.test.js`: `10/10` passed (including `GOV-P1-2-R2` tests for `isStale`/`evaluatedAtUtc`/`originalState`/`state` tampering, fresh & stale JSON round-trips, `evaluatedAtUtc === expiresAtUtc` boundary, invalid/missing `evaluatedAtUtc`, real Windows dangling junctions on `dataDir` and ancestor directories, missing metadata under valid ancestors, and `EACCES` on an ancestor).
   - `core-foundation.test.js`: `17/17` passed (`GOV-P1-1` / `R1` / `R2` / `R3` regression).
   - `extension.test.js`: `13/13` passed (legacy sanity).
 

@@ -240,11 +240,22 @@ function verifyEvidenceRecord(record) {
   if (Number.isNaN(expiresMs) || expiresMs !== collectedMs + record.freshness.ttlSeconds * 1000) {
     return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Freshness expiresAtUtc is inconsistent with collectedAtUtc and ttlSeconds.' };
   }
+  const evalMs = typeof record.freshness.evaluatedAtUtc === 'string' ? Date.parse(record.freshness.evaluatedAtUtc) : Number.NaN;
+  if (Number.isNaN(evalMs) || evalMs < collectedMs) {
+    return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Freshness evaluatedAtUtc is missing, malformed, or earlier than collectedAtUtc.' };
+  }
+  if (typeof record.freshness.isStale !== 'boolean') {
+    return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Freshness isStale must be a boolean.' };
+  }
 
-  if (record.freshness.isStale === true) {
-    const evalMs = typeof record.freshness.evaluatedAtUtc === 'string' ? Date.parse(record.freshness.evaluatedAtUtc) : Number.NaN;
-    if (Number.isNaN(evalMs) || evalMs <= expiresMs) {
-      return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Stale record evaluatedAtUtc must be strictly after expiresAtUtc.' };
+  const shouldBeStale = evalMs > expiresMs;
+  if (record.freshness.isStale !== shouldBeStale) {
+    return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: `Freshness isStale (${record.freshness.isStale}) contradicts evaluatedAtUtc vs expiresAtUtc.` };
+  }
+
+  if (shouldBeStale) {
+    if (record.freshness.originalState !== record.collectedState) {
+      return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Stale record originalState must equal collectedState.' };
     }
     const expectedEvaluatedState = (record.collectedState === 'PRESENT' || record.collectedState === 'ABSENT')
       ? 'STALE'
@@ -252,8 +263,13 @@ function verifyEvidenceRecord(record) {
     if (record.state !== expectedEvaluatedState) {
       return { ok: false, code: 'EVIDENCE_STATE_MISMATCH', reason: `Evaluated state '${record.state}' does not match expected '${expectedEvaluatedState}'.` };
     }
-  } else if (record.state !== record.collectedState) {
-    return { ok: false, code: 'EVIDENCE_STATE_MISMATCH', reason: `Non-stale state '${record.state}' does not match collectedState '${record.collectedState}'.` };
+  } else {
+    if (record.state !== record.collectedState) {
+      return { ok: false, code: 'EVIDENCE_STATE_MISMATCH', reason: `Non-stale state '${record.state}' does not match collectedState '${record.collectedState}'.` };
+    }
+    if (record.freshness.originalState !== undefined && record.freshness.originalState !== record.collectedState) {
+      return { ok: false, code: 'EVIDENCE_FRESHNESS_INCONSISTENT', reason: 'Record originalState does not match collectedState.' };
+    }
   }
 
   if (!record.integrity || record.integrity.algorithm !== 'sha256' || record.integrity.complete !== true || typeof record.integrity.contentHash !== 'string') {
@@ -315,34 +331,20 @@ function evaluateEvidenceFreshness(record, nowMs = Date.now()) {
 }
 
 function inspectPathExistence(targetPath, fsOps = fs) {
-  const lstatSync = typeof fsOps.lstatSync === 'function' ? fsOps.lstatSync.bind(fsOps) : fs.lstatSync;
-  const realpathSync = typeof fsOps.realpathSync === 'function' ? fsOps.realpathSync.bind(fsOps) : fs.realpathSync;
-  let lstat;
+  let anc;
   try {
-    lstat = lstatSync(targetPath);
+    anc = resolveNearestExistingAncestor(targetPath, fsOps);
   } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      return { status: 'ABSENT' };
-    }
     return {
       status: 'ERROR',
       code: (err && err.code) || 'PATH_INACCESSIBLE',
       message: (err && err.message) || 'Failed to inspect target path.',
     };
   }
-
-  if (lstat && typeof lstat.isSymbolicLink === 'function' && lstat.isSymbolicLink()) {
-    try {
-      realpathSync(targetPath);
-    } catch (err) {
-      return {
-        status: 'ERROR',
-        code: 'DANGLING_SYMLINK_BLOCKED',
-        message: `Unresolvable or dangling symlink detected: ${targetPath}`,
-      };
-    }
+  if (anc.remainingSegments.length > 0) {
+    return { status: 'ABSENT' };
   }
-  return { status: 'PRESENT', lstat };
+  return { status: 'PRESENT', realPath: anc.effectiveRealPath };
 }
 
 function validateAuthorizedFilePath(filePath, allowedRoots, fsOps = fs) {
