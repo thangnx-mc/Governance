@@ -96,8 +96,8 @@ Governance collects bounded local evidence explicitly (never fabricated or infer
   - `log_tail`: Bounded tail (`<= 64 KB`, redacted) of Governance-owned logs only.
   - `runtime_state`: Governance v2 store & deployment manifest status.
   - `build_test_result`: Recorded summaries of executed Governance build/test runs.
-- **Mandatory 5-State Status:** `OBSERVED` | `NOT_OBSERVED` | `UNKNOWN` | `STALE` | `ERROR`.
-- **Required Provenance Record:** `{ evidenceId, category, scope, source, collectedAtUtc, ttlSeconds, status, summary, data }`.
+- **Mandatory 5-State Status (`GOV-P1-2`):** `PRESENT` | `ABSENT` | `UNKNOWN` | `ERROR` | `STALE` *(aligned from earlier `OBSERVED` / `NOT_OBSERVED` terminology; `OBSERVED → PRESENT`, `NOT_OBSERVED → ABSENT`)*.
+- **Required Provenance Record:** `{ schemaVersion, evidenceId, evidenceType, state, source, collectionMethod, collectedAtUtc, scope, target, collector, freshness, summary, data, error, integrity }`.
 
 ---
 
