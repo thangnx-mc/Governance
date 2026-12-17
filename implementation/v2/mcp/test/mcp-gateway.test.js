@@ -364,3 +364,120 @@ describe('GOV-P1-3: Minimal MCP Gateway', () => {
     }
   });
 });
+
+describe('GOV-P1-3-R1: Bounded Traversal & Aggregate Task Limits', () => {
+  test('R1.1: enforces directory count limit, entry scan limit, truncation metadata, and path jail', async () => {
+    const tmp = makeTmpDir('gov-p1-3-r1-trav-');
+    try {
+      const { projRoot, outsideDir, core } = setupFixture(tmp);
+
+      // Add an escaping junction inside docs/ to verify traversal never leaves allowed roots
+      fs.symlinkSync(outsideDir, path.join(projRoot, 'docs', 'outside-link'), 'junction');
+
+      // 1. Normal small directory returns truncated=false
+      const normalGw = createMcpGateway(core);
+      const normalRes = await normalGw.callToolWithTimeout('list_project_docs', { projectId: 'gov-test' });
+      assert.equal(normalRes.ok, true);
+      assert.equal(normalRes.truncated, false);
+      assert.equal(normalRes.truncationReason, null);
+      assert.equal(normalRes.files.some((f) => f.relativePath.includes('outside-link')), false);
+
+      // Create 5 subdirectories under docs/ for directory budget testing
+      for (let d = 1; d <= 5; d++) {
+        const sub = path.join(projRoot, 'docs', `sub-${d}`);
+        fs.mkdirSync(sub, { recursive: true });
+        fs.writeFileSync(path.join(sub, `f-${d}.md`), `# ${d}\n`, 'utf8');
+      }
+
+      // 2. Directory count limit (maxTraversalDirs: 2)
+      const dirCapGw = createMcpGateway(core, { maxTraversalDirs: 2 });
+      const dirCapRes = await dirCapGw.callToolWithTimeout('list_project_docs', { projectId: 'gov-test' });
+      assert.equal(dirCapRes.ok, true);
+      assert.equal(dirCapRes.truncated, true);
+      assert.equal(dirCapRes.truncationReason, 'MAX_DIRS_REACHED');
+      assert.ok(dirCapRes.traversalStats.dirsVisited <= 2);
+
+      // 3. Entry scan limit (maxTraversalEntries: 5)
+      const entryCapDir = path.join(projRoot, 'reports', 'many');
+      fs.mkdirSync(entryCapDir, { recursive: true });
+      for (let i = 1; i <= 12; i++) {
+        fs.writeFileSync(path.join(entryCapDir, `r-${i}.md`), `# R${i}\n`, 'utf8');
+      }
+      const entryCapGw = createMcpGateway(core, { maxTraversalEntries: 5 });
+      const entryCapRes = await entryCapGw.callToolWithTimeout('list_reports', { projectId: 'gov-test' });
+      assert.equal(entryCapRes.ok, true);
+      assert.equal(entryCapRes.truncated, true);
+      assert.equal(entryCapRes.truncationReason, 'MAX_ENTRIES_SCANNED');
+      assert.ok(entryCapRes.traversalStats.entriesScanned <= 5);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('R1.2: enforces aggregate list_tasks limit (tasks.length + inbox.length <= requestedLimit)', async () => {
+    const tmp = makeTmpDir('gov-p1-3-r1-tasks-');
+    try {
+      const { core } = setupFixture(tmp);
+
+      // Seed 200 total tasks (1 already seeded + 199 more) and 200 inbox items
+      const tasksCol = core.store.readCollection('tasks');
+      for (let i = 2; i <= 200; i++) {
+        tasksCol.tasks.push({
+          taskId: `GOV-TASK-${i}`,
+          projectId: 'gov-test',
+          phase: 'P1',
+          title: `Task ${i}`,
+          status: 'COMPLETED',
+        });
+      }
+      core.store.writeCollection('tasks', tasksCol);
+
+      const inboxCol = core.store.readCollection('inbox');
+      for (let i = 1; i <= 200; i++) {
+        inboxCol.submissions.push({
+          taskId: `GOV-INBOX-${i}`,
+          projectId: 'gov-test',
+          phase: 'P1',
+          title: `Inbox ${i}`,
+          status: 'INBOX_PENDING_OWNER_APPROVAL',
+        });
+      }
+      core.store.writeCollection('inbox', inboxCol);
+
+      const gw = createMcpGateway(core);
+
+      // 1. Default limit (200) -> 200 tasks + 0 inbox = 200 total, truncated=true
+      const defRes = await gw.callToolWithTimeout('list_tasks', { projectId: 'gov-test' });
+      assert.equal(defRes.ok, true);
+      assert.equal(defRes.tasks.length + defRes.inbox.length, 200);
+      assert.equal(defRes.truncated, true);
+      assert.equal(defRes.counts.totalReturned, 200);
+      assert.equal(defRes.counts.totalAvailable, 400);
+
+      // 2. Custom limit (50)
+      const custom50 = await gw.callToolWithTimeout('list_tasks', { projectId: 'gov-test', limit: 50 });
+      assert.equal(custom50.tasks.length + custom50.inbox.length, 50);
+      assert.equal(custom50.truncated, true);
+
+      // 3. includeInbox: false with limit 50
+      const noInbox = await gw.callToolWithTimeout('list_tasks', { projectId: 'gov-test', includeInbox: false, limit: 50 });
+      assert.equal(noInbox.tasks.length, 50);
+      assert.equal(noInbox.inbox.length, 0);
+      assert.equal(noInbox.truncated, true);
+      assert.equal(noInbox.counts.inboxAvailable, 0);
+
+      // 4. Tasks < limit (10 tasks + 200 inbox with limit=25) -> 10 tasks + 15 inbox = 25 aggregate
+      const smallTasksCol = core.store.readCollection('tasks');
+      smallTasksCol.tasks = smallTasksCol.tasks.slice(0, 10);
+      core.store.writeCollection('tasks', smallTasksCol);
+
+      const mixed = await gw.callToolWithTimeout('list_tasks', { projectId: 'gov-test', limit: 25 });
+      assert.equal(mixed.tasks.length, 10);
+      assert.equal(mixed.inbox.length, 15);
+      assert.equal(mixed.tasks.length + mixed.inbox.length, 25);
+      assert.equal(mixed.truncated, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

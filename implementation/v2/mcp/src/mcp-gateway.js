@@ -16,6 +16,8 @@ const MAX_TOOL_TIMEOUT_MS = 30000;
 const MAX_READ_FILE_BYTES = 128 * 1024; // 128 KB
 const MAX_LIST_ITEMS = 200;
 const MAX_RPC_LINE_BYTES = 256 * 1024;
+const DEFAULT_MAX_TRAVERSAL_DIRS = 100;
+const DEFAULT_MAX_TRAVERSAL_ENTRIES = 2000;
 
 const TOOL_DEFINITIONS = Object.freeze([
   {
@@ -214,9 +216,13 @@ function readBoundedProjectText(registry, projectId, relativePath, maxBytes = MA
   };
 }
 
-function listFilesUnderProjectSubroots(registry, project, subRoots, limit) {
+function listFilesUnderProjectSubroots(registry, project, subRoots, limit, { maxDirs = DEFAULT_MAX_TRAVERSAL_DIRS, maxEntries = DEFAULT_MAX_TRAVERSAL_ENTRIES } = {}) {
   const results = [];
   const queue = [];
+  let dirsVisited = 0;
+  let entriesScanned = 0;
+  let truncated = false;
+  let truncationReason = null;
 
   for (const sub of subRoots) {
     if (!sub || typeof sub !== 'string') continue;
@@ -226,7 +232,23 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit) {
     }
   }
 
-  while (queue.length > 0 && results.length < limit) {
+  while (queue.length > 0) {
+    if (results.length >= limit) {
+      truncated = true;
+      truncationReason = truncationReason || 'MAX_ITEMS_REACHED';
+      break;
+    }
+    if (dirsVisited >= maxDirs) {
+      truncated = true;
+      truncationReason = 'MAX_DIRS_REACHED';
+      break;
+    }
+    if (entriesScanned >= maxEntries) {
+      truncated = true;
+      truncationReason = 'MAX_ENTRIES_SCANNED';
+      break;
+    }
+
     const relDir = queue.shift();
     let validatedDir;
     try {
@@ -250,15 +272,43 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit) {
     }
     if (!stat.isDirectory()) continue;
 
-    let entries;
+    dirsVisited += 1;
+    const remainingBudget = maxEntries - entriesScanned;
+    const collected = [];
+    let dirHandle = null;
     try {
-      entries = fs.readdirSync(validatedDir.resolvedPath, { withFileTypes: true });
+      dirHandle = fs.opendirSync(validatedDir.resolvedPath);
+      while (collected.length < remainingBudget) {
+        const dirent = dirHandle.readSync();
+        if (!dirent) break;
+        collected.push(dirent);
+      }
+      if (collected.length === remainingBudget) {
+        const lookahead = dirHandle.readSync();
+        if (lookahead) {
+          truncated = true;
+          truncationReason = 'MAX_ENTRIES_SCANNED';
+        }
+      }
     } catch {
       continue;
+    } finally {
+      if (dirHandle !== null) {
+        try { dirHandle.closeSync(); } catch {}
+      }
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (results.length >= limit) break;
+
+    entriesScanned += collected.length;
+    // Sort only the bounded collected slice for deterministic output.
+    collected.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (let i = 0; i < collected.length; i++) {
+      if (results.length >= limit) {
+        truncated = true;
+        truncationReason = truncationReason || 'MAX_ITEMS_REACHED';
+        break;
+      }
+      const entry = collected[i];
       const childRel = path.join(relDir, entry.name);
       let validatedChild;
       try {
@@ -282,7 +332,18 @@ function listFilesUnderProjectSubroots(registry, project, subRoots, limit) {
       }
     }
   }
-  return results;
+
+  return {
+    files: results,
+    truncated,
+    truncationReason,
+    traversalStats: {
+      dirsVisited,
+      entriesScanned,
+      maxDirs,
+      maxEntries,
+    },
+  };
 }
 
 function sanitizeEvidenceRecordForMcp(rec) {
@@ -308,6 +369,13 @@ function createMcpGateway(core, options = {}) {
   const effectiveTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0
     ? Math.min(Math.max(10, Math.floor(rawTimeout)), MAX_TOOL_TIMEOUT_MS)
     : DEFAULT_TOOL_TIMEOUT_MS;
+
+  const maxTraversalDirs = Number.isInteger(options.maxTraversalDirs) && options.maxTraversalDirs > 0
+    ? Math.min(options.maxTraversalDirs, DEFAULT_MAX_TRAVERSAL_DIRS)
+    : DEFAULT_MAX_TRAVERSAL_DIRS;
+  const maxTraversalEntries = Number.isInteger(options.maxTraversalEntries) && options.maxTraversalEntries > 0
+    ? Math.min(options.maxTraversalEntries, DEFAULT_MAX_TRAVERSAL_ENTRIES)
+    : DEFAULT_MAX_TRAVERSAL_ENTRIES;
 
   const toolOverrides = options._testToolOverrides && typeof options._testToolOverrides === 'object'
     ? options._testToolOverrides
@@ -398,8 +466,19 @@ function createMcpGateway(core, options = {}) {
         return { ok: false, code: 'PROJECT_NOT_FOUND', message: `Unknown project: ${args.projectId}` };
       }
       const subRoots = [project.docsRoot || 'docs', project.reportsRoot || 'reports'];
-      const files = listFilesUnderProjectSubroots(core.registry, project, subRoots, limit);
-      return { ok: true, projectId: project.projectId, count: files.length, files };
+      const scan = listFilesUnderProjectSubroots(core.registry, project, subRoots, limit, {
+        maxDirs: maxTraversalDirs,
+        maxEntries: maxTraversalEntries,
+      });
+      return {
+        ok: true,
+        projectId: project.projectId,
+        count: scan.files.length,
+        files: scan.files,
+        truncated: scan.truncated,
+        truncationReason: scan.truncationReason,
+        traversalStats: scan.traversalStats,
+      };
     }
 
     if (toolName === 'read_project_file') {
@@ -426,19 +505,29 @@ function createMcpGateway(core, options = {}) {
       const includeInbox = args.includeInbox !== false;
 
       const tasksCol = core.store.readCollection('tasks');
-      const tasks = tasksCol.tasks
-        .filter((t) => (!projectId || t.projectId === projectId) && (!status || t.status === status))
-        .slice(0, limit);
+      const allTasks = tasksCol.tasks.filter((t) => (!projectId || t.projectId === projectId) && (!status || t.status === status));
+      const allInbox = includeInbox ? core.inbox.listSubmissions({ projectId, status }) : [];
 
-      const inbox = includeInbox
-        ? core.inbox.listSubmissions({ projectId, status }).slice(0, limit)
-        : [];
+      const tasks = allTasks.slice(0, limit);
+      const remaining = Math.max(0, limit - tasks.length);
+      const inbox = allInbox.slice(0, remaining);
+      const totalAvailable = allTasks.length + allInbox.length;
+      const totalReturned = tasks.length + inbox.length;
 
       return {
         ok: true,
+        limit,
         tasks,
         inbox,
-        counts: { tasks: tasks.length, inbox: inbox.length },
+        truncated: totalReturned < totalAvailable,
+        counts: {
+          tasks: tasks.length,
+          inbox: inbox.length,
+          totalReturned,
+          totalAvailable,
+          tasksAvailable: allTasks.length,
+          inboxAvailable: allInbox.length,
+        },
       };
     }
 
@@ -467,8 +556,19 @@ function createMcpGateway(core, options = {}) {
       if (!project) {
         return { ok: false, code: 'PROJECT_NOT_FOUND', message: `Unknown project: ${args.projectId}` };
       }
-      const files = listFilesUnderProjectSubroots(core.registry, project, [project.reportsRoot || 'reports'], limit);
-      return { ok: true, projectId: project.projectId, count: files.length, reports: files };
+      const scan = listFilesUnderProjectSubroots(core.registry, project, [project.reportsRoot || 'reports'], limit, {
+        maxDirs: maxTraversalDirs,
+        maxEntries: maxTraversalEntries,
+      });
+      return {
+        ok: true,
+        projectId: project.projectId,
+        count: scan.files.length,
+        reports: scan.files,
+        truncated: scan.truncated,
+        truncationReason: scan.truncationReason,
+        traversalStats: scan.traversalStats,
+      };
     }
 
     if (toolName === 'get_local_evidence') {
@@ -675,6 +775,8 @@ module.exports = {
   MAX_READ_FILE_BYTES,
   MAX_LIST_ITEMS,
   MAX_RPC_LINE_BYTES,
+  DEFAULT_MAX_TRAVERSAL_DIRS,
+  DEFAULT_MAX_TRAVERSAL_ENTRIES,
   TOOL_DEFINITIONS,
   createMcpGateway,
 };

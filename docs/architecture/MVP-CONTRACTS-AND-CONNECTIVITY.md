@@ -149,4 +149,4 @@ Governance collects bounded local evidence explicitly (never fabricated or infer
   - **Per-Tool Execution Timeout:** `25 s` default / `30 s` hard ceiling (leaving a `90 s` safety margin below the `120 s` hosted deadline). Never block indefinitely.
   - **No Progress-Notification Extension Assumption:** Never assume MCP progress notifications extend the `120 s` hosted request deadline.
   - **Bounded Payloads & Evidence:** `read_project_file` capped at `128 KB`; `get_local_evidence` log tails capped at `64 KB`; `submit_task_inbox` body capped at `32 KB`; list responses capped at `200` items.
-  - **Explicit Timeout Errors:** Exceeding the `25 s`/`30 s` tool timeout aborts the local operation and returns a structured `{ ok: false, code: "TOOL_TIMEOUT" }` response immediately.
+  - **Explicit Timeout Errors & Semantics:** Exceeding the `25 s`/`30 s` tool timeout rejects/resolves the tool response deadline via `Promise.race()` and returns `{ ok: false, code: "TOOL_TIMEOUT" }` immediately, while passing an `AbortSignal` to cooperative asynchronous operations. Synchronous Node.js filesystem syscalls cannot be preempted mid-syscall by `AbortController`.

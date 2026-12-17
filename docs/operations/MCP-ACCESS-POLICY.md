@@ -7,10 +7,11 @@
 
 ---
 
-## 1. Interim Stage (Current)
-- Governance MCP Gateway is **not implemented yet**.
-- Do **not** claim direct local filesystem access for ChatGPT Web.
-- Use **Git** (`C:\PROJECT\Governance`, `origin/main`) as the sole official document and review exchange channel.
+## 1. Current Implementation Status (`GOV-P1-3`)
+- **Local MCP Gateway & Stdio Server (`implementation/v2/mcp/`):** Implemented (`GOV-P1-3` / `GOV-P1-3-R1`, pending Independent Architect Review and Owner Approval).
+- **Tunnel Integration (`GOV-P1-4`):** Not yet implemented; `tunnel-client-runtime.exe` connectivity is pending `GOV-P1-0` and `GOV-P1-4`.
+- **ChatGPT Web Live Access:** Not yet verified end-to-end; do **not** claim live remote ChatGPT Web access until `GOV-P1-4` succeeds.
+- **Official Exchange Channel:** **Git** (`C:\PROJECT\Governance`, `origin/main`) remains the official document and review exchange channel until `GOV-P1-4` succeeds.
 
 ## 2. Target MVP MCP Gateway Policy (ChatGPT Web & External MCP Clients)
 Full technical contract: [MVP Contracts & Connectivity](../architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md).
