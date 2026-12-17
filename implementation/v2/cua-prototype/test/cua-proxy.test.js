@@ -288,6 +288,7 @@ test('background-only mode enforces foreground block, screenshot confinement, ap
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('R1-01: nested run_steps validates every step independently before reaching driver', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r1-'));
   const auditFile = path.join(tmpDir, 'audit.jsonl');
@@ -337,6 +338,7 @@ test('R1-01: nested run_steps validates every step independently before reaching
   proxy.stop();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('R2-01: upstream timeout, child exit, broken pipe, and malformed response produce OUTCOME_UNKNOWN terminal audit records', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r2-01-'));
@@ -457,6 +459,7 @@ test('R2-01: upstream timeout, child exit, broken pipe, and malformed response p
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('R2-02: distinguishes pre-audit failure from post-audit failure, enters degraded state, and recovers durably', async () => {
   const counters = { toolCalls: 0, notifications: 0 };
   const replies = [];
@@ -472,6 +475,13 @@ test('R2-02: distinguishes pre-audit failure from post-audit failure, enters deg
     unlinkSync: (p) => files.delete(p),
     mkdirSync: () => {},
     openSync: () => 42,
+    writeSync: (_fd, buf, offset, len) => {
+      const s = buf.toString('utf8', offset, offset + len);
+      files.set('C:\\ok\\audit.jsonl', (files.get('C:\\ok\\audit.jsonl') || '') + s);
+      writtenLines.push(JSON.parse(s));
+      return len;
+    },
+    fsyncSync: () => {},
     closeSync: () => {},
     appendFileSync: (p, line) => {
       appendCalls += 1;
@@ -563,6 +573,7 @@ test('R2-03: classifyToolResult enforces request-specific screenshot freshness a
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('R2-04: background-only requires auditLog and blocks unauthorized notifications', async () => {
   const counters = { toolCalls: 0, notifications: 0 };
   const replies = [];
@@ -608,6 +619,7 @@ test('R2-04: background-only requires auditLog and blocks unauthorized notificat
   pWithAudit.stop();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('R3-01: operational CLI recovery persists incident across restarts, blocks until recovered, and leaves degraded on failure', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r3-01-'));
@@ -679,6 +691,8 @@ test('R3-01: operational CLI recovery persists incident across restarts, blocks 
       readFileSync: (p, e) => fs.readFileSync(p, e),
       mkdirSync: () => {},
       openSync: () => 1,
+      writeSync: () => { throw new Error('EACCES'); },
+      fsyncSync: () => {},
       closeSync: () => {},
       appendFileSync: () => { throw new Error('EACCES'); },
       unlinkSync: () => { throw new Error('should not unlink'); }
@@ -716,6 +730,7 @@ test('R3-01: operational CLI recovery persists incident across restarts, blocks 
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
 
 test('R3-02: concurrent pending requests on malformed JSON and child exit produce distinct OUTCOME_UNKNOWN records and block further calls', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r3-02-'));
@@ -801,6 +816,7 @@ test('R3-02: concurrent pending requests on malformed JSON and child exit produc
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('R3-03: unauthorized notification audit failure transitions proxy to auditDegraded and blocks subsequent calls', async () => {
   const counters = { toolCalls: 0, notifications: 0 };
   const replies = [];
@@ -859,6 +875,8 @@ test('R4-01: distinguishes AUDIT_DEGRADED_PERSISTED vs AUDIT_DEGRADED_PERSISTENC
         writeFileSync: (p, d, e) => fs.writeFileSync(p, d, e),
         mkdirSync: (p, o) => fs.mkdirSync(p, o),
         openSync: (p, f) => fs.openSync(p, f),
+        writeSync: (fd, buf, off, len) => fs.writeSync(fd, buf, off, len),
+        fsyncSync: (fd) => fs.fsyncSync(fd),
         closeSync: (fd) => fs.closeSync(fd),
         appendFileSync: (p, d, e) => {
           if (JSON.parse(d).phase === 'post_exec') throw new Error('ENOSPC');
@@ -892,6 +910,8 @@ test('R4-01: distinguishes AUDIT_DEGRADED_PERSISTED vs AUDIT_DEGRADED_PERSISTENC
         writeFileSync: () => { throw new Error('ENOSPC marker'); },
         mkdirSync: (p, o) => fs.mkdirSync(p, o),
         openSync: (p, f) => fs.openSync(p, f),
+        writeSync: (fd, buf, off, len) => fs.writeSync(fd, buf, off, len),
+        fsyncSync: (fd) => fs.fsyncSync(fd),
         closeSync: (fd) => fs.closeSync(fd),
         appendFileSync: (p, d, e) => {
           if (JSON.parse(d).phase === 'post_exec') throw new Error('ENOSPC audit');
@@ -977,6 +997,7 @@ test('R4-01: distinguishes AUDIT_DEGRADED_PERSISTED vs AUDIT_DEGRADED_PERSISTENC
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('R4-02: isolates late client responses, late internal responses, and unknown response IDs without leaking to client', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r4-02-'));
   const auditFile = path.join(tmpDir, 'late.jsonl');
@@ -1039,6 +1060,7 @@ test('R4-02: isolates late client responses, late internal responses, and unknow
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
+
 test('R4-03: runOperationalAuditRecovery preserves corrupt/unreadable evidence and distinguishes RECOVERED, NO_INCIDENT_PRESENT, and RECOVERY_BLOCKED', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r4-03-'));
 
@@ -1096,6 +1118,8 @@ test('R4-03: runOperationalAuditRecovery preserves corrupt/unreadable evidence a
         readFileSync: (p, e) => fs.readFileSync(p, e),
         mkdirSync: () => {},
         openSync: () => 1,
+        writeSync: () => { throw new Error('ENOSPC'); },
+        fsyncSync: () => {},
         closeSync: () => {},
         appendFileSync: () => { throw new Error('ENOSPC'); },
         unlinkSync: () => { unlinked = true; }
@@ -1119,6 +1143,8 @@ test('R4-03: runOperationalAuditRecovery preserves corrupt/unreadable evidence a
         readFileSync: (p, e) => fs.readFileSync(p, e),
         mkdirSync: (p, o) => fs.mkdirSync(p, o),
         openSync: (p, f) => fs.openSync(p, f),
+        writeSync: (fd, buf, off, len) => fs.writeSync(fd, buf, off, len),
+        fsyncSync: (fd) => fs.fsyncSync(fd),
         closeSync: (fd) => fs.closeSync(fd),
         appendFileSync: (p, d, e) => fs.appendFileSync(p, d, e),
         unlinkSync: () => { throw new Error('EPERM unlink'); }
@@ -1139,6 +1165,95 @@ test('R4-03: runOperationalAuditRecovery preserves corrupt/unreadable evidence a
     assert.equal(r.status, RECOVERY_STATUSES.RECOVERED);
     assert.deepEqual(r.recoveredPreExecIds, ['orphan-req-99']);
   }
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R5-01: preserves complete raw corrupt marker >512 bytes with SHA-256 verification and blocks if oversized', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r5-01-'));
+  const crypto = require('node:crypto');
+
+  // 1. Corrupt marker larger than 512 bytes (2048 bytes) -> complete raw bytes preserved and hash-verified
+  {
+    const a = path.join(tmpDir, 'large-corrupt.jsonl');
+    const m = getIncidentFilePath(a);
+    const largeCorrupt = Buffer.from('{corrupt-header:' + 'X'.repeat(2020) + ':tail', 'utf8');
+    assert.ok(largeCorrupt.length > 512);
+    fs.writeFileSync(m, largeCorrupt);
+    const expectedHash = crypto.createHash('sha256').update(largeCorrupt).digest('hex');
+
+    const r = runOperationalAuditRecovery({ auditLog: a });
+    assert.equal(r.ok, true);
+    assert.equal(r.status, RECOVERY_STATUSES.RECOVERED);
+    assert.equal(r.markerBytes, largeCorrupt.length);
+    assert.equal(r.markerSha256, expectedHash);
+    assert.equal(fs.existsSync(m), false);
+
+    const recLine = JSON.parse(fs.readFileSync(a, 'utf8').trim());
+    assert.equal(recLine.markerRawEncoding, 'base64');
+    const restored = Buffer.from(recLine.markerRawBase64, 'base64');
+    assert.deepEqual(restored, largeCorrupt);
+    assert.equal(crypto.createHash('sha256').update(restored).digest('hex'), expectedHash);
+  }
+
+  // 2. Oversized corrupt marker (> maxCorruptMarkerBytes) -> RECOVERY_BLOCKED, marker retained untouched
+  {
+    const a = path.join(tmpDir, 'oversized.jsonl');
+    const m = getIncidentFilePath(a);
+    const oversized = Buffer.alloc(1024, 0x41);
+    fs.writeFileSync(m, oversized);
+    const r = runOperationalAuditRecovery({ auditLog: a, maxCorruptMarkerBytes: 512 });
+    assert.equal(r.ok, false);
+    assert.equal(r.status, RECOVERY_STATUSES.RECOVERY_BLOCKED);
+    assert.equal(r.errorCode, 'INCIDENT_MARKER_TOO_LARGE');
+    assert.equal(fs.existsSync(m), true);
+    assert.deepEqual(fs.readFileSync(m), oversized);
+  }
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R5-02: crash-safe sync ordering retains marker on fsync failure and supports safe repeated recovery', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r5-02-'));
+  const a = path.join(tmpDir, 'sync-test.jsonl');
+  const m = getIncidentFilePath(a);
+  const originalIncident = { auditRequestId: 'sync-req-1', tool: 'click' };
+  fs.writeFileSync(m, JSON.stringify(originalIncident), 'utf8');
+
+  let failFsync = true;
+  let unlinkCalled = false;
+  const order = [];
+  const syncTestFs = {
+    existsSync: (p) => fs.existsSync(p),
+    readFileSync: (p, e) => fs.readFileSync(p, e),
+    mkdirSync: (p, o) => fs.mkdirSync(p, o),
+    openSync: (p, f) => { order.push('open'); return fs.openSync(p, f); },
+    writeSync: (fd, buf, off, len) => { order.push('write'); return fs.writeSync(fd, buf, off, len); },
+    fsyncSync: (fd) => {
+      order.push('fsync');
+      if (failFsync) throw new Error('EIO fsync failed');
+      return fs.fsyncSync(fd);
+    },
+    closeSync: (fd) => { order.push('close'); return fs.closeSync(fd); },
+    unlinkSync: (p) => { order.push('unlink'); unlinkCalled = true; return fs.unlinkSync(p); }
+  };
+
+  // Attempt 1: writeSync succeeds, fsyncSync fails -> RECOVERY_BLOCKED, marker retained untouched
+  const r1 = runOperationalAuditRecovery({ auditLog: a, auditFs: syncTestFs });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.status, RECOVERY_STATUSES.RECOVERY_BLOCKED);
+  assert.equal(r1.errorCode, 'AUDIT_SYNC_FAILED');
+  assert.equal(unlinkCalled, false, 'Marker must NOT be deleted when fsyncSync fails');
+  assert.equal(fs.existsSync(m), true);
+
+  // Attempt 2 (repeated recovery after partial failure): fsyncSync succeeds -> RECOVERED, marker deleted AFTER fsync
+  failFsync = false;
+  order.length = 0;
+  const r2 = runOperationalAuditRecovery({ auditLog: a, auditFs: syncTestFs });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.status, RECOVERY_STATUSES.RECOVERED);
+  assert.equal(fs.existsSync(m), false);
+  assert.deepEqual(order, ['open', 'write', 'fsync', 'close', 'unlink']);
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

@@ -159,4 +159,18 @@ Evidence: [acceptance-results.json](evidence/gov-cua-integration-01/acceptance-r
    - Tracks timed-out client and internal (`_refreshWindows()`) IDs in a bounded `expiredRequests` map (`256` entries). Late responses are never forwarded to the MCP client and are logged as `late_upstream_response` diagnostics preserving `auditRequestId` and `expiredKind`.
    - Unknown response IDs are never forwarded to the client, are logged as `unknown_upstream_response`, and trigger `UPSTREAM_PROTOCOL_ANOMALY` stream termination after `3` occurrences.
 3. **Corrupt & Unverifiable Incident Evidence Preservation During Recovery (P2):**
-   - `runOperationalAuditRecovery()` reads raw marker bytes first, computes `markerSha256` + `markerBytes` + bounded preview (`<= 512` bytes) for corrupt JSON, retains inaccessible markers (`RECOVERY_BLOCKED`: `INCIDENT_MARKER_UNREADABLE`), never deletes the marker before durable append succeeds, checks `findUnresolvedAuditPreExecs()` so missing-marker unresolved `pre_exec`s still recover (`RECOVERED`) rather than falsely reporting `NO_INCIDENT_PRESENT`, and returns explicit `RECOVERED` / `NO_INCIDENT_PRESENT` / `RECOVERY_BLOCKED` statuses.
+   - `runOperationalAuditRecovery()` reads raw marker bytes first, computes `markerSha256` + `markerBytes`, retains inaccessible markers (`RECOVERY_BLOCKED`: `INCIDENT_MARKER_UNREADABLE`), never deletes the marker before durable append succeeds, checks `findUnresolvedAuditPreExecs()` so missing-marker unresolved `pre_exec`s still recover (`RECOVERED`) rather than falsely reporting `NO_INCIDENT_PRESENT`, and returns explicit `RECOVERED` / `NO_INCIDENT_PRESENT` / `RECOVERY_BLOCKED` statuses.
+
+---
+
+## 11. `GOV-CUA-INTEGRATION-01-R5` Raw Incident Evidence Preservation & Crash-Safe Recovery
+
+**R5 Baseline:** `65984529ea08b9bb12548ad8668c49c7ef8c3d48`
+
+1. **Complete Raw Corrupt Marker Preservation (P1):**
+   - Removed the lossy 512-byte preview truncation. Corrupt markers up to `MAX_CORRUPT_MARKER_BYTES` (`65,536` bytes / 64 KiB) are preserved in full inside the recovery record as `markerRawEncoding: "base64"` + `markerRawBase64`, alongside `markerSha256` and `markerBytes`.
+   - Before writing the recovery record, `runOperationalAuditRecovery()` decodes `markerRawBase64` and verifies both byte length and SHA-256 against the original buffer; oversized markers (`INCIDENT_MARKER_TOO_LARGE`) or verification mismatches (`EVIDENCE_VERIFICATION_FAILED`) return `RECOVERY_BLOCKED` and retain the original marker untouched.
+2. **Crash-Safe Write + Sync Ordering & Windows Durability Boundary (P1):**
+   - Implemented `appendAndSyncRecord()` using `openSync` -> `writeSync` loop -> `fsyncSync` -> `closeSync`.
+   - `runOperationalAuditRecovery()` deletes `<auditLog>.degraded.json` **only after** complete evidence preservation/verification, `writeSync`, and `fsyncSync` all succeed. Failure at any step returns `RECOVERY_BLOCKED` (`AUDIT_WRITE_FAILED` / `AUDIT_SYNC_FAILED`) and retains the original marker.
+   - *Windows Durability Limitation:* On Windows, `fsyncSync` maps to `FlushFileBuffers` on the audit file handle, flushing file data and metadata to stable storage, while the directory-entry update for the subsequent `unlinkSync` is not separately fsynced; repeated recovery remains safe and never destroys unrecovered evidence.

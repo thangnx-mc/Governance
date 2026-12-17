@@ -50,7 +50,9 @@ If a post-execution or notification audit write fails, the proxy transitions int
 ```powershell
 node implementation/v2/cua-prototype/src/governance-cua-mcp-proxy.js --recover-audit-degraded --audit-log "$env:LOCALAPPDATA\Governance\cua-prototype\audit\proxy-audit.jsonl"
 ```
-3. Verify the command outputs `"status":"RECOVERED"` (or `"NO_INCIDENT_PRESENT"` if clean; `"RECOVERY_BLOCKED"` preserves all evidence untouched), appends `audit_degraded_recovered` (with `markerSha256` if the marker was corrupt), and clears `.degraded.json` only after durable append succeeds.
+3. Verify the command outputs `"status":"RECOVERED"` (or `"NO_INCIDENT_PRESENT"` if clean; `"RECOVERY_BLOCKED"` preserves all evidence untouched):
+   - **Complete Raw Evidence Preservation:** Corrupt markers up to `MAX_CORRUPT_MARKER_BYTES` (`65,536` bytes / 64 KiB) are preserved in full as `markerRawBase64` (`markerRawEncoding: "base64"`) with round-trip SHA-256 verification before recovery proceeds; oversized markers return `RECOVERY_BLOCKED` (`INCIDENT_MARKER_TOO_LARGE`).
+   - **Crash-Safe Recovery Ordering & Windows Durability Boundary:** `appendAndSyncRecord()` executes `openSync` -> `writeSync` -> `fsyncSync` (`FlushFileBuffers` on Windows) -> `closeSync` *before* `unlinkSync(<auditLog>.degraded.json)`. If write, `fsyncSync`, or evidence verification fails, `RECOVERY_BLOCKED` is returned and the original marker is retained untouched. *(Windows limitation: `fsyncSync` flushes file data/metadata via `FlushFileBuffers`, while NTFS directory-entry metadata for the subsequent `unlinkSync` is not separately fsynced.)*
 
 *Late & Unknown Upstream Responses:* Timed-out client and internal `_refreshWindows()` IDs are tracked in a bounded `expiredRequests` table; late or unknown responses are never forwarded to the MCP client, and 3 repeated unknown response IDs terminate the stream (`UPSTREAM_PROTOCOL_ANOMALY`).
 

@@ -136,6 +136,7 @@ const RECOVERY_STATUSES = Object.freeze({
 
 const MAX_EXPIRED_TRACKING = 256;
 const MAX_UNKNOWN_UPSTREAM_RESPONSES = 3;
+const MAX_CORRUPT_MARKER_BYTES = 64 * 1024;
 
 function getIncidentFilePath(auditLog) {
   if (!auditLog || typeof auditLog !== 'string' || !auditLog.trim() || auditLog.includes('\0')) {
@@ -277,11 +278,11 @@ function inspectIncidentMarker(incidentPath, auditFs = fs) {
       valid: false,
       markerSha256,
       markerBytes,
+      rawBytes: buf,
       incident: {
         corruptIncidentFile: true,
         markerSha256,
         markerBytes,
-        corruptPreview: rawText.slice(0, 512),
         parseError: err && err.message ? err.message : String(err)
       }
     };
@@ -524,7 +525,58 @@ function parseCliArgs(argv) {
   return opts;
 }
 
-function runOperationalAuditRecovery({ auditLog, auditFs = fs }) {
+function appendAndSyncRecord(auditLog, recordStr, auditFs = fs) {
+  let fd = null;
+  try {
+    auditFs.mkdirSync(path.dirname(auditLog), { recursive: true });
+    fd = auditFs.openSync(auditLog, 'a');
+  } catch (err) {
+    return {
+      ok: false,
+      errorCode: 'AUDIT_WRITE_FAILED',
+      detail: `Failed to open audit log for recovery: ${err && err.message ? err.message : String(err)}`
+    };
+  }
+
+  try {
+    const buf = Buffer.from(recordStr, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      const written = auditFs.writeSync(fd, buf, offset, buf.length - offset);
+      if (!Number.isInteger(written) || written <= 0) {
+        return { ok: false, errorCode: 'AUDIT_WRITE_FAILED', detail: 'Zero-byte writeSync during recovery.' };
+      }
+      offset += written;
+    }
+  } catch (err) {
+    try { auditFs.closeSync(fd); } catch { /* ignore */ }
+    return {
+      ok: false,
+      errorCode: 'AUDIT_WRITE_FAILED',
+      detail: `Recovery record write failed: ${err && err.message ? err.message : String(err)}`
+    };
+  }
+
+  try {
+    auditFs.fsyncSync(fd);
+  } catch (err) {
+    try { auditFs.closeSync(fd); } catch { /* ignore */ }
+    return {
+      ok: false,
+      errorCode: 'AUDIT_SYNC_FAILED',
+      detail: `Recovery record fsync failed: ${err && err.message ? err.message : String(err)}`
+    };
+  }
+
+  try {
+    auditFs.closeSync(fd);
+  } catch {
+    // close failure after successful fsync is non-fatal
+  }
+  return { ok: true };
+}
+
+function runOperationalAuditRecovery({ auditLog, auditFs = fs, maxCorruptMarkerBytes = MAX_CORRUPT_MARKER_BYTES } = {}) {
   if (!auditLog || typeof auditLog !== 'string' || !auditLog.trim() || auditLog.includes('\0')) {
     return {
       ok: false,
@@ -565,35 +617,70 @@ function runOperationalAuditRecovery({ auditLog, auditFs = fs }) {
     };
   }
 
-  try {
-    auditFs.mkdirSync(path.dirname(auditLog), { recursive: true });
-    const fd = auditFs.openSync(auditLog, 'a');
-    auditFs.closeSync(fd);
-    const record = JSON.stringify({
-      timestamp: new Date().toISOString(),
-      auditLayer: 'proxy',
-      mode: 'operational-recovery',
-      phase: 'recovery',
-      auditRequestId: marker.incident?.auditRequestId || logScan.unresolvedIds[0] || null,
-      operation: 'audit_degraded_recovered',
-      tool: null,
-      policyDecision: 'INFO',
-      resultClassification: RESULT_CLASSIFICATIONS.CONFIRMED,
-      errorCode: null,
-      incidentFilePresent: marker.present,
-      corruptIncidentFile: marker.present && !marker.valid,
-      markerSha256: marker.markerSha256 || null,
-      markerBytes: marker.markerBytes ?? null,
-      recoveredPreExecIds: logScan.unresolvedIds,
-      incident: marker.incident
-    }) + '\n';
-    auditFs.appendFileSync(auditLog, record, 'utf8');
-  } catch (err) {
+  let markerRawEncoding = null;
+  let markerRawBase64 = null;
+  if (marker.present && !marker.valid) {
+    if (marker.markerBytes > maxCorruptMarkerBytes) {
+      return {
+        ok: false,
+        status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
+        errorCode: 'INCIDENT_MARKER_TOO_LARGE',
+        markerBytes: marker.markerBytes,
+        maxCorruptMarkerBytes,
+        detail: `Corrupt incident marker (${marker.markerBytes} bytes) exceeds maxCorruptMarkerBytes (${maxCorruptMarkerBytes}); retaining marker untouched.`
+      };
+    }
+    try {
+      markerRawEncoding = 'base64';
+      markerRawBase64 = marker.rawBytes.toString('base64');
+      const decoded = Buffer.from(markerRawBase64, 'base64');
+      const decodedHash = crypto.createHash('sha256').update(decoded).digest('hex');
+      if (decoded.length !== marker.markerBytes || decodedHash !== marker.markerSha256) {
+        return {
+          ok: false,
+          status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
+          errorCode: 'EVIDENCE_VERIFICATION_FAILED',
+          detail: 'Preserved corrupt marker bytes failed SHA-256 verification; retaining marker untouched.'
+        };
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
+        errorCode: 'EVIDENCE_VERIFICATION_FAILED',
+        detail: `Failed to preserve corrupt marker bytes: ${err && err.message ? err.message : String(err)}`
+      };
+    }
+  }
+
+  const record = JSON.stringify({
+    timestamp: new Date().toISOString(),
+    auditLayer: 'proxy',
+    mode: 'operational-recovery',
+    phase: 'recovery',
+    auditRequestId: marker.incident?.auditRequestId || logScan.unresolvedIds[0] || null,
+    operation: 'audit_degraded_recovered',
+    tool: null,
+    policyDecision: 'INFO',
+    resultClassification: RESULT_CLASSIFICATIONS.CONFIRMED,
+    errorCode: null,
+    incidentFilePresent: marker.present,
+    corruptIncidentFile: marker.present && !marker.valid,
+    markerSha256: marker.markerSha256 || null,
+    markerBytes: marker.markerBytes ?? null,
+    markerRawEncoding,
+    markerRawBase64,
+    recoveredPreExecIds: logScan.unresolvedIds,
+    incident: marker.incident
+  }) + '\n';
+
+  const syncRes = appendAndSyncRecord(auditLog, record, auditFs);
+  if (!syncRes.ok) {
     return {
       ok: false,
       status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
-      errorCode: 'AUDIT_WRITE_FAILED',
-      detail: `Operational recovery failed; incident evidence preserved: ${err && err.message ? err.message : String(err)}`
+      errorCode: syncRes.errorCode,
+      detail: `Operational recovery blocked; incident evidence preserved: ${syncRes.detail}`
     };
   }
 
@@ -605,7 +692,7 @@ function runOperationalAuditRecovery({ auditLog, auditFs = fs }) {
         ok: false,
         status: RECOVERY_STATUSES.RECOVERY_BLOCKED,
         errorCode: 'INCIDENT_CLEAR_FAILED',
-        detail: `Recovery record appended, but failed to clear incident marker: ${err && err.message ? err.message : String(err)}`
+        detail: `Recovery record synced, but failed to clear incident marker: ${err && err.message ? err.message : String(err)}`
       };
     }
   }
@@ -616,6 +703,8 @@ function runOperationalAuditRecovery({ auditLog, auditFs = fs }) {
     recovered: true,
     corruptIncidentFile: marker.present && !marker.valid,
     markerSha256: marker.markerSha256 || null,
+    markerBytes: marker.markerBytes ?? null,
+    markerRawEncoding,
     recoveredPreExecIds: logScan.unresolvedIds,
     incident: marker.incident
   };
@@ -1669,6 +1758,8 @@ module.exports = {
   RESULT_CLASSIFICATIONS,
   AUDIT_DEGRADED_STATES,
   RECOVERY_STATUSES,
+  MAX_CORRUPT_MARKER_BYTES,
+  appendAndSyncRecord,
   classifyToolResult,
   findUnresolvedAuditPreExecs,
   getIncidentFilePath,
