@@ -704,3 +704,291 @@ describe('GOV-P1-1-R1: Strict Owner SID ACL Verification', () => {
     }
   });
 });
+
+describe('GOV-P1-1-R2: Lock Safety, Dangling Symlinks & Filesystem Owner Verification', () => {
+  test('never evicts live PID on expired lease, reclaims dead PID even with valid lease, protects replacement locks, and serializes simultaneous stale-lock reclaimers', async () => {
+    const tmp = makeTmpDir('gov-r2-lock-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const store = createCoreStore({ dataDir, lockTimeoutMs: 120, lockStaleAfterMs: 50 });
+      store.initialize();
+
+      // 1. Live PID + expired lease MUST remain protected
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: process.pid,
+        token: 'live-expired-lease',
+        acquiredAtUtc: new Date(Date.now() - 120000).toISOString(),
+        acquiredAtMs: Date.now() - 120000,
+        staleAfterMs: 50,
+      }), 'utf8');
+      assert.throws(
+        () => store.withLock(() => {}, { timeoutMs: 120, staleAfterMs: 50 }),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_LOCK_TIMEOUT'
+      );
+      const stillThere = JSON.parse(fs.readFileSync(store.paths.lock, 'utf8'));
+      assert.equal(stillThere.token, 'live-expired-lease', 'Live PID lock must never be evicted on lease expiry');
+      fs.unlinkSync(store.paths.lock);
+
+      // 2. Dead PID + valid long lease MUST be reclaimed
+      const deadProc = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid = Number.parseInt(deadProc.stdout.trim(), 10);
+      assert.ok(Number.isInteger(deadPid) && deadPid > 0);
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-valid-lease',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+        staleAfterMs: 300000,
+      }), 'utf8');
+      let reclaimedDead = false;
+      store.withLock(() => {
+        reclaimedDead = true;
+      });
+      assert.equal(reclaimedDead, true);
+      assert.equal(fs.existsSync(store.paths.lock), false);
+
+      // 3. Long-running operation exceeding default lease is NOT broken by contender
+      const longHolder = runChildScript(`
+        const fs = require('node:fs');
+        const { createCoreStore } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        const s = createCoreStore({ dataDir: ${JSON.stringify(dataDir)}, lockTimeoutMs: 2000, lockStaleAfterMs: 40 });
+        s.withLock(() => {
+          const before = JSON.parse(fs.readFileSync(s.paths.lock, 'utf8'));
+          const end = Date.now() + 350;
+          while (Date.now() < end) {}
+          const after = JSON.parse(fs.readFileSync(s.paths.lock, 'utf8'));
+          if (before.token !== after.token) throw new Error('Lock token changed mid-operation');
+          console.log(JSON.stringify({ ok: true, token: after.token }));
+        });
+      `);
+      // Start contender 60ms after holder so holder has already acquired the lock
+      await new Promise((r) => setTimeout(r, 60));
+      const contender = runChildScript(`
+        const { createCoreStore } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        const s = createCoreStore({ dataDir: ${JSON.stringify(dataDir)}, lockTimeoutMs: 2000, lockStaleAfterMs: 40 });
+        const t0 = Date.now();
+        s.withLock(() => {
+          console.log(JSON.stringify({ ok: true, waitedMs: Date.now() - t0 }));
+        });
+      `);
+      const [hRes, cRes] = await Promise.all([longHolder, contender]);
+      assert.equal(JSON.parse(hRes.stdout).ok, true);
+      assert.equal(JSON.parse(cRes.stdout).ok, true);
+
+      // 4. Two or more simultaneous stale-lock reclaimers
+      const deadProc2 = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid2 = Number.parseInt(deadProc2.stdout.trim(), 10);
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: deadPid2,
+        token: 'dead-race-token',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+        staleAfterMs: 30000,
+      }), 'utf8');
+      const projRoot = path.join(tmp, 'proj');
+      fs.mkdirSync(path.join(projRoot, 'docs'), { recursive: true });
+      const raceReclaimResults = await Promise.all([1, 2, 3, 4].map(() => runChildScript(`
+        const { createGovernanceCore } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        const core = createGovernanceCore({ dataDir: ${JSON.stringify(dataDir)} });
+        try {
+          core.registry.registerProject({ projectId: 'r2-race', name: 'R2 Race', canonicalRootPath: ${JSON.stringify(projRoot)} });
+          console.log(JSON.stringify({ ok: true }));
+        } catch (err) {
+          console.log(JSON.stringify({ ok: false, code: err.code }));
+        }
+      `)));
+      const parsedRace = raceReclaimResults.map((r) => JSON.parse(r.stdout));
+      assert.equal(parsedRace.filter((r) => r.ok === true).length, 1);
+      assert.equal(parsedRace.filter((r) => r.code === 'PROJECT_ALREADY_EXISTS').length, 3);
+      assert.equal(fs.existsSync(store.paths.lock), false);
+      assert.equal(fs.existsSync(store.paths.lockRecover), false);
+
+      // 5. Replacement lock created between stale inspection and reclaim MUST NOT be renamed/deleted
+      const deadProc3 = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid3 = Number.parseInt(deadProc3.stdout.trim(), 10);
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: deadPid3,
+        token: 'dead-before-replace',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+        staleAfterMs: 30000,
+      }), 'utf8');
+      let injected = false;
+      const guardedStore = createCoreStore({
+        dataDir,
+        lockTimeoutMs: 150,
+        beforeStaleReclaim: () => {
+          if (!injected) {
+            injected = true;
+            fs.writeFileSync(store.paths.lock, JSON.stringify({
+              pid: process.pid,
+              token: 'replacement-live-token',
+              acquiredAtUtc: new Date().toISOString(),
+              acquiredAtMs: Date.now(),
+              staleAfterMs: 30000,
+            }), 'utf8');
+          }
+        },
+      });
+      assert.throws(
+        () => guardedStore.withLock(() => {}),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_LOCK_TIMEOUT'
+      );
+      const preserved = JSON.parse(fs.readFileSync(store.paths.lock, 'utf8'));
+      assert.equal(preserved.token, 'replacement-live-token', 'Replacement lock must not be renamed or deleted');
+      fs.unlinkSync(store.paths.lock);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('blocks dangling directory junctions and dangling file symlinks fail-closed', () => {
+    const tmp = makeTmpDir('gov-r2-dangling-');
+    try {
+      const store = createCoreStore({ dataDir: path.join(tmp, 'v2') });
+      store.initialize();
+      const registry = createProjectRegistry(store);
+
+      const extRoot = path.join(tmp, 'ext-proj');
+      const vanishDir = path.join(tmp, 'vanish-target');
+      fs.mkdirSync(path.join(extRoot, 'docs'), { recursive: true });
+      fs.mkdirSync(vanishDir, { recursive: true });
+      fs.writeFileSync(path.join(extRoot, 'docs', 'ok.md'), '# OK\n', 'utf8');
+
+      // Real Windows dangling directory junction
+      const danglingJunc = path.join(extRoot, 'docs', 'dangling-junc');
+      fs.symlinkSync(vanishDir, danglingJunc, 'junction');
+      fs.rmdirSync(vanishDir);
+
+      registry.registerProject({
+        projectId: 'dang-proj',
+        name: 'Dangling Test',
+        canonicalRootPath: extRoot,
+        allowedReadRoots: ['docs'],
+      });
+
+      assert.throws(
+        () => registry.validateReadablePath('dang-proj', 'docs/dangling-junc'),
+        (e) => e instanceof ProjectRegistryError && e.code === 'DANGLING_SYMLINK_BLOCKED'
+      );
+      assert.throws(
+        () => registry.validateReadablePath('dang-proj', 'docs/dangling-junc/sub/missing.md'),
+        (e) => e instanceof ProjectRegistryError && e.code === 'DANGLING_SYMLINK_BLOCKED'
+      );
+
+      // Dangling allowedReadRoots entry
+      const rootDanglingJunc = path.join(extRoot, 'root-dangling');
+      const vanishDir2 = path.join(tmp, 'vanish-target-2');
+      fs.mkdirSync(vanishDir2, { recursive: true });
+      fs.symlinkSync(vanishDir2, rootDanglingJunc, 'junction');
+      fs.rmdirSync(vanishDir2);
+      assert.throws(
+        () => registry.registerProject({
+          projectId: 'dang-allowed',
+          name: 'Dangling Allowed',
+          canonicalRootPath: extRoot,
+          allowedReadRoots: ['root-dangling'],
+        }),
+        (e) => e instanceof ProjectRegistryError && e.code === 'DANGLING_SYMLINK_BLOCKED'
+      );
+
+      // Dangling file symlink (deterministic fsOps fixture + native file symlink if OS permits)
+      const danglingFile = path.join(extRoot, 'docs', 'dangling-file.md');
+      const mockReg = createProjectRegistry(store, {
+        fsOps: {
+          lstatSync: (p) => (path.resolve(p).toLowerCase() === path.resolve(danglingFile).toLowerCase()
+            ? { isSymbolicLink: () => true }
+            : fs.lstatSync(p)),
+          realpathSync: (p) => {
+            if (path.resolve(p).toLowerCase() === path.resolve(danglingFile).toLowerCase()) {
+              const err = new Error('ENOENT');
+              err.code = 'ENOENT';
+              throw err;
+            }
+            return fs.realpathSync(p);
+          },
+          statSync: (p) => fs.statSync(p),
+          existsSync: (p) => fs.existsSync(p),
+        },
+      });
+      assert.throws(
+        () => mockReg.validateReadablePath('dang-proj', 'docs/dangling-file.md'),
+        (e) => e instanceof ProjectRegistryError && e.code === 'DANGLING_SYMLINK_BLOCKED'
+      );
+
+      const missingTargetFile = path.join(tmp, 'missing-file.txt');
+      const nativeDanglingFile = path.join(extRoot, 'docs', 'native-dangling.md');
+      let createdNativeDanglingFile = false;
+      try {
+        fs.symlinkSync(missingTargetFile, nativeDanglingFile, 'file');
+        createdNativeDanglingFile = true;
+      } catch {
+        // Non-elevated Windows without Developer Mode returns EPERM for file symlinks; deterministic fsOps test above verifies dangling file symlink handling.
+      }
+      if (createdNativeDanglingFile) {
+        assert.throws(
+          () => registry.validateReadablePath('dang-proj', 'docs/native-dangling.md'),
+          (e) => e instanceof ProjectRegistryError && e.code === 'DANGLING_SYMLINK_BLOCKED'
+        );
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('verifies actual filesystem owner SID on owner-policy.json and fails closed on unexpected or unverified owner', () => {
+    const tmp = makeTmpDir('gov-r2-owner-');
+    try {
+      const realPrincipal = getDefaultWindowsPrincipal();
+      const policyFile = path.join(tmp, 'owner-policy.json');
+      fs.writeFileSync(policyFile, JSON.stringify({ schemaVersion: 1, ownerWindowsSid: realPrincipal.sid }), 'utf8');
+
+      // Positive: real file owned by enrolled Owner SID with Owner+SYSTEM FullControl
+      const okRes = applyAndVerifyRestrictiveAcl(policyFile, realPrincipal.sid);
+      assert.equal(okRes.ok, true);
+
+      // Negative 1: real file owned by current user, expected different Owner SID
+      const mismatchReal = verifyRestrictiveAcl(policyFile, 'S-1-5-21-999-888-777-1001');
+      assert.equal(mismatchReal.ok, false);
+      assert.equal(mismatchReal.code, 'OWNER_POLICY_ACL_INVALID');
+
+      // Negative 2: valid DACL rules but unexpected file owner SID (e.g. Administrators S-1-5-32-544)
+      const unexpectedOwnerRes = verifyRestrictiveAcl(policyFile, realPrincipal.sid, {
+        inspectAclFn: () => ({
+          ok: true,
+          info: {
+            fileOwnerSid: 'S-1-5-32-544',
+            areAccessRulesProtected: true,
+            rules: [
+              { sid: realPrincipal.sid, type: 'Allow', rights: 'FullControl', hasFullControl: true, isInherited: false },
+              { sid: 'S-1-5-18', type: 'Allow', rights: 'FullControl', hasFullControl: true, isInherited: false },
+            ],
+          },
+        }),
+      });
+      assert.equal(unexpectedOwnerRes.ok, false);
+      assert.equal(unexpectedOwnerRes.code, 'OWNER_POLICY_ACL_INVALID');
+      assert.match(unexpectedOwnerRes.reason, /Unexpected file owner SID/i);
+
+      // Negative 3: owner inspection failure (missing/null fileOwnerSid)
+      const missingOwnerRes = verifyRestrictiveAcl(policyFile, realPrincipal.sid, {
+        inspectAclFn: () => ({
+          ok: true,
+          info: {
+            fileOwnerSid: null,
+            areAccessRulesProtected: true,
+            rules: [
+              { sid: realPrincipal.sid, type: 'Allow', rights: 'FullControl', hasFullControl: true, isInherited: false },
+              { sid: 'S-1-5-18', type: 'Allow', rights: 'FullControl', hasFullControl: true, isInherited: false },
+            ],
+          },
+        }),
+      });
+      assert.equal(missingOwnerRes.ok, false);
+      assert.equal(missingOwnerRes.code, 'OWNER_POLICY_ACL_INVALID');
+      assert.match(missingOwnerRes.reason, /Unable to verify filesystem owner SID/i);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

@@ -54,22 +54,41 @@ function hasTraversalSegment(rawPath) {
 }
 
 function resolveNearestExistingAncestor(targetPath, fsOps = fs) {
+  const lstatSync = typeof fsOps.lstatSync === 'function' ? fsOps.lstatSync.bind(fsOps) : fs.lstatSync;
+  const realpathSync = typeof fsOps.realpathSync === 'function' ? fsOps.realpathSync.bind(fsOps) : fs.realpathSync;
+
   let cur = path.resolve(targetPath);
   const remaining = [];
-  while (!fsOps.existsSync(cur)) {
-    const parent = path.dirname(cur);
-    if (parent === cur) {
-      throw new ProjectRegistryError('PATH_NOT_FOUND', `No existing ancestor found for path: ${targetPath}`);
+  let lstat = null;
+
+  while (true) {
+    try {
+      lstat = lstatSync(cur);
+      break;
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        const parent = path.dirname(cur);
+        if (parent === cur) {
+          throw new ProjectRegistryError('PATH_NOT_FOUND', `No existing ancestor found for path: ${targetPath}`);
+        }
+        remaining.unshift(path.basename(cur));
+        cur = parent;
+        continue;
+      }
+      throw new ProjectRegistryError('PATH_INACCESSIBLE', `Path cannot be inspected: ${err.message}`);
     }
-    remaining.unshift(path.basename(cur));
-    cur = parent;
   }
+
   let realExistingPath;
   try {
-    realExistingPath = fsOps.realpathSync(cur);
+    realExistingPath = realpathSync(cur);
   } catch (err) {
+    if (lstat && typeof lstat.isSymbolicLink === 'function' && lstat.isSymbolicLink()) {
+      throw new ProjectRegistryError('DANGLING_SYMLINK_BLOCKED', `Unresolvable or dangling symlink detected: ${cur}`);
+    }
     throw new ProjectRegistryError('PATH_INACCESSIBLE', `Path cannot be resolved: ${err.message}`);
   }
+
   const effectiveRealPath = remaining.length > 0
     ? path.join(realExistingPath, ...remaining)
     : realExistingPath;
@@ -78,6 +97,7 @@ function resolveNearestExistingAncestor(targetPath, fsOps = fs) {
     realExistingPath,
     remainingSegments: remaining,
     effectiveRealPath,
+    isSymbolicLink: Boolean(lstat && typeof lstat.isSymbolicLink === 'function' && lstat.isSymbolicLink()),
   };
 }
 

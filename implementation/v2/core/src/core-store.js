@@ -16,6 +16,7 @@ const STORE_FILES = Object.freeze({
   EVIDENCE: 'evidence.json',
   AUDIT: 'audit.jsonl',
   LOCK: '.store.lock',
+  LOCK_RECOVER: '.store.lock.recover',
 });
 
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
@@ -167,38 +168,132 @@ function createCoreStore(options = {}) {
     evidence: path.join(dataDir, STORE_FILES.EVIDENCE),
     audit: path.join(dataDir, STORE_FILES.AUDIT),
     lock: path.join(dataDir, STORE_FILES.LOCK),
+    lockRecover: path.join(dataDir, STORE_FILES.LOCK_RECOVER),
     ownerPolicy: path.join(dataDir, 'owner-policy.json'),
   });
 
-  function isLockStale(lockPath, staleAfterMs) {
-    let raw;
+  function readLockInfo(lockPath) {
     let stat;
+    let raw;
     try {
       stat = fs.statSync(lockPath);
       raw = fs.readFileSync(lockPath, 'utf8');
     } catch (err) {
-      if (err && err.code === 'ENOENT') return true;
+      if (err && err.code === 'ENOENT') {
+        return { exists: false };
+      }
+      return { exists: true, readable: false, stat: stat || null };
+    }
+    try {
+      const info = JSON.parse(raw);
+      if (info && typeof info === 'object' && !Array.isArray(info)) {
+        return { exists: true, readable: true, valid: true, info, stat };
+      }
+    } catch {
+      // Corrupt or mid-write JSON
+    }
+    return { exists: true, readable: true, valid: false, stat };
+  }
+
+  function isLockStale(lockPath) {
+    const entry = readLockInfo(lockPath);
+    if (!entry.exists) {
+      return { stale: false, gone: true };
+    }
+    if (!entry.readable) {
+      return { stale: false };
+    }
+    if (entry.valid && Number.isInteger(entry.info.pid) && entry.info.pid > 0) {
+      // Never reclaim a lock solely because its lease expired while its recorded PID is still alive.
+      if (isProcessAlive(entry.info.pid)) {
+        return {
+          stale: false,
+          reason: 'LIVE_PID',
+          pid: entry.info.pid,
+          token: typeof entry.info.token === 'string' ? entry.info.token : null,
+        };
+      }
+      return {
+        stale: true,
+        reason: 'DEAD_PID',
+        pid: entry.info.pid,
+        token: typeof entry.info.token === 'string' ? entry.info.token : null,
+      };
+    }
+    // Corrupt/empty lockfile: only eligible after 2s grace so a mid-write creator is not broken.
+    if (entry.stat && Date.now() - entry.stat.mtimeMs > 2000) {
+      return { stale: true, reason: 'CORRUPT_LOCK_AGED', token: null };
+    }
+    return { stale: false };
+  }
+
+  function tryReclaimStaleLock(observedStale) {
+    if (typeof options.beforeStaleReclaim === 'function') {
+      options.beforeStaleReclaim(observedStale);
+    }
+
+    const recToken = crypto.randomBytes(12).toString('hex');
+    const recPayload = JSON.stringify({
+      pid: process.pid,
+      token: recToken,
+      acquiredAtMs: Date.now(),
+    });
+
+    let recFd = null;
+    try {
+      recFd = fs.openSync(paths.lockRecover, 'wx', 0o600);
+      fs.writeFileSync(recFd, recPayload, 'utf8');
+      fs.fsyncSync(recFd);
+      fs.closeSync(recFd);
+      recFd = null;
+    } catch (err) {
+      if (recFd !== null) {
+        try { fs.closeSync(recFd); } catch {}
+      }
+      if (err && err.code === 'EEXIST') {
+        const recEntry = readLockInfo(paths.lockRecover);
+        const recDead = recEntry.exists && recEntry.readable && (
+          (recEntry.valid && Number.isInteger(recEntry.info.pid) && !isProcessAlive(recEntry.info.pid)) ||
+          (!recEntry.valid && recEntry.stat && Date.now() - recEntry.stat.mtimeMs > 2000)
+        );
+        if (recDead) {
+          try { fs.unlinkSync(paths.lockRecover); } catch {}
+        }
+      }
       return false;
     }
 
     try {
-      const info = JSON.parse(raw);
-      if (info && typeof info === 'object') {
-        if (Number.isInteger(info.pid) && !isProcessAlive(info.pid)) {
-          return true;
-        }
-        const effectiveLease = typeof info.staleAfterMs === 'number' && info.staleAfterMs > 0
-          ? info.staleAfterMs
-          : staleAfterMs;
-        if (typeof info.acquiredAtMs === 'number' && Date.now() - info.acquiredAtMs > effectiveLease) {
-          return true;
-        }
+      const recheck = isLockStale(paths.lock);
+      if (!recheck.stale) {
         return false;
       }
-    } catch {
-      // Corrupt/empty lockfile: only treat as stale after 2s grace so a mid-write creator is not broken
+      if (observedStale.token && recheck.token !== observedStale.token) {
+        return false;
+      }
+      if (recheck.reason === 'DEAD_PID' && observedStale.pid && recheck.pid !== observedStale.pid) {
+        return false;
+      }
+      const stalePath = `${paths.lock}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+      try {
+        fs.renameSync(paths.lock, stalePath);
+        try { fs.unlinkSync(stalePath); } catch {}
+        return true;
+      } catch {
+        return false;
+      }
+    } finally {
+      try {
+        if (fs.existsSync(paths.lockRecover)) {
+          const curRec = JSON.parse(fs.readFileSync(paths.lockRecover, 'utf8'));
+          if (curRec && curRec.token === recToken) {
+            fs.unlinkSync(paths.lockRecover);
+          }
+        }
+      } catch {
+        // Ignore ENOENT
+      }
     }
-    return Boolean(stat && Date.now() - stat.mtimeMs > 2000);
   }
 
   function withLock(fn, lockOpts = {}) {
@@ -246,15 +341,12 @@ function createCoreStore(options = {}) {
           throw err;
         }
 
-        if (isLockStale(paths.lock, staleAfterMs)) {
-          const stalePath = `${paths.lock}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-          try {
-            fs.renameSync(paths.lock, stalePath);
-            try { fs.unlinkSync(stalePath); } catch {}
-            continue;
-          } catch {
-            // Another contender may have won the stale-reclaim race; retry normally
-          }
+        const staleCheck = isLockStale(paths.lock);
+        if (staleCheck.gone) {
+          continue;
+        }
+        if (staleCheck.stale && tryReclaimStaleLock(staleCheck)) {
+          continue;
         }
 
         if (Date.now() >= deadline) {

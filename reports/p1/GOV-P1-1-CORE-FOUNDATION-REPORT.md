@@ -1,21 +1,22 @@
-# GOV-P1-1 — Core Foundation Implementation Report (`GOV-P1-1-R1` Updated)
+# GOV-P1-1 — Core Foundation Implementation Report (`GOV-P1-1-R2` Updated)
 
 **Status:** `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`  
 **GOV-P1-1 Baseline:** `0e8f6f5e67fb548cdd02997b4caa307351eba6e8` (`origin/main`)  
 **GOV-P1-1-R1 Baseline:** `7074aeeef42d05711baf9104c715eebf7e3059de` (`origin/main`)  
+**GOV-P1-1-R2 Baseline:** `617685e3f12419666878b2bf3418f34eb4bbf32b` (`origin/main`)  
 **Last Updated:** `2026-12-17`
 
 ---
 
 ## 1. Files Created / Modified
 - **Core Implementation (`implementation/v2/core/` — zero external npm dependencies):**
-  - `implementation/v2/core/README.md` (updated in `R1` with locking guarantees and limitations)
+  - `implementation/v2/core/README.md` (updated in `R1`/`R2` with locking guarantees and limitations)
   - `implementation/v2/core/src/index.js`
-  - `implementation/v2/core/src/core-store.js` (updated in `R1`: `.store.lock` cross-process lock, stale-lock recovery, orphan temp cleanup, persisted `rateLimitTimestamps` schema)
-  - `implementation/v2/core/src/project-registry.js` (updated in `R1`: `..` segment rejection, nearest-existing-ancestor symlink resolution, `allowedReadRoots` symlink validation, protected root-segment checks, lock-wrapped registration)
-  - `implementation/v2/core/src/owner-sid.js` (updated in `R1`: strict `Owner + SYSTEM FullControl` ACL verification, lock-wrapped enrollment, documented `confirm: true` API limitation)
+  - `implementation/v2/core/src/core-store.js` (updated in `R1`/`R2`: `.store.lock` cross-process lock, dead-PID-only stale reclamation via `.store.lock.recover`, orphan temp cleanup, persisted `rateLimitTimestamps` schema)
+  - `implementation/v2/core/src/project-registry.js` (updated in `R1`/`R2`: `..` segment rejection, `lstatSync`-based nearest-existing-ancestor & dangling-symlink detection, `allowedReadRoots` symlink validation, protected root-segment checks, lock-wrapped registration)
+  - `implementation/v2/core/src/owner-sid.js` (updated in `R1`/`R2`: filesystem owner SID verification + `Owner + SYSTEM FullControl` ACL verification, lock-wrapped enrollment, documented `confirm: true` API limitation)
   - `implementation/v2/core/src/task-inbox.js` (updated in `R1`: lock-serialized `submitTask`/`approveInboxTask`, persisted `10/min` rate limit in `inbox.json`)
-  - `implementation/v2/core/test/core-foundation.test.js` (expanded in `R1` from 4 to 8 tests)
+  - `implementation/v2/core/test/core-foundation.test.js` (expanded in `R1`/`R2` to 11 tests)
 - **Updated Docs:**
   - `docs/planning/PHASE-PLAN.md` (updated `GOV-P1-1-R1` status; removed stale `GOV-P1-R6` pending-approval wording)
 - **Report:**
@@ -24,21 +25,21 @@
 ## 2. Store Schema, Locking & Concurrency Guarantees (`core-store.js`)
 - Default root: `%LOCALAPPDATA%\Governance\v2\` (overridable for isolated tests).
 - Manages `store-meta.json` (`schemaVersion: 1`), `projects.json`, `tasks.json`, `inbox.json` (with persisted `rateLimitTimestamps: []`), `evidence.json`, and `audit.jsonl`.
-- **Cross-Process Lock (`withLock`):** Uses exclusive `O_CREAT | O_EXCL` (`wx`) `.store.lock` containing `{ pid, token, acquiredAtUtc, acquiredAtMs, staleAfterMs }`, with in-process re-entrancy (`lockDepth`), `5000ms` default `timeoutMs` (`STORE_LOCK_TIMEOUT` / HTTP `409`), and `30000ms` default `staleAfterMs`.
-- **Stale-Lock & Crash Recovery:** Reclaims `.store.lock` only if the recorded PID is confirmed dead (`process.kill(pid, 0) === ESRCH`) or the lease has expired (or corrupt JSON older than `2000ms`), using atomic rename before unlink. Active locks held by live PIDs within their lease are never broken. Release verifies the lock `token` before unlinking.
-- **Single-File Atomic Replacement & Limitations:** `writeJsonAtomic()` writes to a unique `.tmp.<pid>.<rand>` file (`wx`, `0o600`), calls `fsyncSync`, and renames with bounded retry (`6 x 15ms`) on Windows `EPERM`/`EBUSY`; `cleanupOrphanTempFiles()` removes stale `.tmp.*` artifacts. **Explicit limitation:** This provides locked read-modify-write + atomic single-file replacement, **not** multi-file ACID transactions across separate collection/audit files.
+- **Cross-Process Lock (`withLock`):** Uses exclusive `O_CREAT | O_EXCL` (`wx`) `.store.lock` containing `{ pid, token, acquiredAtUtc, acquiredAtMs, staleAfterMs }`, with in-process re-entrancy (`lockDepth`) and `5000ms` default `timeoutMs` (`STORE_LOCK_TIMEOUT` / HTTP `409`).
+- **Stale-Lock & Crash Recovery (`R2`):** Never evicts a lock solely because a lease expired while its recorded PID is still alive. Reclaims `.store.lock` only if the recorded PID is confirmed dead (`process.kill(pid, 0) === ESRCH`) or a corrupt lockfile ages past `2000ms`. Reclamation is serialized via `.store.lock.recover` and re-verifies PID and `token` before atomically renaming/unlinking `.store.lock`, preventing contenders from breaking a replacement lock. Release verifies the lock `token` before unlinking.
+- **Lock & Transaction Limitations:** Does not protect against OS-level PID reuse if a dead holder's PID is reassigned before inspection, does not defend against malicious same-account processes (`R6`), and does not claim immunity to all OS/filesystem failures; machine sleep does not trigger false live-PID eviction. `writeJsonAtomic()` provides locked read-modify-write + atomic single-file replacement, **not** multi-file ACID transactions across separate collection/audit files.
 
 ## 3. Project Registry Validation & Symlink Hardening (`project-registry.js`)
 - Registers projects by canonical absolute path (`path.resolve` + `fs.realpathSync`) without copying or moving external source trees; `registerProject()` is serialized via `coreStore.withLock()`.
 - Rejects protected segments (`.git`, `credentials`, `state`, `node_modules`, `bin`, `obj`, `*.dpapi.json`, `.env*`) in both `canonicalRootPath` (`PROHIBITED_ROOT_PATH`) and relative paths (`PROHIBITED_PATH`).
 - Rejects any `..` segment in `allowedReadRoots`, `docsRoot`, `reportsRoot`, and `validateReadablePath()` (`PATH_TRAVERSAL_BLOCKED`), even when lexical normalization would resolve back inside the project root.
-- Always runs `resolveNearestExistingAncestor()` (even when the target file/directory does not exist) and verifies `allowedReadRoots` using resolved realpaths, blocking directory junctions, intermediate symlinks, symlinked `allowedReadRoots`, nonexistent descendants under escaping parents, and file symlinks (`SYMLINK_ESCAPE_BLOCKED` / `PATH_OUTSIDE_ALLOWED_ROOTS`).
+- Always runs `resolveNearestExistingAncestor()` using `lstatSync` (so dangling symlinks/junctions are detected rather than skipped as nonexistent) and verifies `allowedReadRoots` using resolved realpaths, blocking dangling symlinks (`DANGLING_SYMLINK_BLOCKED`), directory junctions, intermediate symlinks, symlinked `allowedReadRoots`, nonexistent descendants under escaping parents, and file symlinks (`SYMLINK_ESCAPE_BLOCKED` / `PATH_OUTSIDE_ALLOWED_ROOTS`).
 
 ## 4. Owner SID Enrollment & ACL Behavior (`owner-sid.js`)
 - Implements `R6` Configured Owner Windows SID trust boundary at `%LOCALAPPDATA%\Governance\v2\owner-policy.json`:
   - `prepareEnrollmentPreview()` displays the Windows account and SID before enrollment.
   - `enrollOwnerSid()` is serialized via `coreStore.withLock()`, requires explicit `confirm: true` and matching `expectedSid`, refuses silent replacement (`OWNER_ALREADY_ENROLLED`), and applies/verifies restrictive `CurrentUser + SYSTEM` `FullControl` NTFS ACLs.
-  - `verifyRestrictiveAcl()` enforces `AreAccessRulesProtected === true`, `IsInherited === false` on every rule, `AccessControlType === 'Allow'` only, no unexpected SIDs, and **both** enrolled `ownerWindowsSid` and `SYSTEM` (`S-1-5-18`) present with `FullControl` rights.
+  - `verifyRestrictiveAcl()` inspects the actual filesystem owner (`$acl.GetOwner([SecurityIdentifier]).Value === expectedOwnerSid`) and enforces `AreAccessRulesProtected === true`, `IsInherited === false` on every rule, `AccessControlType === 'Allow'` only, no unexpected SIDs, and **both** enrolled `ownerWindowsSid` and `SYSTEM` (`S-1-5-18`) present with `FullControl` rights.
   - `verifyLocalApprovalPrincipal()` fails closed on `OWNER_NOT_ENROLLED`, `OWNER_POLICY_INVALID`, `OWNER_POLICY_ACL_INVALID`, `OWNER_SID_UNVERIFIED`, or `OWNER_SID_MISMATCH`.
   - **Limitations:** Same-account processes share the OS SID and `CurrentUser` ACL access; `CurrentUser + SYSTEM` ACLs protect against *other* OS users only; multiple humans sharing the same Windows account cannot be distinguished. Caller-supplied `confirm: true` is an API precondition only and is not proof of actual Governance Desktop UI confirmation until `GOV-P1-5` is implemented. Mandatory login remains disabled (`ADR-007`).
 
@@ -49,8 +50,8 @@
 
 ## 6. Automated Test Results
 Command: `node --test implementation/v2/core/test/core-foundation.test.js implementation/browser-extension/test/extension.test.js`
-- **Total:** `21` passed, `0` failed, `0` skipped, `0` cancelled.
-  - `core-foundation.test.js`: `8/8` passed (including multi-process child `spawn` concurrency tests for registration uniqueness, idempotency, rate-limit persistence across restarts, pending cap, approval transitions, stale-lock recovery, orphan temp cleanup, real Windows directory junctions, `fsOps` file-symlink test, and real Windows `SetAccessControl` ACL negative tests).
+- **Total:** `24` passed, `0` failed, `0` skipped, `0` cancelled.
+  - `core-foundation.test.js`: `11/11` passed (including multi-process child `spawn` concurrency tests, live-PID expired-lease protection, dead-PID valid-lease reclamation, simultaneous stale-lock reclaimers, replacement-lock protection, real Windows dangling directory junctions, `fsOps` dangling/file-symlink tests, and real Windows `SetAccessControl` + filesystem owner SID tests).
   - `extension.test.js`: `13/13` passed (legacy sanity).
 
 ## 7. Protected Data & Scope Confirmation

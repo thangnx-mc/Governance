@@ -83,17 +83,12 @@ function applyAndVerifyRestrictiveAcl(filePath, ownerSid) {
   return verifyRestrictiveAcl(filePath, ownerSid);
 }
 
-function verifyRestrictiveAcl(filePath, expectedOwnerSid) {
-  if (process.platform !== 'win32') {
-    return { ok: true };
-  }
-  if (!expectedOwnerSid || !SID_RE.test(expectedOwnerSid)) {
-    return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: 'Invalid expectedOwnerSid for ACL check.' };
-  }
+function inspectWindowsAcl(filePath) {
   const script = `
     $ErrorActionPreference = 'Stop'
     $p = '${String(filePath).replace(/'/g, "''")}'
     $acl = Get-Acl -LiteralPath $p
+    $fileOwnerSid = try { $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { $null }
     $fullMask = [int][System.Security.AccessControl.FileSystemRights]::FullControl
     $rules = @($acl.Access | ForEach-Object {
       $sid = try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $_.IdentityReference.Value }
@@ -108,6 +103,7 @@ function verifyRestrictiveAcl(filePath, expectedOwnerSid) {
       }
     })
     [ordered]@{
+      fileOwnerSid = $fileOwnerSid
       areAccessRulesProtected = [bool]$acl.AreAccessRulesProtected
       rules = $rules
     } | ConvertTo-Json -Depth 4 -Compress
@@ -118,13 +114,34 @@ function verifyRestrictiveAcl(filePath, expectedOwnerSid) {
     timeout: 10000,
   });
   if (res.status !== 0 || !res.stdout) {
-    return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: 'Failed to inspect owner-policy.json ACL.' };
+    return { ok: false, reason: 'Failed to inspect owner-policy.json ACL.' };
   }
-  let info;
   try {
-    info = JSON.parse(res.stdout.trim());
+    return { ok: true, info: JSON.parse(res.stdout.trim()) };
   } catch {
-    return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: 'Malformed ACL inspection output.' };
+    return { ok: false, reason: 'Malformed ACL inspection output.' };
+  }
+}
+
+function verifyRestrictiveAcl(filePath, expectedOwnerSid, options = {}) {
+  if (process.platform !== 'win32' && typeof options.inspectAclFn !== 'function') {
+    return { ok: true };
+  }
+  if (!expectedOwnerSid || !SID_RE.test(expectedOwnerSid)) {
+    return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: 'Invalid expectedOwnerSid for ACL check.' };
+  }
+  const inspectResult = typeof options.inspectAclFn === 'function'
+    ? options.inspectAclFn(filePath)
+    : inspectWindowsAcl(filePath);
+  if (!inspectResult || inspectResult.ok !== true || !inspectResult.info) {
+    return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: (inspectResult && inspectResult.reason) || 'Failed to inspect owner-policy.json ACL.' };
+  }
+  const info = inspectResult.info;
+  if (typeof info.fileOwnerSid !== 'string' || !SID_RE.test(info.fileOwnerSid)) {
+    return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: 'Unable to verify filesystem owner SID on owner-policy.json.' };
+  }
+  if (info.fileOwnerSid !== expectedOwnerSid) {
+    return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: `Unexpected file owner SID ${info.fileOwnerSid}; expected ${expectedOwnerSid}.` };
   }
   if (!info || info.areAccessRulesProtected !== true || !Array.isArray(info.rules) || info.rules.length === 0) {
     return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: 'ACL inheritance is not disabled or rules are empty.' };
