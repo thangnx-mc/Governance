@@ -1,0 +1,265 @@
+// Governance v2 Core Local Store (GOV-P1-1)
+// Isolated from frozen legacy v1. Default root: %LOCALAPPDATA%\Governance\v2\
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const CURRENT_SCHEMA_VERSION = 1;
+
+const STORE_FILES = Object.freeze({
+  META: 'store-meta.json',
+  PROJECTS: 'projects.json',
+  TASKS: 'tasks.json',
+  INBOX: 'inbox.json',
+  EVIDENCE: 'evidence.json',
+  AUDIT: 'audit.jsonl',
+});
+
+class CoreStoreError extends Error {
+  constructor(code, message, details = null) {
+    super(message);
+    this.name = 'CoreStoreError';
+    this.code = code;
+    if (details !== null) this.details = details;
+  }
+}
+
+function getDefaultV2DataDir() {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  return path.join(localAppData, 'Governance', 'v2');
+}
+
+function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+  const json = `${JSON.stringify(data, null, 2)}\n`;
+  let fd;
+  try {
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    fs.writeFileSync(fd, json, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    if (fd !== null && fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+function readJsonStrict(filePath, expectedType = 'object') {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    throw new CoreStoreError('STORE_FILE_MISSING', `Missing required store file: ${path.basename(filePath)}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new CoreStoreError('STORE_CORRUPT', `Corrupt JSON in store file: ${path.basename(filePath)}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || (expectedType === 'array' ? !Array.isArray(parsed) : Array.isArray(parsed))) {
+    throw new CoreStoreError('STORE_CORRUPT', `Invalid schema shape in store file: ${path.basename(filePath)}`);
+  }
+  return parsed;
+}
+
+function sanitizeAuditValue(value) {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return value
+      .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+      .replace(/\b(own|wrk|pet|ext)_[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_TOKEN]')
+      .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_KEY]');
+  }
+  if (Array.isArray(value)) return value.map(sanitizeAuditValue);
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/token|secret|password|apiKey|authorization|ciphertext/i.test(k)) {
+        out[k] = '[REDACTED]';
+      } else {
+        out[k] = sanitizeAuditValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function createCoreStore(options = {}) {
+  const dataDir = path.resolve(options.dataDir || getDefaultV2DataDir());
+  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => new Date().toISOString();
+
+  const paths = Object.freeze({
+    dataDir,
+    meta: path.join(dataDir, STORE_FILES.META),
+    projects: path.join(dataDir, STORE_FILES.PROJECTS),
+    tasks: path.join(dataDir, STORE_FILES.TASKS),
+    inbox: path.join(dataDir, STORE_FILES.INBOX),
+    evidence: path.join(dataDir, STORE_FILES.EVIDENCE),
+    audit: path.join(dataDir, STORE_FILES.AUDIT),
+    ownerPolicy: path.join(dataDir, 'owner-policy.json'),
+  });
+
+  function ensureInitialized() {
+    if (!fs.existsSync(paths.meta)) {
+      throw new CoreStoreError('STORE_NOT_INITIALIZED', 'Governance v2 store has not been initialized.');
+    }
+    const meta = readJsonStrict(paths.meta);
+    if (!Number.isInteger(meta.schemaVersion) || meta.schemaVersion !== CURRENT_SCHEMA_VERSION) {
+      throw new CoreStoreError(
+        'SCHEMA_VERSION_UNSUPPORTED',
+        `Unsupported store schemaVersion=${String(meta.schemaVersion)}; expected ${CURRENT_SCHEMA_VERSION}.`
+      );
+    }
+    return meta;
+  }
+
+  function initialize() {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const now = nowFn();
+
+    if (fs.existsSync(paths.meta)) {
+      const existingMeta = ensureInitialized();
+      // Ensure all required collection files exist and parse cleanly.
+      checkIntegrity();
+      return { ok: true, initialized: false, schemaVersion: existingMeta.schemaVersion, dataDir };
+    }
+
+    writeJsonAtomic(paths.meta, {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      createdAtUtc: now,
+      updatedAtUtc: now,
+    });
+    writeJsonAtomic(paths.projects, { schemaVersion: CURRENT_SCHEMA_VERSION, projects: [] });
+    writeJsonAtomic(paths.tasks, { schemaVersion: CURRENT_SCHEMA_VERSION, tasks: [] });
+    writeJsonAtomic(paths.inbox, { schemaVersion: CURRENT_SCHEMA_VERSION, submissions: [] });
+    writeJsonAtomic(paths.evidence, { schemaVersion: CURRENT_SCHEMA_VERSION, records: [] });
+    if (!fs.existsSync(paths.audit)) {
+      fs.writeFileSync(paths.audit, '', 'utf8');
+    }
+
+    appendAudit('store_initialized', { schemaVersion: CURRENT_SCHEMA_VERSION });
+    return { ok: true, initialized: true, schemaVersion: CURRENT_SCHEMA_VERSION, dataDir };
+  }
+
+  function checkIntegrity() {
+    const meta = ensureInitialized();
+    const projects = readJsonStrict(paths.projects);
+    const tasks = readJsonStrict(paths.tasks);
+    const inbox = readJsonStrict(paths.inbox);
+    const evidence = readJsonStrict(paths.evidence);
+
+    if (!Array.isArray(projects.projects) || !Array.isArray(tasks.tasks) || !Array.isArray(inbox.submissions) || !Array.isArray(evidence.records)) {
+      throw new CoreStoreError('STORE_CORRUPT', 'One or more store collections have invalid array structure.');
+    }
+    if (!fs.existsSync(paths.audit)) {
+      throw new CoreStoreError('STORE_FILE_MISSING', 'Missing audit.jsonl file.');
+    }
+    const auditRaw = fs.readFileSync(paths.audit, 'utf8');
+    for (const line of auditRaw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try {
+        JSON.parse(line);
+      } catch {
+        throw new CoreStoreError('STORE_CORRUPT', 'Corrupt JSONL entry in audit.jsonl.');
+      }
+    }
+    return {
+      ok: true,
+      schemaVersion: meta.schemaVersion,
+      counts: {
+        projects: projects.projects.length,
+        tasks: tasks.tasks.length,
+        inbox: inbox.submissions.length,
+        evidence: evidence.records.length,
+      },
+    };
+  }
+
+  function readCollection(key) {
+    ensureInitialized();
+    if (key === 'projects') {
+      const obj = readJsonStrict(paths.projects);
+      if (!Array.isArray(obj.projects)) throw new CoreStoreError('STORE_CORRUPT', 'Invalid projects array.');
+      return obj;
+    }
+    if (key === 'tasks') {
+      const obj = readJsonStrict(paths.tasks);
+      if (!Array.isArray(obj.tasks)) throw new CoreStoreError('STORE_CORRUPT', 'Invalid tasks array.');
+      return obj;
+    }
+    if (key === 'inbox') {
+      const obj = readJsonStrict(paths.inbox);
+      if (!Array.isArray(obj.submissions)) throw new CoreStoreError('STORE_CORRUPT', 'Invalid inbox submissions array.');
+      return obj;
+    }
+    if (key === 'evidence') {
+      const obj = readJsonStrict(paths.evidence);
+      if (!Array.isArray(obj.records)) throw new CoreStoreError('STORE_CORRUPT', 'Invalid evidence records array.');
+      return obj;
+    }
+    throw new CoreStoreError('INVALID_COLLECTION', `Unknown collection: ${String(key)}`);
+  }
+
+  function writeCollection(key, data) {
+    ensureInitialized();
+    const target = paths[key];
+    if (!target || key === 'meta' || key === 'audit' || key === 'ownerPolicy') {
+      throw new CoreStoreError('INVALID_COLLECTION', `Cannot write collection: ${String(key)}`);
+    }
+    writeJsonAtomic(target, data);
+  }
+
+  function appendAudit(eventType, details = {}) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    const entry = {
+      timestampUtc: nowFn(),
+      eventType: String(eventType),
+      details: sanitizeAuditValue(details),
+    };
+    fs.appendFileSync(paths.audit, `${JSON.stringify(entry)}\n`, 'utf8');
+    return entry;
+  }
+
+  function readAuditEntries() {
+    if (!fs.existsSync(paths.audit)) return [];
+    const raw = fs.readFileSync(paths.audit, 'utf8');
+    const out = [];
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      out.push(JSON.parse(line));
+    }
+    return out;
+  }
+
+  return {
+    paths,
+    initialize,
+    checkIntegrity,
+    readCollection,
+    writeCollection,
+    appendAudit,
+    readAuditEntries,
+  };
+}
+
+module.exports = {
+  CURRENT_SCHEMA_VERSION,
+  STORE_FILES,
+  CoreStoreError,
+  getDefaultV2DataDir,
+  writeJsonAtomic,
+  readJsonStrict,
+  sanitizeAuditValue,
+  createCoreStore,
+};
