@@ -1,0 +1,207 @@
+# GOV-HERMES-INTEGRATION-RESEARCH-01 — Hermes Agent Reuse & Governance Core Integration Feasibility
+
+**Task ID:** `GOV-HERMES-INTEGRATION-RESEARCH-01`  
+**Role:** Antigravity Desktop Agent — Researcher / Architect  
+**Repository / Branch:** `thangnx-mc/Governance` (`main`)  
+**Governance Baseline Commit:** `0ce28dea6d64f1d99634c84ec312b149dd0ab829`  
+**Upstream Audited Repository:** `https://github.com/NousResearch/hermes-agent` (`main`, commit `bdec71028897427c0ac284bfadabf0449737725c`, `2026-12-17T18:31:41Z`; latest release `v1.0.6`, `2026-12-16T23:03:13Z`)  
+**Audit Date:** `2026-12-18`  
+**Status:** `RESEARCH COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`
+
+> [!IMPORTANT]
+> **Evidence & Claim Discipline:** Throughout this report:
+> - **`[FACT]`** denotes directly verified hardware/OS observations (`GOV-ENV-01`), `GOV-PA-RESEARCH-01` verified data, or upstream `NousResearch/hermes-agent` source/metadata inspected on `2026-12-18`.
+> - **`[ESTIMATE]`** denotes engineering estimates (process RAM, token budgets, cold-start behavior).
+> - **`[RECOMMENDATION]`** denotes proposed architectural, trust-boundary, lifecycle, or P2 roadmap decisions.
+> - **`[UNKNOWN]`** denotes unmeasured runtime behavior (no Hermes code was installed, cloned, or executed).
+
+---
+
+## 1. Executive Recommendation
+
+1. **`[RECOMMENDATION]` Conditional Reuse via Strategy B — Locked-Down Local Sidecar:** Reuse `NousResearch/hermes-agent` (`v1.0.6`, `MIT` License) **only** as a **separately managed, locked-down Python 3.14 local sidecar process** controlled by Governance Core over private stdio JSON-RPC (`governance_hermes_sidecar.py` thin wrapper importing pinned `AIAgent`, `run_conversation`, `context_compressor`, and a sealed `ToolRegistry`).
+2. **Why NOT Full Platform Reuse:** `[FACT]` Hermes (`33,383` tree entries) ships its own terminal backends (`terminal_backends/local.py`), persistent Python code-execution kernel (`tools/code_execution_tool.py`), browser CDP harness (`browser-harness`), subagent spawning (`tools/delegate_task_tool.py`), cron scheduler (`cron/scheduler.py`), messaging gateway (`gateway/run.py`), `/yolo` approval bypass (`approval/yolo.py`), plugin loader (`plugins/plugin_loader.py`), and MCP server manager (`tools/mcp/manager.py`). Running Hermes unmodified would violate Governance's trust boundary and duplicate Governance Core.
+3. **Why Strategy B Wins:** Preserves an OS/process-level security boundary (Windows Job Object kill-on-close, scrubbed child environment, loopback-only inference lock, sealed 9-tool registry), gives Governance mature multi-turn tool-calling and context compression, keeps upstream updates manageable via a pinned tag/commit, and guarantees **`0 MB` sidecar/model RAM+VRAM** when disabled.
+4. **Reassessed Free-RAM Admission Threshold:** `[RECOMMENDATION]` The `1,000 MiB` free-RAM floor in `GOV-PA-RESEARCH-01` is **too tight** once a Python 3.14 Hermes sidecar (`~90–160 MiB` RAM `[ESTIMATE]`) runs alongside `llama-server.exe` (`~180–300 MiB` host RAM `[ESTIMATE]`). Raise the fail-closed admission floor to **`>= 1,800 MiB` free physical RAM** (`>= 2,400 MiB` healthy) and **`>= 2,000 MiB` available commit charge** for Full GPU Offload, and **`>= 3,200 MiB` free physical RAM** for CPU fallback.
+
+---
+
+## 2. Upstream Source Audit & Source Map (Research A)
+
+### 2.1 Version, License & Redistribution Obligations (`[FACT]`)
+- **Repository:** `https://github.com/NousResearch/hermes-agent` (default branch `main`).
+- **Audited Commit SHA:** `bdec71028897427c0ac284bfadabf0449737725c` (`2026-12-17T18:31:41Z`).
+- **Latest Release:** `v1.0.6` (`Hermes Agent v1.0.6`, published `2026-12-16T23:03:13Z`), `33,383` total tree entries.
+- **License & Notice (`LICENSE`):** **MIT License** (`Copyright (c) 2025 Nous Research`), permitting commercial/private reuse, modification, and redistribution with copyright/permission notice retention, **plus** a **`Third-Party Credentials and Fork Notice`** prohibiting forks/redistributions from reusing Nous Research's Google Cloud OAuth Client ID. (Governance uses local-only inference and must never include Nous Research OAuth credentials.)
+
+### 2.2 Language, Frameworks, Dependencies & Runtime Requirements (`[FACT]`)
+- **Python Requirement (`pyproject.toml`):** `requires-python = ">=3.11,<3.15"` with explicit comment that Hermes primarily targets **Python 3.14** (`3.11`–`3.13` kept only for updater compatibility). Host check verified **`Python 3.14.6`** and **`uv 0.11.16`** are already present on this Windows machine `[FACT]`.
+- **Supply-Chain Pinning:** Every core dependency in `pyproject.toml` is exact-pinned (`==X.Y.Z`) to prevent unreviewed transitive/PyPI supply-chain pulls (`openai==2.54.0`, `httpx[socks]==0.28.1`, `truststore==0.10.5`, `ruamel.yaml==0.18.16`, `cryptography==50.0.2`, `aiohttp==3.14.5`, `psutil==7.2.2`, `websockets==15.0.1`, `browser-harness==0.1.13`, `fastapi>=0.104.0,<1`, `uvicorn>=0.31.0,<1`, etc.).
+- **Windows Support:** Explicit Windows handling exists (`tzdata==2025.3; sys_platform == 'win32'`, `psutil==7.2.2`, `msvcrt` fallback in `cron/scheduler.py`, `windows_hide_flags` in `terminal_backends/local.py`, `setup-hermes.ps1`).
+- **Node/TypeScript Workspace:** Also includes `package.json`, `pnpm-lock.yaml`, `ui-tui/`, `web/` — **not required** for Governance's Python sidecar.
+
+### 2.3 Upstream Source Map (`[FACT]`)
+
+| Subsystem | Exact Source Path(s) | Key Classes / Functions | Governance Relevance |
+| :--- | :--- | :--- | :--- |
+| **Agent Loop & Conversation** | `run_agent.py` (1,634 L)<br>`agent/conversation_loop.py` (1,982 L)<br>`agent/context_compressor.py`<br>`agent/message_sanitization.py` | `AIAgent`, `run_conversation()`, `_repair_tool_call_arguments()` | **Reuse core loop** for multi-turn tool calls, retries, and context compression inside bounded context. |
+| **Tool Registry & Dispatch** | `tools/registry.py` (1,187 L)<br>`tools/schemas.py` (406 L)<br>`tools/calls.py` (508 L)<br>`model_tools.py` (21 L shim) | `ToolRegistry`, `ToolEntry`, `discover_builtin_tools()`, `get_tool_definitions()`, `handle_function_call()` | **Critical chokepoint:** Must bypass `discover_builtin_tools()` and seal `ToolRegistry` after registering only Governance tools. |
+| **Skills** | `tools/skill_manager_tool.py` (990 L)<br>`tools/skills_ast_audit.py`<br>`tools/skill_linter.py` | `_create_skill()`, `_edit_skill()`, `_security_scan_skill()` | **Disable mutation in MVP:** Skills live in `~/.hermes/skills/` with optional `scripts/`; treat all skill content as untrusted prompt data. |
+| **Memory & Persistence** | `persistence/`, `persistence_assembly.py`<br>`hermes_state.py` (655 L compat)<br>`agent/memory_manager.py` (995 L) | `_SessionDB`, `MemoryManager`, `redact_for_egress()` | **Do not duplicate:** Governance Core owns canonical Conversation Store & audit; run sidecar statelessly or Core-fed. |
+| **Subagent Orchestration** | `tools/delegate_task_tool.py` (288 L)<br>`agent/subagents/spawn.py`<br>`agent/subagents/config.py` | `delegate_task()`, `_get_max_spawn_depth()`, `_get_orchestrator_enabled()` | **Disable:** Governance Core + Antigravity Desktop Agent own orchestration; Hermes must not spawn child agents. |
+| **Messaging Gateway & Cron** | `gateway/run.py`, `gateway/run_inbound.py`<br>`cron/scheduler.py` (4,270 L)<br>`tools/cronjob_tools.py` | `tick()`, `CronPromptInjectionBlocked` | **Do not run:** Governance Core owns Telegram long polling; Governance forbids competing background schedulers. |
+| **Model Provider & Local Inference** | `providers/base.py`<br>`agent/auxiliary_local_runtime.py`<br>`hermes_cli/local_runtime/endpoint.py` | `bare_llamacpp_endpoint()`, `LLAMACPP_ALIASES`, `resolve_llamacpp_endpoint()`, `_kick_managed_boot()` | **Reuse OpenAI client path:** Pass explicit loopback `base_url` to `AIAgent`; forbid Hermes from spawning `llama-server`. |
+| **Security, Approval & Execution** | `approval/gate.py` (1,658 L)<br>`approval/yolo.py` (112 L)<br>`plugins/plugin_loader.py` (424 L)<br>`tools/mcp/manager.py` (1,143 L)<br>`terminal_backends/local.py` (1,831 L)<br>`tools/code_execution_tool.py` (958 L) | `check_all_command_guards()`, `enable_session_yolo()`, `load_plugin_module()`, `register_mcp_servers()` | **Disable / Exclude all:** `/yolo` can bypass Hermes's own approval gate; terminal, code kernel, plugins, and external MCP must be completely absent. |
+
+---
+
+## 3. Integration Strategy Comparison (Research B)
+
+| Criterion | A. Full Fork + Selective Reuse | B. Locked-Down Local Sidecar (`[RECOMMENDED]`) | C. Direct In-Process Embedding | D. Selective Module Extraction |
+| :--- | :--- | :--- | :--- | :--- |
+| **Implementation Effort** | High — must strip/audit 33K-entry repo & maintain fork | **Low–Medium** — thin `governance_hermes_sidecar.py` (~250–400 LOC) + stdio JSON-RPC bridge | Very High — `.NET 10 WPF` / `Node.js` cannot natively host Python 3.14 without fragile C-API/pythonnet | High — `run_agent.py` + `conversation_loop.py` + `tools/*` + `agent/*` are deeply coupled |
+| **Long-Term Maintenance** | Poor — high merge conflict burden | **Good** — Governance owns only the thin sidecar wrapper & Core bridge | Poor — cross-runtime FFI/GC/GIL debugging | Poor — becomes an unmaintainable shadow fork |
+| **Upstream Update Compatibility** | Low — fork diverges rapidly | **High** — pin upstream release/SHA in isolated `uv` venv; test sidecar contract on upgrade | Low | Very Low — upstream moves modules frequently (e.g., `model_tools.py`, `hermes_state.py` shims) |
+| **Dependency & Runtime Overhead** | High (full repo + TUI/web/Node if unstripped) | **Bounded** — Python 3.14 `uv` venv (`~90–160 MiB` RAM `[ESTIMATE]` when active, **`0 MB` when off**) | Moderate–High (permanent Python runtime in Desktop/Core memory even when disabled!) | Moderate — still needs `openai`, `httpx`, `ruamel.yaml`, etc. |
+| **Windows Native Compatibility** | Good (Python 3.14 + `psutil`), but gateway/cron Unix assumptions surface if enabled | **High** — Windows Job Object (`KILL_ON_JOB_CLOSE`) guarantees clean sidecar termination | Fragile — WPF UI thread + Python GIL/async loop conflicts | Good, once decoupled |
+| **Security Boundary** | Weak unless heavily stripped; large attack surface | **Strongest** — OS process boundary, scrubbed env, loopback-only egress, sealed 9-tool registry | Weakest — shared process address space with Desktop/Core | Moderate — still Python code inside Governance |
+| **Testing & Debugging** | Complex | **Clean** — sidecar testable standalone over stdio JSON-RPC with mock LLM + mock Core | Very Hard | Hard |
+
+**`[RECOMMENDATION]` Verdict:** Choose **Strategy B (Locked-Down Local Sidecar)** controlled by Governance Core.
+
+---
+
+## 4. Governance Trust-Boundary Analysis (Research C)
+
+> [!CAUTION]
+> **Hard Security Rule:** Prompt instructions and hiding tool schemas from the LLM are **NOT** security enforcement. Every model output, skill text, and external tool result is **untrusted input**. Enforcement must exist in **code and OS boundaries**.
+
+### 4.1 Exhaustive Execution-Path Enforcement Table
+
+| Hermes Execution Path | Upstream Location | Risk if Left Active | Mandatory Code/OS Enforcement in Sidecar |
+| :--- | :--- | :--- | :--- |
+| **1. Built-in Tools** | `tools/registry.py`, `tools/schemas.py` | Arbitrary `terminal`, `write_file`, `patch`, `browser_*`, `execute_code` | Sidecar **never** calls `discover_builtin_tools()`. Starts with an empty `ToolRegistry` and registers **only** Governance's 9 stdio-bridge tools. |
+| **2. Dynamically Registered Tools** | `ToolRegistry.register()` | Runtime/imported module injects new tool handler | Seal `ToolRegistry` immediately after registering the 9 Governance tools (`_sealed = True`; any later `register()` raises `PermissionError`). |
+| **3. Plugins** | `plugins/plugin_loader.py` | Arbitrary Python code execution via `load_plugin_module()` | Point `HERMES_HOME` to an empty, read-only/isolated temp dir AND monkeypatch/disable `load_plugin_module()` to fail closed. |
+| **4. MCP Tools** | `tools/mcp/manager.py` | Spawning arbitrary external MCP servers or reading user `.mcp` configs | Do not call `register_mcp_servers()`; disable MCP discovery completely inside Hermes. Governance Core owns MCP. |
+| **5. Skills** | `tools/skill_manager_tool.py` | Creating/editing `SKILL.md` + executing `scripts/` | `skill_manager` is unregistered in MVP. Even if read-only prompt skills are added later, no shell/code tool exists to execute `scripts/`, and skill text is treated as untrusted data. |
+| **6. Subagents** | `tools/delegate_task_tool.py`, `agent/subagents/spawn.py` | Recursive autonomous agent spawning bypassing Core | Unregistered + force `max_spawn_depth = 0`, `orchestrator_enabled = False`. |
+| **7. Terminal Backends & Code Kernel** | `terminal_backends/local.py`, `tools/code_execution_tool.py`, `approval/yolo.py` | Arbitrary shell/Python execution; `/yolo` bypasses Hermes approval gate | Modules never imported or registered; `approval/yolo.py` has zero execution tools to unlock. |
+| **8. Scheduled Jobs & Gateway** | `cron/scheduler.py`, `tools/cronjob_tools.py`, `gateway/run.py` | Unsupervised background cron loops & competing messaging bots | Never started; `cronjob_tools` unregistered. |
+
+### 4.2 Minimal Governance Tool Interface for Hermes (`Command Contract v1`)
+Every tool registered in Hermes's sealed `ToolRegistry` is a thin proxy that emits a synchronous stdio JSON-RPC request to **Governance Core** and returns the Core-sanitized result:
+
+| Bridge Tool Name | Core Action (`Command Contract v1`) | Access Mode | Core Enforcement & Audit |
+| :--- | :--- | :--- | :--- |
+| `gov_project_list` | `project.list` | Read-only | Returns registered projects from Core Project Registry. |
+| `gov_project_summary` | `project.summary` | Read-only | Validated `projectId`; bounded metadata only. |
+| `gov_doc_list` | `doc.list` | Read-only | Bounded traversal (`allowedReadRoots`); denies `.git/`, `.env*`, `*.dpapi.json`, `credentials/`, `state/`. |
+| `gov_doc_read` | `doc.read` | Read-only | Canonical path-jail check + bounded excerpt (`25s` timeout). |
+| `gov_task_list` | `task.list` | Read-only | Returns tasks/status from Core Task Inbox. |
+| `gov_task_status` | `task.status` | Read-only | Returns single task status + audit ref. |
+| `gov_evidence_status` | `evidence.status` | Read-only | Returns `PRESENT/ABSENT/UNKNOWN/STALE/ERROR` from Local Evidence Collector. |
+| `gov_system_health` | `system.health` | Read-only | Returns Core/Desktop/runtime health (never raw secrets). |
+| `gov_task_submit_inbox` | `task.submit_inbox` | Controlled Write | Strict schema + `idempotencyKey` dedup; creates `PENDING_APPROVAL` item **only** (never auto-approved or executed). |
+
+- **`task.approve` / `task.reject` are NEVER exposed to Hermes.** Owner approval remains exclusively inside Governance Desktop (`owner-desktop` + explicit Owner confirmation).
+- Every Core call is durably logged with `requestId`, `conversationId`, `channel`, `action`, `outcome`, and `auditEventId`.
+
+---
+
+## 5. Local-Only Model & Runtime Compatibility (Research D)
+
+Using `GOV-PA-RESEARCH-01` as baseline (`llama.cpp` `llama-server.exe` `win-cuda-12.4-x64` + `cudart`, host `CUDA UMD 13.3`):
+
+1. **Hermes + Local OpenAI-Compatible Inference (`[FACT]`):** `AIAgent(base_url="http://127.0.0.1:<port>/v1", api_key="no-key-required")` natively targets local OpenAI-compatible servers. `hermes_cli/local_runtime/endpoint.py` (`LLAMACPP_ALIASES`) also recognizes `llamacpp`, but Governance **must** pass an explicit `127.0.0.1` `base_url` and forbid `_kick_managed_boot()` so **only Governance Core** spawns and owns `llama-server.exe` (preventing duplicate model loading).
+2. **Network Egress Lock:** Sidecar validates `base_url` is strictly loopback (`127.0.0.1` / `localhost`) and strips all cloud API keys from child environment variables.
+3. **Model Fit (`4K` Context, `--parallel 1`, `Q8_0` KV Cache, `/no_think` Default):**
+   - **`Qwen/Qwen3-1.7B-GGUF` (`Q8_0`, `1,749.4 MiB` disk, `Apache-2.0`) [Primary]:** `~2,223–2,323 MiB` total VRAM `[ESTIMATE]` (`~680–780 MiB` headroom in `3,005 MiB` free VRAM). Registering only 9 Governance tools keeps tool schema prompt overhead to `~600–900` tokens `[ESTIMATE]` (instead of Hermes's full default multi-thousand-token toolset), leaving `~3,100–3,400` tokens for Vietnamese conversation + tool results.
+   - **`unsloth/Qwen3-1.7B-GGUF` (`Q4_K_M`, `1,056.1 MiB` disk, `Apache-2.0`) [Low-VRAM Alt]:** `~1,530–1,630 MiB` total VRAM `[ESTIMATE]` (`> 1,375 MiB` headroom).
+   - **`Qwen/Qwen3-4B-GGUF` (`Q4_K_M`, `2,381.6 MiB` disk, `Apache-2.0`) [Conditional]:** `~2,920–3,020 MiB` VRAM with `Q8_0` KV (`288 MiB`); overflows `3,005 MiB` free VRAM if `FP16` KV (`576 MiB`) is used or other GPU apps contend.
+   - **Vietnamese & Tool-Calling Accuracy:** `[UNKNOWN]` — must be empirically measured through the locked-down Hermes sidecar in `GOV-P2-7`.
+4. **Additional Services:** None required. No Docker, Redis, Postgres, Node/pnpm, or cloud APIs are needed.
+
+---
+
+## 6. Resource Lifecycle & Reassessed Admission Thresholds (Research E)
+
+### 6.1 Component Lifecycle & Memory Separation
+
+| Component | Lifecycle Owner | When Started | Shutdown / Unload | Active Footprint `[ESTIMATE]` | Disabled Footprint |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Governance Desktop (WPF)** | Owner | Desktop launch | Owner closes app | `~70–130 MiB` RAM (incl. `~10–35 MiB` Assistant UI/store baseline) | `0 MB` when closed |
+| **Governance Core (Node.js)** | Desktop Host | Desktop launch | Desktop exit | `~50–90 MiB` RAM | `0 MB` when closed |
+| **Telegram Long Polling** | Governance Core | Assistant + TG enabled | Disable / Desktop exit | `~5–15 MiB` RAM (inside Core) | `0 MB` |
+| **Conversation Store** | Governance Core | On-demand file I/O | N/A (disk JSON) | Negligible RAM; `< 50 MiB` disk | Disk only |
+| **Hermes Sidecar (Python 3.14)** | Core (Job Object) | Lazy on 1st message / Warmup | `5 min` idle / Disable / Close (`3s` graceful → Job kill) | `~90–160 MiB` RAM, `0 MiB` VRAM | **`0 MB` RAM / `0 MB` VRAM** |
+| **`llama-server.exe` (CUDA 12.4)** | Core (Job Object) | Lazy on 1st message / Warmup | `5 min` idle / Disable / Close (Job kill) | `~180–300 MiB` host RAM + `~1,530–2,323 MiB` VRAM (`1.7B`) | **`0 MB` RAM / `0 MB` VRAM** |
+
+*Duplicate-loading & orphan prevention:* Single-instance lock in Core + Windows **Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)** binding both `llama-server.exe` and `governance_hermes_sidecar.py` to Core's lifetime.
+
+### 6.2 Reassessment of `1.0 GB` Free-RAM Admission Threshold (`[RECOMMENDATION]`)
+- `GOV-ENV-01` observed only **`1.05 GB` free physical RAM** (with `1,405.6 MiB` `Memory Compression` active) when Roblox + Opera + Antigravity were open.
+- With Hermes Sidecar (`~90–160 MiB`) + `llama-server.exe` host RAM (`~180–300 MiB`) + transient JSON/HTTP buffers (`~100–150 MiB`), total host RAM demand is **`~370–610 MiB`** `[ESTIMATE]`. A `1,000 MiB` gate would leave `< 400–630 MiB` free physical RAM, risking severe paging/stutter.
+- **Revised Fail-Closed Admission Gates:**
+  1. **Full GPU Offload (`Qwen3-1.7B Q4_K_M`, `4K` Q8_0 KV):** Require **`>= 2,000 MiB` free VRAM**, **`>= 1,800 MiB` free physical RAM** (`>= 2,400 MiB` healthy; warn between `1,800–2,400 MiB`), and **`>= 2,000 MiB` available commit charge**.
+  2. **Full GPU Offload (`Qwen3-1.7B Q8_0`, `4K` Q8_0 KV):** Require **`>= 2,600 MiB` free VRAM**, **`>= 1,800 MiB` free physical RAM**, and **`>= 2,000 MiB` available commit charge**.
+  3. **CPU Fallback (`-ngl 0`):** Require **`>= 3,200 MiB` free physical RAM** (`1.7B Q4_K_M`) / **`>= 4,000 MiB`** (`1.7B Q8_0`).
+
+---
+
+## 7. Governance Capability Preservation Map (Research F)
+
+| Existing Governance Capability | Hermes Counterpart | Decision | Boundary Rule |
+| :--- | :--- | :--- | :--- |
+| **Project Registry** (`GOV-P1-1`) | None (Hermes uses raw CWD/paths) | **KEEP IN CORE** | Sole source of registered projects & `allowedReadRoots`. |
+| **Task Inbox** (`GOV-P1-1`) | `tools/todo_tool.py`, `cron/inbox.py` | **KEEP IN CORE** | Hermes only submits `PENDING_APPROVAL` items via `gov_task_submit_inbox`. |
+| **Command Contract** (`GOV-PA-RESEARCH-01`) | `tools/calls.py`, `tools/schemas.py` | **INTEGRATE VIA BRIDGE** | Hermes drafts tool calls; Core validates schema, scope, and policy. |
+| **Evidence Collector** (`GOV-P1-2`) | None | **KEEP IN CORE** | Hermes reads `evidence.status` read-only; never fabricates states. |
+| **MCP Gateway** (`GOV-P1-3`) | `tools/mcp/manager.py` | **KEEP IN CORE** | Disable Hermes's internal MCP manager; Core owns ChatGPT/external MCP. |
+| **Agent Execution Policy** | `approval/gate.py`, `approval/yolo.py` | **KEEP IN CORE** | `/yolo` and Hermes terminal/code execution are completely excluded. |
+| **Owner Approval** (`GOV-P1-1` / `ADR-007`) | `approval/prompt.py` | **KEEP IN CORE (Desktop UI)** | Never exposed to Hermes or LLM; Desktop explicit confirmation only. |
+| **Audit Log** | `hermes_logging.py`, `hermes_state.py` | **KEEP IN CORE** | Core records authoritative audit events for every Command Contract call. |
+| **Antigravity Desktop Agent Executor** | `tools/delegate_task_tool.py` | **KEEP ANTIGRAVITY** | Hermes `delegate_task` disabled; Antigravity remains sole Executor. |
+| **CUA Integration** (`GOV-CUA-INTEGRATION-01`) | `tools/browser_*` (`browser-harness`) | **KEEP IN CUA PROXY** | Hermes browser/CUA tools excluded; zero CUA access from Assistant. |
+| **Future Agent Adapters** (`P2`–`P4`) | `agent/acp_client.py`, `acp_adapter/` | **PROHIBITED DUPLICATION** | Governance Core remains orchestrator; Hermes is Assistant runtime only. |
+
+---
+
+## 8. Dependency Inventory (`[FACT]` from `pyproject.toml`)
+
+- **Host Prerequisites (Already Installed `[FACT]`):** `Python 3.14.6`, `uv 0.11.16`.
+- **Included in Isolated Sidecar `uv` Venv (Pinned to Audited SHA `bdec71028897427c0ac284bfadabf0449737725c`):** Core Python runtime pins from `pyproject.toml` (`openai==2.54.0`, `httpx[socks]==0.28.1`, `certifi==2026.10.19`, `truststore==0.10.5`, `python-dotenv==1.2.4`, `ruamel.yaml==0.18.16`, `psutil==7.2.2`, `tzdata==2025.3`, `cryptography==50.0.2`, `urllib3>=2.8.0,<3`, etc.).
+- **Explicitly Excluded / Disabled:** `package.json` / `pnpm` / `ui-tui/` / `web/`, optional cloud provider extras (`anthropic`, `firecrawl-py`, `exa-py`, `fal-client`, `edge-tts`, `parallel-web`), `gateway/`, `cron/`, `terminal_backends/`, `tools/code_execution_tool.py`, `plugins/plugin_loader.py`, `tools/mcp/manager.py`, and `browser-harness` execution.
+
+---
+
+## 9. Migration & Integration Roadmap + Proposed P2 Task Updates (`DRAFT — NOT YET APPLIED`)
+
+> [!WARNING]
+> **Authoritative Docs Untouched:** No file under `docs/` or `implementation/` was modified. Below are **draft proposals** for Owner/Architect review.
+
+1. **Stage 1 (`GOV-P2-1`, `GOV-P2-2`):** Build Core Assistant State Machine, canonical Conversation Store, and `Command Contract v1` Gateway (unchanged from `GOV-PA-RESEARCH-01`).
+2. **Stage 2 (`GOV-P2-3` — Updated):** Implement `llama-server.exe` (CUDA 12.4) supervisor **plus** the locked-down Python 3.14 `governance_hermes_sidecar.py` wrapper (sealed 9-tool `ToolRegistry`, loopback-only `base_url`, disabled plugins/MCP/subagents/terminal/cron, Job Object lifecycle).
+3. **Stage 3 (`GOV-P2-4` — Updated):** Implement Resource Monitor with **revised `>= 1,800 MiB` free physical RAM + `>= 2,000 MiB` commit charge** admission gates and coordinated dual-process (`llama-server` + Hermes sidecar) unload (`<= 5s`).
+4. **Stage 4 (`GOV-P2-5`, `GOV-P2-6`):** Wire Governance Desktop Chat UI (`DESKTOP` / `TELEGRAM` / `AUTO`) and Core-owned Telegram long polling + DPAPI secret + Owner pairing (unchanged).
+5. **Stage 5 (`GOV-P2-7` — Updated):** Execute the 40+ case Vietnamese/JSON/security benchmark *through* the locked-down Hermes sidecar (`Qwen3-1.7B Q8_0`/`Q4_K_M` vs `Qwen3-4B Q4_K_M`), verifying `0%` trust-boundary bypass.
+
+---
+
+## 10. Risks, Unknowns, Decision Gates & Sources
+
+### 10.1 Risks & Unverified Unknowns
+- **Upstream Churn Risk:** `NousResearch/hermes-agent` is fast-moving (`33,383` entries, frequent module refactors with compatibility shims). *Mitigation:* Pin exact commit SHA/tag + integration tests for the thin `governance_hermes_sidecar.py` import surface.
+- **Python 3.14 Dependency Surface:** Core `pyproject.toml` pulls `fastapi`/`uvicorn`/`browser-harness` even when unused. *Mitigation:* Audit transitive footprint during `GOV-P2-3` venv creation and keep modules unimported.
+- **`[UNKNOWN]`:** Exact cold-start latency and Working Set RAM of Python 3.14 + `AIAgent` on this laptop; exact `Qwen3-1.7B` Vietnamese tool-call accuracy through `agent/conversation_loop.py`.
+
+### 10.2 Owner Decision Gates
+1. Approve **Strategy B (Locked-Down Hermes Sidecar)** over building a custom Node-native tool loop.
+2. Approve **revised `>= 1,800 MiB` free-RAM + commit-charge** admission thresholds.
+3. Approve keeping **Conversation Store, Telegram polling, Approval Gate, and Audit** strictly inside Governance Core.
+4. Approve updated `GOV-P2-1`..`GOV-P2-7` plan before authorizing implementation.
+
+### 10.3 Sources (Accessed `2026-12-18`)
+1. `NousResearch/hermes-agent`: `https://github.com/NousResearch/hermes-agent` (commit `bdec71028897427c0ac284bfadabf0449737725c`, release `v1.0.6`).
+2. Inspected upstream files: `LICENSE`, `pyproject.toml`, `run_agent.py`, `agent/conversation_loop.py`, `agent/memory_manager.py`, `agent/auxiliary_local_runtime.py`, `agent/auxiliary_openai_url.py`, `tools/registry.py`, `tools/schemas.py`, `tools/calls.py`, `tools/skill_manager_tool.py`, `tools/delegate_task_tool.py`, `tools/code_execution_tool.py`, `tools/mcp/manager.py`, `tools/plugin_guard.py`, `plugins/plugin_loader.py`, `approval/gate.py`, `approval/yolo.py`, `terminal_backends/local.py`, `hermes_cli/local_runtime/endpoint.py`, `hermes_state.py`, `cron/scheduler.py`, `model_tools.py`.
+3. Local baseline reports: `reports/environment/GOV-ENV-01-LOCAL-AI-HARDWARE-AUDIT.md` and `reports/research/GOV-PA-RESEARCH-01-REPORT.md`.
