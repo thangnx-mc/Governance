@@ -46,3 +46,6 @@
 - [Project Inventory](reset/PROJECT-INVENTORY.md) — High-level archaeology inventory.
 - [Legacy Architecture Map](reset/LEGACY-ARCHITECTURE-MAP.md) — Frozen v1 runtime/source map and test commands.
 - [Repository Cleanup Plan](reset/REPOSITORY-CLEANUP-PLAN.md) — Auditable cleanup actions, intentionally skipped items, and rollback plan.
+
+### Research & Feasibility
+- [GOV-CUA-RESEARCH-01 Report](../reports/research/GOV-CUA-RESEARCH-01-REPORT.md) — Computer Use (`trycua/cua` `cua-driver 0.76.7`) feasibility, security assessment, and isolated WPF prototype ([implementation/v2/cua-prototype/](../implementation/v2/cua-prototype/README.md)).

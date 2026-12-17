@@ -1,0 +1,51 @@
+# Deny-by-default read-only CUA Driver policy for Governance V2 observation.
+# Enforced natively by cua-driver via CUA_DRIVER_POLICY_FILE.
+allow:
+  tools:
+    - list_apps
+    - list_windows
+    - get_window_state
+    - verify_state
+    - get_screen_size
+    - get_cursor_position
+    - get_accessibility_tree
+    - debug_window_info
+    - check_permissions
+    - health_report
+    - get_config
+    - get_guide
+    - start_session
+    - get_session
+    - list_sessions
+    - end_session
+    - get_agent_cursor_state
+
+deny:
+  tools:
+    - click
+    - double_click
+    - right_click
+    - drag
+    - type_text
+    - press_key
+    - hotkey
+    - set_value
+    - scroll
+    - bring_to_front
+    - set_window_frame
+    - invoke_menu
+    - move_cursor
+    - launch_app
+    - kill_app
+    - clipboard_read
+    - clipboard_write
+    - set_config
+    - run_steps
+    - run_script
+    - start_recording
+    - stop_recording
+    - replay_trajectory
+    - install_ffmpeg
+    - install_extension
+    - parse_visual_regions
+    - get_desktop_state
