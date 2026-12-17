@@ -48,7 +48,40 @@ function hasForbiddenSegment(relPath) {
   return null;
 }
 
-function canonicalizeRootPath(inputPath) {
+function hasTraversalSegment(rawPath) {
+  const parts = String(rawPath || '').split(/[\\/]+/).filter(Boolean);
+  return parts.includes('..');
+}
+
+function resolveNearestExistingAncestor(targetPath, fsOps = fs) {
+  let cur = path.resolve(targetPath);
+  const remaining = [];
+  while (!fsOps.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      throw new ProjectRegistryError('PATH_NOT_FOUND', `No existing ancestor found for path: ${targetPath}`);
+    }
+    remaining.unshift(path.basename(cur));
+    cur = parent;
+  }
+  let realExistingPath;
+  try {
+    realExistingPath = fsOps.realpathSync(cur);
+  } catch (err) {
+    throw new ProjectRegistryError('PATH_INACCESSIBLE', `Path cannot be resolved: ${err.message}`);
+  }
+  const effectiveRealPath = remaining.length > 0
+    ? path.join(realExistingPath, ...remaining)
+    : realExistingPath;
+  return {
+    existingPath: cur,
+    realExistingPath,
+    remainingSegments: remaining,
+    effectiveRealPath,
+  };
+}
+
+function canonicalizeRootPath(inputPath, fsOps = fs) {
   if (typeof inputPath !== 'string' || !inputPath.trim() || inputPath.includes('\0')) {
     throw new ProjectRegistryError('INVALID_ROOT_PATH', 'canonicalRootPath must be a non-empty string without null bytes.');
   }
@@ -56,14 +89,14 @@ function canonicalizeRootPath(inputPath) {
     throw new ProjectRegistryError('INVALID_ROOT_PATH', 'canonicalRootPath must be an absolute path.');
   }
   const resolved = path.resolve(inputPath.trim());
-  if (!fs.existsSync(resolved)) {
+  if (!fsOps.existsSync(resolved)) {
     throw new ProjectRegistryError('ROOT_NOT_FOUND', `Project root does not exist: ${resolved}`);
   }
-  const stat = fs.statSync(resolved);
+  const stat = fsOps.statSync(resolved);
   if (!stat.isDirectory()) {
     throw new ProjectRegistryError('INVALID_ROOT_PATH', `Project root must be a directory: ${resolved}`);
   }
-  const realRoot = fs.realpathSync(resolved);
+  const realRoot = fsOps.realpathSync(resolved);
   const winRoot = path.parse(realRoot).root;
   if (realRoot.toLowerCase() === winRoot.toLowerCase()) {
     throw new ProjectRegistryError('PROHIBITED_ROOT_PATH', 'Drive root cannot be registered as a project.');
@@ -72,10 +105,15 @@ function canonicalizeRootPath(inputPath) {
   if (localAppData && isInsideRoot(path.join(localAppData, 'Governance', 'credentials'), realRoot)) {
     throw new ProjectRegistryError('PROHIBITED_ROOT_PATH', 'Credential directory cannot be registered as a project.');
   }
+  const withoutDrive = realRoot.slice(winRoot.length);
+  const badSegment = hasForbiddenSegment(withoutDrive);
+  if (badSegment) {
+    throw new ProjectRegistryError('PROHIBITED_ROOT_PATH', `Project root contains protected path segment '${badSegment}'.`);
+  }
   return realRoot;
 }
 
-function normalizeAllowedReadRoots(rootReal, rawRoots) {
+function normalizeAllowedReadRoots(rootReal, rawRoots, fsOps = fs) {
   const defaults = ['docs', 'reports', 'README.md'];
   const list = Array.isArray(rawRoots) && rawRoots.length > 0 ? rawRoots : defaults;
   const normalized = [];
@@ -89,6 +127,9 @@ function normalizeAllowedReadRoots(rootReal, rawRoots) {
     if (path.isAbsolute(trimmed)) {
       throw new ProjectRegistryError('INVALID_READ_ROOT', `allowedReadRoots entry must be relative: ${trimmed}`);
     }
+    if (hasTraversalSegment(trimmed)) {
+      throw new ProjectRegistryError('PATH_TRAVERSAL_BLOCKED', `allowedReadRoots cannot contain '..' segments: ${trimmed}`);
+    }
     const resolved = path.resolve(rootReal, trimmed);
     if (!isInsideRoot(rootReal, resolved)) {
       throw new ProjectRegistryError('PATH_TRAVERSAL_BLOCKED', `allowedReadRoots escapes project root: ${trimmed}`);
@@ -101,6 +142,15 @@ function normalizeAllowedReadRoots(rootReal, rawRoots) {
     if (bad) {
       throw new ProjectRegistryError('PROHIBITED_PATH', `allowedReadRoots cannot include protected segment '${bad}'.`);
     }
+    const anc = resolveNearestExistingAncestor(resolved, fsOps);
+    if (!isInsideRoot(rootReal, anc.realExistingPath) || !isInsideRoot(rootReal, anc.effectiveRealPath)) {
+      throw new ProjectRegistryError('SYMLINK_ESCAPE_BLOCKED', `allowedReadRoots entry resolves outside project root: ${trimmed}`);
+    }
+    const realRel = path.relative(rootReal, anc.effectiveRealPath);
+    const badReal = hasForbiddenSegment(realRel);
+    if (badReal) {
+      throw new ProjectRegistryError('PROHIBITED_PATH', `allowedReadRoots resolves to protected segment '${badReal}'.`);
+    }
     const key = rel.toLowerCase();
     if (!seen.has(key)) {
       seen.add(key);
@@ -112,6 +162,7 @@ function normalizeAllowedReadRoots(rootReal, rawRoots) {
 
 function createProjectRegistry(coreStore, options = {}) {
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => new Date().toISOString();
+  const fsOps = options.fsOps || fs;
 
   function listProjects({ status } = {}) {
     const col = coreStore.readCollection('projects');
@@ -143,46 +194,56 @@ function createProjectRegistry(coreStore, options = {}) {
       throw new ProjectRegistryError('INVALID_PROJECT_STATUS', `Unsupported project status: ${String(status)}`);
     }
 
-    const col = coreStore.readCollection('projects');
-    if (col.projects.some((p) => p.projectId === projectId)) {
-      throw new ProjectRegistryError('PROJECT_ALREADY_EXISTS', `Project already registered: ${projectId}`);
-    }
-
-    const canonicalRootPath = canonicalizeRootPath(input.canonicalRootPath);
-    const allowedReadRoots = normalizeAllowedReadRoots(canonicalRootPath, input.allowedReadRoots);
+    const canonicalRootPath = canonicalizeRootPath(input.canonicalRootPath, fsOps);
+    const allowedReadRoots = normalizeAllowedReadRoots(canonicalRootPath, input.allowedReadRoots, fsOps);
     const docsRoot = typeof input.docsRoot === 'string' && input.docsRoot.trim() ? input.docsRoot.trim() : 'docs';
     const reportsRoot = typeof input.reportsRoot === 'string' && input.reportsRoot.trim() ? input.reportsRoot.trim() : 'reports';
 
     for (const [label, sub] of [['docsRoot', docsRoot], ['reportsRoot', reportsRoot]]) {
-      if (path.isAbsolute(sub) || !isInsideRoot(canonicalRootPath, path.resolve(canonicalRootPath, sub))) {
+      if (hasTraversalSegment(sub)) {
+        throw new ProjectRegistryError('PATH_TRAVERSAL_BLOCKED', `${label} cannot contain '..' segments.`);
+      }
+      const subResolved = path.resolve(canonicalRootPath, sub);
+      if (path.isAbsolute(sub) || !isInsideRoot(canonicalRootPath, subResolved)) {
         throw new ProjectRegistryError('PATH_TRAVERSAL_BLOCKED', `${label} must stay inside project root.`);
       }
       if (hasForbiddenSegment(sub)) {
         throw new ProjectRegistryError('PROHIBITED_PATH', `${label} references a protected path segment.`);
       }
+      const subAnc = resolveNearestExistingAncestor(subResolved, fsOps);
+      if (!isInsideRoot(canonicalRootPath, subAnc.realExistingPath) || !isInsideRoot(canonicalRootPath, subAnc.effectiveRealPath)) {
+        throw new ProjectRegistryError('SYMLINK_ESCAPE_BLOCKED', `${label} resolves outside project root.`);
+      }
     }
 
-    const now = nowFn();
-    const record = {
-      projectId,
-      name,
-      canonicalRootPath,
-      docsRoot,
-      reportsRoot,
-      allowedReadRoots,
-      status,
-      registeredAtUtc: now,
-      updatedAtUtc: now,
-    };
+    return coreStore.withLock(() => {
+      const col = coreStore.readCollection('projects');
+      if (col.projects.some((p) => p.projectId === projectId)) {
+        throw new ProjectRegistryError('PROJECT_ALREADY_EXISTS', `Project already registered: ${projectId}`);
+      }
 
-    col.projects.push(record);
-    coreStore.writeCollection('projects', col);
-    coreStore.appendAudit('project_registered', {
-      projectId: record.projectId,
-      canonicalRootPath: record.canonicalRootPath,
-      status: record.status,
+      const now = nowFn();
+      const record = {
+        projectId,
+        name,
+        canonicalRootPath,
+        docsRoot,
+        reportsRoot,
+        allowedReadRoots,
+        status,
+        registeredAtUtc: now,
+        updatedAtUtc: now,
+      };
+
+      col.projects.push(record);
+      coreStore.writeCollection('projects', col);
+      coreStore.appendAudit('project_registered', {
+        projectId: record.projectId,
+        canonicalRootPath: record.canonicalRootPath,
+        status: record.status,
+      });
+      return record;
     });
-    return record;
   }
 
   function validateReadablePath(projectId, relativePath) {
@@ -196,6 +257,9 @@ function createProjectRegistry(coreStore, options = {}) {
     const trimmed = relativePath.trim();
     if (path.isAbsolute(trimmed)) {
       throw new ProjectRegistryError('PATH_TRAVERSAL_BLOCKED', 'Absolute paths are not allowed.');
+    }
+    if (hasTraversalSegment(trimmed)) {
+      throw new ProjectRegistryError('PATH_TRAVERSAL_BLOCKED', 'Path traversal segments (..) are not allowed.');
     }
     const candidate = path.resolve(project.canonicalRootPath, trimmed);
     if (!isInsideRoot(project.canonicalRootPath, candidate)) {
@@ -215,16 +279,28 @@ function createProjectRegistry(coreStore, options = {}) {
       throw new ProjectRegistryError('PATH_OUTSIDE_ALLOWED_ROOTS', 'Requested path is outside allowedReadRoots.');
     }
 
-    if (fs.existsSync(candidate)) {
-      const realCandidate = fs.realpathSync(candidate);
-      if (!isInsideRoot(project.canonicalRootPath, realCandidate)) {
-        throw new ProjectRegistryError('SYMLINK_ESCAPE_BLOCKED', 'Resolved symlink escapes project root.');
+    // Resolve nearest existing ancestor even when candidate does not exist to catch intermediate/parent symlinks.
+    const anc = resolveNearestExistingAncestor(candidate, fsOps);
+    if (!isInsideRoot(project.canonicalRootPath, anc.realExistingPath) || !isInsideRoot(project.canonicalRootPath, anc.effectiveRealPath)) {
+      throw new ProjectRegistryError('SYMLINK_ESCAPE_BLOCKED', 'Resolved symlink or ancestor escapes project root.');
+    }
+    const realRel = path.relative(project.canonicalRootPath, anc.effectiveRealPath);
+    const badReal = hasForbiddenSegment(realRel);
+    if (badReal) {
+      throw new ProjectRegistryError('PROHIBITED_PATH', `Resolved symlink targets protected segment: ${badReal}`);
+    }
+
+    const resolvedAllowedRoots = project.allowedReadRoots.map((allowed) => {
+      const allowedFull = path.resolve(project.canonicalRootPath, allowed);
+      const allowedAnc = resolveNearestExistingAncestor(allowedFull, fsOps);
+      if (!isInsideRoot(project.canonicalRootPath, allowedAnc.realExistingPath) || !isInsideRoot(project.canonicalRootPath, allowedAnc.effectiveRealPath)) {
+        throw new ProjectRegistryError('SYMLINK_ESCAPE_BLOCKED', 'Configured allowedReadRoots entry resolves outside project root.');
       }
-      const realRel = path.relative(project.canonicalRootPath, realCandidate);
-      const badReal = hasForbiddenSegment(realRel);
-      if (badReal) {
-        throw new ProjectRegistryError('PROHIBITED_PATH', `Resolved symlink targets protected segment: ${badReal}`);
-      }
+      return allowedAnc.effectiveRealPath;
+    });
+    const realInAllowedRoot = resolvedAllowedRoots.some((allowedReal) => isInsideRoot(allowedReal, anc.effectiveRealPath));
+    if (!realInAllowedRoot) {
+      throw new ProjectRegistryError('PATH_OUTSIDE_ALLOWED_ROOTS', 'Resolved path targets location outside allowedReadRoots.');
     }
 
     return {
@@ -232,7 +308,8 @@ function createProjectRegistry(coreStore, options = {}) {
       projectId: project.projectId,
       canonicalRootPath: project.canonicalRootPath,
       relativePath: relFromRoot,
-      resolvedPath: candidate,
+      resolvedPath: anc.effectiveRealPath,
+      exists: fsOps.existsSync(candidate),
     };
   }
 
@@ -274,6 +351,8 @@ module.exports = {
   isProtectedFileName,
   isInsideRoot,
   hasForbiddenSegment,
+  hasTraversalSegment,
+  resolveNearestExistingAncestor,
   canonicalizeRootPath,
   normalizeAllowedReadRoots,
   createProjectRegistry,

@@ -15,7 +15,25 @@ const STORE_FILES = Object.freeze({
   INBOX: 'inbox.json',
   EVIDENCE: 'evidence.json',
   AUDIT: 'audit.jsonl',
+  LOCK: '.store.lock',
 });
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  Atomics.wait(SLEEP_ARRAY, 0, 0, Math.max(1, ms));
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === 'ESRCH') return false;
+    return true;
+  }
+}
 
 class CoreStoreError extends Error {
   constructor(code, message, details = null) {
@@ -45,12 +63,49 @@ function writeJsonAtomic(filePath, data) {
     fd = null;
     fs.renameSync(tmp, filePath);
   } catch (err) {
+    // Retry boundedly on Windows transient rename contention (EPERM / EBUSY)
+    if (err && (err.code === 'EPERM' || err.code === 'EBUSY') && fd === null) {
+      let renamed = false;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        sleepSync(15);
+        try {
+          fs.renameSync(tmp, filePath);
+          renamed = true;
+          break;
+        } catch (retryErr) {
+          if (!retryErr || (retryErr.code !== 'EPERM' && retryErr.code !== 'EBUSY')) {
+            break;
+          }
+        }
+      }
+      if (renamed) return;
+    }
     if (fd !== null && fd !== undefined) {
       try { fs.closeSync(fd); } catch {}
     }
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
     throw err;
   }
+}
+
+function cleanupOrphanTempFiles(dir, { minAgeMs = 60000 } = {}) {
+  if (!fs.existsSync(dir)) return 0;
+  let removed = 0;
+  const now = Date.now();
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.includes('.tmp.')) continue;
+    const fullPath = path.join(dir, name);
+    try {
+      const stat = fs.statSync(fullPath);
+      if (stat.isFile() && now - stat.mtimeMs >= minAgeMs) {
+        fs.unlinkSync(fullPath);
+        removed += 1;
+      }
+    } catch {
+      // Ignore files removed concurrently or inaccessible
+    }
+  }
+  return removed;
 }
 
 function readJsonStrict(filePath, expectedType = 'object') {
@@ -99,6 +154,10 @@ function createCoreStore(options = {}) {
   const dataDir = path.resolve(options.dataDir || getDefaultV2DataDir());
   const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => new Date().toISOString();
 
+  const defaultLockTimeoutMs = typeof options.lockTimeoutMs === 'number' ? options.lockTimeoutMs : 5000;
+  const defaultLockStaleAfterMs = typeof options.lockStaleAfterMs === 'number' ? options.lockStaleAfterMs : 30000;
+  let lockDepth = 0;
+
   const paths = Object.freeze({
     dataDir,
     meta: path.join(dataDir, STORE_FILES.META),
@@ -107,8 +166,122 @@ function createCoreStore(options = {}) {
     inbox: path.join(dataDir, STORE_FILES.INBOX),
     evidence: path.join(dataDir, STORE_FILES.EVIDENCE),
     audit: path.join(dataDir, STORE_FILES.AUDIT),
+    lock: path.join(dataDir, STORE_FILES.LOCK),
     ownerPolicy: path.join(dataDir, 'owner-policy.json'),
   });
+
+  function isLockStale(lockPath, staleAfterMs) {
+    let raw;
+    let stat;
+    try {
+      stat = fs.statSync(lockPath);
+      raw = fs.readFileSync(lockPath, 'utf8');
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return true;
+      return false;
+    }
+
+    try {
+      const info = JSON.parse(raw);
+      if (info && typeof info === 'object') {
+        if (Number.isInteger(info.pid) && !isProcessAlive(info.pid)) {
+          return true;
+        }
+        const effectiveLease = typeof info.staleAfterMs === 'number' && info.staleAfterMs > 0
+          ? info.staleAfterMs
+          : staleAfterMs;
+        if (typeof info.acquiredAtMs === 'number' && Date.now() - info.acquiredAtMs > effectiveLease) {
+          return true;
+        }
+        return false;
+      }
+    } catch {
+      // Corrupt/empty lockfile: only treat as stale after 2s grace so a mid-write creator is not broken
+    }
+    return Boolean(stat && Date.now() - stat.mtimeMs > 2000);
+  }
+
+  function withLock(fn, lockOpts = {}) {
+    if (lockDepth > 0) {
+      lockDepth += 1;
+      try {
+        return fn();
+      } finally {
+        lockDepth -= 1;
+      }
+    }
+
+    const timeoutMs = typeof lockOpts.timeoutMs === 'number' ? lockOpts.timeoutMs : defaultLockTimeoutMs;
+    const staleAfterMs = typeof lockOpts.staleAfterMs === 'number' ? lockOpts.staleAfterMs : defaultLockStaleAfterMs;
+    const retryIntervalMs = typeof lockOpts.retryIntervalMs === 'number' ? lockOpts.retryIntervalMs : 15;
+
+    fs.mkdirSync(dataDir, { recursive: true });
+    const token = crypto.randomBytes(12).toString('hex');
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    let acquired = false;
+
+    while (!acquired) {
+      const now = Date.now();
+      const payload = JSON.stringify({
+        pid: process.pid,
+        token,
+        acquiredAtUtc: new Date(now).toISOString(),
+        acquiredAtMs: now,
+        staleAfterMs,
+      });
+
+      let fd = null;
+      try {
+        fd = fs.openSync(paths.lock, 'wx', 0o600);
+        fs.writeFileSync(fd, payload, 'utf8');
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = null;
+        acquired = true;
+      } catch (err) {
+        if (fd !== null) {
+          try { fs.closeSync(fd); } catch {}
+        }
+        if (!err || err.code !== 'EEXIST') {
+          throw err;
+        }
+
+        if (isLockStale(paths.lock, staleAfterMs)) {
+          const stalePath = `${paths.lock}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+          try {
+            fs.renameSync(paths.lock, stalePath);
+            try { fs.unlinkSync(stalePath); } catch {}
+            continue;
+          } catch {
+            // Another contender may have won the stale-reclaim race; retry normally
+          }
+        }
+
+        if (Date.now() >= deadline) {
+          throw new CoreStoreError('STORE_LOCK_TIMEOUT', `Timed out waiting for store lock after ${timeoutMs}ms.`);
+        }
+        sleepSync(retryIntervalMs);
+      }
+    }
+
+    lockDepth = 1;
+    try {
+      return fn();
+    } finally {
+      lockDepth = 0;
+      try {
+        if (fs.existsSync(paths.lock)) {
+          const currentRaw = fs.readFileSync(paths.lock, 'utf8');
+          const current = JSON.parse(currentRaw);
+          if (current && current.token === token) {
+            fs.unlinkSync(paths.lock);
+          }
+        }
+      } catch {
+        // Ignore ENOENT or already-reclaimed lock
+      }
+    }
+  }
 
   function ensureInitialized() {
     if (!fs.existsSync(paths.meta)) {
@@ -125,31 +298,33 @@ function createCoreStore(options = {}) {
   }
 
   function initialize() {
-    fs.mkdirSync(dataDir, { recursive: true });
-    const now = nowFn();
+    return withLock(() => {
+      fs.mkdirSync(dataDir, { recursive: true });
+      const now = nowFn();
 
-    if (fs.existsSync(paths.meta)) {
-      const existingMeta = ensureInitialized();
-      // Ensure all required collection files exist and parse cleanly.
-      checkIntegrity();
-      return { ok: true, initialized: false, schemaVersion: existingMeta.schemaVersion, dataDir };
-    }
+      if (fs.existsSync(paths.meta)) {
+        const existingMeta = ensureInitialized();
+        // Ensure all required collection files exist and parse cleanly.
+        checkIntegrity();
+        return { ok: true, initialized: false, schemaVersion: existingMeta.schemaVersion, dataDir };
+      }
 
-    writeJsonAtomic(paths.meta, {
-      schemaVersion: CURRENT_SCHEMA_VERSION,
-      createdAtUtc: now,
-      updatedAtUtc: now,
+      writeJsonAtomic(paths.meta, {
+        schemaVersion: CURRENT_SCHEMA_VERSION,
+        createdAtUtc: now,
+        updatedAtUtc: now,
+      });
+      writeJsonAtomic(paths.projects, { schemaVersion: CURRENT_SCHEMA_VERSION, projects: [] });
+      writeJsonAtomic(paths.tasks, { schemaVersion: CURRENT_SCHEMA_VERSION, tasks: [] });
+      writeJsonAtomic(paths.inbox, { schemaVersion: CURRENT_SCHEMA_VERSION, submissions: [], rateLimitTimestamps: [] });
+      writeJsonAtomic(paths.evidence, { schemaVersion: CURRENT_SCHEMA_VERSION, records: [] });
+      if (!fs.existsSync(paths.audit)) {
+        fs.writeFileSync(paths.audit, '', 'utf8');
+      }
+
+      appendAudit('store_initialized', { schemaVersion: CURRENT_SCHEMA_VERSION });
+      return { ok: true, initialized: true, schemaVersion: CURRENT_SCHEMA_VERSION, dataDir };
     });
-    writeJsonAtomic(paths.projects, { schemaVersion: CURRENT_SCHEMA_VERSION, projects: [] });
-    writeJsonAtomic(paths.tasks, { schemaVersion: CURRENT_SCHEMA_VERSION, tasks: [] });
-    writeJsonAtomic(paths.inbox, { schemaVersion: CURRENT_SCHEMA_VERSION, submissions: [] });
-    writeJsonAtomic(paths.evidence, { schemaVersion: CURRENT_SCHEMA_VERSION, records: [] });
-    if (!fs.existsSync(paths.audit)) {
-      fs.writeFileSync(paths.audit, '', 'utf8');
-    }
-
-    appendAudit('store_initialized', { schemaVersion: CURRENT_SCHEMA_VERSION });
-    return { ok: true, initialized: true, schemaVersion: CURRENT_SCHEMA_VERSION, dataDir };
   }
 
   function checkIntegrity() {
@@ -161,6 +336,11 @@ function createCoreStore(options = {}) {
 
     if (!Array.isArray(projects.projects) || !Array.isArray(tasks.tasks) || !Array.isArray(inbox.submissions) || !Array.isArray(evidence.records)) {
       throw new CoreStoreError('STORE_CORRUPT', 'One or more store collections have invalid array structure.');
+    }
+    if (inbox.rateLimitTimestamps !== undefined) {
+      if (!Array.isArray(inbox.rateLimitTimestamps) || inbox.rateLimitTimestamps.some((t) => typeof t !== 'number' || !Number.isFinite(t))) {
+        throw new CoreStoreError('STORE_CORRUPT', 'Invalid inbox rateLimitTimestamps array.');
+      }
     }
     if (!fs.existsSync(paths.audit)) {
       throw new CoreStoreError('STORE_FILE_MISSING', 'Missing audit.jsonl file.');
@@ -201,6 +381,11 @@ function createCoreStore(options = {}) {
     if (key === 'inbox') {
       const obj = readJsonStrict(paths.inbox);
       if (!Array.isArray(obj.submissions)) throw new CoreStoreError('STORE_CORRUPT', 'Invalid inbox submissions array.');
+      if (obj.rateLimitTimestamps === undefined) {
+        obj.rateLimitTimestamps = [];
+      } else if (!Array.isArray(obj.rateLimitTimestamps) || obj.rateLimitTimestamps.some((t) => typeof t !== 'number' || !Number.isFinite(t))) {
+        throw new CoreStoreError('STORE_CORRUPT', 'Invalid inbox rateLimitTimestamps array.');
+      }
       return obj;
     }
     if (key === 'evidence') {
@@ -250,6 +435,8 @@ function createCoreStore(options = {}) {
     writeCollection,
     appendAudit,
     readAuditEntries,
+    withLock,
+    cleanupOrphanTempFiles: (opts) => cleanupOrphanTempFiles(dataDir, opts),
   };
 }
 
@@ -258,7 +445,10 @@ module.exports = {
   STORE_FILES,
   CoreStoreError,
   getDefaultV2DataDir,
+  sleepSync,
+  isProcessAlive,
   writeJsonAtomic,
+  cleanupOrphanTempFiles,
   readJsonStrict,
   sanitizeAuditValue,
   createCoreStore,

@@ -1,9 +1,11 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+
+const CORE_SRC_INDEX = path.resolve(__dirname, '../src/index.js');
 
 const {
   CURRENT_SCHEMA_VERSION,
@@ -16,6 +18,9 @@ const {
   createTaskInbox,
   createGovernanceCore,
   getDefaultWindowsPrincipal,
+  verifyRestrictiveAcl,
+  applyAndVerifyRestrictiveAcl,
+  cleanupOrphanTempFiles,
   MAX_PAYLOAD_BYTES,
   MAX_SUBMISSIONS_PER_MINUTE,
   MAX_PENDING_INBOX_ITEMS,
@@ -297,6 +302,403 @@ describe('GOV-P1-1: Task Inbox Validator, Limits, Idempotency & Approval', () =>
       assert.equal(capBlocked.statusCode, 409);
       assert.equal(capBlocked.code, 'INBOX_FULL');
       assert.equal(core.inbox.listSubmissions({ status: 'INBOX_PENDING_OWNER_APPROVAL' }).length, MAX_PENDING_INBOX_ITEMS);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+function runChildScript(script, envExtra = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['-e', script], {
+      env: { ...process.env, ...envExtra },
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => { stdout += d.toString(); });
+    child.stderr.on('data', (d) => { stderr += d.toString(); });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+  });
+}
+
+describe('GOV-P1-1-R1: Project Registry Symlink, Ancestor & Traversal Hardening', () => {
+  test('blocks directory junctions, intermediate symlinks, symlinked allowedReadRoots, nonexistent descendants, file symlinks, traversal inside root, and protected root segments', () => {
+    const tmp = makeTmpDir('gov-r1-paths-');
+    try {
+      const store = createCoreStore({ dataDir: path.join(tmp, 'v2') });
+      store.initialize();
+      const registry = createProjectRegistry(store);
+
+      const extRoot = path.join(tmp, 'ext-proj');
+      const outsideDir = path.join(tmp, 'outside-secret');
+      fs.mkdirSync(path.join(extRoot, 'docs', 'nested'), { recursive: true });
+      fs.mkdirSync(path.join(extRoot, 'src'), { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(extRoot, 'docs', 'spec.md'), '# Spec\n', 'utf8');
+      fs.writeFileSync(path.join(extRoot, 'src', 'secret.js'), 'secret\n', 'utf8');
+      fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'outside\n', 'utf8');
+
+      // 1. Protected path segments in canonicalRootPath are blocked
+      for (const seg of ['.git', 'credentials', 'state', 'node_modules', 'bin', 'obj']) {
+        const badRoot = path.join(tmp, 'bad-roots', seg, 'proj');
+        fs.mkdirSync(badRoot, { recursive: true });
+        assert.throws(
+          () => registry.registerProject({ projectId: `bad-${seg.replace(/[^a-z0-9]/g, '')}`, name: 'Bad Root', canonicalRootPath: badRoot }),
+          (e) => e instanceof ProjectRegistryError && e.code === 'PROHIBITED_ROOT_PATH'
+        );
+      }
+
+      // 2. Symlinked allowedReadRoots pointing outside project root is blocked at registration
+      const symlinkedAllowedRoot = path.join(extRoot, 'linked-root');
+      fs.symlinkSync(outsideDir, symlinkedAllowedRoot, 'junction');
+      assert.throws(
+        () => registry.registerProject({
+          projectId: 'sym-allowed',
+          name: 'Symlink Allowed',
+          canonicalRootPath: extRoot,
+          allowedReadRoots: ['linked-root'],
+        }),
+        (e) => e instanceof ProjectRegistryError && e.code === 'SYMLINK_ESCAPE_BLOCKED'
+      );
+
+      // Register valid project
+      registry.registerProject({
+        projectId: 'ext-proj',
+        name: 'External Project',
+        canonicalRootPath: extRoot,
+        allowedReadRoots: ['docs'],
+      });
+
+      // 3. '..' segments are blocked even when resolving inside project root or allowedReadRoots
+      assert.throws(() => registry.validateReadablePath('ext-proj', 'docs/../docs/spec.md'), (e) => e.code === 'PATH_TRAVERSAL_BLOCKED');
+      assert.throws(() => registry.validateReadablePath('ext-proj', 'docs/nested/../spec.md'), (e) => e.code === 'PATH_TRAVERSAL_BLOCKED');
+      assert.throws(() => registry.validateReadablePath('ext-proj', '../ext-proj/docs/spec.md'), (e) => e.code === 'PATH_TRAVERSAL_BLOCKED');
+      assert.throws(
+        () => registry.registerProject({
+          projectId: 'dotdot-root',
+          name: 'DotDot Root',
+          canonicalRootPath: extRoot,
+          allowedReadRoots: ['docs/../docs'],
+        }),
+        (e) => e.code === 'PATH_TRAVERSAL_BLOCKED'
+      );
+
+      // 4. Directory junction inside docs pointing outside project root (existing & nonexistent descendants)
+      const directEscapeLink = path.join(extRoot, 'docs', 'escape-dir');
+      fs.symlinkSync(outsideDir, directEscapeLink, 'junction');
+      assert.throws(() => registry.validateReadablePath('ext-proj', 'docs/escape-dir/secret.txt'), (e) => e.code === 'SYMLINK_ESCAPE_BLOCKED');
+      assert.throws(() => registry.validateReadablePath('ext-proj', 'docs/escape-dir/nonexistent/deep/file.md'), (e) => e.code === 'SYMLINK_ESCAPE_BLOCKED');
+
+      // 5. Intermediate directory symlink pointing outside project root
+      const intermediateLink = path.join(extRoot, 'docs', 'nested', 'hop');
+      fs.symlinkSync(outsideDir, intermediateLink, 'junction');
+      assert.throws(() => registry.validateReadablePath('ext-proj', 'docs/nested/hop/sub/missing.md'), (e) => e.code === 'SYMLINK_ESCAPE_BLOCKED');
+
+      // 6. Directory junction inside docs pointing to internal non-allowed src/
+      const internalEscapeLink = path.join(extRoot, 'docs', 'to-src');
+      fs.symlinkSync(path.join(extRoot, 'src'), internalEscapeLink, 'junction');
+      assert.throws(() => registry.validateReadablePath('ext-proj', 'docs/to-src/secret.js'), (e) => e.code === 'PATH_OUTSIDE_ALLOWED_ROOTS');
+
+      // 7. File symlink escape (deterministic fsOps check + native file symlink if OS permits)
+      const outsideFile = path.join(outsideDir, 'secret.txt');
+      const fakeFileLink = path.join(extRoot, 'docs', 'file-link.md');
+      fs.writeFileSync(fakeFileLink, 'placeholder', 'utf8');
+      const mockRegistry = createProjectRegistry(store, {
+        fsOps: {
+          existsSync: (p) => fs.existsSync(p),
+          statSync: (p) => fs.statSync(p),
+          realpathSync: (p) => (path.resolve(p).toLowerCase() === path.resolve(fakeFileLink).toLowerCase() ? outsideFile : fs.realpathSync(p)),
+        },
+      });
+      assert.throws(() => mockRegistry.validateReadablePath('ext-proj', 'docs/file-link.md'), (e) => e.code === 'SYMLINK_ESCAPE_BLOCKED');
+
+      // Optional native file symlink check if host allows unprivileged file symlinks
+      const nativeFileLink = path.join(extRoot, 'docs', 'native-file-link.md');
+      let createdNativeFileSymlink = false;
+      try {
+        fs.symlinkSync(outsideFile, nativeFileLink, 'file');
+        createdNativeFileSymlink = true;
+      } catch {
+        // Non-elevated Windows without Developer Mode returns EPERM for file symlinks; deterministic fsOps test above covers the logic.
+      }
+      if (createdNativeFileSymlink) {
+        assert.throws(() => registry.validateReadablePath('ext-proj', 'docs/native-file-link.md'), (e) => e.code === 'SYMLINK_ESCAPE_BLOCKED');
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GOV-P1-1-R1: Cross-Process Locking, Persisted Rate Limit & Recovery', () => {
+  test('enforces project uniqueness, inbox idempotency, pending cap, approval transition, and rate limit across child processes and restarts', async () => {
+    const tmp = makeTmpDir('gov-r1-conc-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const projRoot = path.join(tmp, 'proj');
+      fs.mkdirSync(path.join(projRoot, 'docs'), { recursive: true });
+
+      const core = createGovernanceCore({ dataDir });
+
+      // 1. Concurrent project registration across 4 child processes -> 1 succeeds, 3 fail PROJECT_ALREADY_EXISTS
+      const regScript = `
+        const { createGovernanceCore } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        const core = createGovernanceCore({ dataDir: ${JSON.stringify(dataDir)} });
+        try {
+          core.registry.registerProject({ projectId: 'conc-proj', name: 'Concurrent', canonicalRootPath: ${JSON.stringify(projRoot)} });
+          console.log(JSON.stringify({ ok: true }));
+        } catch (err) {
+          console.log(JSON.stringify({ ok: false, code: err.code }));
+        }
+      `;
+      const regResults = await Promise.all([1, 2, 3, 4].map(() => runChildScript(regScript)));
+      const regParsed = regResults.map((r) => JSON.parse(r.stdout));
+      assert.equal(regParsed.filter((r) => r.ok === true).length, 1);
+      assert.equal(regParsed.filter((r) => r.code === 'PROJECT_ALREADY_EXISTS').length, 3);
+      assert.equal(core.registry.listProjects().length, 1);
+
+      // 2. Concurrent Task Inbox idempotency across 4 child processes -> 1x 201, 3x 200
+      const payloadJson = JSON.stringify(makeValidTaskPayload({ projectId: 'conc-proj', taskId: 'GOV-CONC-1' }));
+      const idemScript = `
+        const { createGovernanceCore } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        const core = createGovernanceCore({ dataDir: ${JSON.stringify(dataDir)} });
+        const res = core.inbox.submitTask(${payloadJson}, { submissionSource: 'chatgpt-web-tunnel:tun-1' });
+        console.log(JSON.stringify({ ok: res.ok, statusCode: res.statusCode, idempotent: res.idempotent }));
+      `;
+      const idemResults = await Promise.all([1, 2, 3, 4].map(() => runChildScript(idemScript)));
+      const idemParsed = idemResults.map((r) => JSON.parse(r.stdout));
+      assert.equal(idemParsed.filter((r) => r.statusCode === 201 && r.idempotent === false).length, 1);
+      assert.equal(idemParsed.filter((r) => r.statusCode === 200 && r.idempotent === true).length, 3);
+      assert.equal(core.inbox.listSubmissions({ projectId: 'conc-proj' }).length, 1);
+
+      // 3. Concurrent approval across 2 child processes -> 1x 200, 1x 409 INVALID_STATUS_TRANSITION
+      const realPrincipal = getDefaultWindowsPrincipal();
+      core.owner.enrollOwnerSid({ confirm: true, expectedSid: realPrincipal.sid });
+      const approveScript = `
+        const { createGovernanceCore } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        const core = createGovernanceCore({ dataDir: ${JSON.stringify(dataDir)} });
+        const res = core.inbox.approveInboxTask('conc-proj', 'GOV-CONC-1', { confirm: true, approvalSource: 'owner-desktop' });
+        console.log(JSON.stringify({ ok: res.ok, statusCode: res.statusCode, code: res.code || null }));
+      `;
+      const appResults = await Promise.all([1, 2].map(() => runChildScript(approveScript)));
+      const appParsed = appResults.map((r) => JSON.parse(r.stdout));
+      assert.equal(appParsed.filter((r) => r.statusCode === 200).length, 1);
+      assert.equal(appParsed.filter((r) => r.statusCode === 409 && r.code === 'INVALID_STATUS_TRANSITION').length, 1);
+
+      // 4. Rate limit persists across new Core instance (simulated restart) and concurrent child processes
+      // 1 submission already consumed a slot in this minute (GOV-CONC-1). Spawn 2 children each submitting 7 distinct tasks (14 total).
+      // Total accepted must be 9 (1 + 9 = 10), and 5 must return 429 RATE_LIMITED.
+      const rateWorker = (workerIdx) => `
+        const { createGovernanceCore } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        const core = createGovernanceCore({ dataDir: ${JSON.stringify(dataDir)} });
+        const out = [];
+        for (let i = 1; i <= 7; i++) {
+          const res = core.inbox.submitTask({
+            taskId: 'GOV-RATE-W' + ${workerIdx} + '-' + i,
+            projectId: 'conc-proj',
+            phase: 'P1',
+            title: 'Rate Limit Concurrency Test',
+            scope: 'Verify cross-process persisted rate limit.',
+            nonGoals: ['None'],
+            dependencies: [],
+            deliverables: ['test'],
+            acceptanceCriteria: ['Pass'],
+          }, { submissionSource: 'owner-desktop' });
+          out.push(res.statusCode);
+        }
+        console.log(JSON.stringify(out));
+      `;
+      const rateResults = await Promise.all([runChildScript(rateWorker(1)), runChildScript(rateWorker(2))]);
+      const allCodes = rateResults.flatMap((r) => JSON.parse(r.stdout));
+      assert.equal(allCodes.filter((c) => c === 201).length, 9);
+      assert.equal(allCodes.filter((c) => c === 429).length, 5);
+
+      // Brand-new Core instance on same dataDir must still enforce the persisted 10/min limit
+      const restartedCore = createGovernanceCore({ dataDir });
+      const postRestartRes = restartedCore.inbox.submitTask(makeValidTaskPayload({ projectId: 'conc-proj', taskId: 'GOV-POST-RESTART' }), {
+        submissionSource: 'owner-desktop',
+      });
+      assert.equal(postRestartRes.statusCode, 429);
+      assert.equal(postRestartRes.code, 'RATE_LIMITED');
+
+      // 5. Concurrent pending-cap enforcement across child processes
+      // Pre-fill 48 total pending items using a separate isolated dir with simulated advancing clock
+      const capDir = path.join(tmp, 'v2-cap');
+      let simMs = Date.now() - 100 * 60000;
+      const capCore = createGovernanceCore({
+        dataDir: capDir,
+        nowMsFn: () => simMs,
+        nowIsoFn: () => new Date(simMs).toISOString(),
+        nowFn: () => new Date(simMs).toISOString(),
+      });
+      capCore.registry.registerProject({ projectId: 'cap-proj', name: 'Cap Project', canonicalRootPath: projRoot });
+      for (let i = 1; i <= 48; i++) {
+        simMs += 61000;
+        const r = capCore.inbox.submitTask(makeValidTaskPayload({ projectId: 'cap-proj', taskId: `GOV-PRE-${i}` }), { submissionSource: 'owner-desktop' });
+        assert.equal(r.statusCode, 201);
+      }
+      // Spawn 4 parallel children each submitting 1 task (at current wall-clock, well after simMs) -> 2x 201, 2x 409 INBOX_FULL
+      const capResults = await Promise.all([1, 2, 3, 4].map((idx) => runChildScript(`
+        const { createGovernanceCore } = require(${JSON.stringify(CORE_SRC_INDEX)});
+        const core = createGovernanceCore({ dataDir: ${JSON.stringify(capDir)} });
+        const r = core.inbox.submitTask({
+          taskId: 'GOV-CAP-RACE-' + ${idx},
+          projectId: 'cap-proj',
+          phase: 'P1',
+          title: 'Concurrent Pending Cap Test',
+          scope: 'Verify 50 pending cap under concurrency.',
+          nonGoals: ['None'],
+          dependencies: [],
+          deliverables: ['test'],
+          acceptanceCriteria: ['Pass'],
+        }, { submissionSource: 'owner-desktop' });
+        console.log(JSON.stringify({ statusCode: r.statusCode, code: r.code || null }));
+      `)));
+      const capParsed = capResults.map((r) => JSON.parse(r.stdout));
+      assert.equal(capParsed.filter((r) => r.statusCode === 201).length, 2);
+      assert.equal(capParsed.filter((r) => r.statusCode === 409 && r.code === 'INBOX_FULL').length, 2);
+      assert.equal(capCore.inbox.listSubmissions({ status: 'INBOX_PENDING_OWNER_APPROVAL' }).length, MAX_PENDING_INBOX_ITEMS);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('recovers stale lock from dead PID, times out on active lock, and cleans orphan temp files', () => {
+    const tmp = makeTmpDir('gov-r1-lock-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const store = createCoreStore({ dataDir, lockTimeoutMs: 150 });
+      store.initialize();
+
+      // Obtain a guaranteed-dead PID by spawning a short-lived node process
+      const deadProc = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8', windowsHide: true });
+      const deadPid = Number.parseInt(deadProc.stdout.trim(), 10);
+      assert.ok(Number.isInteger(deadPid) && deadPid > 0);
+
+      // Write stale lock owned by dead PID
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: deadPid,
+        token: 'dead-token',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+        staleAfterMs: 30000,
+      }), 'utf8');
+
+      // Store must reclaim the stale lock and complete mutation cleanly
+      let ran = false;
+      store.withLock(() => {
+        ran = true;
+      });
+      assert.equal(ran, true);
+      assert.equal(fs.existsSync(store.paths.lock), false);
+
+      // Active lock held by live PID must NOT be broken; second store times out deterministically
+      fs.writeFileSync(store.paths.lock, JSON.stringify({
+        pid: process.pid,
+        token: 'live-token',
+        acquiredAtUtc: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+        staleAfterMs: 30000,
+      }), 'utf8');
+      assert.throws(
+        () => store.withLock(() => {}),
+        (e) => e instanceof CoreStoreError && e.code === 'STORE_LOCK_TIMEOUT'
+      );
+      assert.equal(fs.existsSync(store.paths.lock), true, 'Active lock must remain intact on timeout');
+      fs.unlinkSync(store.paths.lock);
+
+      // Orphan temp file cleanup
+      const orphanTmp = path.join(dataDir, 'projects.json.tmp.99999.deadbeef');
+      fs.writeFileSync(orphanTmp, '{"partial":true', 'utf8');
+      const oldDate = new Date(Date.now() - 120000);
+      fs.utimesSync(orphanTmp, oldDate, oldDate);
+      const removed = cleanupOrphanTempFiles(dataDir, { minAgeMs: 60000 });
+      assert.equal(removed, 1);
+      assert.equal(fs.existsSync(orphanTmp), false);
+      assert.equal(store.checkIntegrity().ok, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GOV-P1-1-R1: Strict Owner SID ACL Verification', () => {
+  test('requires both Owner SID and SYSTEM with FullControl, and rejects missing entries, Deny rules, inherited rules, and insufficient rights', () => {
+    const tmp = makeTmpDir('gov-r1-acl-');
+    try {
+      const realPrincipal = getDefaultWindowsPrincipal();
+      const policyFile = path.join(tmp, 'owner-policy.json');
+      fs.writeFileSync(policyFile, JSON.stringify({ schemaVersion: 1, ownerWindowsSid: realPrincipal.sid }), 'utf8');
+
+      // 1. Valid baseline ACL
+      const validRes = applyAndVerifyRestrictiveAcl(policyFile, realPrincipal.sid);
+      assert.equal(validRes.ok, true);
+
+      // Helper to apply custom DACL via .NET GetAccessControl(Access) / SetAccessControl (no SeSecurityPrivilege required)
+      const setAcl = (psBody) => {
+        const res = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+          $ErrorActionPreference = 'Stop'
+          $p = '${policyFile.replace(/'/g, "''")}'
+          $ownerSid = New-Object System.Security.Principal.SecurityIdentifier('${realPrincipal.sid}')
+          $sysSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+          $usersSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
+          $item = Get-Item -LiteralPath $p
+          $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+          $acl.SetAccessRuleProtection($true, $false)
+          foreach ($existing in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
+            [void]$acl.RemoveAccessRule($existing)
+          }
+          ${psBody}
+          $item.SetAccessControl($acl)
+        `], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+        assert.equal(res.status, 0, res.stderr);
+      };
+
+      // 2. Missing Owner SID (SYSTEM FullControl only)
+      setAcl(`
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', 'Allow')))
+      `);
+      assert.equal(verifyRestrictiveAcl(policyFile, realPrincipal.sid).ok, false);
+
+      // 3. Missing SYSTEM SID (Owner FullControl only)
+      setAcl(`
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($ownerSid, 'FullControl', 'Allow')))
+      `);
+      assert.equal(verifyRestrictiveAcl(policyFile, realPrincipal.sid).ok, false);
+
+      // 4. Insufficient permissions (Owner Read only + SYSTEM FullControl)
+      setAcl(`
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($ownerSid, 'Read', 'Allow')))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', 'Allow')))
+      `);
+      const readOnlyRes = verifyRestrictiveAcl(policyFile, realPrincipal.sid);
+      assert.equal(readOnlyRes.ok, false);
+      assert.match(readOnlyRes.reason, /FullControl required/i);
+
+      // 5. Deny rule present
+      setAcl(`
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($ownerSid, 'FullControl', 'Allow')))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sysSid, 'FullControl', 'Allow')))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, 'Read', 'Deny')))
+      `);
+      const denyRes = verifyRestrictiveAcl(policyFile, realPrincipal.sid);
+      assert.equal(denyRes.ok, false);
+      assert.match(denyRes.reason, /Non-Allow/i);
+
+      // 6. Inherited rules enabled (set $acl.SetAccessRuleProtection($false, $true))
+      const inheritRes = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+        $ErrorActionPreference = 'Stop'
+        $p = '${policyFile.replace(/'/g, "''")}'
+        $item = Get-Item -LiteralPath $p
+        $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+        $acl.SetAccessRuleProtection($false, $true)
+        $item.SetAccessControl($acl)
+      `], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+      assert.equal(inheritRes.status, 0, inheritRes.stderr);
+      assert.equal(verifyRestrictiveAcl(policyFile, realPrincipal.sid).ok, false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

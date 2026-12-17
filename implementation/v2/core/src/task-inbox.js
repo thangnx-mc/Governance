@@ -69,7 +69,6 @@ function canonicalPayloadHash(normalizedPayload) {
 function createTaskInbox(coreStore, projectRegistry, ownerSidManager, options = {}) {
   const nowMsFn = typeof options.nowMsFn === 'function' ? options.nowMsFn : () => Date.now();
   const nowIsoFn = typeof options.nowIsoFn === 'function' ? options.nowIsoFn : () => new Date(nowMsFn()).toISOString();
-  const recentTimestamps = [];
 
   function validateSubmissionPayload(rawInput) {
     let payload = rawInput;
@@ -185,93 +184,112 @@ function createTaskInbox(coreStore, projectRegistry, ownerSidManager, options = 
   }
 
   function submitTask(rawInput, context = {}) {
-    const nowMs = nowMsFn();
-    // Prune timestamps older than 60s before checking rate limit.
-    while (recentTimestamps.length > 0 && nowMs - recentTimestamps[0] >= 60000) {
-      recentTimestamps.shift();
-    }
-    if (recentTimestamps.length >= MAX_SUBMISSIONS_PER_MINUTE) {
-      coreStore.appendAudit('inbox_validation_rejected', { code: 'RATE_LIMITED' });
-      return {
-        ok: false,
-        statusCode: 429,
-        code: 'RATE_LIMITED',
-        errors: [{ field: 'rate', code: 'RATE_LIMITED', message: `Max ${MAX_SUBMISSIONS_PER_MINUTE} submissions/minute exceeded.` }],
-      };
-    }
+    try {
+      return coreStore.withLock(() => {
+        const nowMs = nowMsFn();
+        const col = coreStore.readCollection('inbox');
+        // Prune persisted timestamps older than 60s before checking rate limit.
+        const activeTimestamps = (Array.isArray(col.rateLimitTimestamps) ? col.rateLimitTimestamps : [])
+          .filter((t) => typeof t === 'number' && Number.isFinite(t) && nowMs - t < 60000);
 
-    const check = validateSubmissionPayload(rawInput);
-    if (!check.ok) {
-      coreStore.appendAudit('inbox_validation_rejected', {
-        code: check.code,
-        fields: check.errors.map((e) => `${e.field}:${e.code}`),
-      });
-      return check;
-    }
+        if (activeTimestamps.length >= MAX_SUBMISSIONS_PER_MINUTE) {
+          if (activeTimestamps.length !== (col.rateLimitTimestamps || []).length) {
+            col.rateLimitTimestamps = activeTimestamps;
+            coreStore.writeCollection('inbox', col);
+          }
+          coreStore.appendAudit('inbox_validation_rejected', { code: 'RATE_LIMITED' });
+          return {
+            ok: false,
+            statusCode: 429,
+            code: 'RATE_LIMITED',
+            errors: [{ field: 'rate', code: 'RATE_LIMITED', message: `Max ${MAX_SUBMISSIONS_PER_MINUTE} submissions/minute exceeded.` }],
+          };
+        }
 
-    const col = coreStore.readCollection('inbox');
-    const existing = col.submissions.find(
-      (s) => s.projectId === check.normalized.projectId && s.taskId === check.normalized.taskId
-    );
-    if (existing) {
-      if (existing.payloadHash === check.payloadHash) {
-        coreStore.appendAudit('inbox_submission_idempotent', {
-          projectId: existing.projectId,
-          taskId: existing.taskId,
+        const check = validateSubmissionPayload(rawInput);
+        if (!check.ok) {
+          coreStore.appendAudit('inbox_validation_rejected', {
+            code: check.code,
+            fields: check.errors.map((e) => `${e.field}:${e.code}`),
+          });
+          return check;
+        }
+
+        const existing = col.submissions.find(
+          (s) => s.projectId === check.normalized.projectId && s.taskId === check.normalized.taskId
+        );
+        if (existing) {
+          if (existing.payloadHash === check.payloadHash) {
+            coreStore.appendAudit('inbox_submission_idempotent', {
+              projectId: existing.projectId,
+              taskId: existing.taskId,
+            });
+            return { ok: true, statusCode: 200, idempotent: true, submission: existing };
+          }
+          coreStore.appendAudit('inbox_submission_conflict', {
+            projectId: check.normalized.projectId,
+            taskId: check.normalized.taskId,
+          });
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'DUPLICATE_TASK_ID_CONFLICT',
+            errors: [{ field: 'taskId', code: 'DUPLICATE_TASK_ID_CONFLICT', message: 'Task ID already exists with different payload.' }],
+          };
+        }
+
+        const pendingCount = col.submissions.filter((s) => s.status === 'INBOX_PENDING_OWNER_APPROVAL').length;
+        if (pendingCount >= MAX_PENDING_INBOX_ITEMS) {
+          coreStore.appendAudit('inbox_validation_rejected', { code: 'INBOX_FULL' });
+          return {
+            ok: false,
+            statusCode: 409,
+            code: 'INBOX_FULL',
+            errors: [{ field: 'inbox', code: 'INBOX_FULL', message: `Pending inbox cap (${MAX_PENDING_INBOX_ITEMS}) reached.` }],
+          };
+        }
+
+        const submissionSource = typeof context.submissionSource === 'string' && context.submissionSource.trim()
+          ? context.submissionSource.trim()
+          : 'unknown-channel';
+        const verifiedActor = typeof context.verifiedActor === 'string' && context.verifiedActor.trim()
+          ? context.verifiedActor.trim()
+          : 'UNKNOWN_ACTOR';
+
+        const record = {
+          ...check.normalized,
+          payloadHash: check.payloadHash,
+          submissionSource,
+          submittedBy: verifiedActor,
+          submittedAtUtc: nowIsoFn(),
+          status: 'INBOX_PENDING_OWNER_APPROVAL',
+        };
+
+        activeTimestamps.push(nowMs);
+        col.rateLimitTimestamps = activeTimestamps;
+        col.submissions.push(record);
+        coreStore.writeCollection('inbox', col);
+        coreStore.appendAudit('inbox_submission_accepted', {
+          projectId: record.projectId,
+          taskId: record.taskId,
+          submissionSource: record.submissionSource,
+          submittedBy: record.submittedBy,
+          status: record.status,
         });
-        return { ok: true, statusCode: 200, idempotent: true, submission: existing };
-      }
-      coreStore.appendAudit('inbox_submission_conflict', {
-        projectId: check.normalized.projectId,
-        taskId: check.normalized.taskId,
+
+        return { ok: true, statusCode: 201, idempotent: false, submission: record };
       });
-      return {
-        ok: false,
-        statusCode: 409,
-        code: 'DUPLICATE_TASK_ID_CONFLICT',
-        errors: [{ field: 'taskId', code: 'DUPLICATE_TASK_ID_CONFLICT', message: 'Task ID already exists with different payload.' }],
-      };
+    } catch (err) {
+      if (err && err.code === 'STORE_LOCK_TIMEOUT') {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'STORE_LOCK_TIMEOUT',
+          errors: [{ field: 'store', code: 'STORE_LOCK_TIMEOUT', message: err.message }],
+        };
+      }
+      throw err;
     }
-
-    const pendingCount = col.submissions.filter((s) => s.status === 'INBOX_PENDING_OWNER_APPROVAL').length;
-    if (pendingCount >= MAX_PENDING_INBOX_ITEMS) {
-      coreStore.appendAudit('inbox_validation_rejected', { code: 'INBOX_FULL' });
-      return {
-        ok: false,
-        statusCode: 409,
-        code: 'INBOX_FULL',
-        errors: [{ field: 'inbox', code: 'INBOX_FULL', message: `Pending inbox cap (${MAX_PENDING_INBOX_ITEMS}) reached.` }],
-      };
-    }
-
-    const submissionSource = typeof context.submissionSource === 'string' && context.submissionSource.trim()
-      ? context.submissionSource.trim()
-      : 'unknown-channel';
-    const verifiedActor = typeof context.verifiedActor === 'string' && context.verifiedActor.trim()
-      ? context.verifiedActor.trim()
-      : 'UNKNOWN_ACTOR';
-
-    const record = {
-      ...check.normalized,
-      payloadHash: check.payloadHash,
-      submissionSource,
-      submittedBy: verifiedActor,
-      submittedAtUtc: nowIsoFn(),
-      status: 'INBOX_PENDING_OWNER_APPROVAL',
-    };
-
-    recentTimestamps.push(nowMs);
-    col.submissions.push(record);
-    coreStore.writeCollection('inbox', col);
-    coreStore.appendAudit('inbox_submission_accepted', {
-      projectId: record.projectId,
-      taskId: record.taskId,
-      submissionSource: record.submissionSource,
-      submittedBy: record.submittedBy,
-      status: record.status,
-    });
-
-    return { ok: true, statusCode: 201, idempotent: false, submission: record };
   }
 
   function listSubmissions({ projectId, status } = {}) {
@@ -283,6 +301,8 @@ function createTaskInbox(coreStore, projectRegistry, ownerSidManager, options = 
     });
   }
 
+  // API LIMITATION: caller-supplied `confirm: true` is a precondition only, not proof of
+  // actual Desktop UI confirmation until GOV-P1-5 Desktop confirmation UI is implemented.
   function approveInboxTask(projectId, taskId, { confirm, approvalSource = 'owner-desktop' } = {}) {
     if (confirm !== true) {
       return { ok: false, statusCode: 400, code: 'CONFIRMATION_REQUIRED', error: 'Explicit Owner confirmation is required.' };
@@ -291,40 +311,49 @@ function createTaskInbox(coreStore, projectRegistry, ownerSidManager, options = 
       return { ok: false, statusCode: 403, code: 'APPROVAL_CHANNEL_FORBIDDEN', error: 'Approvals are only permitted via local owner-desktop.' };
     }
 
-    let principal;
     try {
-      principal = ownerSidManager.verifyLocalApprovalPrincipal();
+      return coreStore.withLock(() => {
+        let principal;
+        try {
+          principal = ownerSidManager.verifyLocalApprovalPrincipal();
+        } catch (err) {
+          coreStore.appendAudit('inbox_approval_denied', { projectId, taskId, code: err.code || 'OWNER_SID_UNVERIFIED' });
+          return { ok: false, statusCode: 403, code: err.code || 'OWNER_SID_UNVERIFIED', error: err.message };
+        }
+
+        const col = coreStore.readCollection('inbox');
+        const item = col.submissions.find((s) => s.projectId === projectId && s.taskId === taskId);
+        if (!item) {
+          return { ok: false, statusCode: 404, code: 'SUBMISSION_NOT_FOUND', error: 'Task Inbox submission not found.' };
+        }
+        if (item.status !== 'INBOX_PENDING_OWNER_APPROVAL') {
+          return { ok: false, statusCode: 409, code: 'INVALID_STATUS_TRANSITION', error: `Cannot approve submission in status ${item.status}.` };
+        }
+
+        item.status = 'APPROVED_FOR_EXECUTION';
+        item.approvalSource = principal.approvalSource;
+        item.approvedPrincipal = principal.approvedPrincipal;
+        item.approvedBy = principal.approvedBy;
+        item.approvedAtUtc = nowIsoFn();
+        coreStore.writeCollection('inbox', col);
+
+        coreStore.appendAudit('inbox_submission_approved', {
+          projectId: item.projectId,
+          taskId: item.taskId,
+          approvalSource: item.approvalSource,
+          approvedPrincipal: item.approvedPrincipal,
+          approvedBy: item.approvedBy,
+          status: item.status,
+        });
+
+        return { ok: true, statusCode: 200, submission: item };
+      });
     } catch (err) {
-      coreStore.appendAudit('inbox_approval_denied', { projectId, taskId, code: err.code || 'OWNER_SID_UNVERIFIED' });
-      return { ok: false, statusCode: 403, code: err.code || 'OWNER_SID_UNVERIFIED', error: err.message };
+      if (err && err.code === 'STORE_LOCK_TIMEOUT') {
+        return { ok: false, statusCode: 409, code: 'STORE_LOCK_TIMEOUT', error: err.message };
+      }
+      throw err;
     }
-
-    const col = coreStore.readCollection('inbox');
-    const item = col.submissions.find((s) => s.projectId === projectId && s.taskId === taskId);
-    if (!item) {
-      return { ok: false, statusCode: 404, code: 'SUBMISSION_NOT_FOUND', error: 'Task Inbox submission not found.' };
-    }
-    if (item.status !== 'INBOX_PENDING_OWNER_APPROVAL') {
-      return { ok: false, statusCode: 409, code: 'INVALID_STATUS_TRANSITION', error: `Cannot approve submission in status ${item.status}.` };
-    }
-
-    item.status = 'APPROVED_FOR_EXECUTION';
-    item.approvalSource = principal.approvalSource;
-    item.approvedPrincipal = principal.approvedPrincipal;
-    item.approvedBy = principal.approvedBy;
-    item.approvedAtUtc = nowIsoFn();
-    coreStore.writeCollection('inbox', col);
-
-    coreStore.appendAudit('inbox_submission_approved', {
-      projectId: item.projectId,
-      taskId: item.taskId,
-      approvalSource: item.approvalSource,
-      approvedPrincipal: item.approvedPrincipal,
-      approvedBy: item.approvedBy,
-      status: item.status,
-    });
-
-    return { ok: true, statusCode: 200, submission: item };
   }
 
   return {

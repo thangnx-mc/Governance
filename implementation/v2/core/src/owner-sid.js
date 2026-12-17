@@ -11,6 +11,8 @@ const SID_RE = /^S-1-\d+(?:-\d+)+$/;
 const OWNER_POLICY_SCHEMA_VERSION = 1;
 const SAME_ACCOUNT_TRUST_LIMITATION =
   'Windows SID identifies the enrolled Windows account only, not Governance Desktop process origin or verified human identity; same-account processes share this trust boundary.';
+const UI_CONFIRMATION_API_LIMITATION =
+  'Caller-supplied confirm: true is an API precondition only and is not proof of actual Governance Desktop UI confirmation until GOV-P1-5 is implemented.';
 
 class OwnerSidError extends Error {
   constructor(code, message) {
@@ -92,16 +94,21 @@ function verifyRestrictiveAcl(filePath, expectedOwnerSid) {
     $ErrorActionPreference = 'Stop'
     $p = '${String(filePath).replace(/'/g, "''")}'
     $acl = Get-Acl -LiteralPath $p
+    $fullMask = [int][System.Security.AccessControl.FileSystemRights]::FullControl
     $rules = @($acl.Access | ForEach-Object {
       $sid = try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { $_.IdentityReference.Value }
+      $rightsInt = [int]$_.FileSystemRights
       [ordered]@{
         sid = $sid
         type = $_.AccessControlType.ToString()
         rights = $_.FileSystemRights.ToString()
+        rightsInt = $rightsInt
+        hasFullControl = (($rightsInt -band $fullMask) -eq $fullMask)
+        isInherited = [bool]$_.IsInherited
       }
     })
     [ordered]@{
-      areAccessRulesProtected = $acl.AreAccessRulesProtected
+      areAccessRulesProtected = [bool]$acl.AreAccessRulesProtected
       rules = $rules
     } | ConvertTo-Json -Depth 4 -Compress
   `;
@@ -123,10 +130,32 @@ function verifyRestrictiveAcl(filePath, expectedOwnerSid) {
     return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: 'ACL inheritance is not disabled or rules are empty.' };
   }
   const allowedSids = new Set([expectedOwnerSid, 'S-1-5-18']);
+  let hasOwnerFullControl = false;
+  let hasSystemFullControl = false;
+
   for (const r of info.rules) {
-    if (r.type !== 'Allow' || !allowedSids.has(r.sid)) {
+    if (r.isInherited === true) {
+      return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: 'Inherited ACL rules are prohibited on owner-policy.json.' };
+    }
+    if (r.type !== 'Allow') {
+      return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: `Non-Allow ACL rule (${String(r.type)}) is prohibited.` };
+    }
+    if (!allowedSids.has(r.sid)) {
       return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: `Unexpected ACL rule for SID ${String(r.sid)}.` };
     }
+    if (r.hasFullControl !== true) {
+      return { ok: false, code: 'OWNER_POLICY_ACL_INVALID', reason: `Insufficient ACL rights (${String(r.rights)}) for SID ${String(r.sid)}; FullControl required.` };
+    }
+    if (r.sid === expectedOwnerSid) hasOwnerFullControl = true;
+    if (r.sid === 'S-1-5-18') hasSystemFullControl = true;
+  }
+
+  if (!hasOwnerFullControl || !hasSystemFullControl) {
+    return {
+      ok: false,
+      code: 'OWNER_POLICY_ACL_INVALID',
+      reason: `Missing required FullControl ACL entry (ownerPresent=${hasOwnerFullControl}, systemPresent=${hasSystemFullControl}).`,
+    };
   }
   return { ok: true };
 }
@@ -158,6 +187,8 @@ function createOwnerSidManager(coreStore, options = {}) {
     };
   }
 
+  // API LIMITATION: caller-supplied `confirm: true` is a precondition only, not proof of
+  // actual Governance Desktop UI confirmation until GOV-P1-5 Desktop confirmation UI is implemented.
   function enrollOwnerSid({ confirm, expectedSid, allowReenroll = false } = {}) {
     if (confirm !== true) {
       throw new OwnerSidError('CONFIRMATION_REQUIRED', 'Explicit Owner confirmation (confirm: true) is required for SID enrollment.');
@@ -169,35 +200,39 @@ function createOwnerSidManager(coreStore, options = {}) {
     if (typeof expectedSid !== 'string' || expectedSid.trim() !== current.sid) {
       throw new OwnerSidError('OWNER_SID_MISMATCH', 'Confirmed expectedSid does not match the current Windows account SID.');
     }
-    if (fs.existsSync(policyPath) && allowReenroll !== true) {
-      throw new OwnerSidError('OWNER_ALREADY_ENROLLED', 'ownerWindowsSid is already enrolled; explicit re-enrollment is required.');
-    }
 
-    const policy = {
-      schemaVersion: OWNER_POLICY_SCHEMA_VERSION,
-      ownerWindowsSid: current.sid,
-      enrolledAccountHint: current.account,
-      enrolledAtUtc: nowFn(),
-      trustBoundaryNote: SAME_ACCOUNT_TRUST_LIMITATION,
-    };
-    writeJsonAtomic(policyPath, policy);
-    const aclRes = applyAclFn(policyPath, current.sid);
-    if (!aclRes || aclRes.ok !== true) {
-      throw new OwnerSidError('OWNER_POLICY_ACL_INVALID', (aclRes && aclRes.reason) || 'Owner policy ACL verification failed.');
-    }
+    return coreStore.withLock(() => {
+      if (fs.existsSync(policyPath) && allowReenroll !== true) {
+        throw new OwnerSidError('OWNER_ALREADY_ENROLLED', 'ownerWindowsSid is already enrolled; explicit re-enrollment is required.');
+      }
 
-    coreStore.appendAudit('owner_sid_enrolled', {
-      enrolledPrincipal: `windows-sid:${current.sid}`,
-      allowReenroll: Boolean(allowReenroll),
+      const policy = {
+        schemaVersion: OWNER_POLICY_SCHEMA_VERSION,
+        ownerWindowsSid: current.sid,
+        enrolledAccountHint: current.account,
+        enrolledAtUtc: nowFn(),
+        trustBoundaryNote: SAME_ACCOUNT_TRUST_LIMITATION,
+      };
+      writeJsonAtomic(policyPath, policy);
+      const aclRes = applyAclFn(policyPath, current.sid);
+      if (!aclRes || aclRes.ok !== true) {
+        throw new OwnerSidError('OWNER_POLICY_ACL_INVALID', (aclRes && aclRes.reason) || 'Owner policy ACL verification failed.');
+      }
+
+      coreStore.appendAudit('owner_sid_enrolled', {
+        enrolledPrincipal: `windows-sid:${current.sid}`,
+        allowReenroll: Boolean(allowReenroll),
+      });
+
+      return {
+        ok: true,
+        ownerWindowsSid: current.sid,
+        enrolledAccountHint: current.account,
+        policyPath,
+        trustLimitation: SAME_ACCOUNT_TRUST_LIMITATION,
+        apiConfirmationLimitation: UI_CONFIRMATION_API_LIMITATION,
+      };
     });
-
-    return {
-      ok: true,
-      ownerWindowsSid: current.sid,
-      enrolledAccountHint: current.account,
-      policyPath,
-      trustLimitation: SAME_ACCOUNT_TRUST_LIMITATION,
-    };
   }
 
   function readEnrolledPolicy() {
@@ -262,6 +297,7 @@ module.exports = {
   SID_RE,
   OWNER_POLICY_SCHEMA_VERSION,
   SAME_ACCOUNT_TRUST_LIMITATION,
+  UI_CONFIRMATION_API_LIMITATION,
   OwnerSidError,
   getDefaultWindowsPrincipal,
   applyAndVerifyRestrictiveAcl,
