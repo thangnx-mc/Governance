@@ -1,14 +1,14 @@
 # Target Architecture
 
 **Owner:** Project Owner  
-**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3` approved, `P1-5` Desktop MVP implemented pending review).  
+**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and proposed post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3` & `GOV-CUA-INTEGRATION-01` Owner-approved; `P1-5` Desktop MVP implemented/tested pending acceptance; `P2` prototype Phase A Owner-approved, Phase B reviewed PASS pending Owner approval).  
 **Status:** `AUTHORITATIVE — GOV-P1-R6 APPROVED`  
-**Last Updated:** `2026-12-17`
+**Last Updated:** `2026-12-19`
 
 ---
 
 > [!IMPORTANT]
-> `GOV-P1-1` (Core), `GOV-P1-2` (Local Evidence), and `GOV-P1-3` (Minimal MCP Gateway) are implemented and Owner-approved; `GOV-P1-5` (`.NET 10 WPF` Desktop Workspace MVP under `implementation/v2/desktop/`) is implemented pending review. The frozen v1 runtime remains isolated in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
+> `GOV-P1-1` (Core), `GOV-P1-2` (Local Evidence), `GOV-P1-3` (Minimal MCP Gateway), and `GOV-CUA-INTEGRATION-01` (`04e0a5b`) are **Owner-approved**. `GOV-P1-5` (`.NET 10 WPF` Desktop Workspace MVP under `implementation/v2/desktop/`) is **implemented & tested** (`8772ebe`), unblocked after CUA approval, with Desktop acceptance and independent review pending. `GOV-P1-0` and `GOV-P1-4` (ChatGPT Web connectivity) remain **not verified**. The frozen v1 runtime remains isolated in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
 
 ## 1. MVP Vertical Slice Topology (`P1`)
 
@@ -38,4 +38,9 @@
 - **Local Trust Boundary (`ADR-007`):** Governance Desktop and Core operate inside the enrolled Windows account's trusted local boundary (`owner-desktop` channel + explicit Owner confirmation, no mandatory login screen; same-account processes share the OS SID).
 - **Background-Only CUA Adapter (`GOV-CUA-INTEGRATION-01`):** Antigravity Desktop Agent may observe and test `GovernanceV2Desktop.exe` via an independent, policy-enforced stdio MCP proxy (`governance-cua-mcp-proxy.js --mode background-only` + `cua-driver`), with zero dependencies inside Governance Core or `GovernanceV2Desktop.exe`, foreground activation forbidden, and Owner approval controls blocked.
 - Legacy v1 (`implementation/`) remains **frozen** and isolated from `v2` Core/Desktop modules.
-- Post-MVP capabilities (multi-provider chat, role orchestration, usage telemetry, policy scheduler, optional wakeup-only extension) attach cleanly to `Governance Core` in `P2`–`P4`.
+- Post-MVP capabilities (Local Personal Assistant, multi-provider chat, role orchestration, usage telemetry, policy scheduler, optional wakeup-only extension) attach cleanly to `Governance Core` in `P2`–`P4` only upon explicit Owner authorization.
+
+## 3. Proposed `P2` Personal Assistant & Resource Supervision Layer (`NOT YET PRODUCTION-WIRED`)
+- **Governance Core Authority:** Governance Core remains the sole authority for policies, permissions, Task Inbox approvals, task execution, evidence, and audit. Assistant outputs are untrusted input routed through versioned `Command Contract v1`.
+- **Resource Admission & Job Object Supervision (`GOV-P2-3 Phase A`, `74f8317`, `OWNER APPROVED`):** Implemented in `implementation/v2/assistant-prototype/` (`resource-telemetry.js`, `resource-admission.js`, `runtime-supervisor.js`) with strict physical RAM / commit headroom / pagefile and dedicated / shared VRAM separation, fail-closed `UNKNOWN`/`ERROR`, hysteresis, and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` cleanup (provisional `[ESTIMATE]` thresholds pending calibration).
+- **Sidecar Prototype vs. Native Loop (`GOV-P2-3 Phase B`, `497c232`, `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL`):** Evaluated Strategy B locked-down Hermes sidecar against an isolated `mock-core-bridge.js` (`0` live `llama.cpp` inference, `0` GGUF downloads). Because Hermes exceeded the `200 MiB` RSS budget (`211.8`/`215.9 MiB`) and required `5` fragile import/plugin workarounds, the Phase B report recommends pivoting to a minimal Governance-native OpenAI-compatible tool loop (`PROPOSED — NOT APPROVED`).

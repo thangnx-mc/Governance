@@ -3,7 +3,7 @@
 **Owner:** Project Owner  
 **Purpose:** Enforce strict responsibility boundaries across platform components and between frozen v1 and future v2 modules.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-17`
+**Last Updated:** `2026-12-19`
 
 ---
 
@@ -14,6 +14,8 @@
 | **Agent Adapters** | Launching/monitoring external CLI or Desktop agents (including Antigravity Desktop) and isolated background-only CUA UIA/capture test proxy (`implementation/v2/cua-prototype/`) | Overriding Owner policy, approving/rejecting Owner tasks via GUI automation, or modifying canonical docs outside approved task scope |
 | **MCP Gateway (`implementation/v2/mcp/`)** | Stdio MCP (`GOV-P1-3`) & future conditional `/mcp` fallback: 8 read-only tools + write-only `submit_task_inbox` | Arbitrary file writes, file deletion, command execution, or canonical doc mutation |
 | **Local Evidence Collector** | Collecting bounded process/health/log/runtime/test observations with `PRESENT`/`ABSENT`/`UNKNOWN`/`STALE`/`ERROR` provenance | Fabricating evidence, inferring success from missing data, or mutating services |
-| **Outbound HTTPS Tunnel** | Proxying ChatGPT Web HTTPS traffic to loopback MCP Gateway when Owner enables it | Opening router ports, storing credentials, or bypassing OAuth 2.1 |
+| **Outbound HTTPS Tunnel** | Proxying ChatGPT Web traffic (`openai/tunnel-client` stdio primary; Cloudflare/Tailscale + OAuth 2.1 fallback) when Owner enables it | Opening router ports, storing credentials, or bypassing Owner approval |
+| **Resource Admission & Runtime Supervisor (`implementation/v2/assistant-prototype/`, Phase A `OWNER APPROVED`)** | 7-category Windows resource telemetry, admission gate, and Windows Job Object lifecycle cleanup (`74f8317`) | Direct production Core mutation or bypassing Core approval |
+| **Personal Assistant Layer (`P2` — `PROPOSED, NOT AUTHORIZED`)** | Thin Desktop Chat / Telegram interaction via `Command Contract v1` | Shell execution, arbitrary filesystem writes, CUA, or Task Inbox approval/rejection |
 | **Notification Extension (Future)** | Lightweight browser wakeup/notification badges | Task execution, Broker lifecycle, credential storage, or core Governance state |
 | **Frozen Legacy v1 (`implementation/`)** | Existing installed Desktop (`%LOCALAPPDATA%\Governance\Desktop`) and live Broker `33704` | New v2 features (`C2-R1`, PET Companion, multi-browser pairing expansion) |

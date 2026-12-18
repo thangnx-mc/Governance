@@ -3,16 +3,16 @@
 **Owner:** Project Owner  
 **Purpose:** Define the interim Git-only boundary and the target permission model for the Governance MCP Gateway.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-17`
+**Last Updated:** `2026-12-19`
 
 ---
 
-## 1. Current Implementation Status (`GOV-P1-3`)
-- **Local MCP Gateway & Stdio Server (`implementation/v2/mcp/`):** Implemented (`GOV-P1-3` / `GOV-P1-3-R1`, pending Independent Architect Review and Owner Approval).
+## 1. Current Implementation Status (`GOV-P1-3` & `GOV-CUA-INTEGRATION-01`)
+- **Local MCP Gateway & Stdio Server (`implementation/v2/mcp/`):** Implemented, tested, and **`OWNER APPROVED`** (`GOV-P1-3` / `R1`–`R3`, `5b0e74ceaebd4d3a7ea58cb3d3fb89c1a318df45`).
 - **Tunnel Integration (`GOV-P1-4`):** Not yet implemented; `tunnel-client-runtime.exe` connectivity is pending `GOV-P1-0` and `GOV-P1-4`.
-- **ChatGPT Web Live Access:** Not yet verified end-to-end; do **not** claim live remote ChatGPT Web access until `GOV-P1-4` succeeds.
+- **ChatGPT Web Live Access:** Not yet verified end-to-end; do **not** infer or claim live remote ChatGPT Web access from local `GOV-P1-3` readiness.
 - **Official Exchange Channel:** **Git** (`C:\PROJECT\Governance`, `origin/main`) remains the official document and review exchange channel until `GOV-P1-4` succeeds.
-- **Local Antigravity CUA Adapter (`GOV-CUA-INTEGRATION-01`):** Registered separately as `governance-cua-background` in `~/.gemini/config/mcp_config.json` (preserving `agentloop-readonly`), enforced in `--mode background-only` by `governance-cua-mcp-proxy.js` + `CUA_DRIVER_POLICY_FILE` (targets verified `GovernanceV2Desktop.exe` only; refuses foreground activation, unrelated apps, shell/fs escape, and Owner approval buttons).
+- **Local Antigravity CUA Adapter (`GOV-CUA-INTEGRATION-01`, `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6`, `OWNER APPROVED`):** Registered separately as `governance-cua-background` in `~/.gemini/config/mcp_config.json` (preserving `agentloop-readonly`), enforced in `--mode background-only` by `governance-cua-mcp-proxy.js` + `CUA_DRIVER_POLICY_FILE` (targets verified `GovernanceV2Desktop.exe` only; refuses foreground activation, unrelated apps, shell/fs escape, and Owner approval buttons).
 
 ## 2. Target MVP MCP Gateway Policy (ChatGPT Web & External MCP Clients)
 Full technical contract: [MVP Contracts & Connectivity](../architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md).

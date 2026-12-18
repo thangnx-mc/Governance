@@ -3,7 +3,7 @@
 **Owner:** Project Owner  
 **Purpose:** Standard contract required for every authorized Governance task before execution.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-17`
+**Last Updated:** `2026-12-19`
 
 ---
 
@@ -16,4 +16,4 @@ Every task issued for execution must explicitly specify:
 5. **Dependencies** (prerequisite tasks, documents, or runtime invariants).
 6. **Deliverables** (exact files, reports, or artifacts).
 7. **Acceptance Criteria & Required Verification** (exact tests, checks, and evidence classification).
-8. **Completion Status Semantics** (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW`, `PARTIAL`, or `BLOCKED`; never self-approved).
+8. **Completion Status Semantics:** Use explicit, non-interchangeable statuses: `IMPLEMENTED`, `TESTED`, `INDEPENDENT REVIEW PASS`, `OWNER APPROVED`, `COMPLETE`, `UNKNOWN`, `NOT VERIFIED`, `PENDING REVIEW`, `PENDING OWNER APPROVAL`, `PARTIAL`, or `BLOCKED` (never self-approved; never equate implementation or review pass with Owner approval).

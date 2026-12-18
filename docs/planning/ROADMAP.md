@@ -1,19 +1,19 @@
 # Roadmap
 
 **Owner:** Project Owner  
-**Purpose:** Single authoritative strategic roadmap for Governance, prioritizing the MVP vertical slice (`P1`: Desktop Workspace + Minimal MCP Gateway + Local Evidence).  
-**Status:** `AUTHORITATIVE — P1 ACTIVE`  
-**Last Updated:** `2026-12-17`
+**Purpose:** Single authoritative strategic roadmap for Governance, prioritizing the MVP vertical slice (`P1`) and subsequent Local Personal Assistant & platform evolution (`P2`–`P4`).  
+**Status:** `AUTHORITATIVE — P1 ACTIVE / P2 PROTOTYPE IN REVIEW`  
+**Last Updated:** `2026-12-19`
 
 ---
 
 | Phase | Name | Goal | Status |
 |---|---|---|---|
-| **P0 / P0-C1** | **Reset, Complete Workspace Audit & Canonical Docs (`GOV-RESET-P0`, `GOV-RESET-P0-C1/R1/R2`)** | Inventory repo/runtime (`b111a67`..`dc78c64`), reconstruct canonical `docs/`, freeze legacy `implementation/`, archive legacy docs/reports, establish `.gitignore` | `APPROVED & CLOSED` |
-| **P1** | **MVP Architecture & Vertical Slice (Desktop MVP + Minimal MCP Gateway + Local Evidence)** | Direct-launch .NET 10 WPF Desktop MVP (`GOV-P1-5`), background-only CUA test adapter (`GOV-CUA-INTEGRATION-01`), Project Registry & Task Inbox (`GOV-P1-1`), Local Evidence (`PRESENT`/`ABSENT`/`UNKNOWN`/`STALE`/`ERROR`, `GOV-P1-2`), stdio MCP Gateway (`GOV-P1-3`) + OpenAI Secure MCP Tunnel (`GOV-P1-0`/`GOV-P1-4`) | `ACTIVE (GOV-P1-R6 APPROVED)` |
-| **P2** | **Multi-Provider AI Workspace & Role Orchestration** | Multi-provider conversations, configurable roles (`Orchestrator`, `Planner`, `Researcher`, `Executor`, `Reviewer`, `Tester`, `Auditor`), CLI/Desktop adapters | `PLANNED` |
-| **P3** | **Token, Context, Quota & Cost Telemetry** | Usage aggregation, context-pressure alerts, quota/cost dashboards | `PLANNED` |
-| **P4** | **Policy Automation & Optional Notification Extension** | Policy-gated automation, Owner approval rules, optional wakeup-only Browser Extension | `PLANNED` |
+| **P0 / P0-C1** | **Reset, Complete Workspace Audit & Canonical Docs (`GOV-RESET-P0`, `GOV-RESET-P0-C1/R1/R2`)** | Inventory repo/runtime (`b111a67`..`dc78c64`), reconstruct canonical `docs/`, freeze legacy `implementation/`, archive legacy docs/reports, establish `.gitignore` | `OWNER APPROVED & CLOSED` |
+| **P1** | **MVP Architecture & Vertical Slice (Desktop MVP + Minimal MCP Gateway + Local Evidence)** | Project Registry & Task Inbox (`GOV-P1-1`), Local Evidence (`GOV-P1-2`), stdio MCP Gateway (`GOV-P1-3`), background-only CUA adapter (`GOV-CUA-INTEGRATION-01`), .NET 10 WPF Desktop MVP (`GOV-P1-5`), & ChatGPT Web Tunnel (`GOV-P1-0`/`GOV-P1-4`) | `ACTIVE (P1-1..3 & CUA OWNER APPROVED; P1-5 IMPLEMENTED / ACCEPTANCE PENDING; P1-0/P1-4 NOT VERIFIED)` |
+| **P2** | **Local Personal Assistant, Resource Admission & Multi-Channel Control** | Assistant Core & Conversation Store (`P2-1`), `Command Contract v1` (`P2-2`), local `llama-server.exe` CUDA 12.4 adapter & tool loop (`P2-3`), Resource Admission integration & safe unload (`P2-4`), Desktop Chat UI (`P2-5`), Telegram long-polling (`P2-6`), live benchmark calibration (`P2-7`), and future multi-provider/role orchestration | `PROPOSED — PHASE A OWNER APPROVED (74f8317); PHASE B REVIEW PASS / PENDING OWNER APPROVAL (497c232); FULL P2 NOT YET AUTHORIZED` |
+| **P3** | **Token, Context, Quota & Cost Telemetry** | Usage aggregation, context-pressure alerts, quota/cost dashboards | `PLANNED — NOT AUTHORIZED` |
+| **P4** | **Policy Automation & Optional Notification Extension** | Policy-gated automation, Owner approval rules, optional wakeup-only Browser Extension | `PLANNED — NOT AUTHORIZED` |
 
 > [!NOTE]
-> `C:\PROJECT\broker-test` remains untouched (`REMOVE_PENDING_OWNER_APPROVAL`; removal is **not** authorized). Pre-reset `P0–P5` docs are archived under [docs/archive/legacy-v1/](../archive/legacy-v1/README.md).
+> `C:\PROJECT\broker-test` remains untouched (`REMOVE_PENDING_OWNER_APPROVAL`; removal is **not** authorized). Unattended background Runner and `P3`/`P4` automation remain **not** authorized (`ADR-014`). Detailed task dependencies, nested research/prototype plans, and exit criteria live in [Phase Plan](PHASE-PLAN.md). Pre-reset `P0–P5` docs are archived under [docs/archive/legacy-v1/](../archive/legacy-v1/README.md).

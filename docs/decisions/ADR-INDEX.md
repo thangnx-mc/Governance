@@ -3,7 +3,8 @@
 **Owner:** Project Owner  
 **Purpose:** Central index of binding architectural and operational decisions for Governance.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-17`
+**Last Updated:** `2026-12-19`  
+**See Also:** [Decision Log](DECISION-LOG.md) (chronological Owner-approved decisions, pending items, and unapproved Architect recommendations)
 
 ---
 
@@ -20,3 +21,6 @@
 | **ADR-009** | Local Evidence requires explicit provenance and 5-state classification (`PRESENT`, `ABSENT`, `UNKNOWN`, `STALE`, `ERROR`) | `ACCEPTED (GOV-P1-R6 / P1-2)` | [MVP Contracts & Connectivity](../architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md) |
 | **ADR-010** | `C:\PROJECT\broker-test` remains untouched; removal is NOT authorized | `ACCEPTED` | [Roadmap](../planning/ROADMAP.md) |
 | **ADR-011** | Task Inbox `submittedBy` and `submittedAtUtc` are strictly server-owned; caller overrides are rejected fail-closed (`FORBIDDEN_SERVER_OWNED_FIELD`) | `ACCEPTED (GOV-P1-R6)` | [MVP Contracts & Connectivity](../architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md) |
+| **ADR-012** | Independent background-only CUA Adapter (`governance-cua-mcp-proxy.js --mode background-only` + `cua-driver 0.76.7`): fail-closed OS process identity, foreground activation & Owner approval actions forbidden, crash-safe audit recovery | `ACCEPTED (GOV-CUA-INTEGRATION-01)` | [CUA Integration Report](../../reports/research/GOV-CUA-INTEGRATION-01-REPORT.md) |
+| **ADR-013** | Resource Admission & Windows Job Object Supervision baseline (`GOV-P2-3` Phase A): 7-category telemetry with strict RAM/commit/pagefile and dedicated/shared VRAM separation, fail-closed `UNKNOWN`/`ERROR`, separated health vs admission, hysteresis, and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` lifecycle cleanup (provisional `[ESTIMATE]` thresholds pending calibration) | `ACCEPTED (GOV-P2-3 Phase A)` | [Phase A Report](../../reports/research/GOV-P2-3-PHASE-A-REPORT.md) |
+| **ADR-014** | Unattended background Runner and `P3`/`P4` automation remain unauthorized until explicit Owner approval | `ACCEPTED` | [Roadmap](../planning/ROADMAP.md) |

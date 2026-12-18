@@ -3,7 +3,7 @@
 **Owner:** Project Owner  
 **Purpose:** Define the Kanban + Scrum-style lifecycle and Owner change-management workflow.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-17`
+**Last Updated:** `2026-12-19`
 
 ---
 
@@ -17,4 +17,4 @@ Work is grouped into Scrum-style phases with explicit entry/exit criteria in [Ph
 Whenever the Owner changes product direction, scope, or priorities:
 1. Freeze affected in-flight work if invalidated.
 2. Perform impact analysis across `docs/product/`, `docs/architecture/`, and `docs/planning/`.
-3. Update canonical documents in place and record the decision in [ADR Index](../decisions/ADR-INDEX.md) before resuming implementation.
+3. Update canonical documents in place and record the decision in [ADR Index](../decisions/ADR-INDEX.md) and [Decision Log](../decisions/DECISION-LOG.md) before resuming implementation.

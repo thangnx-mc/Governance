@@ -2,8 +2,8 @@
 
 **Owner:** Project Owner  
 **Purpose:** Define trust boundaries, credential protection, authentication layers, and fail-closed authorization rules for Governance.  
-**Status:** `AUTHORITATIVE — P1-R6`  
-**Last Updated:** `2026-12-17`
+**Status:** `AUTHORITATIVE — P1-R6 / CUA / P2-3A`  
+**Last Updated:** `2026-12-19`
 
 ---
 
@@ -18,3 +18,5 @@
 5. **Local Approval Trust Boundary & Server-Derived Audit Fields:** The enrolled Windows account (`ownerWindowsSid` in `%LOCALAPPDATA%\Governance\v2\owner-policy.json`) is the local Owner security principal. Every process under that account shares its SID and `CurrentUser + SYSTEM` ACL access; **SID matching does NOT prove a request originated from Governance Desktop and does NOT prove verified human identity.** Core requires explicit Owner confirmation in Governance Desktop (constrained approval operation, never exposed to MCP), but same-account processes remain inside the trusted boundary (no defense against same-user malware; `CurrentUser + SYSTEM` ACLs protect against *other* OS users only). First-run enrollment requires explicit Owner confirmation (never silent auto-enrollment or silent replacement); missing/corrupt/ACL-invalid/mismatched state fails closed (`OWNER_SID_UNVERIFIED` / `OWNER_POLICY_INVALID` / `OWNER_SID_MISMATCH`). Audit fields `submissionSource` / `approvalSource` (channel, e.g., `owner-desktop`), `submittedBy` / `approvedBy` (`UNKNOWN_ACTOR` when human identity is unverified), `approvedPrincipal` (`windows-sid:<SID>`, OS account only), `submittedAtUtc` / `approvedAtUtc`, and `status` are strictly server-owned (`FORBIDDEN_SERVER_OWNED_FIELD` on caller override).
 6. **Bounded Local Evidence:** Collectors inspect only allowlisted Governance PIDs, loopback health, and redacted Governance logs (`<= 64 KB`).
 7. **Direct-Launch Local Trust:** Governance Desktop launches directly without a mandatory login/unlock screen (`ADR-007`); an optional app lock may be added later as an Owner-controlled setting.
+8. **Background-Only CUA Adapter Boundary (`GOV-CUA-INTEGRATION-01`, `04e0a5b`, `OWNER APPROVED`):** `governance-cua-mcp-proxy.js --mode background-only` enforces fail-closed OS process identity (`Win32_Process` `processName`, `executablePath`, `creationDate`), blocks foreground activation (`bring_to_front`, `SetForegroundWindow`, foreground delivery), blocks Owner approval/rejection UI controls, validates nested `run_steps` independently, and enforces crash-safe `fsyncSync` audit/recovery (`AUDIT_DEGRADED_*`).
+9. **Prototype Process & OS Isolation Boundaries (`GOV-P2-3`):** Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) enforce process lifecycle and child-tree cleanup only — **not** an OS security sandbox. Windows Low-Integrity (`S-1-16-4096`) + `NO_WRITE_UP` verification does **not** prove network egress isolation. Python `sys.addaudithook` is defense-in-depth only. Per-launch RPC auth directories/files require verified Owner + `SYSTEM` (`S-1-5-18`) FullControl NTFS ACLs and fail closed on `UNKNOWN` or `FAILED` (`497c232`).
