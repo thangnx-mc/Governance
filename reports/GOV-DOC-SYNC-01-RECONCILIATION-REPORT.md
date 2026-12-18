@@ -1,9 +1,9 @@
 # GOV-DOC-SYNC-01 — Documentation Reconciliation Report
 
-**Task ID:** `GOV-DOC-SYNC-01`  
+**Task ID:** `GOV-DOC-SYNC-01` (with `R1` Review Remediation)  
 **Task Type:** Documentation Audit, Architecture Reconciliation, Planning Update (Documentation-Only)  
-**Baseline Commit:** `497c23291e9c418aa2eba8e5660915a4d02be2d6`  
-**Final Commit:** `HEAD` on `main` (parent `497c23291e9c418aa2eba8e5660915a4d02be2d6`)  
+**Baseline Commit:** `497c23291e9c418aa2eba8e5660915a4d02be2d6` (Initial `0af8cfb95ef9ee43fd4594ee1c52b267864cf21a`; `R1` Baseline: `0af8cfb95ef9ee43fd4594ee1c52b267864cf21a`)  
+**Final Commit:** `HEAD` on `main` (parent `0af8cfb95ef9ee43fd4594ee1c52b267864cf21a`)  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Executor:** Antigravity Desktop Agent  
 **Date:** `2026-12-19`  
@@ -108,11 +108,11 @@
 
 ## 7. Updated Project & Nested-Plan Hierarchy
 
-Authoritative hierarchy lives in [docs/planning/PHASE-PLAN.md](../docs/planning/PHASE-PLAN.md#L76-L90):
+Authoritative hierarchy lives in [docs/planning/PHASE-PLAN.md](../docs/planning/PHASE-PLAN.md):
 
 `Governance Roadmap → Phase Plan → Phase Task → Research/Architecture Plan → Implementation Subphase → Verification Report → Owner Decision`
 
-All 7 nested plans (`GOV-CUA-RESEARCH-01/02`, `GOV-CUA-INTEGRATION-01`, `GOV-ENV-01`, `GOV-PA-RESEARCH-01`, `GOV-HERMES-INTEGRATION-RESEARCH-01`, `GOV-P2-3-PROTOTYPE-PLAN`, `GOV-P2-3 Phase A`, `GOV-P2-3 Phase B`) are linked with parent task IDs, commit ranges, review statuses, Owner decision states, and next gates in `docs/planning/PHASE-PLAN.md` and `docs/README.md`.
+The hierarchy table in `docs/planning/PHASE-PLAN.md` contains **8 grouped rows covering 9 distinct plan/research artifacts**: (`GOV-CUA-RESEARCH-01` and `GOV-CUA-RESEARCH-02` grouped in row 1, `GOV-CUA-INTEGRATION-01`, `GOV-ENV-01`, `GOV-PA-RESEARCH-01`, `GOV-HERMES-INTEGRATION-RESEARCH-01`, `GOV-P2-3-PROTOTYPE-PLAN`, `GOV-P2-3 Phase A`, and `GOV-P2-3 Phase B`), each linked with parent task IDs, commit ranges, review statuses, Owner decision states, and next gates.
 
 ---
 
@@ -121,3 +121,13 @@ All 7 nested plans (`GOV-CUA-RESEARCH-01/02`, `GOV-CUA-INTEGRATION-01`, `GOV-ENV
 - **Relative Link Integrity:** All Markdown relative links across modified/created `docs/` files and this report were verified on disk via PowerShell (`0` broken links).
 - **Documentation-Only Boundary:** `git status --short` / `git diff --name-only` confirmed **zero** changes to `implementation/**`, `implementation/broker/state/`, `docs/archive/**`, `reports/archive/**`, or `C:\PROJECT\broker-test`.
 - **Protected Runtime State:** `Test-Path implementation\broker\state` = `True`; `Test-Path C:\PROJECT\broker-test` = `True`.
+
+---
+
+## 9. R1 Review Remediation Summary (`0af8cfb` -> `R1`)
+
+- **`docs/decisions/ADR-INDEX.md` (`ADR-003`):** Corrected so it no longer implies local MCP Gateway implementation is pending; states that Git remains the official documentation/review exchange channel until ChatGPT Web connectivity (`GOV-P1-4`) and official Governance app readiness are verified (`GOV-P1-3` is implemented and Owner-approved).
+- **`docs/decisions/DECISION-LOG.md` (`DEC-002`):** Aligned Git channel wording with `ADR-003` while preserving Antigravity Desktop Agent as the binding Executor.
+- **`docs/operations/MCP-ACCESS-POLICY.md`:** Aligned `Official Exchange Channel` wording with `docs/README.md`, `ADR-003`, and `DEC-002`.
+- **`reports/GOV-DOC-SYNC-01-RECONCILIATION-REPORT.md` (Section 7):** Corrected the nested-plan count to **8 grouped rows covering 9 distinct plan/research artifacts** and replaced the line-number anchor with a clean file link.
+- **Cross-Document Consistency Check:** Audited `docs/README.md`, `docs/decisions/ADR-INDEX.md`, `docs/decisions/DECISION-LOG.md`, `docs/operations/AGENT-EXECUTION-POLICY.md`, `docs/operations/MCP-ACCESS-POLICY.md`, `docs/planning/ROADMAP.md`, and `docs/planning/PHASE-PLAN.md`; all Git-exchange conditions, status labels, and approval states are consistent with zero status inflation.
