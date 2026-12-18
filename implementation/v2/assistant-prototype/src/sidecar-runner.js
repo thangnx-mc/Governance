@@ -20,6 +20,60 @@ const ISOLATION_STATUS = Object.freeze({
   INCOMPATIBLE: 'INCOMPATIBLE',
 });
 
+const ACL_STATUS = Object.freeze({
+  VERIFIED: 'VERIFIED',
+  FAILED: 'FAILED',
+  UNKNOWN: 'UNKNOWN',
+});
+
+function attachPostHandshakeLineReader(socket, remainder, onLine) {
+  let partialPrefix = '';
+  const initialCompleteLines = [];
+
+  if (Buffer.isBuffer(remainder) && remainder.length > 0) {
+    let start = 0;
+    while (start < remainder.length) {
+      const nl = remainder.indexOf(0x0a, start);
+      if (nl === -1) {
+        partialPrefix = remainder.subarray(start).toString('utf8');
+        break;
+      }
+      let line = remainder.subarray(start, nl).toString('utf8');
+      if (line.endsWith('\r')) {
+        line = line.slice(0, -1);
+      }
+      initialCompleteLines.push(line);
+      start = nl + 1;
+    }
+  }
+
+  const rl = readline.createInterface({ input: socket, crlfDelay: Infinity });
+  rl.on('error', () => {});
+  rl.on('line', (line) => {
+    let fullLine = line;
+    if (partialPrefix) {
+      fullLine = `${partialPrefix}${line}`;
+      partialPrefix = '';
+    }
+    onLine(fullLine);
+  });
+
+  if (initialCompleteLines.length > 0) {
+    setImmediate(() => {
+      for (const line of initialCompleteLines) {
+        onLine(line);
+      }
+      if (!socket.destroyed) {
+        socket.resume();
+      }
+    });
+  } else if (!socket.destroyed) {
+    socket.resume();
+  }
+
+  return rl;
+}
+
 function timingSafeEqualStr(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) {
     return false;
@@ -155,6 +209,7 @@ function createAuthenticatedRpcServer({
       authConsumed = true;
       authenticated = true;
       boundSocket = socket;
+      socket.pause();
       logEvent('RPC_AUTHENTICATED', { pid: Number.isInteger(msg.pid) ? msg.pid : null });
       socket.write(`${JSON.stringify({ ok: true, authenticated: true })}\n`);
       onAuthenticated(socket, msg, remainder);
@@ -191,6 +246,162 @@ function createAuthenticatedRpcServer({
     isAuthenticated: () => authenticated,
     getPort: () => port,
     getAuthLog: () => authLog.map((e) => ({ ...e })),
+  };
+}
+
+function getCurrentWindowsUserSid() {
+  if (process.platform !== 'win32') return null;
+  try {
+    const out = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value'],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+    ).trim();
+    return /^S-1-5-\d+(?:-\d+)+$/.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function verifyWindowsOwnerOnlyAcl(targetPath, expectedOwnerSid = null) {
+  if (process.platform !== 'win32') {
+    return { status: ACL_STATUS.UNKNOWN, targetPath, reason: 'Non-Windows platform' };
+  }
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return { status: ACL_STATUS.UNKNOWN, targetPath, reason: 'TARGET_MISSING' };
+  }
+  const ownerSid = expectedOwnerSid || getCurrentWindowsUserSid();
+  if (!ownerSid) {
+    return { status: ACL_STATUS.UNKNOWN, targetPath, reason: 'OWNER_SID_UNAVAILABLE' };
+  }
+  const pathB64 = Buffer.from(String(targetPath), 'utf8').toString('base64');
+  const script = `
+$ErrorActionPreference = 'Stop';
+$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${pathB64}'));
+$acl = Get-Acl -LiteralPath $p;
+$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value;
+$rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object {
+  @{
+    sid = $_.IdentityReference.Value;
+    type = $_.AccessControlType.ToString();
+    rights = $_.FileSystemRights.ToString();
+    inherited = [bool]$_.IsInherited;
+  }
+});
+@{
+  protected = [bool]$acl.AreAccessRulesProtected;
+  ownerSid = $ownerSid;
+  rules = $rules;
+} | ConvertTo-Json -Depth 4 -Compress;
+`;
+  try {
+    const raw = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
+      { encoding: 'utf8', windowsHide: true, timeout: 10000 }
+    ).trim();
+    if (!raw) {
+      return { status: ACL_STATUS.UNKNOWN, targetPath, ownerSid, reason: 'EMPTY_ACL_OUTPUT' };
+    }
+    const parsed = JSON.parse(raw);
+    const rules = Array.isArray(parsed.rules) ? parsed.rules : (parsed.rules ? [parsed.rules] : []);
+    const allowedSids = new Set([ownerSid, 'S-1-5-18']);
+    const hasProtectedInheritance = parsed.protected === true;
+    const ownerMatches = parsed.ownerSid === ownerSid;
+    const hasOwnerAllow = rules.some((r) => r.sid === ownerSid && r.type === 'Allow');
+    const unexpectedRules = rules.filter(
+      (r) => r.type !== 'Allow' || !allowedSids.has(r.sid) || r.inherited === true
+    );
+
+    if (!hasProtectedInheritance || !ownerMatches || !hasOwnerAllow || unexpectedRules.length > 0) {
+      return {
+        status: ACL_STATUS.FAILED,
+        targetPath,
+        ownerSid,
+        observedOwnerSid: parsed.ownerSid || null,
+        protected: hasProtectedInheritance,
+        unexpectedRules,
+      };
+    }
+
+    return {
+      status: ACL_STATUS.VERIFIED,
+      targetPath,
+      ownerSid,
+      allowedSids: [ownerSid, 'S-1-5-18'],
+      protected: true,
+      ruleCount: rules.length,
+    };
+  } catch (err) {
+    return {
+      status: ACL_STATUS.UNKNOWN,
+      targetPath,
+      ownerSid,
+      reason: err ? err.message : 'ACL_INSPECTION_FAILED',
+    };
+  }
+}
+
+function restrictAndVerifyAuthFileAcl({ authDir, authFilePath } = {}) {
+  if (process.platform !== 'win32') {
+    return { status: ACL_STATUS.UNKNOWN, dirVerified: false, fileVerified: false, reason: 'Non-Windows platform' };
+  }
+  const ownerSid = getCurrentWindowsUserSid();
+  if (!ownerSid) {
+    return { status: ACL_STATUS.UNKNOWN, dirVerified: false, fileVerified: false, reason: 'OWNER_SID_UNAVAILABLE' };
+  }
+  try {
+    execFileSync(
+      'icacls.exe',
+      [authDir, '/inheritance:r', '/grant:r', `*${ownerSid}:(OI)(CI)(F)`, '*S-1-5-18:(OI)(CI)(F)'],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+    );
+    execFileSync(
+      'icacls.exe',
+      [authFilePath, '/inheritance:r', '/grant:r', `*${ownerSid}:(F)`, '*S-1-5-18:(F)'],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+    );
+  } catch (err) {
+    return {
+      status: ACL_STATUS.FAILED,
+      ownerSid,
+      dirVerified: false,
+      fileVerified: false,
+      reason: err ? err.message : 'ICACLS_FAILED',
+    };
+  }
+
+  const dirCheck = verifyWindowsOwnerOnlyAcl(authDir, ownerSid);
+  const fileCheck = verifyWindowsOwnerOnlyAcl(authFilePath, ownerSid);
+
+  if (dirCheck.status === ACL_STATUS.FAILED || fileCheck.status === ACL_STATUS.FAILED) {
+    return {
+      status: ACL_STATUS.FAILED,
+      ownerSid,
+      dirVerified: dirCheck.status === ACL_STATUS.VERIFIED,
+      fileVerified: fileCheck.status === ACL_STATUS.VERIFIED,
+      dirCheck,
+      fileCheck,
+    };
+  }
+  if (dirCheck.status !== ACL_STATUS.VERIFIED || fileCheck.status !== ACL_STATUS.VERIFIED) {
+    return {
+      status: ACL_STATUS.UNKNOWN,
+      ownerSid,
+      dirVerified: dirCheck.status === ACL_STATUS.VERIFIED,
+      fileVerified: fileCheck.status === ACL_STATUS.VERIFIED,
+      dirCheck,
+      fileCheck,
+    };
+  }
+
+  return {
+    status: ACL_STATUS.VERIFIED,
+    ownerSid,
+    dirVerified: true,
+    fileVerified: true,
+    dirCheck,
+    fileCheck,
   };
 }
 
@@ -283,9 +494,20 @@ function createSidecarRunner({
     const authToken = crypto.randomBytes(32).toString('hex');
     let armed = false;
 
-    fs.mkdirSync(hermesHome, { recursive: true });
-    authFilePath = path.join(hermesHome, `.sidecar-rpc-auth-${sessionId}.json`);
+    const authDir = path.join(hermesHome, 'rpc-auth');
+    fs.mkdirSync(authDir, { recursive: true });
+    authFilePath = path.join(authDir, `.sidecar-rpc-auth-${sessionId}.json`);
     fs.writeFileSync(authFilePath, JSON.stringify({ sessionId, authToken }), { encoding: 'utf8', mode: 0o600 });
+
+    const authFileAcl = restrictAndVerifyAuthFileAcl({ authDir, authFilePath });
+    if (authFileAcl.status === ACL_STATUS.FAILED) {
+      cleanupAuthFile();
+      return {
+        ok: false,
+        reason: 'RPC_AUTH_ACL_FAILED',
+        authFileAcl,
+      };
+    }
 
     const effectiveAuditLog = (typeof auditLogPath === 'string' && auditLogPath.trim())
       ? auditLogPath.trim()
@@ -295,11 +517,9 @@ function createSidecarRunner({
       authToken,
       sessionId,
       isArmedFn: () => armed,
-      onAuthenticated: (socket) => {
+      onAuthenticated: (socket, _msg, remainder) => {
         rpcSocket = socket;
-        rpcRl = readline.createInterface({ input: socket, crlfDelay: Infinity });
-        rpcRl.on('error', () => {});
-        rpcRl.on('line', (line) => {
+        rpcRl = attachPostHandshakeLineReader(socket, remainder, (line) => {
           if (!line || !line.trim()) return;
           let msg;
           try {
@@ -365,6 +585,7 @@ function createSidecarRunner({
       ...res,
       sidecarReady: pingResult,
       rpcAuthenticated: true,
+      authFileAcl,
     };
   }
 
@@ -600,21 +821,25 @@ function normalizeIsolationProbeResult({
     };
   }
 
+  const exitCodeOk = exitCode === 0;
   const integrityLevelVerified = childPayload.integrityRid === 0x1000 && childPayload.integrityLevel === 'LOW';
   const writeUpBlockedVerified = childPayload.writeBlocked === true && sentinelUnmodified === true;
 
-  if (!integrityLevelVerified || !writeUpBlockedVerified) {
+  if (!exitCodeOk || !integrityLevelVerified || !writeUpBlockedVerified) {
     return {
       ...base,
       status: ISOLATION_STATUS.INCOMPLETE,
       restrictionVerified: false,
+      exitCodeVerified: exitCodeOk,
       integrityLevelVerified,
       observedIntegrityRid: childPayload.integrityRid ?? null,
       observedIntegrityLevel: childPayload.integrityLevel ?? 'UNKNOWN',
       writeUpBlockedVerified,
       writeErrorCode: childPayload.writeErrorCode ?? null,
       sentinelUnmodified: Boolean(sentinelUnmodified),
-      note: 'Process created, but expected Low-Integrity or NO_WRITE_UP access restriction was not verified.',
+      note: exitCodeOk
+        ? 'Process created, but expected Low-Integrity or NO_WRITE_UP access restriction was not verified.'
+        : `Restricted-token probe exited nonzero (${exitCode}); cannot verify isolation PASS.`,
     };
   }
 
@@ -622,13 +847,14 @@ function normalizeIsolationProbeResult({
     ...base,
     status: ISOLATION_STATUS.PASS,
     restrictionVerified: true,
+    exitCodeVerified: true,
     integrityLevelVerified: true,
     observedIntegrityRid: 0x1000,
     observedIntegrityLevel: 'LOW',
     writeUpBlockedVerified: true,
     writeErrorCode: childPayload.writeErrorCode ?? null,
     sentinelUnmodified: true,
-    note: 'Verified Low-Integrity (S-1-16-4096) token and NO_WRITE_UP denial against Medium-Integrity sentinel file; does NOT provide network egress isolation.',
+    note: 'Verified Low-Integrity (S-1-16-4096) token, exitCode 0, and NO_WRITE_UP denial against Medium-Integrity sentinel file; does NOT provide network egress isolation.',
   };
 }
 
@@ -750,6 +976,10 @@ Write-Output $res;
 
 module.exports = {
   ISOLATION_STATUS,
+  ACL_STATUS,
+  attachPostHandshakeLineReader,
+  verifyWindowsOwnerOnlyAcl,
+  restrictAndVerifyAuthFileAcl,
   createAuthenticatedRpcServer,
   createSidecarRunner,
   normalizeIsolationProbeResult,

@@ -202,6 +202,16 @@ test('Unit Tests (Mocked): R1-C normalizeIsolationProbeResult never reports PASS
   assert.equal(incompleteIl.status, ISOLATION_STATUS.INCOMPLETE);
   assert.equal(incompleteIl.restrictionVerified, false);
 
+  const nonzeroExit = normalizeIsolationProbeResult({
+    processCreated: true,
+    exitCode: 1,
+    childPayload: { integrityRid: 0x1000, integrityLevel: 'LOW', writeBlocked: true, writeErrorCode: 13 },
+    sentinelUnmodified: true,
+  });
+  assert.equal(nonzeroExit.status, ISOLATION_STATUS.INCOMPLETE);
+  assert.equal(nonzeroExit.exitCodeVerified, false);
+  assert.equal(nonzeroExit.restrictionVerified, false);
+
   const verified = normalizeIsolationProbeResult({
     processCreated: true,
     exitCode: 0,
@@ -209,6 +219,7 @@ test('Unit Tests (Mocked): R1-C normalizeIsolationProbeResult never reports PASS
     sentinelUnmodified: true,
   });
   assert.equal(verified.status, ISOLATION_STATUS.PASS);
+  assert.equal(verified.exitCodeVerified, true);
   assert.equal(verified.restrictionVerified, true);
   assert.equal(verified.observedIntegrityRid, 4096);
 });

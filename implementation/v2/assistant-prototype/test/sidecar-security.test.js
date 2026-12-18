@@ -10,13 +10,17 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const {
+  ACL_STATUS,
   APPROVED_TOOLS,
   AUDIT_MODES,
   AUDIT_SCOPE,
+  attachPostHandshakeLineReader,
   createAuthenticatedRpcServer,
   createMockCoreBridge,
   createResourceAdmissionController,
   createSidecarRunner,
+  restrictAndVerifyAuthFileAcl,
+  verifyWindowsOwnerOnlyAcl,
 } = require('../src/index.js');
 
 function createTempDir(prefix) {
@@ -265,6 +269,81 @@ test('Unit Tests (Loopback): R1-A createAuthenticatedRpcServer rejects premature
   }
 });
 
+test('Unit Tests (Loopback): R2-1 RPC handshake remainder preserves coalesced and split first RPC messages exactly once', async () => {
+  const delivered = [];
+  let rl = null;
+  let boundSock = null;
+
+  const rpc = createAuthenticatedRpcServer({
+    sessionId: 'sess-r2',
+    authToken: 'token-r2',
+    onAuthenticated: (socket, _msg, remainder) => {
+      boundSock = socket;
+      rl = attachPostHandshakeLineReader(socket, remainder, (line) => {
+        if (line && line.trim()) {
+          delivered.push(JSON.parse(line));
+        }
+      });
+    },
+  });
+  const port = await rpc.listen();
+
+  try {
+    const client = net.createConnection({ host: '127.0.0.1', port }, () => {
+      // Send authenticated hello + complete first RPC message + partial second RPC message in ONE TCP write
+      const hello = JSON.stringify({ method: 'hello', sessionId: 'sess-r2', authToken: 'token-r2', pid: 4242 });
+      const msg1 = JSON.stringify({ id: 1, method: 'ping' });
+      const msg2Full = JSON.stringify({ id: 2, method: 'inspect_state' });
+      const msg2Part1 = msg2Full.slice(0, 10);
+      const msg2Part2 = msg2Full.slice(10);
+      client.write(`${hello}\n${msg1}\n${msg2Part1}`);
+      setTimeout(() => {
+        client.write(`${msg2Part2}\n`);
+      }, 40);
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.deepEqual(delivered, [
+      { id: 1, method: 'ping' },
+      { id: 2, method: 'inspect_state' },
+    ]);
+    client.destroy();
+  } finally {
+    if (rl) rl.close();
+    if (boundSock) boundSock.destroy();
+    rpc.close();
+  }
+});
+
+test('Windows Host Integration: R2-3 auth-file NTFS ACL restricts access to Owner+SYSTEM, rejects inherited ACLs, and reports UNKNOWN when uninspectable', () => {
+  const tmp = createTempDir('gov-p2-3-r2acl-');
+  const authDir = path.join(tmp, 'rpc-auth');
+  const authFile = path.join(authDir, '.sidecar-rpc-auth-test.json');
+  const inheritedFile = path.join(tmp, 'inherited.json');
+
+  fs.mkdirSync(authDir, { recursive: true });
+  fs.writeFileSync(authFile, '{"sessionId":"a","authToken":"b"}', { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(inheritedFile, '{"inherited":true}', 'utf8');
+
+  try {
+    // 1. Restricted authDir + authFile passes strict Owner+SYSTEM ACL check
+    const restricted = restrictAndVerifyAuthFileAcl({ authDir, authFilePath: authFile });
+    assert.equal(restricted.status, ACL_STATUS.VERIFIED);
+    assert.equal(restricted.dirVerified, true);
+    assert.equal(restricted.fileVerified, true);
+
+    // 2. Default inherited file fails Owner-only ACL check
+    const inheritedCheck = verifyWindowsOwnerOnlyAcl(inheritedFile);
+    assert.equal(inheritedCheck.status, ACL_STATUS.FAILED);
+
+    // 3. Missing target reports UNKNOWN, never VERIFIED
+    const missingCheck = verifyWindowsOwnerOnlyAcl(path.join(tmp, 'does-not-exist.json'));
+    assert.equal(missingCheck.status, ACL_STATUS.UNKNOWN);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('Windows Host Integration: governance_hermes_sidecar.py rejects non-loopback base_url at startup', () => {
   const env = getIsolatedPythonEnv();
   assert.ok(env.available, 'Isolated Phase B Python 3.14 venv and hermes-src must exist');
@@ -415,9 +494,13 @@ test('Windows Host Integration: sealed 9-tool registry, loopback sys.addaudithoo
     const startRes = await runner.start({ timeoutMs: 45000 });
     assert.equal(startRes.ok, true);
     assert.equal(startRes.rpcAuthenticated, true);
+    assert.equal(startRes.authFileAcl.status, ACL_STATUS.VERIFIED);
     assert.ok(runner.getRpcAuthLog().some((e) => e.event === 'RPC_AUTHENTICATED'));
     // Single-use auth file must be deleted after handshake
-    const leftoverAuthFiles = fs.readdirSync(path.join(tmp, 'hermes-home')).filter((f) => f.startsWith('.sidecar-rpc-auth-'));
+    const authDir = path.join(tmp, 'hermes-home', 'rpc-auth');
+    const leftoverAuthFiles = fs.existsSync(authDir)
+      ? fs.readdirSync(authDir).filter((f) => f.startsWith('.sidecar-rpc-auth-'))
+      : [];
     assert.equal(leftoverAuthFiles.length, 0);
 
     // Spoofed localhost client attempting to connect after sidecar authenticated must be rejected
