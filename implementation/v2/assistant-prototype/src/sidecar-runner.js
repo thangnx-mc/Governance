@@ -263,6 +263,112 @@ function getCurrentWindowsUserSid() {
   }
 }
 
+const SYSTEM_SID = 'S-1-5-18';
+const NTFS_FULL_CONTROL_MASK = 0x1f01ff;
+
+function isFullControlAllowRule(rule) {
+  if (!rule || typeof rule !== 'object') return false;
+  if (rule.type !== 'Allow' || rule.inherited !== false) return false;
+  const hasMask = typeof rule.rightsMask === 'number' && Number.isInteger(rule.rightsMask);
+  if (hasMask) {
+    return (rule.rightsMask & NTFS_FULL_CONTROL_MASK) === NTFS_FULL_CONTROL_MASK;
+  }
+  return rule.rights === 'FullControl';
+}
+
+function evaluateWindowsAclPayload(parsed, expectedOwnerSid, targetPath = null) {
+  if (!expectedOwnerSid || typeof expectedOwnerSid !== 'string') {
+    return { status: ACL_STATUS.UNKNOWN, targetPath, reason: 'OWNER_SID_UNAVAILABLE' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { status: ACL_STATUS.UNKNOWN, targetPath, ownerSid: expectedOwnerSid, reason: 'MALFORMED_ACL_PAYLOAD' };
+  }
+  if (typeof parsed.protected !== 'boolean' || typeof parsed.ownerSid !== 'string' || !parsed.ownerSid) {
+    return { status: ACL_STATUS.UNKNOWN, targetPath, ownerSid: expectedOwnerSid, reason: 'MISSING_ACL_METADATA' };
+  }
+  if (parsed.rules === undefined || parsed.rules === null) {
+    return { status: ACL_STATUS.UNKNOWN, targetPath, ownerSid: expectedOwnerSid, reason: 'MISSING_ACL_RULES' };
+  }
+
+  const rules = Array.isArray(parsed.rules) ? parsed.rules : [parsed.rules];
+  for (const r of rules) {
+    if (
+      !r ||
+      typeof r !== 'object' ||
+      typeof r.sid !== 'string' ||
+      !r.sid ||
+      typeof r.type !== 'string' ||
+      typeof r.inherited !== 'boolean' ||
+      (typeof r.rights !== 'string' && typeof r.rightsMask !== 'number')
+    ) {
+      return { status: ACL_STATUS.UNKNOWN, targetPath, ownerSid: expectedOwnerSid, reason: 'MALFORMED_ACE_ENTRY' };
+    }
+  }
+
+  const allowedSids = new Set([expectedOwnerSid, SYSTEM_SID]);
+  const failedChecks = [];
+
+  if (parsed.protected !== true) {
+    failedChecks.push('INHERITANCE_NOT_PROTECTED');
+  }
+  if (parsed.ownerSid !== expectedOwnerSid) {
+    failedChecks.push('OWNER_SID_MISMATCH');
+  }
+
+  const denyRules = rules.filter((r) => r.type !== 'Allow');
+  if (denyRules.length > 0) {
+    failedChecks.push('DENY_ACE_PRESENT');
+  }
+
+  const inheritedRules = rules.filter((r) => r.inherited === true);
+  if (inheritedRules.length > 0) {
+    failedChecks.push('INHERITED_ACE_PRESENT');
+  }
+
+  const unexpectedSidRules = rules.filter((r) => !allowedSids.has(r.sid));
+  if (unexpectedSidRules.length > 0) {
+    failedChecks.push('UNEXPECTED_SID');
+  }
+
+  const insufficientRules = rules.filter(
+    (r) => allowedSids.has(r.sid) && r.type === 'Allow' && r.inherited === false && !isFullControlAllowRule(r)
+  );
+  if (insufficientRules.length > 0) {
+    failedChecks.push('INSUFFICIENT_RIGHTS');
+  }
+
+  const hasOwnerFullControl = rules.some((r) => r.sid === expectedOwnerSid && isFullControlAllowRule(r));
+  if (!hasOwnerFullControl) {
+    failedChecks.push('MISSING_OWNER_FULL_CONTROL');
+  }
+
+  const hasSystemFullControl = rules.some((r) => r.sid === SYSTEM_SID && isFullControlAllowRule(r));
+  if (!hasSystemFullControl) {
+    failedChecks.push('MISSING_SYSTEM_FULL_CONTROL');
+  }
+
+  if (failedChecks.length > 0) {
+    return {
+      status: ACL_STATUS.FAILED,
+      targetPath,
+      ownerSid: expectedOwnerSid,
+      observedOwnerSid: parsed.ownerSid,
+      protected: parsed.protected,
+      failedChecks,
+      unexpectedRules: [...denyRules, ...inheritedRules, ...unexpectedSidRules, ...insufficientRules],
+    };
+  }
+
+  return {
+    status: ACL_STATUS.VERIFIED,
+    targetPath,
+    ownerSid: expectedOwnerSid,
+    allowedSids: [expectedOwnerSid, SYSTEM_SID],
+    protected: true,
+    ruleCount: rules.length,
+  };
+}
+
 function verifyWindowsOwnerOnlyAcl(targetPath, expectedOwnerSid = null) {
   if (process.platform !== 'win32') {
     return { status: ACL_STATUS.UNKNOWN, targetPath, reason: 'Non-Windows platform' };
@@ -285,6 +391,7 @@ $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.Security
     sid = $_.IdentityReference.Value;
     type = $_.AccessControlType.ToString();
     rights = $_.FileSystemRights.ToString();
+    rightsMask = [int]$_.FileSystemRights;
     inherited = [bool]$_.IsInherited;
   }
 });
@@ -304,34 +411,7 @@ $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.Security
       return { status: ACL_STATUS.UNKNOWN, targetPath, ownerSid, reason: 'EMPTY_ACL_OUTPUT' };
     }
     const parsed = JSON.parse(raw);
-    const rules = Array.isArray(parsed.rules) ? parsed.rules : (parsed.rules ? [parsed.rules] : []);
-    const allowedSids = new Set([ownerSid, 'S-1-5-18']);
-    const hasProtectedInheritance = parsed.protected === true;
-    const ownerMatches = parsed.ownerSid === ownerSid;
-    const hasOwnerAllow = rules.some((r) => r.sid === ownerSid && r.type === 'Allow');
-    const unexpectedRules = rules.filter(
-      (r) => r.type !== 'Allow' || !allowedSids.has(r.sid) || r.inherited === true
-    );
-
-    if (!hasProtectedInheritance || !ownerMatches || !hasOwnerAllow || unexpectedRules.length > 0) {
-      return {
-        status: ACL_STATUS.FAILED,
-        targetPath,
-        ownerSid,
-        observedOwnerSid: parsed.ownerSid || null,
-        protected: hasProtectedInheritance,
-        unexpectedRules,
-      };
-    }
-
-    return {
-      status: ACL_STATUS.VERIFIED,
-      targetPath,
-      ownerSid,
-      allowedSids: [ownerSid, 'S-1-5-18'],
-      protected: true,
-      ruleCount: rules.length,
-    };
+    return evaluateWindowsAclPayload(parsed, ownerSid, targetPath);
   } catch (err) {
     return {
       status: ACL_STATUS.UNKNOWN,
@@ -342,6 +422,56 @@ $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.Security
   }
 }
 
+function restrictAndVerifyAuthDirAcl(authDir, expectedOwnerSid = null) {
+  if (process.platform !== 'win32') {
+    return { status: ACL_STATUS.UNKNOWN, targetPath: authDir, reason: 'Non-Windows platform' };
+  }
+  const ownerSid = expectedOwnerSid || getCurrentWindowsUserSid();
+  if (!ownerSid) {
+    return { status: ACL_STATUS.UNKNOWN, targetPath: authDir, reason: 'OWNER_SID_UNAVAILABLE' };
+  }
+  try {
+    execFileSync(
+      'icacls.exe',
+      [authDir, '/inheritance:r', '/grant:r', `*${ownerSid}:(OI)(CI)(F)`, `*${SYSTEM_SID}:(OI)(CI)(F)`],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+    );
+  } catch (err) {
+    return {
+      status: ACL_STATUS.FAILED,
+      targetPath: authDir,
+      ownerSid,
+      reason: err ? err.message : 'ICACLS_DIR_FAILED',
+    };
+  }
+  return verifyWindowsOwnerOnlyAcl(authDir, ownerSid);
+}
+
+function restrictAndVerifyAuthFileOnlyAcl(authFilePath, expectedOwnerSid = null) {
+  if (process.platform !== 'win32') {
+    return { status: ACL_STATUS.UNKNOWN, targetPath: authFilePath, reason: 'Non-Windows platform' };
+  }
+  const ownerSid = expectedOwnerSid || getCurrentWindowsUserSid();
+  if (!ownerSid) {
+    return { status: ACL_STATUS.UNKNOWN, targetPath: authFilePath, reason: 'OWNER_SID_UNAVAILABLE' };
+  }
+  try {
+    execFileSync(
+      'icacls.exe',
+      [authFilePath, '/inheritance:r', '/grant:r', `*${ownerSid}:(F)`, `*${SYSTEM_SID}:(F)`],
+      { encoding: 'utf8', windowsHide: true, timeout: 8000 }
+    );
+  } catch (err) {
+    return {
+      status: ACL_STATUS.FAILED,
+      targetPath: authFilePath,
+      ownerSid,
+      reason: err ? err.message : 'ICACLS_FILE_FAILED',
+    };
+  }
+  return verifyWindowsOwnerOnlyAcl(authFilePath, ownerSid);
+}
+
 function restrictAndVerifyAuthFileAcl({ authDir, authFilePath } = {}) {
   if (process.platform !== 'win32') {
     return { status: ACL_STATUS.UNKNOWN, dirVerified: false, fileVerified: false, reason: 'Non-Windows platform' };
@@ -350,29 +480,9 @@ function restrictAndVerifyAuthFileAcl({ authDir, authFilePath } = {}) {
   if (!ownerSid) {
     return { status: ACL_STATUS.UNKNOWN, dirVerified: false, fileVerified: false, reason: 'OWNER_SID_UNAVAILABLE' };
   }
-  try {
-    execFileSync(
-      'icacls.exe',
-      [authDir, '/inheritance:r', '/grant:r', `*${ownerSid}:(OI)(CI)(F)`, '*S-1-5-18:(OI)(CI)(F)'],
-      { encoding: 'utf8', windowsHide: true, timeout: 8000 }
-    );
-    execFileSync(
-      'icacls.exe',
-      [authFilePath, '/inheritance:r', '/grant:r', `*${ownerSid}:(F)`, '*S-1-5-18:(F)'],
-      { encoding: 'utf8', windowsHide: true, timeout: 8000 }
-    );
-  } catch (err) {
-    return {
-      status: ACL_STATUS.FAILED,
-      ownerSid,
-      dirVerified: false,
-      fileVerified: false,
-      reason: err ? err.message : 'ICACLS_FAILED',
-    };
-  }
 
-  const dirCheck = verifyWindowsOwnerOnlyAcl(authDir, ownerSid);
-  const fileCheck = verifyWindowsOwnerOnlyAcl(authFilePath, ownerSid);
+  const dirCheck = restrictAndVerifyAuthDirAcl(authDir, ownerSid);
+  const fileCheck = restrictAndVerifyAuthFileOnlyAcl(authFilePath, ownerSid);
 
   if (dirCheck.status === ACL_STATUS.FAILED || fileCheck.status === ACL_STATUS.FAILED) {
     return {
@@ -419,6 +529,8 @@ function createSidecarRunner({
   auditLogPath = '',
   admissionController,
   supervisor = null,
+  aclDirRestrictVerifyFn = restrictAndVerifyAuthDirAcl,
+  aclFileRestrictVerifyFn = restrictAndVerifyAuthFileOnlyAcl,
 } = {}) {
   if (!pythonPath) throw new Error('pythonPath is required');
   if (!hermesSrc) throw new Error('hermesSrc is required');
@@ -496,18 +608,52 @@ function createSidecarRunner({
 
     const authDir = path.join(hermesHome, 'rpc-auth');
     fs.mkdirSync(authDir, { recursive: true });
+
+    // R3-C: Restrict and verify the directory ACL BEFORE creating/writing the auth file.
+    const dirCheck = aclDirRestrictVerifyFn(authDir);
+    if (!dirCheck || dirCheck.status !== ACL_STATUS.VERIFIED) {
+      const status = (dirCheck && dirCheck.status) ? dirCheck.status : ACL_STATUS.UNKNOWN;
+      return {
+        ok: false,
+        reason: status === ACL_STATUS.UNKNOWN ? 'RPC_AUTH_DIR_ACL_UNKNOWN' : 'RPC_AUTH_DIR_ACL_FAILED',
+        authFileAcl: {
+          status,
+          dirVerified: false,
+          fileVerified: false,
+          dirCheck: dirCheck || null,
+          fileCheck: null,
+        },
+      };
+    }
+
     authFilePath = path.join(authDir, `.sidecar-rpc-auth-${sessionId}.json`);
     fs.writeFileSync(authFilePath, JSON.stringify({ sessionId, authToken }), { encoding: 'utf8', mode: 0o600 });
 
-    const authFileAcl = restrictAndVerifyAuthFileAcl({ authDir, authFilePath });
-    if (authFileAcl.status === ACL_STATUS.FAILED) {
+    const fileCheck = aclFileRestrictVerifyFn(authFilePath, dirCheck.ownerSid || null);
+    if (!fileCheck || fileCheck.status !== ACL_STATUS.VERIFIED) {
       cleanupAuthFile();
+      const status = (fileCheck && fileCheck.status) ? fileCheck.status : ACL_STATUS.UNKNOWN;
       return {
         ok: false,
-        reason: 'RPC_AUTH_ACL_FAILED',
-        authFileAcl,
+        reason: status === ACL_STATUS.UNKNOWN ? 'RPC_AUTH_FILE_ACL_UNKNOWN' : 'RPC_AUTH_FILE_ACL_FAILED',
+        authFileAcl: {
+          status,
+          dirVerified: true,
+          fileVerified: false,
+          dirCheck,
+          fileCheck: fileCheck || null,
+        },
       };
     }
+
+    const authFileAcl = {
+      status: ACL_STATUS.VERIFIED,
+      ownerSid: fileCheck.ownerSid || dirCheck.ownerSid || null,
+      dirVerified: true,
+      fileVerified: true,
+      dirCheck,
+      fileCheck,
+    };
 
     const effectiveAuditLog = (typeof auditLogPath === 'string' && auditLogPath.trim())
       ? auditLogPath.trim()
@@ -978,7 +1124,10 @@ module.exports = {
   ISOLATION_STATUS,
   ACL_STATUS,
   attachPostHandshakeLineReader,
+  evaluateWindowsAclPayload,
   verifyWindowsOwnerOnlyAcl,
+  restrictAndVerifyAuthDirAcl,
+  restrictAndVerifyAuthFileOnlyAcl,
   restrictAndVerifyAuthFileAcl,
   createAuthenticatedRpcServer,
   createSidecarRunner,

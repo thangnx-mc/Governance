@@ -7,7 +7,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 
 const {
   ACL_STATUS,
@@ -19,6 +19,7 @@ const {
   createMockCoreBridge,
   createResourceAdmissionController,
   createSidecarRunner,
+  evaluateWindowsAclPayload,
   restrictAndVerifyAuthFileAcl,
   verifyWindowsOwnerOnlyAcl,
 } = require('../src/index.js');
@@ -339,6 +340,180 @@ test('Windows Host Integration: R2-3 auth-file NTFS ACL restricts access to Owne
     // 3. Missing target reports UNKNOWN, never VERIFIED
     const missingCheck = verifyWindowsOwnerOnlyAcl(path.join(tmp, 'does-not-exist.json'));
     assert.equal(missingCheck.status, ACL_STATUS.UNKNOWN);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Windows Host Integration: R3-A verifyWindowsOwnerOnlyAcl rejects Owner Read-only, missing SYSTEM, SYSTEM Read-only, unexpected SID, Deny ACE, and malformed payloads', () => {
+  const tmp = createTempDir('gov-p2-3-r3a-');
+  const target = path.join(tmp, 'acl-probe.json');
+  fs.writeFileSync(target, '{"probe":true}', 'utf8');
+
+  const ownerSid = execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value'],
+    { encoding: 'utf8', windowsHide: true }
+  ).trim();
+
+  const applyIcacls = (args) => {
+    // Reset first to clear any previous test ACEs (including Deny/unexpected SIDs) before applying test ACL
+    execFileSync('icacls.exe', [target, '/reset'], { encoding: 'utf8', windowsHide: true });
+    execFileSync('icacls.exe', [target, '/inheritance:r', '/grant:r', `*${ownerSid}:(F)`, '*S-1-5-18:(F)'], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    if (args.length > 0) {
+      execFileSync('icacls.exe', [target, ...args], { encoding: 'utf8', windowsHide: true });
+    }
+  };
+
+  try {
+    // 1. Owner Read-only ACE + SYSTEM FullControl -> FAILED
+    applyIcacls(['/inheritance:r', '/grant:r', `*${ownerSid}:(R)`, '*S-1-5-18:(F)']);
+    const ownerReadOnly = verifyWindowsOwnerOnlyAcl(target, ownerSid);
+    assert.equal(ownerReadOnly.status, ACL_STATUS.FAILED);
+    assert.ok(ownerReadOnly.failedChecks.includes('INSUFFICIENT_RIGHTS'));
+    assert.ok(ownerReadOnly.failedChecks.includes('MISSING_OWNER_FULL_CONTROL'));
+
+    // 2. Missing SYSTEM ACE (Owner FullControl only) -> FAILED
+    applyIcacls(['/remove', '*S-1-5-18']);
+    const missingSys = verifyWindowsOwnerOnlyAcl(target, ownerSid);
+    assert.equal(missingSys.status, ACL_STATUS.FAILED);
+    assert.ok(missingSys.failedChecks.includes('MISSING_SYSTEM_FULL_CONTROL'));
+
+    // 3. SYSTEM Read-only ACE -> FAILED
+    applyIcacls(['/inheritance:r', '/grant:r', `*${ownerSid}:(F)`, '*S-1-5-18:(R)']);
+    const sysReadOnly = verifyWindowsOwnerOnlyAcl(target, ownerSid);
+    assert.equal(sysReadOnly.status, ACL_STATUS.FAILED);
+    assert.ok(sysReadOnly.failedChecks.includes('INSUFFICIENT_RIGHTS'));
+    assert.ok(sysReadOnly.failedChecks.includes('MISSING_SYSTEM_FULL_CONTROL'));
+
+    // 4. Unexpected SID (BUILTIN\Users S-1-5-32-545) -> FAILED
+    applyIcacls(['/inheritance:r', '/grant:r', `*${ownerSid}:(F)`, '*S-1-5-18:(F)', '*S-1-5-32-545:(R)']);
+    const unexpectedSid = verifyWindowsOwnerOnlyAcl(target, ownerSid);
+    assert.equal(unexpectedSid.status, ACL_STATUS.FAILED);
+    assert.ok(unexpectedSid.failedChecks.includes('UNEXPECTED_SID'));
+
+    // 5. Deny ACE (Everyone S-1-1-0 Deny Read) -> FAILED
+    applyIcacls(['/inheritance:r', '/grant:r', `*${ownerSid}:(F)`, '*S-1-5-18:(F)', '/deny', '*S-1-1-0:(R)']);
+    const denyAce = verifyWindowsOwnerOnlyAcl(target, ownerSid);
+    assert.equal(denyAce.status, ACL_STATUS.FAILED);
+    assert.ok(denyAce.failedChecks.includes('DENY_ACE_PRESENT'));
+
+    // 6. Valid Owner + SYSTEM FullControl -> VERIFIED
+    applyIcacls(['/inheritance:r', '/grant:r', `*${ownerSid}:(F)`, '*S-1-5-18:(F)']);
+    const validAcl = verifyWindowsOwnerOnlyAcl(target, ownerSid);
+    assert.equal(validAcl.status, ACL_STATUS.VERIFIED);
+
+    // 7. Malformed / missing ACL payloads -> UNKNOWN
+    assert.equal(evaluateWindowsAclPayload(null, ownerSid, target).status, ACL_STATUS.UNKNOWN);
+    assert.equal(evaluateWindowsAclPayload({ protected: true, ownerSid }, ownerSid, target).status, ACL_STATUS.UNKNOWN);
+    assert.equal(evaluateWindowsAclPayload({ protected: true, ownerSid, rules: [{ sid: ownerSid }] }, ownerSid, target).status, ACL_STATUS.UNKNOWN);
+  } finally {
+    try {
+      execFileSync('icacls.exe', [target, '/reset'], {
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+    } catch { /* ignore */ }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Unit Tests (Mocked): R3-B & R3-C createSidecarRunner fails closed on UNKNOWN/FAILED ACL without auth-file exposure or child launch', async () => {
+  const env = getIsolatedPythonEnv();
+  const tmp = createTempDir('gov-p2-3-r3bc-');
+  const hermesHome = path.join(tmp, 'hermes-home');
+  let supervisorStartCalled = false;
+  const mockSupervisor = {
+    getOwnedChild: () => null,
+    start: async () => {
+      supervisorStartCalled = true;
+      return { ok: true, pid: 1234 };
+    },
+    stop: async () => ({ outcome: 'CLEANUP_VERIFIED' }),
+    beforeWorkUnit: async () => ({ ok: true }),
+    getState: () => 'STOPPED',
+    getAuditLog: () => [],
+  };
+
+  try {
+    // 1. Directory ACL UNKNOWN -> no auth file created, no child spawned, no RPC server started
+    const dirUnknownRunner = createSidecarRunner({
+      pythonPath: env.pythonPath,
+      hermesSrc: env.hermesSrc,
+      hermesHome,
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      projectRoot: tmp,
+      allowedRoots: [tmp],
+      admissionController: createAdmittedController(),
+      supervisor: mockSupervisor,
+      aclDirRestrictVerifyFn: () => ({ status: ACL_STATUS.UNKNOWN, reason: 'OWNER_SID_UNAVAILABLE' }),
+    });
+    const r1 = await dirUnknownRunner.start();
+    assert.equal(r1.ok, false);
+    assert.equal(r1.reason, 'RPC_AUTH_DIR_ACL_UNKNOWN');
+    assert.equal(supervisorStartCalled, false);
+    assert.equal(dirUnknownRunner.getRpcPort(), null);
+    assert.deepEqual(fs.readdirSync(path.join(hermesHome, 'rpc-auth')), []);
+
+    // 2. Directory ACL FAILED -> no auth file created, no child spawned
+    const dirFailedRunner = createSidecarRunner({
+      pythonPath: env.pythonPath,
+      hermesSrc: env.hermesSrc,
+      hermesHome,
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      projectRoot: tmp,
+      allowedRoots: [tmp],
+      admissionController: createAdmittedController(),
+      supervisor: mockSupervisor,
+      aclDirRestrictVerifyFn: () => ({ status: ACL_STATUS.FAILED, failedChecks: ['UNEXPECTED_SID'] }),
+    });
+    const r2 = await dirFailedRunner.start();
+    assert.equal(r2.ok, false);
+    assert.equal(r2.reason, 'RPC_AUTH_DIR_ACL_FAILED');
+    assert.equal(supervisorStartCalled, false);
+    assert.deepEqual(fs.readdirSync(path.join(hermesHome, 'rpc-auth')), []);
+
+    // 3. File ACL UNKNOWN -> temporary auth file deleted, no child spawned
+    const fileUnknownRunner = createSidecarRunner({
+      pythonPath: env.pythonPath,
+      hermesSrc: env.hermesSrc,
+      hermesHome,
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      projectRoot: tmp,
+      allowedRoots: [tmp],
+      admissionController: createAdmittedController(),
+      supervisor: mockSupervisor,
+      aclDirRestrictVerifyFn: () => ({ status: ACL_STATUS.VERIFIED, ownerSid: 'S-1-5-21-1-2-3-1001' }),
+      aclFileRestrictVerifyFn: () => ({ status: ACL_STATUS.UNKNOWN, reason: 'EMPTY_ACL_OUTPUT' }),
+    });
+    const r3 = await fileUnknownRunner.start();
+    assert.equal(r3.ok, false);
+    assert.equal(r3.reason, 'RPC_AUTH_FILE_ACL_UNKNOWN');
+    assert.equal(supervisorStartCalled, false);
+    assert.equal(fileUnknownRunner.getRpcPort(), null);
+    assert.deepEqual(fs.readdirSync(path.join(hermesHome, 'rpc-auth')), []);
+
+    // 4. File ACL FAILED -> temporary auth file deleted, no child spawned
+    const fileFailedRunner = createSidecarRunner({
+      pythonPath: env.pythonPath,
+      hermesSrc: env.hermesSrc,
+      hermesHome,
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      projectRoot: tmp,
+      allowedRoots: [tmp],
+      admissionController: createAdmittedController(),
+      supervisor: mockSupervisor,
+      aclDirRestrictVerifyFn: () => ({ status: ACL_STATUS.VERIFIED, ownerSid: 'S-1-5-21-1-2-3-1001' }),
+      aclFileRestrictVerifyFn: () => ({ status: ACL_STATUS.FAILED, failedChecks: ['INSUFFICIENT_RIGHTS'] }),
+    });
+    const r4 = await fileFailedRunner.start();
+    assert.equal(r4.ok, false);
+    assert.equal(r4.reason, 'RPC_AUTH_FILE_ACL_FAILED');
+    assert.equal(supervisorStartCalled, false);
+    assert.deepEqual(fs.readdirSync(path.join(hermesHome, 'rpc-auth')), []);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
