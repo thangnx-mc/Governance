@@ -1,9 +1,11 @@
 # GOV-DOC-SYNC-01 — Documentation Reconciliation Report
 
-**Task ID:** `GOV-DOC-SYNC-01` (with `R1` Review Remediation)  
+**Task ID:** `GOV-DOC-SYNC-01` (with `R1` Review Remediation & `R2` Metadata Correction)  
 **Task Type:** Documentation Audit, Architecture Reconciliation, Planning Update (Documentation-Only)  
-**Baseline Commit:** `497c23291e9c418aa2eba8e5660915a4d02be2d6` (Initial `0af8cfb95ef9ee43fd4594ee1c52b267864cf21a`; `R1` Baseline: `0af8cfb95ef9ee43fd4594ee1c52b267864cf21a`)  
-**Final Commit:** `HEAD` on `main` (parent `0af8cfb95ef9ee43fd4594ee1c52b267864cf21a`)  
+**Original `GOV-DOC-SYNC-01` Baseline:** `497c23291e9c418aa2eba8e5660915a4d02be2d6`  
+**Original `GOV-DOC-SYNC-01` Result / `R1` Baseline:** `0af8cfb95ef9ee43fd4594ee1c52b267864cf21a`  
+**`R1` Result / `R2` Baseline:** `bbfc8ec4d9195797a780e8cb2ff026679ee4f26b`  
+**Final Commit (`R2`):** `HEAD` on `main` (parent `bbfc8ec4d9195797a780e8cb2ff026679ee4f26b`)  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Executor:** Antigravity Desktop Agent  
 **Date:** `2026-12-19`  
