@@ -4,12 +4,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
 const {
   APPROVED_TOOLS,
+  AUDIT_MODES,
+  AUDIT_SCOPE,
+  createAuthenticatedRpcServer,
   createMockCoreBridge,
   createResourceAdmissionController,
   createSidecarRunner,
@@ -120,11 +124,145 @@ test('Unit Tests (Mocked): mock-core-bridge.js enforces 9-tool allowlist, path-j
   // 6. Durable JSONL audit log persisted for every call
   const lines = fs.readFileSync(auditLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(lines.length >= 20);
-  assert.ok(lines.some((l) => l.decision === 'ALLOWED' && l.tool === 'gov_task_submit_inbox'));
+  assert.ok(lines.some((l) => l.decision === 'ALLOWED' && l.tool === 'gov_task_submit_inbox' && l.auditMode === AUDIT_MODES.PERSISTENT && l.auditScope === AUDIT_SCOPE));
   assert.ok(lines.some((l) => l.decision === 'DENIED' && l.reasonCode === 'FORBIDDEN_ACTION'));
   assert.ok(lines.some((l) => l.decision === 'ERROR' && l.reasonCode === 'INVALID_JSON'));
 
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('Unit Tests (Mocked): R1-B explicit audit durability requires valid path, distinguishes MEMORY_ONLY_TEST, and fails closed on write/fsync errors', () => {
+  const tmp = createTempDir('gov-p2-3-r1b-');
+
+  // 1. Default PERSISTENT mode rejects missing auditLogPath
+  assert.throws(
+    () => createMockCoreBridge({ projectRoot: tmp }),
+    /AUDIT_LOG_PATH_REQUIRED/
+  );
+
+  // 2. PERSISTENT mode rejects directory path
+  assert.throws(
+    () => createMockCoreBridge({ projectRoot: tmp, auditLogPath: tmp }),
+    /AUDIT_LOG_PATH_INVALID/
+  );
+
+  // 3. Explicit MEMORY_ONLY_TEST mode succeeds and tags non-production scope
+  const memBridge = createMockCoreBridge({
+    projectRoot: tmp,
+    auditMode: AUDIT_MODES.MEMORY_ONLY_TEST,
+  });
+  const memRes = memBridge.handleRpcLine(JSON.stringify({ id: 1, method: 'gov_project_list' }));
+  assert.equal(memRes.result.auditMode, AUDIT_MODES.MEMORY_ONLY_TEST);
+  assert.equal(memRes.result.auditScope, AUDIT_SCOPE);
+
+  // 4. Injected fsync/write failure fails closed and rolls back gov_task_submit_inbox
+  const eioBridge = createMockCoreBridge({
+    projectRoot: tmp,
+    auditMode: AUDIT_MODES.PERSISTENT,
+    auditLogPath: path.join(tmp, 'will-fail.jsonl'),
+    appendDurableFn: () => {
+      const err = new Error('Simulated fsync EIO');
+      err.code = 'EIO';
+      throw err;
+    },
+  });
+  const failRes = eioBridge.handleRpcLine(JSON.stringify({
+    id: 2,
+    method: 'gov_task_submit_inbox',
+    params: { projectId: 'governance', title: 'Should rollback', description: 'Must not commit', idempotencyKey: 'rb-1' },
+  }));
+  assert.equal(failRes.error.data.reasonCode, 'AUDIT_PERSISTENCE_FAILED');
+  assert.equal(failRes.error.data.errorCode, 'EIO');
+  assert.equal(eioBridge.getTasks().length, 0);
+
+  // 5. Real unwritable path (parent is a regular file) fails closed and rolls back
+  const blockingFile = path.join(tmp, 'not-a-dir');
+  fs.writeFileSync(blockingFile, 'x', 'utf8');
+  const badPathBridge = createMockCoreBridge({
+    projectRoot: tmp,
+    auditMode: AUDIT_MODES.PERSISTENT,
+    auditLogPath: path.join(blockingFile, 'audit.jsonl'),
+  });
+  const badPathRes = badPathBridge.handleRpcLine(JSON.stringify({
+    id: 3,
+    method: 'gov_task_submit_inbox',
+    params: { projectId: 'governance', title: 'Should rollback 2', description: 'Must not commit', idempotencyKey: 'rb-2' },
+  }));
+  assert.equal(badPathRes.error.data.reasonCode, 'AUDIT_PERSISTENCE_FAILED');
+  assert.equal(badPathBridge.getTasks().length, 0);
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test('Unit Tests (Loopback): R1-A createAuthenticatedRpcServer rejects premature, spoofed, timed-out, and duplicate/replayed connections', async () => {
+  let armed = false;
+  let authedCount = 0;
+  const rpc = createAuthenticatedRpcServer({
+    sessionId: 'sess-123',
+    authToken: 'secret-token-abc',
+    handshakeTimeoutMs: 250,
+    isArmedFn: () => armed,
+    onAuthenticated: () => { authedCount += 1; },
+  });
+  const port = await rpc.listen();
+
+  const connectAndSend = (payload) => new Promise((resolve) => {
+    const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+      if (payload !== null) {
+        sock.write(payload);
+      }
+    });
+    let data = '';
+    sock.on('data', (d) => { data += d.toString('utf8'); });
+    sock.on('close', () => resolve(data.trim()));
+    sock.on('error', () => resolve(data.trim()));
+  });
+
+  try {
+    // 1. Premature connection before armed
+    const prematureResp = await connectAndSend(`${JSON.stringify({ method: 'hello', sessionId: 'sess-123', authToken: 'secret-token-abc' })}\n`);
+    assert.match(prematureResp, /RPC_NOT_ARMED/);
+    assert.equal(rpc.isAuthenticated(), false);
+
+    armed = true;
+
+    // 2. Spoofed wrong token
+    const badResp = await connectAndSend(`${JSON.stringify({ method: 'hello', sessionId: 'sess-123', authToken: 'wrong-token' })}\n`);
+    assert.match(badResp, /RPC_AUTH_INVALID_CREDENTIALS/);
+    assert.equal(rpc.isAuthenticated(), false);
+
+    // 3. Handshake timeout (no newline sent)
+    const timeoutResp = await connectAndSend(null);
+    assert.match(timeoutResp, /RPC_AUTH_TIMEOUT/);
+    assert.equal(rpc.isAuthenticated(), false);
+
+    // 4. Legitimate client still succeeds after spoofed attempts
+    const validSock = net.createConnection({ host: '127.0.0.1', port }, () => {
+      validSock.write(`${JSON.stringify({ method: 'hello', sessionId: 'sess-123', authToken: 'secret-token-abc', pid: 9999 })}\n`);
+    });
+    const ackLine = await new Promise((resolve) => {
+      validSock.once('data', (d) => resolve(d.toString('utf8').trim()));
+    });
+    assert.deepEqual(JSON.parse(ackLine), { ok: true, authenticated: true });
+    assert.equal(rpc.isAuthenticated(), true);
+    assert.equal(authedCount, 1);
+
+    // 5. Replay / duplicate connection with exact valid token is rejected
+    const replayResp = await connectAndSend(`${JSON.stringify({ method: 'hello', sessionId: 'sess-123', authToken: 'secret-token-abc' })}\n`);
+    assert.match(replayResp, /RPC_AUTH_ALREADY_CONSUMED/);
+    assert.equal(authedCount, 1);
+
+    const events = rpc.getAuthLog().map((e) => e.event);
+    assert.ok(events.includes('RPC_AUTH_REJECTED_PREMATURE'));
+    assert.ok(events.includes('RPC_AUTH_REJECTED_INVALID'));
+    assert.ok(events.includes('RPC_AUTH_TIMEOUT'));
+    assert.ok(events.includes('RPC_AUTHENTICATED'));
+    assert.ok(events.includes('RPC_AUTH_REJECTED_REPLAY_OR_DUPLICATE'));
+
+    validSock.destroy();
+  } finally {
+    rpc.close();
+  }
 });
 
 test('Windows Host Integration: governance_hermes_sidecar.py rejects non-loopback base_url at startup', () => {
@@ -276,6 +414,23 @@ test('Windows Host Integration: sealed 9-tool registry, loopback sys.addaudithoo
   try {
     const startRes = await runner.start({ timeoutMs: 45000 });
     assert.equal(startRes.ok, true);
+    assert.equal(startRes.rpcAuthenticated, true);
+    assert.ok(runner.getRpcAuthLog().some((e) => e.event === 'RPC_AUTHENTICATED'));
+    // Single-use auth file must be deleted after handshake
+    const leftoverAuthFiles = fs.readdirSync(path.join(tmp, 'hermes-home')).filter((f) => f.startsWith('.sidecar-rpc-auth-'));
+    assert.equal(leftoverAuthFiles.length, 0);
+
+    // Spoofed localhost client attempting to connect after sidecar authenticated must be rejected
+    const spoofResp = await new Promise((resolve) => {
+      const s = net.createConnection({ host: '127.0.0.1', port: runner.getRpcPort() }, () => {
+        s.write(`${JSON.stringify({ method: 'hello', sessionId: 'spoof', authToken: 'spoof' })}\n`);
+      });
+      let out = '';
+      s.on('data', (d) => { out += d.toString('utf8'); });
+      s.on('close', () => resolve(out.trim()));
+      s.on('error', () => resolve(out.trim()));
+    });
+    assert.match(spoofResp, /RPC_AUTH_ALREADY_CONSUMED/);
 
     // 1. Inspect containment state
     const stateRes = await runner.callRpc('inspect_state');

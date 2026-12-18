@@ -8,11 +8,13 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const {
+  ISOLATION_STATUS,
   PROCESS_INSPECT_STATUS,
   CLEANUP_OUTCOMES,
   defaultInspectProcessWindows,
   createResourceAdmissionController,
   createSidecarRunner,
+  normalizeIsolationProbeResult,
   evaluateWindowsOsIsolation,
 } = require('../src/index.js');
 
@@ -173,12 +175,56 @@ test('Windows Host Integration: forced parent SIGKILL cleans up Job Object Pytho
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-test('Windows Host Integration: evaluateWindowsOsIsolation reports honest Low-Integrity Restricted Token status', () => {
+test('Unit Tests (Mocked): R1-C normalizeIsolationProbeResult never reports PASS unless Low-IL and NO_WRITE_UP are both verified', () => {
+  const incompatible = normalizeIsolationProbeResult({ processCreated: false, win32Error: 1314 });
+  assert.equal(incompatible.status, ISOLATION_STATUS.INCOMPATIBLE);
+  assert.equal(incompatible.restrictionVerified, false);
+
+  const unknown = normalizeIsolationProbeResult({ processCreated: true, exitCode: 0, childPayload: null });
+  assert.equal(unknown.status, ISOLATION_STATUS.UNKNOWN);
+  assert.equal(unknown.restrictionVerified, false);
+
+  const incompleteWrite = normalizeIsolationProbeResult({
+    processCreated: true,
+    exitCode: 0,
+    childPayload: { integrityRid: 0x1000, integrityLevel: 'LOW', writeBlocked: false },
+    sentinelUnmodified: false,
+  });
+  assert.equal(incompleteWrite.status, ISOLATION_STATUS.INCOMPLETE);
+  assert.equal(incompleteWrite.restrictionVerified, false);
+
+  const incompleteIl = normalizeIsolationProbeResult({
+    processCreated: true,
+    exitCode: 0,
+    childPayload: { integrityRid: 0x2000, integrityLevel: 'OTHER', writeBlocked: true },
+    sentinelUnmodified: true,
+  });
+  assert.equal(incompleteIl.status, ISOLATION_STATUS.INCOMPLETE);
+  assert.equal(incompleteIl.restrictionVerified, false);
+
+  const verified = normalizeIsolationProbeResult({
+    processCreated: true,
+    exitCode: 0,
+    childPayload: { integrityRid: 0x1000, integrityLevel: 'LOW', writeBlocked: true, writeErrorCode: 13 },
+    sentinelUnmodified: true,
+  });
+  assert.equal(verified.status, ISOLATION_STATUS.PASS);
+  assert.equal(verified.restrictionVerified, true);
+  assert.equal(verified.observedIntegrityRid, 4096);
+});
+
+test('Windows Host Integration: R1-C evaluateWindowsOsIsolation verifies Low-Integrity (0x1000) and NO_WRITE_UP sentinel denial', () => {
   const env = getIsolatedPythonEnv();
   assert.ok(env.available, 'Isolated Phase B Python 3.14 venv and hermes-src must exist');
 
   const res = evaluateWindowsOsIsolation({ pythonPath: env.pythonPath });
   assert.equal(res.mechanism, 'WINDOWS_LOW_INTEGRITY_RESTRICTED_TOKEN');
-  assert.ok(['PASS', 'FAIL', 'INCOMPATIBLE'].includes(res.status));
-  assert.equal(res.status, 'PASS');
+  assert.equal(res.processCreated, true);
+  assert.equal(res.integrityLevelVerified, true);
+  assert.equal(res.observedIntegrityRid, 0x1000);
+  assert.equal(res.observedIntegrityLevel, 'LOW');
+  assert.equal(res.writeUpBlockedVerified, true);
+  assert.equal(res.sentinelUnmodified, true);
+  assert.equal(res.restrictionVerified, true);
+  assert.equal(res.status, ISOLATION_STATUS.PASS);
 });

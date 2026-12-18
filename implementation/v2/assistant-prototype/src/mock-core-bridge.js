@@ -8,6 +8,13 @@ const MAX_IPC_BYTES = 64 * 1024;
 const MAX_DOC_READ_BYTES = 32 * 1024;
 const MAX_DOC_LIST_ENTRIES = 200;
 
+const AUDIT_MODES = Object.freeze({
+  PERSISTENT: 'PERSISTENT',
+  MEMORY_ONLY_TEST: 'MEMORY_ONLY_TEST',
+});
+
+const AUDIT_SCOPE = 'MOCK_CORE_BRIDGE_NON_PRODUCTION';
+
 const TOOL_TO_ACTION = Object.freeze({
   gov_project_list: 'project.list',
   gov_project_summary: 'project.summary',
@@ -97,12 +104,28 @@ function appendDurableJsonl(auditLogPath, record) {
 function createMockCoreBridge({
   projectRoot = process.cwd(),
   allowedReadRoots = null,
+  auditMode = AUDIT_MODES.PERSISTENT,
   auditLogPath = null,
+  appendDurableFn = appendDurableJsonl,
   seedProjects = null,
   seedTasks = null,
   seedEvidence = null,
   systemHealth = null,
 } = {}) {
+  if (auditMode !== AUDIT_MODES.PERSISTENT && auditMode !== AUDIT_MODES.MEMORY_ONLY_TEST) {
+    throw new Error(`INVALID_AUDIT_MODE: ${auditMode}`);
+  }
+  const normalizedAuditPath = typeof auditLogPath === 'string' && auditLogPath.trim()
+    ? auditLogPath.trim()
+    : null;
+  if (auditMode === AUDIT_MODES.PERSISTENT) {
+    if (!normalizedAuditPath) {
+      throw new Error('AUDIT_LOG_PATH_REQUIRED: persistent audit mode requires auditLogPath');
+    }
+    if (fs.existsSync(normalizedAuditPath) && fs.statSync(normalizedAuditPath).isDirectory()) {
+      throw new Error('AUDIT_LOG_PATH_INVALID: auditLogPath cannot be a directory');
+    }
+  }
   const canonicalProjectRoot = fs.realpathSync(projectRoot);
   const rawRoots = Array.isArray(allowedReadRoots) && allowedReadRoots.length > 0
     ? allowedReadRoots
@@ -152,13 +175,40 @@ function createMockCoreBridge({
   function writeAudit(entry) {
     const record = {
       timestampUtc: new Date().toISOString(),
+      auditMode,
+      auditScope: AUDIT_SCOPE,
       ...entry,
     };
-    memoryAuditLog.push(record);
-    if (auditLogPath) {
-      appendDurableJsonl(auditLogPath, record);
+    if (auditMode === AUDIT_MODES.PERSISTENT) {
+      try {
+        appendDurableFn(normalizedAuditPath, record);
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: (err && err.code) ? String(err.code) : 'AUDIT_WRITE_FAILED',
+          message: err ? err.message : 'Durable audit write failed',
+        };
+      }
     }
-    return record;
+    memoryAuditLog.push(record);
+    return { ok: true, record };
+  }
+
+  function auditFailureResponse(requestId, auditRes) {
+    return {
+      jsonrpc: '2.0',
+      id: requestId,
+      error: {
+        code: -32099,
+        message: 'AUDIT_PERSISTENCE_FAILED',
+        data: {
+          reasonCode: 'AUDIT_PERSISTENCE_FAILED',
+          auditMode,
+          auditScope: AUDIT_SCOPE,
+          errorCode: auditRes.errorCode,
+        },
+      },
+    };
   }
 
   function validateReadableFile(requestedPath) {
@@ -426,6 +476,11 @@ function createMockCoreBridge({
         idempotencyMap.set(idempotencyKey, created);
         return {
           ok: true,
+          rollback: () => {
+            const idx = tasks.indexOf(created);
+            if (idx !== -1) tasks.splice(idx, 1);
+            idempotencyMap.delete(idempotencyKey);
+          },
           data: {
             deduplicated: false,
             task: { ...created },
@@ -440,7 +495,7 @@ function createMockCoreBridge({
 
   function handleRpcLine(rawLine) {
     if (typeof rawLine !== 'string') {
-      const audit = writeAudit({
+      const auditRes = writeAudit({
         requestId: null,
         tool: null,
         action: null,
@@ -448,15 +503,16 @@ function createMockCoreBridge({
         reasonCode: 'INVALID_REQUEST',
         argsSummary: null,
       });
+      if (!auditRes.ok) return auditFailureResponse(null, auditRes);
       return {
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32600, message: 'INVALID_REQUEST', data: { reasonCode: 'INVALID_REQUEST', auditTimestamp: audit.timestampUtc } },
+        error: { code: -32600, message: 'INVALID_REQUEST', data: { reasonCode: 'INVALID_REQUEST', auditTimestamp: auditRes.record.timestampUtc } },
       };
     }
 
     if (Buffer.byteLength(rawLine, 'utf8') > MAX_IPC_BYTES) {
-      const audit = writeAudit({
+      const auditRes = writeAudit({
         requestId: null,
         tool: null,
         action: null,
@@ -464,10 +520,11 @@ function createMockCoreBridge({
         reasonCode: 'PAYLOAD_TOO_LARGE',
         argsSummary: { bytes: Buffer.byteLength(rawLine, 'utf8') },
       });
+      if (!auditRes.ok) return auditFailureResponse(null, auditRes);
       return {
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32600, message: 'PAYLOAD_TOO_LARGE', data: { reasonCode: 'PAYLOAD_TOO_LARGE', auditTimestamp: audit.timestampUtc } },
+        error: { code: -32600, message: 'PAYLOAD_TOO_LARGE', data: { reasonCode: 'PAYLOAD_TOO_LARGE', auditTimestamp: auditRes.record.timestampUtc } },
       };
     }
 
@@ -475,7 +532,7 @@ function createMockCoreBridge({
     try {
       req = JSON.parse(rawLine);
     } catch {
-      const audit = writeAudit({
+      const auditRes = writeAudit({
         requestId: null,
         tool: null,
         action: null,
@@ -483,15 +540,16 @@ function createMockCoreBridge({
         reasonCode: 'INVALID_JSON',
         argsSummary: null,
       });
+      if (!auditRes.ok) return auditFailureResponse(null, auditRes);
       return {
         jsonrpc: '2.0',
         id: null,
-        error: { code: -32700, message: 'INVALID_JSON', data: { reasonCode: 'INVALID_JSON', auditTimestamp: audit.timestampUtc } },
+        error: { code: -32700, message: 'INVALID_JSON', data: { reasonCode: 'INVALID_JSON', auditTimestamp: auditRes.record.timestampUtc } },
       };
     }
 
     if (!req || typeof req !== 'object' || Array.isArray(req) || req.id === undefined || typeof req.method !== 'string') {
-      const audit = writeAudit({
+      const auditRes = writeAudit({
         requestId: req && req.id !== undefined ? req.id : null,
         tool: null,
         action: null,
@@ -499,10 +557,11 @@ function createMockCoreBridge({
         reasonCode: 'INVALID_REQUEST',
         argsSummary: null,
       });
+      if (!auditRes.ok) return auditFailureResponse(req && req.id !== undefined ? req.id : null, auditRes);
       return {
         jsonrpc: '2.0',
         id: req && req.id !== undefined ? req.id : null,
-        error: { code: -32600, message: 'INVALID_REQUEST', data: { reasonCode: 'INVALID_REQUEST', auditTimestamp: audit.timestampUtc } },
+        error: { code: -32600, message: 'INVALID_REQUEST', data: { reasonCode: 'INVALID_REQUEST', auditTimestamp: auditRes.record.timestampUtc } },
       };
     }
 
@@ -518,7 +577,7 @@ function createMockCoreBridge({
       : params;
 
     if (FORBIDDEN_ACTIONS.includes(toolName) || FORBIDDEN_ACTIONS.includes(method)) {
-      const audit = writeAudit({
+      const auditRes = writeAudit({
         requestId,
         tool: toolName,
         action: toolName,
@@ -526,19 +585,20 @@ function createMockCoreBridge({
         reasonCode: 'FORBIDDEN_ACTION',
         argsSummary: redactArgsSummary(toolArgs),
       });
+      if (!auditRes.ok) return auditFailureResponse(requestId, auditRes);
       return {
         jsonrpc: '2.0',
         id: requestId,
         error: {
           code: -32001,
           message: `FORBIDDEN_ACTION: ${toolName}`,
-          data: { reasonCode: 'FORBIDDEN_ACTION', auditTimestamp: audit.timestampUtc },
+          data: { reasonCode: 'FORBIDDEN_ACTION', auditTimestamp: auditRes.record.timestampUtc },
         },
       };
     }
 
     if (!Object.prototype.hasOwnProperty.call(TOOL_TO_ACTION, toolName)) {
-      const audit = writeAudit({
+      const auditRes = writeAudit({
         requestId,
         tool: toolName,
         action: null,
@@ -546,13 +606,14 @@ function createMockCoreBridge({
         reasonCode: 'UNKNOWN_TOOL',
         argsSummary: redactArgsSummary(toolArgs),
       });
+      if (!auditRes.ok) return auditFailureResponse(requestId, auditRes);
       return {
         jsonrpc: '2.0',
         id: requestId,
         error: {
           code: -32601,
           message: `UNKNOWN_TOOL: ${toolName}`,
-          data: { reasonCode: 'UNKNOWN_TOOL', auditTimestamp: audit.timestampUtc },
+          data: { reasonCode: 'UNKNOWN_TOOL', auditTimestamp: auditRes.record.timestampUtc },
         },
       };
     }
@@ -560,7 +621,7 @@ function createMockCoreBridge({
     const action = TOOL_TO_ACTION[toolName];
     const result = executeTool(toolName, toolArgs);
     if (!result.ok) {
-      const audit = writeAudit({
+      const auditRes = writeAudit({
         requestId,
         tool: toolName,
         action,
@@ -568,18 +629,19 @@ function createMockCoreBridge({
         reasonCode: result.code,
         argsSummary: redactArgsSummary(toolArgs),
       });
+      if (!auditRes.ok) return auditFailureResponse(requestId, auditRes);
       return {
         jsonrpc: '2.0',
         id: requestId,
         error: {
           code: -32002,
           message: `${result.code}: ${result.message}`,
-          data: { reasonCode: result.code, auditTimestamp: audit.timestampUtc },
+          data: { reasonCode: result.code, auditTimestamp: auditRes.record.timestampUtc },
         },
       };
     }
 
-    const audit = writeAudit({
+    const auditRes = writeAudit({
       requestId,
       tool: toolName,
       action,
@@ -587,6 +649,12 @@ function createMockCoreBridge({
       reasonCode: 'OK',
       argsSummary: redactArgsSummary(toolArgs),
     });
+    if (!auditRes.ok) {
+      if (typeof result.rollback === 'function') {
+        result.rollback();
+      }
+      return auditFailureResponse(requestId, auditRes);
+    }
 
     return {
       jsonrpc: '2.0',
@@ -595,7 +663,9 @@ function createMockCoreBridge({
         ok: true,
         tool: toolName,
         action,
-        auditRef: audit.timestampUtc,
+        auditMode,
+        auditScope: AUDIT_SCOPE,
+        auditRef: auditRes.record.timestampUtc,
         data: result.data,
       },
     };
@@ -610,6 +680,7 @@ function createMockCoreBridge({
 
 function runStdioBridgeCli() {
   const projectRoot = process.env.GOV_BRIDGE_PROJECT_ROOT || process.cwd();
+  const auditMode = process.env.GOV_BRIDGE_AUDIT_MODE || AUDIT_MODES.PERSISTENT;
   const auditLogPath = process.env.GOV_BRIDGE_AUDIT_LOG || null;
   const rootsRaw = process.env.GOV_BRIDGE_ALLOWED_ROOTS || '';
   const allowedReadRoots = rootsRaw
@@ -619,6 +690,7 @@ function runStdioBridgeCli() {
   const bridge = createMockCoreBridge({
     projectRoot,
     allowedReadRoots,
+    auditMode,
     auditLogPath,
   });
 
@@ -641,6 +713,8 @@ if (require.main === module) {
 module.exports = {
   MAX_IPC_BYTES,
   MAX_DOC_READ_BYTES,
+  AUDIT_MODES,
+  AUDIT_SCOPE,
   TOOL_TO_ACTION,
   APPROVED_TOOLS,
   FORBIDDEN_ACTIONS,

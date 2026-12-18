@@ -1,7 +1,8 @@
 # GOV-P2-3 Phase B — Bounded Hermes Sidecar Prototype Report
 
-**Task ID:** `GOV-P2-3` (Phase B Execution & Pivot Evaluation)  
+**Task ID:** `GOV-P2-3` (Phase B Execution, R1 Remediation & Pivot Evaluation)  
 **Baseline Commit (Accepted Phase A):** `74f83175a663cea52883eac44fb624f63157c24b`  
+**Phase B Initial Commit:** `e781b438e65f54bcaac8e4e1b091eb91a857c357`  
 **Plan Reference:** `reports/research/GOV-P2-3-PROTOTYPE-PLAN.md` (`R1`, `dbd9dc14f6a732d19bfc9fc5340208d9eb034cef`)  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-18`  
@@ -14,14 +15,21 @@
 
 Phase B implemented and empirically tested the locked-down Hermes Agent sidecar prototype (`mock-core-bridge.js`, `governance_hermes_sidecar.py`, and `sidecar-runner.js`) against pinned `NousResearch/hermes-agent@bdec71028897427c0ac284bfadabf0449737725c` (`v1.0.6`, `MIT`) in an isolated Python `3.14.6` `uv` environment under `%LOCALAPPDATA%\Governance\v2\assistant-prototype\`.
 
-All Phase A + Phase B automated tests (`32/32`), existing V2 Node regressions (`59/59`), and `.NET 10` Desktop tests (`5/5`) **PASS**.
+**Important Scope & Completeness Clarifications:**
+- **Mock Core Bridge Only:** Phase B used the isolated **mock Core Bridge** (`mock-core-bridge.js`, tagged `auditScope: "MOCK_CORE_BRIDGE_NON_PRODUCTION"`), **NOT** production Governance Core or production Core audit.
+- **Step P4 Live Inference Incomplete:** Live `llama-server.exe` inference and Phase B Step P4 empirical model measurements remain **incomplete** (`UNKNOWN (RESOURCE_BLOCKED)`) because live host `GPU_Q4` admission returned **`RESOURCE_BLOCKED`** (`physicalAvailRam: 1,239.6 MiB < 1,800 MiB` provisional hard minimum). Per Requirement #7 and the approved plan, the Resource Admission Controller was **not** bypassed and **no** model weights or `llama.cpp` binaries were downloaded.
+
+All Phase A + Phase B automated tests (`35/35`), existing V2 Node regressions (`59/59`), and `.NET 10` Desktop tests (`5/5`) **PASS**.
 
 However, empirical execution triggered **three explicit Pivot Criteria** from `GOV-P2-3-PROTOTYPE-PLAN.md` §5.3:
 1. **Criterion #4 (Memory Budget Exceeded):** Real Python `3.14.6` + Hermes sidecar Working Set reached **`211.8 MiB`** post-turn (**`215.9 MiB`** including the `4.1 MiB` `uv` venv launcher stub), exceeding the **`200 MiB`** sidecar RSS budget.
 2. **Criterion #1 (Brittle Import-Time & Lazy-Import Coupling):** `import run_agent` and `AIAgent.run_conversation()` triggered **5 distinct hidden tool-registration / plugin discovery paths** (`tools.todo_tool`, `tools.terminal_tool`, `tools.set_theme_tool`, `tools.clarify_tool`, and 55 built-in plugins), plus a `~12 KiB` default Hermes system prompt referencing `terminal` even when 0 built-in tools were registered.
-3. **Criterion #5 (Disproportionate Complexity):** Containing Hermes for a 9-tool local assistant required `471.47 MiB` of isolated disk (`87` Python packages + source), pre-import `sys.modules` / `ToolRegistry.register` allowlist interception, pre-importing `agent.tool_call_batches`, `agent.tool_executor`, and `tools.mcp.elicitation` before sealing, and overriding `tools.deferral.load_config` — disproportionate compared to a ~150-LOC Governance-native OpenAI-compatible tool loop.
+3. **Criterion #5 (Disproportionate Complexity):** Containing Hermes for a 9-tool local assistant required `471.47 MiB` of isolated disk (`87` Python packages + source), pre-import `sys.modules` / `ToolRegistry.register` allowlist interception, pre-importing `agent.tool_call_batches`, `agent.tool_executor`, and `tools.mcp.elicitation` before sealing, and overriding `tools.deferral.load_config` — disproportionate compared to a **`[ESTIMATE] ~150-LOC`** Governance-native OpenAI-compatible tool loop.
 
-**Live `llama-server.exe` + GGUF Gate:** Live host `GPU_Q4` admission returned **`RESOURCE_BLOCKED`** (`physicalAvailRam: 1,239.6 MiB < 1,800 MiB` provisional hard minimum). Per Requirement #7 and the approved plan, the Resource Admission Controller was **not** bypassed and `llama.cpp` / GGUF weights were **not** downloaded.
+### R1 Remediation Summary (`e781b43` -> R1)
+- **R1-A (Authenticated Sidecar RPC):** `createAuthenticatedRpcServer()` in `sidecar-runner.js` enforces a single-use per-launch `sessionId` + `authToken` (`crypto.timingSafeEqual`, delivered via single-use `--rpc-auth-file` unlinked by the sidecar upon read), rejects premature, spoofed, oversized, timed-out, and duplicate/replayed localhost connections, and blocks `READY` until authentication succeeds.
+- **R1-B (Explicit Fail-Closed Audit Durability):** `mock-core-bridge.js` defaults to `AUDIT_MODES.PERSISTENT` (requiring a valid non-directory `auditLogPath`), explicitly separates `AUDIT_MODES.MEMORY_ONLY_TEST`, stamps `auditScope: "MOCK_CORE_BRIDGE_NON_PRODUCTION"` on all records/responses, and fails closed (`AUDIT_PERSISTENCE_FAILED`) with `gov_task_submit_inbox` rollback if durable `openSync`/`writeSync`/`fsyncSync` fails.
+- **R1-C (Verified OS Isolation Probe Semantics):** `evaluateWindowsOsIsolation()` + `normalizeIsolationProbeResult()` in `sidecar-runner.js` distinguish process creation from verified security restriction: the Low-Integrity (`S-1-16-4096`) child process now verifies both its actual `TokenIntegrityLevel` RID (`0x1000` / `4096`) and `NO_WRITE_UP` denial (`writeErrorCode: 13`) against a Medium-Integrity sentinel file, reporting `INCOMPLETE` or `UNKNOWN` if either check fails rather than false `PASS`.
 
 ---
 
@@ -96,9 +104,9 @@ Measured via `collectWindowsTelemetry({ trackedPids: [stubPid, realPyPid] })` ag
 | **Post-Turn (after 1 SSE `run_turn`)** | `4.1 MiB` WS / `0.8 MiB` Private | **`211.8 MiB` WS** / `193.7 MiB` Private | **`215.9 MiB` WS** / `194.5 MiB` Private | **EXCEEDED (`> 200 MiB`)** |
 
 ### 5.3 OS Isolation Evaluation (`evaluateWindowsOsIsolation`)
-- **Mechanism:** Windows **Low-Integrity Restricted Token** (`OpenProcessToken` -> `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` -> `SetTokenInformation(TokenIntegrityLevel, S-1-16-4096)` -> `CreateProcessAsUserW`).
-- **Observed Result:** **`PASS`** (`CreateProcessAsUserW` launched Python `3.14.6` and exited `0`).
-- **Honest Boundaries:** Low-Integrity Restricted Token provides defense-in-depth against medium/high-integrity filesystem/registry writes, **not** network egress isolation; `sys.addaudithook` is Python-level defense-in-depth only (not a native-code sandbox); Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) provide lifecycle/cleanup only.
+- **Mechanism:** Windows **Low-Integrity Restricted Token** (`OpenProcessToken` -> `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` -> `SetTokenInformation(TokenIntegrityLevel, S-1-16-4096)` -> `CreateProcessAsUserW` with redirected stdout pipe).
+- **Observed Result:** **`PASS`** (`processCreated: true`, `integrityLevelVerified: true` at RID `0x1000` / `4096` `LOW`, `writeUpBlockedVerified: true` with `writeErrorCode: 13`, `sentinelUnmodified: true`, `restrictionVerified: true`).
+- **Honest Boundaries:** Low-Integrity Restricted Token verifies `S-1-16-4096` + `NO_WRITE_UP` against a Medium-Integrity sentinel file, **not** network egress isolation; `sys.addaudithook` is Python-level defense-in-depth only (not a native-code sandbox); Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) provide lifecycle/cleanup only. If either `TokenIntegrityLevel` or `NO_WRITE_UP` cannot be verified, `normalizeIsolationProbeResult()` reports `INCOMPLETE` or `UNKNOWN`, never `PASS`.
 
 ---
 
@@ -108,7 +116,7 @@ Measured via `collectWindowsTelemetry({ trackedPids: [stubPid, realPyPid] })` ag
 
 | Suite | Scope & Environment | Result | Key Coverage & Limitations |
 | :--- | :--- | :--- | :--- |
-| **`assistant-prototype` (Phase A + Phase B)** | Sequential `node --test` across all 5 files (`resource-telemetry`, `resource-admission`, `runtime-supervisor`, `sidecar-security`, `prototype-lifecycle`) | **`32/32` PASS** | **Unit/Mocked (`19`):** `mock-core-bridge.js` 9-tool allowlist, `PENDING_APPROVAL` + `idempotencyKey` dedup, `FORBIDDEN_ACTION`, path-jail (`..`, `.env`, `*.dpapi.json`), malformed/oversized IPC, durable `fsync` JSONL audit; Phase A admission/telemetry/supervisor mocks.<br>**Windows Host Integration (`13`):** Non-loopback `base_url` startup rejection, sealed 9-tool `ToolRegistry`, `sys.addaudithook` blocking `1.1.1.1:443`, real `AIAgent.run_conversation()` executing `gov_doc_read` -> `gov_task_submit_inbox` via `mock-core-bridge.js`, forbidden `terminal` dispatch blocked, normal shutdown `<= 5s` (`~1.0s`–`14s` full lifecycle), duplicate-start rejection, `AbortController` abort, forced parent `SIGKILL` Job-Object cleanup (`0` orphan stub/Python PIDs), `evaluateWindowsOsIsolation()` `PASS`.<br>**Limitation:** Inference in `sidecar-security.test.js` used a loopback mock OpenAI server (live `llama-server` blocked by `RESOURCE_BLOCKED`). |
+| **`assistant-prototype` (Phase A + Phase B)** | Sequential `node --test` across all 5 files (`prototype-lifecycle`, `resource-admission`, `resource-telemetry`, `runtime-supervisor`, `sidecar-security`) | **`35/35` PASS** | **Unit/Mocked/Loopback (`22`):** `mock-core-bridge.js` 9-tool allowlist, `PENDING_APPROVAL` + `idempotencyKey` dedup, `FORBIDDEN_ACTION`, path-jail (`..`, `.env`, `*.dpapi.json`), malformed/oversized IPC, R1-B explicit `PERSISTENT` vs `MEMORY_ONLY_TEST` audit durability + `EIO`/unwritable path fail-closed rollback; R1-A `createAuthenticatedRpcServer` rejecting premature, spoofed, timed-out, and duplicate/replayed connections; R1-C `normalizeIsolationProbeResult` (`INCOMPATIBLE`/`UNKNOWN`/`INCOMPLETE`/`PASS`); Phase A admission/telemetry/supervisor mocks.<br>**Windows Host Integration (`13`):** Non-loopback `base_url` startup rejection, authenticated single-use `--rpc-auth-file` handshake + post-auth spoof rejection, sealed 9-tool `ToolRegistry`, `sys.addaudithook` blocking `1.1.1.1:443`, real `AIAgent.run_conversation()` executing `gov_doc_read` -> `gov_task_submit_inbox` via `mock-core-bridge.js`, forbidden `terminal` dispatch blocked, normal shutdown `<= 5s`, duplicate-start rejection, `AbortController` abort, forced parent `SIGKILL` Job-Object cleanup (`0` orphan stub/Python PIDs), R1-C live `evaluateWindowsOsIsolation()` verifying `0x1000` Low-IL + `NO_WRITE_UP` (`PASS`).<br>**Limitation:** Inference in `sidecar-security.test.js` used a loopback mock OpenAI server; live `llama-server` inference and Step P4 empirical model measurements remain incomplete due to `RESOURCE_BLOCKED`. |
 | **Existing V2 Node Regressions** | `core`, `mcp`, `desktop`, `cua-prototype` (`node --test`) | **`59/59` PASS** | Zero regressions across `GOV-P1-1..5` and `GOV-CUA-INTEGRATION-01`. |
 | **`.NET 10` Desktop Tests** | `dotnet test implementation/v2/desktop/Governance.V2.Desktop.sln` | **`5/5` PASS** | Native WPF / `Governance.V2.CoreClient` unaffected. |
 
@@ -119,9 +127,9 @@ Measured via `collectWindowsTelemetry({ trackedPids: [stubPid, realPyPid] })` ag
 | Pivot Criterion | Threshold / Condition | Observed Result | Triggered? |
 | :--- | :--- | :--- | :--- |
 | **1. Import-time coupling** | Cannot be reliably contained without brittle/invasive patches | Required stubbing `hermes_cli.main`, `load_hermes_dotenv`, `discover_builtin_tools`, `discover_plugins`, pre-seal `ToolRegistry.register` allowlist wrapper, pre-importing `agent.tool_call_batches`, `agent.tool_executor`, `tools.mcp.elicitation`, and overriding `tools.deferral.load_config` | **YES** |
-| **2. Sealed 9-tool dispatch** | Cannot be demonstrated cleanly | Demonstrated and verified (`32/32` pass), though requiring 5 hidden-import workarounds | No (achieved with fragility) |
-| **3. Core approval & audit** | Cannot be maintained | Maintained (`mock-core-bridge.js` enforces `PENDING_APPROVAL` only and durable JSONL audit) | No |
+| **2. Sealed 9-tool dispatch** | Cannot be demonstrated cleanly | Demonstrated and verified (`35/35` pass), though requiring 5 hidden-import workarounds | No (achieved with fragility) |
+| **3. Core approval & audit** | Cannot be maintained | Maintained in mock bridge (`mock-core-bridge.js` enforces `PENDING_APPROVAL` only and fail-closed `PERSISTENT` JSONL audit; production Core integration remains `P2-1`/`P2-2` gated) | No |
 | **4. Resource budget** | `sidecar RSS > 200 MiB` or laptop contention | Real Python `3.14.6` post-turn Working Set = **`211.8 MiB`** (`215.9 MiB` with `uv` stub) | **YES** |
-| **5. Maintenance complexity** | Disproportionate to value for 9 tools | `471.47 MiB` / `87` packages + brittle private-module hooks + `~12 KiB` irrelevant `terminal` system prompt | **YES** |
+| **5. Maintenance complexity** | Disproportionate to value for 9 tools | `471.47 MiB` / `87` packages + brittle private-module hooks + `~12 KiB` irrelevant `terminal` system prompt vs **`[ESTIMATE] ~150-LOC`** native loop | **YES** |
 
-**Recommendation:** **PIVOT** to a minimal, zero-monkeypatch **Governance-native OpenAI-compatible tool loop** (Node.js or .NET 10) talking directly to `llama-server.exe` over `127.0.0.1` and calling `Governance Core` `Command Contract v1` directly. Keep the Phase A **Resource Admission Controller** and **Windows Job Object Runtime Supervisor** as-is — both proved reliable and reusable.
+**Recommendation:** **PIVOT** to a minimal, zero-monkeypatch **Governance-native OpenAI-compatible tool loop** (`[ESTIMATE] ~150 LOC`, Node.js or .NET 10) talking directly to `llama-server.exe` over `127.0.0.1` and calling `Governance Core` `Command Contract v1` directly. Keep the Phase A **Resource Admission Controller** and **Windows Job Object Runtime Supervisor** as-is — both proved reliable and reusable.

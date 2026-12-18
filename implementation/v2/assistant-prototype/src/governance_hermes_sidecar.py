@@ -217,7 +217,10 @@ class CoreBridgeClient:
         env["GOV_BRIDGE_PROJECT_ROOT"] = project_root
         env["GOV_BRIDGE_ALLOWED_ROOTS"] = ";".join(allowed_roots)
         if audit_log:
+            env["GOV_BRIDGE_AUDIT_MODE"] = "PERSISTENT"
             env["GOV_BRIDGE_AUDIT_LOG"] = audit_log
+        else:
+            env["GOV_BRIDGE_AUDIT_MODE"] = "MEMORY_ONLY_TEST"
         self._proc = subprocess.Popen(
             [node_exe, bridge_script],
             stdin=subprocess.PIPE,
@@ -393,6 +396,7 @@ def main() -> int:
     parser.add_argument("--allowed-roots", default="")
     parser.add_argument("--audit-log", default="")
     parser.add_argument("--rpc-port", type=int, default=0)
+    parser.add_argument("--rpc-auth-file", default="")
     args = parser.parse_args()
 
     if os.environ.get("GOV_SIDECAR_DEBUG") == "1":
@@ -438,10 +442,55 @@ def main() -> int:
 
     rpc_sock = None
     if args.rpc_port and args.rpc_port > 0:
+        if not args.rpc_auth_file:
+            bridge.close()
+            sys.stderr.write(json.dumps({"error": "RPC_AUTH_FILE_REQUIRED"}) + "\n")
+            return 2
+        try:
+            with open(args.rpc_auth_file, "r", encoding="utf-8") as af:
+                auth_payload = json.load(af)
+        except Exception as exc:
+            bridge.close()
+            sys.stderr.write(json.dumps({"error": f"RPC_AUTH_FILE_READ_FAILED: {exc}"}) + "\n")
+            return 2
+        try:
+            os.unlink(args.rpc_auth_file)
+        except OSError:
+            pass
+        session_id = str(auth_payload.get("sessionId") or "")
+        auth_token = str(auth_payload.get("authToken") or "")
+        if not session_id or not auth_token:
+            bridge.close()
+            sys.stderr.write(json.dumps({"error": "RPC_AUTH_FILE_INVALID"}) + "\n")
+            return 2
+
         rpc_sock = socket.create_connection(("127.0.0.1", args.rpc_port), timeout=10)
-        rpc_sock.settimeout(None)
         in_stream = rpc_sock.makefile("r", encoding="utf-8")
         out_stream = rpc_sock.makefile("w", encoding="utf-8")
+        hello_msg = {
+            "method": "hello",
+            "sessionId": session_id,
+            "authToken": auth_token,
+            "pid": os.getpid(),
+        }
+        out_stream.write(json.dumps(hello_msg) + "\n")
+        out_stream.flush()
+        ack_line = in_stream.readline()
+        try:
+            ack = json.loads(ack_line.strip()) if ack_line else {}
+        except Exception:
+            ack = {}
+        if not (ack.get("ok") is True and ack.get("authenticated") is True):
+            try:
+                out_stream.close()
+                in_stream.close()
+                rpc_sock.close()
+            except Exception:
+                pass
+            bridge.close()
+            sys.stderr.write(json.dumps({"error": "RPC_AUTH_HANDSHAKE_FAILED"}) + "\n")
+            return 4
+        rpc_sock.settimeout(None)
     else:
         in_stream = sys.stdin
         out_stream = sys.stdout
