@@ -531,6 +531,7 @@ function createSidecarRunner({
   supervisor = null,
   aclDirRestrictVerifyFn = restrictAndVerifyAuthDirAcl,
   aclFileRestrictVerifyFn = restrictAndVerifyAuthFileOnlyAcl,
+  writeAuthFileFn = fs.writeFileSync,
 } = {}) {
   if (!pythonPath) throw new Error('pythonPath is required');
   if (!hermesSrc) throw new Error('hermesSrc is required');
@@ -627,7 +628,24 @@ function createSidecarRunner({
     }
 
     authFilePath = path.join(authDir, `.sidecar-rpc-auth-${sessionId}.json`);
-    fs.writeFileSync(authFilePath, JSON.stringify({ sessionId, authToken }), { encoding: 'utf8', mode: 0o600 });
+    try {
+      writeAuthFileFn(authFilePath, JSON.stringify({ sessionId, authToken }), { encoding: 'utf8', mode: 0o600 });
+    } catch (err) {
+      cleanupAuthFile();
+      return {
+        ok: false,
+        reason: 'RPC_AUTH_FILE_WRITE_FAILED',
+        errorCode: (err && err.code) ? String(err.code) : 'WRITE_FAILED',
+        error: err && err.message ? err.message : 'Auth file write failed',
+        authFileAcl: {
+          status: ACL_STATUS.FAILED,
+          dirVerified: true,
+          fileVerified: false,
+          dirCheck,
+          fileCheck: null,
+        },
+      };
+    }
 
     const fileCheck = aclFileRestrictVerifyFn(authFilePath, dirCheck.ownerSid || null);
     if (!fileCheck || fileCheck.status !== ACL_STATUS.VERIFIED) {

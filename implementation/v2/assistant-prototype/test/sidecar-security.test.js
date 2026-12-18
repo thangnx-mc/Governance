@@ -519,6 +519,60 @@ test('Unit Tests (Mocked): R3-B & R3-C createSidecarRunner fails closed on UNKNO
   }
 });
 
+test('R4: createSidecarRunner.start() cleans up partial auth file and aborts before RPC/child start on write failure', async () => {
+  const env = getIsolatedPythonEnv();
+  const tmp = createTempDir('gov-p2-3-r4-write-fail-');
+  const hermesHome = path.join(tmp, 'hermes-home');
+  fs.mkdirSync(hermesHome, { recursive: true });
+
+  let supervisorStartCalled = false;
+  let fileAclCalled = false;
+  const mockSupervisor = {
+    getOwnedChild: () => null,
+    start: async () => {
+      supervisorStartCalled = true;
+      return { ok: true };
+    },
+    stop: async () => ({ stopped: true }),
+  };
+
+  try {
+    const runner = createSidecarRunner({
+      pythonPath: env.pythonPath,
+      hermesSrc: env.hermesSrc,
+      hermesHome,
+      baseUrl: 'http://127.0.0.1:18080/v1',
+      projectRoot: tmp,
+      allowedRoots: [tmp],
+      admissionController: createAdmittedController(),
+      supervisor: mockSupervisor,
+      aclDirRestrictVerifyFn: () => ({ status: ACL_STATUS.VERIFIED, ownerSid: 'S-1-5-21-1-2-3-1001' }),
+      aclFileRestrictVerifyFn: () => {
+        fileAclCalled = true;
+        return { status: ACL_STATUS.VERIFIED, ownerSid: 'S-1-5-21-1-2-3-1001' };
+      },
+      writeAuthFileFn: (filePath) => {
+        fs.writeFileSync(filePath, '{"partial":', 'utf8');
+        const err = new Error('Simulated disk full');
+        err.code = 'ENOSPC';
+        throw err;
+      },
+    });
+
+    const res = await runner.start();
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'RPC_AUTH_FILE_WRITE_FAILED');
+    assert.equal(res.errorCode, 'ENOSPC');
+    assert.match(res.error, /Simulated disk full/);
+    assert.equal(runner.getRpcPort(), null);
+    assert.equal(supervisorStartCalled, false);
+    assert.equal(fileAclCalled, false);
+    assert.deepEqual(fs.readdirSync(path.join(hermesHome, 'rpc-auth')), []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('Windows Host Integration: governance_hermes_sidecar.py rejects non-loopback base_url at startup', () => {
   const env = getIsolatedPythonEnv();
   assert.ok(env.available, 'Isolated Phase B Python 3.14 venv and hermes-src must exist');
