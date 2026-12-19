@@ -337,8 +337,9 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
     }
   });
 
-  test('13. Controlled test workspace helper resolves inside gov-p1-5 and fails closed when LOCALAPPDATA is missing or invalid', () => {
+  test('13. Controlled test workspace helper resolves inside gov-p1-5 and fails closed when LOCALAPPDATA is missing or invalid', (t) => {
     const resolved = resolveControlledWorkspace();
+    assert.equal(resolved, fs.realpathSync.native(resolved));
     assert.ok(
       resolved.toLowerCase().endsWith(path.join('governance', 'v2', 'test-workspace', 'gov-p1-5')),
       `Unexpected resolved workspace: ${resolved}`
@@ -347,11 +348,37 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
     assert.throws(() => resolveControlledWorkspace({ LOCALAPPDATA: '' }), /CONTROLLED_WORKSPACE_UNAVAILABLE/);
     assert.throws(() => resolveControlledWorkspace({ LOCALAPPDATA: 'relative\\path' }), /CONTROLLED_WORKSPACE_UNAVAILABLE/);
 
-    const tracker = createWorkspaceTracker();
-    const d = tracker.makeTmpDir('ws-check-');
+    const d = workspace.makeTmpDir('ws-check-', t);
     assert.ok(fs.existsSync(d));
     assert.ok(d.toLowerCase().startsWith(resolved.toLowerCase() + path.sep));
-    tracker.cleanupAll();
+    workspace.cleanupAll();
     assert.ok(!fs.existsSync(d));
+  });
+
+  test('14. Workspace cleanup runs via t.after() even when test body throws after temp directory creation', () => {
+    const afterHooks = [];
+    const mockT = {
+      after(fn) {
+        afterHooks.push(fn);
+      }
+    };
+    let createdDir = null;
+    let caughtErr = null;
+
+    try {
+      createdDir = workspace.makeTmpDir('ws-fail-cleanup-', mockT);
+      assert.ok(fs.existsSync(createdDir));
+      assert.equal(afterHooks.length, 1);
+      throw new Error('SIMULATED_TEST_ASSERTION_FAILURE');
+    } catch (err) {
+      caughtErr = err;
+    } finally {
+      for (const hook of afterHooks) {
+        hook();
+      }
+    }
+
+    assert.match(caughtErr.message, /SIMULATED_TEST_ASSERTION_FAILURE/);
+    assert.ok(createdDir && !fs.existsSync(createdDir), 't.after() hook must remove temp dir on test failure');
   });
 });
