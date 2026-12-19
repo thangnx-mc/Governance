@@ -1,9 +1,9 @@
-const { test, describe } = require('node:test');
+const { test, describe, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
 
 const {
   createGovernanceCore,
@@ -22,8 +22,11 @@ const {
 
 const STDIO_SERVER_PATH = path.resolve(__dirname, '../src/mcp-stdio-server.js');
 
+const workspace = createWorkspaceTracker();
+afterEach(() => workspace.cleanupAll());
+
 function makeTmpDir(prefix = 'gov-p1-3-mcp-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return workspace.makeTmpDir(prefix);
 }
 
 function makeValidTaskArgs(overrides = {}) {

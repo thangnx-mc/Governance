@@ -1,9 +1,9 @@
-const { test, describe } = require('node:test');
+const { test, describe, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
-const os = require('node:os');
 const path = require('node:path');
+const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
 
 const {
   COLLECTOR_NAME,
@@ -21,8 +21,11 @@ const {
   parseStrictIsoUtc,
 } = require('../src');
 
+const workspace = createWorkspaceTracker();
+afterEach(() => workspace.cleanupAll());
+
 function makeTmpDir(prefix = 'gov-p1-2-ev-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return workspace.makeTmpDir(prefix);
 }
 
 describe('GOV-P1-2: Local Evidence Collector', () => {

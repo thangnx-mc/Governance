@@ -1,13 +1,17 @@
 'use strict';
 
 const test = require('node:test');
+const { afterEach } = test;
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
+
+const workspace = createWorkspaceTracker();
+afterEach(() => workspace.cleanupAll());
 const {
   GovernanceCuaProxy,
   RESULT_CLASSIFICATIONS,
@@ -190,7 +194,7 @@ test('restricted mode allows GovernanceV2Desktop and refuses Notepad and kill_ap
 });
 
 test('background-only mode enforces foreground block, screenshot confinement, approval protection, get_accessibility_tree block, and COMMAND_ACCEPTED classification', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-unit-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-unit-');
   const allowedShots = path.join(tmpDir, 'shots');
   fs.mkdirSync(allowedShots, { recursive: true });
   const freshShotFile = path.join(allowedShots, 'fresh.png');
@@ -291,7 +295,7 @@ test('background-only mode enforces foreground block, screenshot confinement, ap
 
 
 test('R1-01: nested run_steps validates every step independently before reaching driver', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r1-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r1-');
   const auditFile = path.join(tmpDir, 'audit.jsonl');
   const replies = [];
   const counters = { toolCalls: 0, notifications: 0 };
@@ -342,7 +346,7 @@ test('R1-01: nested run_steps validates every step independently before reaching
 
 
 test('R2-01: upstream timeout, child exit, broken pipe, and malformed response produce OUTCOME_UNKNOWN terminal audit records', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r2-01-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r2-01-');
 
   // 1. Timeout
   {
@@ -539,7 +543,7 @@ test('R2-02: distinguishes pre-audit failure from post-audit failure, enters deg
 });
 
 test('R2-03: classifyToolResult enforces request-specific screenshot freshness and strict structured verify_state', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r2-03-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r2-03-');
   const stalePath = path.join(tmpDir, 'stale.png');
   fs.writeFileSync(stalePath, 'same-bytes', 'utf8');
   const st = fs.statSync(stalePath);
@@ -595,7 +599,7 @@ test('R2-04: background-only requires auditLog and blocks unauthorized notificat
   pNoAudit.stop();
 
   // Notification bypass attempt blocked
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r2-04-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r2-04-');
   const auditFile = path.join(tmpDir, 'audit.jsonl');
   const pWithAudit = new GovernanceCuaProxy({
     mode: 'background-only',
@@ -623,7 +627,7 @@ test('R2-04: background-only requires auditLog and blocks unauthorized notificat
 
 
 test('R3-01: operational CLI recovery persists incident across restarts, blocks until recovered, and leaves degraded on failure', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r3-01-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r3-01-');
   const auditFile = path.join(tmpDir, 'audit.jsonl');
   const incidentFile = getIncidentFilePath(auditFile);
   const counters = { toolCalls: 0, notifications: 0 };
@@ -734,7 +738,7 @@ test('R3-01: operational CLI recovery persists incident across restarts, blocks 
 
 
 test('R3-02: concurrent pending requests on malformed JSON and child exit produce distinct OUTCOME_UNKNOWN records and block further calls', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r3-02-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r3-02-');
 
   // 1. Two concurrent pending requests when malformed JSON arrives
   {
@@ -861,7 +865,7 @@ test('R3-03: unauthorized notification audit failure transitions proxy to auditD
 });
 
 test('R4-01: distinguishes AUDIT_DEGRADED_PERSISTED vs AUDIT_DEGRADED_PERSISTENCE_UNAVAILABLE and blocks restart on unresolved pre_exec, corrupt, or inaccessible marker', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r4-01-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r4-01-');
 
   // 1. Audit append fails with ENOSPC, incident marker succeeds -> AUDIT_DEGRADED_PERSISTED
   {
@@ -1000,7 +1004,7 @@ test('R4-01: distinguishes AUDIT_DEGRADED_PERSISTED vs AUDIT_DEGRADED_PERSISTENC
 
 
 test('R4-02: isolates late client responses, late internal responses, and unknown response IDs without leaking to client', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r4-02-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r4-02-');
   const auditFile = path.join(tmpDir, 'late.jsonl');
   const replies = [];
 
@@ -1063,7 +1067,7 @@ test('R4-02: isolates late client responses, late internal responses, and unknow
 
 
 test('R4-03: runOperationalAuditRecovery preserves corrupt/unreadable evidence and distinguishes RECOVERED, NO_INCIDENT_PRESENT, and RECOVERY_BLOCKED', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r4-03-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r4-03-');
 
   // 1. No marker & no incident -> NO_INCIDENT_PRESENT
   {
@@ -1171,7 +1175,7 @@ test('R4-03: runOperationalAuditRecovery preserves corrupt/unreadable evidence a
 });
 
 test('R5-01: preserves complete raw corrupt marker >512 bytes with SHA-256 verification and blocks if oversized', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r5-01-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r5-01-');
   const crypto = require('node:crypto');
 
   // 1. Corrupt marker larger than 512 bytes (2048 bytes) -> complete raw bytes preserved and hash-verified
@@ -1215,7 +1219,7 @@ test('R5-01: preserves complete raw corrupt marker >512 bytes with SHA-256 verif
 });
 
 test('R5-02: crash-safe sync ordering retains marker on fsync failure and supports safe repeated recovery', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r5-02-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r5-02-');
   const a = path.join(tmpDir, 'sync-test.jsonl');
   const m = getIncidentFilePath(a);
   const originalIncident = { auditRequestId: 'sync-req-1', tool: 'click' };
@@ -1260,9 +1264,7 @@ test('R5-02: crash-safe sync ordering retains marker on fsync failure and suppor
 });
 
 test('R6-01: --allow-executable-sha256 binds allowlist to exact path and verified SHA-256 hash', async () => {
-  const controlledWs = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'Governance', 'v2', 'test-workspace', 'gov-p1-5');
-  fs.mkdirSync(controlledWs, { recursive: true });
-  const tmpDir = fs.mkdtempSync(path.join(controlledWs, 'gov-cua-r6-01-'));
+  const tmpDir = workspace.makeTmpDir('gov-cua-r6-01-');
   let pOk = null;
   let pBad = null;
   let pOther = null;

@@ -1,13 +1,13 @@
 # GOV-P1-5 — Native Desktop Workspace MVP: Acceptance Readiness & Independent Review Report
 
-**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5` / `R6` / `R7`: R6 Audit Classification & Test Workspace Verification)  
+**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5` / `R6` / `R7` / `R8`: Regression Test Workspace Consolidation)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Recommendation:** **`READY FOR OWNER ACCEPTANCE`**  
-**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5`: `d57af16cbefa63855b1f787749549cabafbc78ce`; `R6`: `d2f17e6255b66c10fe0addff99ba0717ffa8d631`; `R7` Baseline: `d2f17e6255b66c10fe0addff99ba0717ffa8d631`)  
-**Final Commit (`R7`):** `HEAD` on `main` (parent `d2f17e6255b66c10fe0addff99ba0717ffa8d631`)  
+**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5`: `d57af16cbefa63855b1f787749549cabafbc78ce`; `R6`: `d2f17e6255b66c10fe0addff99ba0717ffa8d631`; `R7`: `32245f5e1b97f1ba79e2aabf2d66e0f14c5e55fd`; `R8` Baseline: `32245f5e1b97f1ba79e2aabf2d66e0f14c5e55fd`)  
+**Final Commit (`R8`):** `HEAD` on `main` (parent `32245f5e1b97f1ba79e2aabf2d66e0f14c5e55fd`)  
 
 ### Four-Part Completion Status (`GOV-P1-5`)
-- **Source-Level Automated Tests & Installer Review (`R5`/`R7`):** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `74/74` sequential P1 + CUA + Installer Node tests)
+- **Source-Level Automated Tests & Installer Review (`R5`/`R7`/`R8`):** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `75/75` sequential P1 + CUA + Installer Node tests, all confined to controlled workspace)
 - **GUI Verification (`cua-driver v0.76.7`, `--mode background-only`):** `PASS` — `R3` full 8-area GUI acceptance (`A`–`H`), `R6` installed-binary verification (`%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`), and `R7` complete per-record audit classification (`14/14` targeted records `sha256Verified: true`, `0` violations)
 - **Independent Architect Review (`R6`/`R7`):** `PENDING`
 - **Owner Acceptance:** `PENDING` (explicit Owner acceptance required)
@@ -99,7 +99,7 @@
 2. **xUnit Desktop Tests:**
    - `dotnet test implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\Governance.V2.Desktop.Tests.csproj -c Release --no-build` -> **`Passed: 11, Failed: 0, Skipped: 0, Total: 11`**.
 3. **Full P1 + CUA + Installer Node Regression Suite (Sequential `node --test`):**
-   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `installer-rollback.test.js` (`12/12`), `cua-proxy.test.js` (`17/17`) -> **`74/74` PASS (`0` failed, `0` skipped)**. *(Note: running all files concurrently under `node --test` previously hit a transient child-process JSON parse error in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
+   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `installer-rollback.test.js` (`13/13`), `cua-proxy.test.js` (`17/17`) -> **`75/75` PASS (`0` failed, `0` skipped)**. *(Note: running all files concurrently under `node --test` previously hit a transient child-process JSON parse error in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
 4. **Isolated V2 Deployment, Rollback Safety, Safe Upgrade & Obsolete Cleanup (`R3`):**
    - **Installed Executable:** `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe` (`BACKUP_CLEANED=True`)
    - **Consolidated Shortcuts (Verified Targeting V2):**
@@ -293,3 +293,29 @@ All 7 modules and lifecycle flows below were verified by CUA Driver (`v0.76.7`, 
    - **Remediated (`R6-01`):** Updated `R6-01` in `implementation/v2/cua-prototype/test/cua-proxy.test.js` to create its temporary directory explicitly inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\` and clean up proxies + `tmpDir` inside `try/finally`.
    - **Remaining Pre-Existing Tests Using `os.tmpdir()`:** `installer-rollback.test.js` uses `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`; pre-existing tests in `cua-proxy.test.js` (tests 1–16), `core-foundation.test.js`, `evidence-collector.test.js`, `mcp-gateway.test.js`, and `desktop-bridge.test.js` still use `os.tmpdir()` (`C:\Users\nguye\AppData\Local\Temp`) and remove their temp directories on completion.
    - **R7 Verification:** Controlled workspace `BEFORE_COUNT=0`, `AFTER_COUNT=0`; sequential Node regression suite `74/74` PASS; protected state (`inbox.json`, V1 Broker `PID 33704`, `implementation/broker/state/`, `C:\PROJECT\broker-test`) untouched.
+
+---
+
+## 14. R8 Regression Test Workspace Consolidation
+
+1. **Shared Fail-Closed Workspace Helper (`implementation/v2/test-helpers/controlled-workspace.js`):**
+   - `resolveControlledWorkspace()` resolves strictly from `process.env.LOCALAPPDATA` to `C:\Users\nguye\AppData\Local\Governance\v2\test-workspace\gov-p1-5` (`fs.realpathSync.native`) and throws `CONTROLLED_WORKSPACE_UNAVAILABLE` if `LOCALAPPDATA` is missing, empty, or relative (zero fallback to `os.tmpdir()`).
+   - `assertInsideControlledWorkspace()` and `removeControlledTempDir()` verify every created and deleted path is a strict descendant of the canonical controlled workspace.
+   - `createWorkspaceTracker()` tracks every created directory and pairs with `node:test` `afterEach(() => workspace.cleanupAll())` (in addition to existing `try/finally` blocks) so temporary directories are removed even if an assertion or setup step fails.
+
+2. **All Six Sequential Node Regression Test Files Consolidated:**
+   - **Zero `os.tmpdir()` references:** `Select-String -Pattern "os\.tmpdir"` across all 6 test files = **`0` matches**.
+   - `implementation/v2/cua-prototype/test/cua-proxy.test.js` (`17/17` PASS) — all 13 temp-dir creations consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`.
+   - `implementation/v2/core/test/core-foundation.test.js` (`17/17` PASS) — `makeTmpDir()` consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`.
+   - `implementation/v2/core/test/evidence-collector.test.js` (`13/13` PASS) — `makeTmpDir()` consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`.
+   - `implementation/v2/mcp/test/mcp-gateway.test.js` (`11/11` PASS) — `makeTmpDir()` consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`.
+   - `implementation/v2/desktop/test/desktop-bridge.test.js` (`4/4` PASS) — `makeTmpDir()` consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`.
+   - `implementation/v2/desktop/test/installer-rollback.test.js` (`13/13` PASS) — consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`, plus Test `13` verifying fail-closed `CONTROLLED_WORKSPACE_UNAVAILABLE` when `LOCALAPPDATA` is missing/empty/relative and canonical descendant containment.
+
+3. **Workspace & `%LOCALAPPDATA%\Temp` Verification:**
+   - **Resolved Workspace Path:** `C:\Users\nguye\AppData\Local\Governance\v2\test-workspace\gov-p1-5`
+   - **Controlled Workspace Inventory:** `BEFORE_COUNT=0`, `AFTER_COUNT=0`
+   - **`%LOCALAPPDATA%\Temp` (`gov-*`) Count:** `TEMP_GOV_BEFORE=5`, `TEMP_GOV_AFTER=5` (zero test artifacts created in `%LOCALAPPDATA%\Temp`; existing unrelated entries preserved)
+   - **Full Sequential Regression Suite:** **`75/75` PASS** (`0` failed, `0` skipped)
+   - **Protected State:** `%LOCALAPPDATA%\Governance\v2\inbox.json` (`submissions: []`), live V1 Broker (`PID 33704`), `implementation/broker/state/` (`True`), and `C:\PROJECT\broker-test` (`True`) remain untouched.
+   - **Scope Limitation:** Consolidation applies to the 6 sequential V2 Node regression test files; unrelated `.NET` xUnit tests (`WorkspaceViewModelTests.cs`, which uses in-memory mocks) and frozen/archived V1 tests were not modified.

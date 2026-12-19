@@ -1,9 +1,9 @@
-const { test, describe } = require('node:test');
+const { test, describe, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
 
 const CORE_SRC_INDEX = path.resolve(__dirname, '../src/index.js');
 
@@ -26,8 +26,11 @@ const {
   MAX_PENDING_INBOX_ITEMS,
 } = require('../src');
 
+const workspace = createWorkspaceTracker();
+afterEach(() => workspace.cleanupAll());
+
 function makeTmpDir(prefix = 'gov-v2-core-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return workspace.makeTmpDir(prefix);
 }
 
 function makeValidTaskPayload(overrides = {}) {

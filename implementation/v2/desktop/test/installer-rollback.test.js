@@ -1,11 +1,13 @@
-const { test, describe } = require('node:test');
+const { test, describe, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { createWorkspaceTracker, resolveControlledWorkspace } = require('../../test-helpers/controlled-workspace');
 
 const INSTALLER = path.resolve(__dirname, '../packaging/install-v2-desktop.ps1');
-const TEST_WS_ROOT = path.join(process.env.LOCALAPPDATA, 'Governance', 'v2', 'test-workspace', 'gov-p1-5');
+const workspace = createWorkspaceTracker();
+afterEach(() => workspace.cleanupAll());
 
 function runInstaller(args) {
   return spawnSync(
@@ -17,8 +19,7 @@ function runInstaller(args) {
 
 describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Rollback', () => {
   test('1. Fresh install succeeds without retaining a backup', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'fresh-'));
+    const tmp = workspace.makeTmpDir('fresh-');
     const installDir = path.join(tmp, 'app');
     try {
       const res = runInstaller(['-Action', 'Install', '-SkipBuild', '-NoShortcut', '-InstallDir', installDir]);
@@ -33,8 +34,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('2. Upgrade retains backup until explicit Finalize -SmokeVerified, and Finalize without -SmokeVerified fails closed', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'retain-'));
+    const tmp = workspace.makeTmpDir('retain-');
     const installDir = path.join(tmp, 'app');
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(path.join(installDir, 'prior-version.txt'), 'PRIOR_V1', 'utf8');
@@ -71,8 +71,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('3. Manual -Action Rollback after successful upgrade restores prior installation', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'rollback-'));
+    const tmp = workspace.makeTmpDir('rollback-');
     const installDir = path.join(tmp, 'app');
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(path.join(installDir, 'prior-version.txt'), 'PRIOR_OK', 'utf8');
@@ -92,8 +91,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('4. Shortcut creation failure automatically rolls back and preserves prior installation', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'shortcut-fail-'));
+    const tmp = workspace.makeTmpDir('shortcut-fail-');
     const installDir = path.join(tmp, 'app');
     const deskDir = path.join(tmp, 'desktop');
     const startDir = path.join(tmp, 'startmenu');
@@ -118,8 +116,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('5. Simulated post-swap failure (-SimulatePostSwapFailure) automatically rolls back and restores prior installation', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'postswap-fail-'));
+    const tmp = workspace.makeTmpDir('postswap-fail-');
     const installDir = path.join(tmp, 'app');
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(path.join(installDir, 'prior-version.txt'), 'PRIOR_POSTSWAP_SAFE', 'utf8');
@@ -140,8 +137,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('6. Simulated manifest write failure (-SimulateManifestWriteFailure) automatically rolls back and preserves prior installation', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'manifest-fail-'));
+    const tmp = workspace.makeTmpDir('manifest-fail-');
     const installDir = path.join(tmp, 'app');
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(path.join(installDir, 'prior-version.txt'), 'PRIOR_MANIFEST_SAFE', 'utf8');
@@ -162,8 +158,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('7. Finalize refuses manifest with mismatched installDir and preserves backup and install directory', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'mismatch-dir-'));
+    const tmp = workspace.makeTmpDir('mismatch-dir-');
     const installDir = path.join(tmp, 'app');
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(path.join(installDir, 'prior-version.txt'), 'PRIOR_MISMATCH', 'utf8');
@@ -187,8 +182,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('8. Finalize refuses backupDir outside expected install parent and preserves both backup and unrelated target directory', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'outside-parent-'));
+    const tmp = workspace.makeTmpDir('outside-parent-');
     const installParent = path.join(tmp, 'parent');
     const installDir = path.join(installParent, 'app');
     const unrelatedDir = path.join(tmp, 'unrelated-victim', 'app.backup-99999-20261219120000');
@@ -216,8 +210,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('9. Finalize refuses unrelated sibling backupDir not matching backup naming convention and preserves it', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'bad-name-'));
+    const tmp = workspace.makeTmpDir('bad-name-');
     const installDir = path.join(tmp, 'app');
     const unrelatedSibling = path.join(tmp, 'sibling-data');
     fs.mkdirSync(installDir, { recursive: true });
@@ -243,8 +236,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('10. Finalize refuses junction/reparse-point backupDir and preserves target directory', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'junction-'));
+    const tmp = workspace.makeTmpDir('junction-');
     const installDir = path.join(tmp, 'app');
     const victimDir = path.join(tmp, 'victim-target');
     const junctionBackup = path.join(tmp, 'app.backup-99999-20261219120000');
@@ -278,8 +270,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('11. Finalize refuses malformed JSON and missing-field manifests and preserves backup', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'malformed-'));
+    const tmp = workspace.makeTmpDir('malformed-');
     const installDir = path.join(tmp, 'app');
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(path.join(installDir, 'prior-version.txt'), 'PRIOR_MALFORMED', 'utf8');
@@ -308,8 +299,7 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
   });
 
   test('12. Finalize refuses installed EXE or bridge SHA-256 hash mismatch and preserves backup', () => {
-    fs.mkdirSync(TEST_WS_ROOT, { recursive: true });
-    const tmp = fs.mkdtempSync(path.join(TEST_WS_ROOT, 'hash-mismatch-'));
+    const tmp = workspace.makeTmpDir('hash-mismatch-');
     const installDir = path.join(tmp, 'app');
     fs.mkdirSync(installDir, { recursive: true });
     fs.writeFileSync(path.join(installDir, 'prior-version.txt'), 'PRIOR_HASH', 'utf8');
@@ -345,5 +335,23 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test('13. Controlled test workspace helper resolves inside gov-p1-5 and fails closed when LOCALAPPDATA is missing or invalid', () => {
+    const resolved = resolveControlledWorkspace();
+    assert.ok(
+      resolved.toLowerCase().endsWith(path.join('governance', 'v2', 'test-workspace', 'gov-p1-5')),
+      `Unexpected resolved workspace: ${resolved}`
+    );
+    assert.throws(() => resolveControlledWorkspace({}), /CONTROLLED_WORKSPACE_UNAVAILABLE/);
+    assert.throws(() => resolveControlledWorkspace({ LOCALAPPDATA: '' }), /CONTROLLED_WORKSPACE_UNAVAILABLE/);
+    assert.throws(() => resolveControlledWorkspace({ LOCALAPPDATA: 'relative\\path' }), /CONTROLLED_WORKSPACE_UNAVAILABLE/);
+
+    const tracker = createWorkspaceTracker();
+    const d = tracker.makeTmpDir('ws-check-');
+    assert.ok(fs.existsSync(d));
+    assert.ok(d.toLowerCase().startsWith(resolved.toLowerCase() + path.sep));
+    tracker.cleanupAll();
+    assert.ok(!fs.existsSync(d));
   });
 });

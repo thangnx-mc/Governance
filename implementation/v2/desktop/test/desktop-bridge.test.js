@@ -1,16 +1,19 @@
-const { test, describe } = require('node:test');
+const { test, describe, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
+const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
 
 const { createGovernanceCore, getDefaultWindowsPrincipal } = require('../../core/src');
 
 const BRIDGE_PATH = path.resolve(__dirname, '../bridge/core-desktop-bridge.js');
 
+const workspace = createWorkspaceTracker();
+afterEach(() => workspace.cleanupAll());
+
 function makeTmpDir(prefix = 'gov-p1-5-bridge-') {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return workspace.makeTmpDir(prefix);
 }
 
 describe('GOV-P1-5: Desktop Bridge & Task Rejection', () => {
