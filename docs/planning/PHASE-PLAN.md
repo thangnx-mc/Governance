@@ -2,7 +2,7 @@
 
 **Owner:** Project Owner  
 **Purpose:** Authoritative phase breakdown, ordered MVP and proposed `P2` tasks, dependencies, verification status, and traceable hierarchy of nested research/prototype plans aligned with [Roadmap](ROADMAP.md).  
-**Status:** `AUTHORITATIVE — P1 ACTIVE / P2 PROPOSED`  
+**Status:** `AUTHORITATIVE — P1 ACTIVE (NEXT: GOV-P1-5) / P2 ON HOLD`  
 **Last Updated:** `2026-12-19`
 
 ---
@@ -14,6 +14,8 @@
 - **`INDEPENDENT REVIEW PASS`:** Independent Architect/Reviewer verified the evidence.
 - **`OWNER APPROVED`:** Explicit Owner approval exists in Git/Decision Log.
 - **`COMPLETE`:** All defined acceptance criteria and exit gates are evidenced.
+- **`ON HOLD`:** Temporarily shelved by Owner decision (`DEC-013`); deferred, not cancelled, and not authorized for implementation.
+- **`NOT AUTHORIZED`:** Not approved for implementation or execution.
 - **`UNKNOWN` / `NOT VERIFIED` / `PENDING REVIEW` / `PENDING OWNER APPROVAL`:** Evidence or approval is insufficient or awaiting action.
 
 ---
@@ -31,7 +33,8 @@
 - **Dependency Graph:**
   - `GOV-P1-1` (`OWNER APPROVED`) → `GOV-P1-2` (`OWNER APPROVED`) → `GOV-P1-3` (`OWNER APPROVED`) → `GOV-P1-5` (`IMPLEMENTED & TESTED`).
   - `GOV-P1-0` gates **`GOV-P1-4` only** (does not block `P1-1`–`P1-3`, `P1-5`). Local MCP Gateway (`GOV-P1-3`) does **not** prove ChatGPT Web connectivity (`GOV-P1-4`).
-  - **CUA / `GOV-P1-5` Clarification:** `GOV-P1-5` was temporarily paused while Computer Use feasibility and integration (`GOV-CUA-RESEARCH-01/02`, `GOV-CUA-INTEGRATION-01`) were researched and hardened. `GOV-CUA-INTEGRATION-01` (`R1`–`R5`, `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6`) is now **`INDEPENDENT REVIEW PASS & OWNER APPROVED`**, preserving the strict background-only boundary (zero foreground activation, zero Owner approval bypass). `GOV-P1-5` Desktop application acceptance and independent review remain **`PENDING`**.
+  - **Execution Priority (`DEC-015`):** Complete `P1` in the existing Phase Plan order. The **next active task** is **`GOV-P1-5` (Native Desktop Workspace MVP acceptance and independent review)**, followed by `GOV-P1-0` / `GOV-P1-4` per their documented dependencies, then `P1` Exit Review.
+  - **CUA / `GOV-P1-5` Clarification:** `GOV-P1-5` was temporarily paused while Computer Use feasibility and integration (`GOV-CUA-RESEARCH-01/02`, `GOV-CUA-INTEGRATION-01`) were researched and hardened. `GOV-CUA-INTEGRATION-01` (`R1`–`R5`, `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6`) is now **`INDEPENDENT REVIEW PASS & OWNER APPROVED`**, preserving the strict background-only boundary (zero foreground activation, zero Owner approval bypass). `GOV-P1-5` Desktop application acceptance and independent review remain **`PENDING`** and are the next active work.
 
 | Task ID | Scope | Dependencies | Final Commit | Status & Verification |
 |---|---|---|---|---|
@@ -40,29 +43,29 @@
 | **GOV-P1-2** | Local Evidence Collector (`PRESENT`, `ABSENT`, `UNKNOWN`, `ERROR`, `STALE` + SHA-256 provenance) | `GOV-P1-1` | `36c571754999f1dce959f545698e7b266902f9ba` (`R4`) | **`OWNER APPROVED`** (`evidence-collector.test.js` 13/13) |
 | **GOV-P1-3** | Minimal Stdio MCP Gateway (8 read-only tools + `submit_task_inbox`, bounded traversal, path jail, `25s`/`30s` timeouts) | `GOV-P1-1`, `GOV-P1-2` | `5b0e74ceaebd4d3a7ea58cb3d3fb89c1a318df45` (`R3`) | **`OWNER APPROVED`** (`mcp-gateway.test.js` 11/11) |
 | **GOV-P1-4** | Connectivity Adapter (`openai/tunnel-client` `run --mcp.command` preferred; Cloudflare/Tailscale fallback) & live ChatGPT Web E2E | `GOV-P1-0`, `GOV-P1-3` | — | **`NOT VERIFIED / PENDING GOV-P1-0`** *(never inferred from `P1-3`)* |
-| **GOV-P1-5** | Native Desktop Workspace MVP (`.NET 10` WPF direct launch, 7 modules + stdio Core Bridge; paused during CUA work, now unblocked) | `GOV-P1-1`–`P1-3` | `8772ebe` | **`IMPLEMENTED & TESTED — PENDING REVIEW & ACCEPTANCE`** (`Desktop.Tests` 5/5, Node 56/56, WPF smoke `EXIT_CODE=0`) |
+| **GOV-P1-5** | Native Desktop Workspace MVP (`.NET 10` WPF direct launch, 7 modules + stdio Core Bridge; paused during CUA work, now unblocked) | `GOV-P1-1`–`P1-3` | `8772ebe` | **`IMPLEMENTED & TESTED — NEXT ACTIVE TASK (ACCEPTANCE & INDEPENDENT REVIEW PENDING)`** (`Desktop.Tests` 5/5, Node 56/56, WPF smoke `EXIT_CODE=0`) |
 | **GOV-CUA-INTEGRATION-01** | Independent background-only CUA Adapter (`governance-cua-mcp-proxy.js --mode background-only` + `cua-driver 0.76.7` + `governance-cua-background` MCP) | `GOV-P1-5`, `CUA-RESEARCH-01/02` | `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6` (`R5`) | **`INDEPENDENT REVIEW PASS & OWNER APPROVED`** (`cua-proxy.test.js` 16/16, 14/14 Phase E acceptance, live MCP verified) |
 
 - **Overall `P1` Exit Criteria Status:** **`INCOMPLETE`** — requires `GOV-P1-5` acceptance & review, plus `GOV-P1-0`/`GOV-P1-4` live ChatGPT Web E2E verification (or documented fallback if `GOV-P1-0` blocks ChatGPT Web).
 
 ---
 
-## 3. Proposed Phase: `P2 — Local Personal Assistant, Resource Admission & Multi-Channel Control`
+## 3. Shelved Phase: `P2 — Local Personal Assistant, Resource Admission & Multi-Channel Control` (`ON HOLD — NOT AUTHORIZED FOR IMPLEMENTATION`)
 
 > [!WARNING]
-> **Proposal Status:** The `GOV-P2-1`–`GOV-P2-7` breakdown below is **`PROPOSED — PENDING OWNER APPROVAL`**. Only the bounded `GOV-P2-3-PROTOTYPE-PLAN` and `GOV-P2-3 Phase A` (`74f8317`) are Owner-approved; `Phase B` (`497c232`) has `INDEPENDENT REVIEW PASS` and awaits Owner decision.
+> **Hold Status (`DEC-013`):** `P2` is **`ON HOLD — NOT AUTHORIZED FOR IMPLEMENTATION`** (temporarily shelved/deferred, **not** cancelled) while `P1` is completed in order. Do **not** start `P2` implementation or download/install Hermes, the proposed native tool loop, `llama.cpp`, model weights, or other `P2` runtime components during this hold. Existing `P2` research and prototype evidence remain preserved untouched (`Phase A` `74f8317` `OWNER APPROVED`; `Phase B` `497c232` `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL`).
 
-### 3.1 Reconciled `P2` Task Breakdown (Eliminates Phase A / `P2-4` Duplication)
+### 3.1 Reconciled `P2` Task Breakdown (Deferred — `ON HOLD`)
 
 | Task ID | Reconciled Scope & Boundary | Reusable Prototype Assets | Dependencies | Status |
 |---|---|---|---|---|
-| **GOV-P2-1** | **Assistant Core Foundation, State Machine & Canonical Conversation Store:** Lifecycle state machine (`DISABLED..UNAVAILABLE`), canonical conversation persistence under `%LOCALAPPDATA%\Governance\v2\assistant\`, shared Assistant identity across Desktop & Telegram, and settings schema (`Governance Core` sole authority). | — | `P1` acceptance / Owner authorization | `PROPOSED — NOT AUTHORIZED` |
-| **GOV-P2-2** | **Versioned `Command Contract v1` & Production Core Tool Gateway:** Strict JSON validator, 9-tool allowlist (`project.*`, `doc.*`, `task.*`, `evidence.*`, `system.health`), idempotency store, `25s` timeout / `OUTCOME_UNKNOWN`, and durable Core audit (replaces Phase B `mock-core-bridge.js`). | Phase B `mock-core-bridge.js` contract schema | `GOV-P2-1`, `GOV-P1-1..3` | `PROPOSED — NOT AUTHORIZED` |
-| **GOV-P2-3** | **Local Model Runtime Adapter (`llama-server.exe` CUDA 12.4) & Tool Loop:** Supervises on-demand `llama-server.exe` inside Windows Job Object, SHA-256 binary/GGUF verification, `/health` probe, `/no_think` default, GBNF/JSON schema client, and tool-call execution loop.<br>• **Subphase `GOV-P2-3A` (Phase A):** Resource Telemetry, Admission Controller & Windows Job Object Supervisor (`74f8317`, `OWNER APPROVED`).<br>• **Subphase `GOV-P2-3B` (Phase B):** Bounded Hermes sidecar prototype (`497c232`, `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL`).<br>• **Proposed Subtask `GOV-P2-3C`:** Minimal Governance-native OpenAI-compatible tool loop (`[ESTIMATE] ~150 LOC`, `PROPOSED — NOT APPROVED`) if Owner accepts Phase B pivot recommendation. | `runtime-supervisor.js` (Phase A) | `GOV-P2-1`, Owner decision on `GOV-P2-3B` pivot | `PROTOTYPE SUBPHASES ONLY; PRODUCTION ADAPTER PROPOSED` |
-| **GOV-P2-4** | **Production Resource Admission Integration, Policy Wiring & Safe Unload:** **Reuses** Phase A `resource-telemetry.js`, `resource-admission.js`, and `runtime-supervisor.js` without re-implementing them; wires telemetry/admission into production Governance Core, surfaces Desktop UI reporting contract (`OBSERVED`/`UNKNOWN`/`ERROR`), and enforces `5 min` idle unload + immediate disable unload (`<= 5s`). | `resource-telemetry.js`, `resource-admission.js`, `runtime-supervisor.js` (Phase A) | `GOV-P2-3A` (`74f8317`), `GOV-P2-3` | `PROPOSED — NOT AUTHORIZED` |
-| **GOV-P2-5** | **Governance Desktop Chat UI & Mode Controls:** WPF Chat module, explicit `Enable/Disable` switch, `DESKTOP / TELEGRAM / AUTO` selector, status badge, and pending-approval deep links (Core operates normally when Assistant is disabled). | `GOV-P1-5` WPF workspace | `GOV-P2-1`, `GOV-P2-2` | `PROPOSED — NOT AUTHORIZED` |
-| **GOV-P2-6** | **Telegram Long-Polling Adapter (`getUpdates`), DPAPI Secret & Owner Pairing:** DPAPI bot token storage, one-time pairing + `userId/chatId` allowlist, `offset` persistence, deduplication, and `15 min` offline staleness guard (shares canonical Conversation Store & Assistant identity). | — | `GOV-P2-1`, `GOV-P2-2` | `PROPOSED — NOT AUTHORIZED` |
-| **GOV-P2-7** | **Live Local Benchmark Execution & Model/Threshold Calibration:** Execute empirical evaluation on `i5-12500H` + `RTX 3050 Ti 4 GB` (`Qwen3-1.7B` Q8_0 / Q4_K_M, conditional `Qwen3-4B` Q4_K_M, `Qwen2.5-0.5B` smoke fallback) and calibrate Phase A provisional `[ESTIMATE]` thresholds. | `GOV-P2-3`, `GOV-P2-4` | `GOV-P2-3`, `GOV-P2-4` | `NOT YET PERFORMED — PROPOSED` |
+| **GOV-P2-1** | **Assistant Core Foundation, State Machine & Canonical Conversation Store:** Lifecycle state machine (`DISABLED..UNAVAILABLE`), canonical conversation persistence under `%LOCALAPPDATA%\Governance\v2\assistant\`, shared Assistant identity across Desktop & Telegram, and settings schema (`Governance Core` sole authority). | — | `P1` acceptance / Owner authorization | `ON HOLD — NOT AUTHORIZED FOR IMPLEMENTATION` |
+| **GOV-P2-2** | **Versioned `Command Contract v1` & Production Core Tool Gateway:** Strict JSON validator, 9-tool allowlist (`project.*`, `doc.*`, `task.*`, `evidence.*`, `system.health`), idempotency store, `25s` timeout / `OUTCOME_UNKNOWN`, and durable Core audit (replaces Phase B `mock-core-bridge.js`). | Phase B `mock-core-bridge.js` contract schema | `GOV-P2-1`, `GOV-P1-1..3` | `ON HOLD — NOT AUTHORIZED FOR IMPLEMENTATION` |
+| **GOV-P2-3** | **Local Model Runtime Adapter (`llama-server.exe` CUDA 12.4) & Tool Loop:** Supervises on-demand `llama-server.exe` inside Windows Job Object, SHA-256 binary/GGUF verification, `/health` probe, `/no_think` default, GBNF/JSON schema client, and tool-call execution loop.<br>• **Subphase `GOV-P2-3A` (Phase A):** Resource Telemetry, Admission Controller & Windows Job Object Supervisor (`74f8317`, `OWNER APPROVED`).<br>• **Subphase `GOV-P2-3B` (Phase B):** Bounded Hermes sidecar prototype (`497c232`, `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL`).<br>• **Proposed Subtask `GOV-P2-3C`:** Minimal Governance-native OpenAI-compatible tool loop (`[ESTIMATE] ~150 LOC`, `PROPOSED — NOT APPROVED`) if Owner accepts Phase B pivot recommendation. | `runtime-supervisor.js` (Phase A) | `GOV-P2-1`, Owner decision on `GOV-P2-3B` pivot | `ON HOLD — PROTOTYPE SUBPHASES PRESERVED; PRODUCTION ADAPTER NOT AUTHORIZED` |
+| **GOV-P2-4** | **Production Resource Admission Integration, Policy Wiring & Safe Unload:** **Reuses** Phase A `resource-telemetry.js`, `resource-admission.js`, and `runtime-supervisor.js` without re-implementing them; wires telemetry/admission into production Governance Core, surfaces Desktop UI reporting contract (`OBSERVED`/`UNKNOWN`/`ERROR`), and enforces `5 min` idle unload + immediate disable unload (`<= 5s`). | `resource-telemetry.js`, `resource-admission.js`, `runtime-supervisor.js` (Phase A) | `GOV-P2-3A` (`74f8317`), `GOV-P2-3` | `ON HOLD — NOT AUTHORIZED FOR IMPLEMENTATION` |
+| **GOV-P2-5** | **Governance Desktop Chat UI & Mode Controls:** WPF Chat module, explicit `Enable/Disable` switch, `DESKTOP / TELEGRAM / AUTO` selector, status badge, and pending-approval deep links (Core operates normally when Assistant is disabled). | `GOV-P1-5` WPF workspace | `GOV-P2-1`, `GOV-P2-2` | `ON HOLD — NOT AUTHORIZED FOR IMPLEMENTATION` |
+| **GOV-P2-6** | **Telegram Long-Polling Adapter (`getUpdates`), DPAPI Secret & Owner Pairing:** DPAPI bot token storage, one-time pairing + `userId/chatId` allowlist, `offset` persistence, deduplication, and `15 min` offline staleness guard (shares canonical Conversation Store & Assistant identity). | — | `GOV-P2-1`, `GOV-P2-2` | `ON HOLD — NOT AUTHORIZED FOR IMPLEMENTATION` |
+| **GOV-P2-7** | **Live Local Benchmark Execution & Model/Threshold Calibration:** Execute empirical evaluation on `i5-12500H` + `RTX 3050 Ti 4 GB` (`Qwen3-1.7B` Q8_0 / Q4_K_M, conditional `Qwen3-4B` Q4_K_M, `Qwen2.5-0.5B` smoke fallback) and calibrate Phase A provisional `[ESTIMATE]` thresholds. | `GOV-P2-3`, `GOV-P2-4` | `GOV-P2-3`, `GOV-P2-4` | `ON HOLD — NOT YET PERFORMED` |
 
 *Note: Multi-provider AI workspace and configurable multi-agent role orchestration (`Orchestrator`, `Planner`, `Researcher`, `Executor`, `Reviewer`, `Tester`, `Auditor`) remain part of the broader `P2` roadmap vision ([Roadmap](ROADMAP.md)) once the local Assistant foundation (`P2-1`–`P2-7`) is established.*
 
@@ -76,6 +79,7 @@
   - `GOV-P2-3 Phase B` (`497c232`): Independently reviewed PASS; **Owner approval/closure pending**.
   - Minimal Governance-native OpenAI-compatible tool loop (`GOV-P2-3C`): **Architect recommendation only** — **not** implemented or Owner-approved.
   - Live model/runtime benchmark (`GOV-P2-7`): **Not yet performed**.
+- **Selectively Retained Architectural Concepts (`DEC-014` — Future Reference Only):** When `P2` / Assistant work is revisited after the basic app is complete, Governance retains five researched Hermes concepts as architectural reference material: (1) agent conversation loop, (2) tool registry and dispatch, (3) context compression, (4) persistent memory concepts, and (5) skills / reusable procedural instructions. Governance Core remains the sole authority for policies, permissions, approvals, tasks, execution, and audit (no second independent task/policy authority). Any decision on autonomous Skill creation/improvement is **explicitly deferred** until that phase.
 
 ---
 

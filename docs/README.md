@@ -58,4 +58,4 @@
 - [GOV-P2-3 Prototype Plan](../reports/research/GOV-P2-3-PROTOTYPE-PLAN.md) — Approved bounded Hermes sidecar prototype & 7-category Resource Admission Controller design (`R1`).
 - [GOV-P2-3 Phase A Report](../reports/research/GOV-P2-3-PHASE-A-REPORT.md) — Resource Telemetry, Admission Controller & Windows Job Object Supervisor (`R1`–`R3`, `OWNER APPROVED`).
 - [GOV-P2-3 Phase B Report](../reports/research/GOV-P2-3-PHASE-B-REPORT.md) — Locked-down Hermes sidecar prototype, security/ACL/isolation tests, and native-loop pivot recommendation (`R1`–`R4`, `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL`).
-- [GOV-DOC-SYNC-01 Reconciliation Report](../reports/GOV-DOC-SYNC-01-RECONCILIATION-REPORT.md) — Comprehensive documentation audit and plan synchronization report (`PENDING REVIEW & OWNER APPROVAL`).
+- [GOV-DOC-SYNC-01 Reconciliation Report](../reports/GOV-DOC-SYNC-01-RECONCILIATION-REPORT.md) — Comprehensive documentation audit and plan synchronization report (`OWNER APPROVED`, `6ed33a2`, `DEC-012`).
