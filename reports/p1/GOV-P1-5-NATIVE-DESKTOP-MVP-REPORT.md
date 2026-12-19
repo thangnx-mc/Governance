@@ -1,13 +1,13 @@
 # GOV-P1-5 — Native Desktop Workspace MVP: Acceptance Readiness & Independent Review Report
 
-**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5` / `R6` / `R7` / `R8` / `R9`: Final Test Workspace Cleanup Guarantee)  
+**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5` / `R6` / `R7` / `R8` / `R9` / `R10`: Real Node.js Test-Hook Failure Cleanup Verification)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Recommendation:** **`READY FOR OWNER ACCEPTANCE`**  
-**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5`: `d57af16cbefa63855b1f787749549cabafbc78ce`; `R6`: `d2f17e6255b66c10fe0addff99ba0717ffa8d631`; `R7`: `32245f5e1b97f1ba79e2aabf2d66e0f14c5e55fd`; `R8`: `5edb2013cde0245e27ef7acd91c6072c28369454`; `R9` Baseline: `5edb2013cde0245e27ef7acd91c6072c28369454`)  
-**Final Commit (`R9`):** `HEAD` on `main` (parent `5edb2013cde0245e27ef7acd91c6072c28369454`)  
+**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5`: `d57af16cbefa63855b1f787749549cabafbc78ce`; `R6`: `d2f17e6255b66c10fe0addff99ba0717ffa8d631`; `R7`: `32245f5e1b97f1ba79e2aabf2d66e0f14c5e55fd`; `R8`: `5edb2013cde0245e27ef7acd91c6072c28369454`; `R9`: `ef5d5560d6927a6f52f7eb5a0a1599dad4bae935`; `R10` Baseline: `ef5d5560d6927a6f52f7eb5a0a1599dad4bae935`)  
+**Final Commit (`R10`):** `HEAD` on `main` (parent `ef5d5560d6927a6f52f7eb5a0a1599dad4bae935`)  
 
 ### Four-Part Completion Status (`GOV-P1-5`)
-- **Source-Level Automated Tests & Installer Review (`R5`/`R7`/`R8`/`R9`):** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `76/76` sequential P1 + CUA + Installer Node tests, all confined to controlled workspace)
+- **Source-Level Automated Tests & Installer Review (`R5`/`R7`–`R10`):** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `76/76` sequential P1 + CUA + Installer Node tests, all confined to controlled workspace)
 - **GUI Verification (`cua-driver v0.76.7`, `--mode background-only`):** `PASS` — `R3` full 8-area GUI acceptance (`A`–`H`), `R6` installed-binary verification (`%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`), and `R7` complete per-record audit classification (`14/14` targeted records `sha256Verified: true`, `0` violations)
 - **Independent Architect Review (`R6`/`R7`):** `PENDING`
 - **Owner Acceptance:** `PENDING` (explicit Owner acceptance required)
@@ -310,9 +310,9 @@ All 7 modules and lifecycle flows below were verified by CUA Driver (`v0.76.7`, 
    - `implementation/v2/core/test/evidence-collector.test.js` (`13/13` PASS) — `makeTmpDir()` consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`.
    - `implementation/v2/mcp/test/mcp-gateway.test.js` (`11/11` PASS) — `makeTmpDir()` consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`.
    - `implementation/v2/desktop/test/desktop-bridge.test.js` (`4/4` PASS) — `makeTmpDir()` consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`.
-   - `implementation/v2/desktop/test/installer-rollback.test.js` (`14/14` PASS) — consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`; Test `13` (`R9` remediated) uses the module-level `workspace` tracker + `t.after()` (verifying canonical `resolveControlledWorkspace()`, fail-closed `CONTROLLED_WORKSPACE_UNAVAILABLE` on missing/empty/relative `LOCALAPPDATA`, strict descendant containment, and cleanup); Test `14` (`R9` added) verifies `t.after()` removes the temporary directory even when the test body throws after directory creation.
+   - `implementation/v2/desktop/test/installer-rollback.test.js` (`14/14` PASS) — consolidated onto `workspace.makeTmpDir(...)` + `afterEach(() => workspace.cleanupAll())`; Test `13` (`R9`) uses the module-level `workspace` tracker + `t.after()`; Test `14` (`R10`) launches an isolated child Node.js `node:test` process inside the controlled workspace, deliberately throws `INTENTIONAL_CHILD_TEST_FAILURE` after `ws.makeTmpDir('ws-child-fail-', ct)`, and verifies both inside the child's second `ct.after()` hook (`CHILD_AFTER_HOOK_RAN=true`, `CHILD_AFTER_DIR_EXISTS=false`) and in the parent after child exit (`res.status !== 0`, `!fs.existsSync(createdDir)`) that the real Node.js test runner executes `t.after()` cleanup on failure.
 
-3. **Workspace & `%LOCALAPPDATA%\Temp` Verification (`R9`):**
+3. **Workspace & `%LOCALAPPDATA%\Temp` Verification (`R10`):**
    - **Resolved Workspace Path:** `C:\Users\nguye\AppData\Local\Governance\v2\test-workspace\gov-p1-5`
    - **Controlled Workspace Inventory:** `BEFORE_COUNT=0`, `AFTER_COUNT=0`
    - **`%LOCALAPPDATA%\Temp` (`gov-*`) Count:** `TEMP_GOV_BEFORE=5`, `TEMP_GOV_AFTER=5` (zero test artifacts created in `%LOCALAPPDATA%\Temp`; existing unrelated entries preserved)

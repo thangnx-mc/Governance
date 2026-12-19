@@ -355,30 +355,46 @@ describe('GOV-P1-5-R5: Two-Phase Installer Manifest Integrity, Backup Guard & Ro
     assert.ok(!fs.existsSync(d));
   });
 
-  test('14. Workspace cleanup runs via t.after() even when test body throws after temp directory creation', () => {
-    const afterHooks = [];
-    const mockT = {
-      after(fn) {
-        afterHooks.push(fn);
-      }
-    };
-    let createdDir = null;
-    let caughtErr = null;
+  test('14. Real Node.js test runner executes t.after() cleanup when a test body fails', (t) => {
+    const harnessDir = workspace.makeTmpDir('ws-hook-harness-', t);
+    const childTestPath = path.join(harnessDir, 'child-fail.test.js');
+    const markerPath = path.join(harnessDir, 'created-dir.txt');
+    const helperPath = path.resolve(__dirname, '../../test-helpers/controlled-workspace.js');
 
-    try {
-      createdDir = workspace.makeTmpDir('ws-fail-cleanup-', mockT);
-      assert.ok(fs.existsSync(createdDir));
-      assert.equal(afterHooks.length, 1);
-      throw new Error('SIMULATED_TEST_ASSERTION_FAILURE');
-    } catch (err) {
-      caughtErr = err;
-    } finally {
-      for (const hook of afterHooks) {
-        hook();
-      }
-    }
+    const childSource = [
+      "const test = require('node:test');",
+      "const fs = require('node:fs');",
+      `const { createWorkspaceTracker } = require(${JSON.stringify(helperPath)});`,
+      "test('intentional failure triggers real t.after cleanup', (ct) => {",
+      "  const ws = createWorkspaceTracker();",
+      "  const created = ws.makeTmpDir('ws-child-fail-', ct);",
+      `  fs.writeFileSync(${JSON.stringify(markerPath)}, created, 'utf8');`,
+      "  ct.after(() => {",
+      "    console.log('CHILD_AFTER_HOOK_RAN=true');",
+      "    console.log('CHILD_AFTER_DIR_EXISTS=' + fs.existsSync(created));",
+      "  });",
+      "  throw new Error('INTENTIONAL_CHILD_TEST_FAILURE');",
+      "});",
+      ''
+    ].join('\n');
 
-    assert.match(caughtErr.message, /SIMULATED_TEST_ASSERTION_FAILURE/);
-    assert.ok(createdDir && !fs.existsSync(createdDir), 't.after() hook must remove temp dir on test failure');
+    fs.writeFileSync(childTestPath, childSource, 'utf8');
+
+    const res = spawnSync(process.execPath, [childTestPath], {
+      encoding: 'utf8',
+      windowsHide: true
+    });
+
+    const combined = `${res.stdout || ''}\n${res.stderr || ''}`;
+    assert.notEqual(res.status, 0, 'Child node --test must exit nonzero on intentional failure');
+    assert.match(combined, /INTENTIONAL_CHILD_TEST_FAILURE/);
+    assert.match(combined, /CHILD_AFTER_HOOK_RAN=true/);
+    assert.match(combined, /CHILD_AFTER_DIR_EXISTS=false/);
+
+    const createdDir = fs.readFileSync(markerPath, 'utf8').trim();
+    const resolvedWs = resolveControlledWorkspace();
+    assert.ok(createdDir.length > 0);
+    assert.ok(createdDir.toLowerCase().startsWith(resolvedWs.toLowerCase() + path.sep));
+    assert.equal(fs.existsSync(createdDir), false, 'Child temp dir must not exist after child test runner exits');
   });
 });
