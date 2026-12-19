@@ -1,15 +1,15 @@
 # GOV-P1-5 — Native Desktop Workspace MVP: Acceptance Readiness & Independent Review Report
 
-**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5` / `R6`: Installed-Binary CUA Verification & Acceptance Evidence)  
+**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5` / `R6` / `R7`: R6 Audit Classification & Test Workspace Verification)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Recommendation:** **`READY FOR OWNER ACCEPTANCE`**  
-**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5`: `d57af16cbefa63855b1f787749549cabafbc78ce`; `R6` Baseline: `d57af16cbefa63855b1f787749549cabafbc78ce`)  
-**Final Commit (`R6`):** `HEAD` on `main` (parent `d57af16cbefa63855b1f787749549cabafbc78ce`)  
+**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5`: `d57af16cbefa63855b1f787749549cabafbc78ce`; `R6`: `d2f17e6255b66c10fe0addff99ba0717ffa8d631`; `R7` Baseline: `d2f17e6255b66c10fe0addff99ba0717ffa8d631`)  
+**Final Commit (`R7`):** `HEAD` on `main` (parent `d2f17e6255b66c10fe0addff99ba0717ffa8d631`)  
 
 ### Four-Part Completion Status (`GOV-P1-5`)
-- **Source-Level Automated Tests & Installer Review (`R5`):** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `74/74` sequential P1 + CUA + Installer Node tests)
-- **GUI Verification (`cua-driver v0.76.7`, `--mode background-only`):** `PASS` — `R3` full 8-area GUI acceptance (`A`–`H`) + `R6` installed-binary verification (`%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`: `PROCESS_LAUNCH_VERIFIED`, `WINDOW_ENUMERATION_VERIFIED`, `UI_STATE_VERIFIED`, `INTERACTION_VERIFIED`)
-- **Independent Architect Review (`R6`):** `PENDING`
+- **Source-Level Automated Tests & Installer Review (`R5`/`R7`):** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `74/74` sequential P1 + CUA + Installer Node tests)
+- **GUI Verification (`cua-driver v0.76.7`, `--mode background-only`):** `PASS` — `R3` full 8-area GUI acceptance (`A`–`H`), `R6` installed-binary verification (`%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`), and `R7` complete per-record audit classification (`14/14` targeted records `sha256Verified: true`, `0` violations)
+- **Independent Architect Review (`R6`/`R7`):** `PENDING`
 - **Owner Acceptance:** `PENDING` (explicit Owner acceptance required)
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-19`
@@ -252,3 +252,44 @@ All 7 modules and lifecycle flows below were verified by CUA Driver (`v0.76.7`, 
    - **`R3` vs `R6`:** `R3` (`387ecd9`) verified all 8 GUI areas (`A`–`H`) against the pre-R5 build; `R6` independently verified the actual finalized `R5` installed binary (`%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`, `65c6dff7...`) in `background-only` mode without modifying installer finalization or deleting/reconstructing backups.
    - **Controlled Workspace (`%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`):** `BEFORE_COUNT=0`, `AFTER_COUNT=0`.
    - **Protected State:** `%LOCALAPPDATA%\Governance\v2\inbox.json` (`submissions: []`), live V1 Broker (`PID 33704`), `implementation/broker/state/` (`True`), and `C:\PROJECT\broker-test` (`True`) remain untouched.
+
+---
+
+## 13. R7 Audit Record Classification & Test Workspace Verification
+
+1. **Historical R6 Audit Log Status (`UNKNOWN`):**
+   - The original R6 audit log (`%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\r6-audit\proxy-audit.jsonl`, `28` records reported at `d2f17e6`) was removed during R6 controlled-workspace cleanup (`R6_AUDIT_EXISTS=False`). Per-record classification of those historical `28` records is therefore **`UNKNOWN`** and is not retroactively reconstructed.
+
+2. **Fresh R7 Installed-Binary CUA Audit Classification (`21` Records, `0` Invariant Violations):**
+   - Executed a fresh `background-only` CUA pass against `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe` (`SHA-256: 65c6dff7b8fd74d3230c2dd16b19e1f94219dd202607fe96e691b9808e2d1d49`) and classified every record in `proxy-audit.jsonl`:
+   - **Invariant Result:** `14/14` (`100%`) of process/window-targeted records (`get_window_state`, `click` — `7` `pre_exec` + `7` `post_exec`) recorded `sha256Verified: true` and `executableSha256` matching `65c6dff7...` (`0` violations). `7/7` non-targeted records (`1` `diagnostic`/`driver_stderr`, `2` `health_report`, `4` `list_windows`) omitted `sha256Verified` because non-targeted tools do not invoke `_verifyProcessIdentity(pid)`.
+
+| # | `auditRequestId` | Phase | Tool | Targets Gov Process/Window | Identity Verification Required | `sha256Verified` | Reason if Absent |
+|---|---|---|---|---|---|---|---|
+| 1 | `—` | `diagnostic` | `driver_stderr` | `false` | `false` | `absent` | Non-targeted diagnostic record (`_verifyProcessIdentity` not invoked) |
+| 2 | `2850dbb2-b4ed-4f00-a182-b5ea9294c336` | `pre_exec` | `health_report` | `false` | `false` | `absent` | Non-targeted tool (`health_report`) |
+| 3 | `2850dbb2-b4ed-4f00-a182-b5ea9294c336` | `post_exec` | `health_report` | `false` | `false` | `absent` | Non-targeted tool (`health_report`) |
+| 4 | `32b1586b-6edb-4ac8-beea-6882ca15e2ad` | `pre_exec` | `list_windows` | `false` | `false` | `absent` | Non-targeted tool (`list_windows`) |
+| 5 | `32b1586b-6edb-4ac8-beea-6882ca15e2ad` | `post_exec` | `list_windows` | `false` | `false` | `absent` | Non-targeted tool (`list_windows`) |
+| 6 | `d1cb30b9-3c58-4cea-ae2d-039380b27590` | `pre_exec` | `get_window_state` | `true` | `true` | **`true`** | `—` |
+| 7 | `d1cb30b9-3c58-4cea-ae2d-039380b27590` | `post_exec` | `get_window_state` | `true` | `true` | **`true`** | `—` |
+| 8 | `a0ad6670-030e-4813-9112-4510bb4f7126` | `pre_exec` | `click` | `true` | `true` | **`true`** | `—` |
+| 9 | `a0ad6670-030e-4813-9112-4510bb4f7126` | `post_exec` | `click` | `true` | `true` | **`true`** | `—` |
+| 10 | `25c8a2f8-fc0c-43f4-aaf2-04031cd7576f` | `pre_exec` | `get_window_state` | `true` | `true` | **`true`** | `—` |
+| 11 | `25c8a2f8-fc0c-43f4-aaf2-04031cd7576f` | `post_exec` | `get_window_state` | `true` | `true` | **`true`** | `—` |
+| 12 | `c2b6c847-b5dd-4011-a26d-70385658ab6e` | `pre_exec` | `click` | `true` | `true` | **`true`** | `—` |
+| 13 | `c2b6c847-b5dd-4011-a26d-70385658ab6e` | `post_exec` | `click` | `true` | `true` | **`true`** | `—` |
+| 14 | `093053ae-b45f-4599-969d-397a4865f3b6` | `pre_exec` | `click` | `true` | `true` | **`true`** | `—` |
+| 15 | `093053ae-b45f-4599-969d-397a4865f3b6` | `post_exec` | `click` | `true` | `true` | **`true`** | `—` |
+| 16 | `26c3f225-8630-43e2-a4fa-5441556ba43e` | `pre_exec` | `get_window_state` | `true` | `true` | **`true`** | `—` |
+| 17 | `26c3f225-8630-43e2-a4fa-5441556ba43e` | `post_exec` | `get_window_state` | `true` | `true` | **`true`** | `—` |
+| 18 | `d4d4df39-c1c0-4239-94ca-fce274ba6a2e` | `pre_exec` | `list_windows` | `false` | `false` | `absent` | Non-targeted tool (`list_windows`) |
+| 19 | `d4d4df39-c1c0-4239-94ca-fce274ba6a2e` | `post_exec` | `list_windows` | `false` | `false` | `absent` | Non-targeted tool (`list_windows`) |
+| 20 | `43373b4c-01dc-43c7-a4ee-0e26169a0816` | `pre_exec` | `get_window_state` | `true` | `true` | **`true`** | `—` |
+| 21 | `43373b4c-01dc-43c7-a4ee-0e26169a0816` | `post_exec` | `get_window_state` | `true` | `true` | **`true`** | `—` |
+
+3. **Test Temporary Directory Resolution & Workspace Compliance:**
+   - **Resolved Environment:** `os.tmpdir() = C:\Users\nguye\AppData\Local\Temp` (`TEMP = C:\Users\nguye\AppData\Local\Temp`, `TMP = C:\Users\nguye\AppData\Local\Temp`), which resolves outside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`.
+   - **Remediated (`R6-01`):** Updated `R6-01` in `implementation/v2/cua-prototype/test/cua-proxy.test.js` to create its temporary directory explicitly inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\` and clean up proxies + `tmpDir` inside `try/finally`.
+   - **Remaining Pre-Existing Tests Using `os.tmpdir()`:** `installer-rollback.test.js` uses `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`; pre-existing tests in `cua-proxy.test.js` (tests 1–16), `core-foundation.test.js`, `evidence-collector.test.js`, `mcp-gateway.test.js`, and `desktop-bridge.test.js` still use `os.tmpdir()` (`C:\Users\nguye\AppData\Local\Temp`) and remove their temp directories on completion.
+   - **R7 Verification:** Controlled workspace `BEFORE_COUNT=0`, `AFTER_COUNT=0`; sequential Node regression suite `74/74` PASS; protected state (`inbox.json`, V1 Broker `PID 33704`, `implementation/broker/state/`, `C:\PROJECT\broker-test`) untouched.
