@@ -1,15 +1,15 @@
 # GOV-P1-5 — Native Desktop Workspace MVP: Acceptance Readiness & Independent Review Report
 
-**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5`: Finalize Manifest Integrity, Backup Deletion Guard & Test Accuracy)  
+**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5` / `R6`: Installed-Binary CUA Verification & Acceptance Evidence)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Recommendation:** **`READY FOR OWNER ACCEPTANCE`**  
-**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5` Baseline: `1becfd7ed5a664167b531697e00cd8594f22878c`)  
-**Final Commit (`R5`):** `HEAD` on `main` (parent `1becfd7ed5a664167b531697e00cd8594f22878c`)  
+**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5`: `d57af16cbefa63855b1f787749549cabafbc78ce`; `R6` Baseline: `d57af16cbefa63855b1f787749549cabafbc78ce`)  
+**Final Commit (`R6`):** `HEAD` on `main` (parent `d57af16cbefa63855b1f787749549cabafbc78ce`)  
 
 ### Four-Part Completion Status (`GOV-P1-5`)
-- **Source-Level Automated Tests:** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `73/73` sequential P1 + CUA + Installer Node tests)
-- **CUA GUI Verification (`cua-driver v0.76.7`, `--mode background-only`):** `PASS` across all 8 areas (`A`–`H`) + `R4` post-install CUA smoke test (`PID 30680`)
-- **Independent Architect Review:** `PENDING`
+- **Source-Level Automated Tests & Installer Review (`R5`):** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `74/74` sequential P1 + CUA + Installer Node tests)
+- **GUI Verification (`cua-driver v0.76.7`, `--mode background-only`):** `PASS` — `R3` full 8-area GUI acceptance (`A`–`H`) + `R6` installed-binary verification (`%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`: `PROCESS_LAUNCH_VERIFIED`, `WINDOW_ENUMERATION_VERIFIED`, `UI_STATE_VERIFIED`, `INTERACTION_VERIFIED`)
+- **Independent Architect Review (`R6`):** `PENDING`
 - **Owner Acceptance:** `PENDING` (explicit Owner acceptance required)
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-19`
@@ -99,7 +99,7 @@
 2. **xUnit Desktop Tests:**
    - `dotnet test implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\Governance.V2.Desktop.Tests.csproj -c Release --no-build` -> **`Passed: 11, Failed: 0, Skipped: 0, Total: 11`**.
 3. **Full P1 + CUA + Installer Node Regression Suite (Sequential `node --test`):**
-   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `installer-rollback.test.js` (`12/12`), `cua-proxy.test.js` (`16/16`) -> **`73/73` PASS (`0` failed, `0` skipped)**. *(Note: running all files concurrently under `node --test` previously hit a transient child-process JSON parse error in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
+   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `installer-rollback.test.js` (`12/12`), `cua-proxy.test.js` (`17/17`) -> **`74/74` PASS (`0` failed, `0` skipped)**. *(Note: running all files concurrently under `node --test` previously hit a transient child-process JSON parse error in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
 4. **Isolated V2 Deployment, Rollback Safety, Safe Upgrade & Obsolete Cleanup (`R3`):**
    - **Installed Executable:** `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe` (`BACKUP_CLEANED=True`)
    - **Consolidated Shortcuts (Verified Targeting V2):**
@@ -224,3 +224,31 @@ All 7 modules and lifecycle flows below were verified by CUA Driver (`v0.76.7`, 
    - Live Phase 3 (`install-v2-desktop.ps1 -Action Finalize -SmokeVerified`): `MANIFEST_VERIFIED=True`, `HASHES_VERIFIED=True`, `BACKUP_CLEANED=True`, `BACKUP_FINALIZED=True`.
    - Controlled workspace `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`: `BEFORE_COUNT=0`, `AFTER_COUNT=0` (all temporary R5 artifacts removed).
    - Protected state verified untouched: `%LOCALAPPDATA%\Governance\v2\inbox.json` (`submissions: []`), live V1 Broker (`PID 33704`), `implementation/broker/state/` (`True`), and `C:\PROJECT\broker-test` (`True`).
+
+---
+
+## 12. R6 Installed-Binary CUA Verification & Acceptance Evidence
+
+1. **Root Cause & Narrowly Scoped SHA-256 Authorization (`implementation/v2/cua-prototype/src/governance-cua-mcp-proxy.js`):**
+   - `C:\Users\nguye\.gemini\config\mcp_config.json` configures `governance-cua-background` with `--allow-executable` pointing solely to the repo build output (`implementation\v2\desktop\src\Governance.V2.Desktop\bin\Release\net10.0-windows\GovernanceV2Desktop.exe`), so window-targeted CUA tools (`get_window_state`, `click`) refused `%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe` with `TARGET_OUT_OF_ALLOWLIST`.
+   - Added `--allow-executable-sha256 <path>=<64-hex-sha256>` to `governance-cua-mcp-proxy.js` (`parseCliArgs`, `GovernanceCuaProxy`, `_verifyProcessIdentity`). Pinned executables must match both canonical path and live SHA-256 hash (`EXECUTABLE_HASH_MISMATCH` fail-closed on mismatch), with `executableSha256` and `sha256Verified: true` recorded in the proxy audit log. Unrelated CUA security policies (foreground block, screenshot directory confinement, approval button guard, audit durability) remain unchanged.
+   - Added `R6-01` in `implementation/v2/cua-prototype/test/cua-proxy.test.js` (`17/17` PASS).
+
+2. **Installed-Binary Verification Evidence (`cua-driver v0.76.7`, `--mode background-only`):**
+   - **Target Executable:** `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe`
+   - **Verified SHA-256:** `65c6dff7b8fd74d3230c2dd16b19e1f94219dd202607fe96e691b9808e2d1d49`
+   - **Isolated Data Dir:** `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\r6-data`
+   - **Audit Evidence:** `28` audit records written during R6 verification; `16` records carry `sha256Verified: true` and `executableSha256: "65c6dff7b8fd74d3230c2dd16b19e1f94219dd202607fe96e691b9808e2d1d49"`.
+
+| Verification Stage | Status | Observed Evidence |
+|---|---|---|
+| `PROCESS_LAUNCH_VERIFIED` | **PASS** | Launched installed `GovernanceV2Desktop.exe` (`PID 36212`); process remained alive with isolated `--data-dir`. |
+| `WINDOW_ENUMERATION_VERIFIED` | **PASS** | `list_windows` enumerated `"Governance V2 Workspace"` (`pid 36212`, `window_id 175966642`). |
+| `UI_STATE_VERIFIED` | **PASS** | `get_window_state` read `17` UIA elements (`Dashboard`, `Overall System Health: UNKNOWN`, `Core Runtime: HEALTHY \| MCP: NOT_CONFIGURED`, `Registered Projects: 0`, `Pending Owner Approvals: 0`, `Refresh Workspace`) and captured [01-dashboard.png](evidence/gov-p1-5/r6-installed/01-dashboard.png). |
+| `INTERACTION_VERIFIED` | **PASS** | CUA `click` on `MCP Status` navigated to `MCP Gateway & Tunnel Status` (`Gateway Implemented: True`, `Tunnel State: NOT_CONFIGURED`, `9 total`, [02-mcp-status.png](evidence/gov-p1-5/r6-installed/02-mcp-status.png)); CUA `click` on `Dashboard` + `Refresh Workspace` refreshed workspace ([03-after-refresh.png](evidence/gov-p1-5/r6-installed/03-after-refresh.png)). |
+| **Shutdown & Relaunch** | **PASS** | Graceful `CloseMainWindow()` exited (`EXITED=True`, `0` desktop / `0` bridge lingering); relaunch (`PID 34056`, `window_id 117180906`, [04-relaunch.png](evidence/gov-p1-5/r6-installed/04-relaunch.png)) and second graceful close (`EXITED=True`, `0` desktop / `0` bridge lingering) succeeded cleanly. |
+
+3. **Distinction Between `R3` and `R6`, Plus Workspace & Protected-State Checks:**
+   - **`R3` vs `R6`:** `R3` (`387ecd9`) verified all 8 GUI areas (`A`–`H`) against the pre-R5 build; `R6` independently verified the actual finalized `R5` installed binary (`%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`, `65c6dff7...`) in `background-only` mode without modifying installer finalization or deleting/reconstructing backups.
+   - **Controlled Workspace (`%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`):** `BEFORE_COUNT=0`, `AFTER_COUNT=0`.
+   - **Protected State:** `%LOCALAPPDATA%\Governance\v2\inbox.json` (`submissions: []`), live V1 Broker (`PID 33704`), `implementation/broker/state/` (`True`), and `C:\PROJECT\broker-test` (`True`) remain untouched.

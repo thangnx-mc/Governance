@@ -15,6 +15,7 @@ const {
   RECOVERY_STATUSES,
   classifyToolResult,
   getIncidentFilePath,
+  parseCliArgs,
   runOperationalAuditRecovery
 } = require('../src/governance-cua-mcp-proxy');
 const PROXY_JS = path.resolve(__dirname, '../src/governance-cua-mcp-proxy.js');
@@ -1254,6 +1255,120 @@ test('R5-02: crash-safe sync ordering retains marker on fsync failure and suppor
   assert.equal(r2.status, RECOVERY_STATUSES.RECOVERED);
   assert.equal(fs.existsSync(m), false);
   assert.deepEqual(order, ['open', 'write', 'fsync', 'close', 'unlink']);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('R6-01: --allow-executable-sha256 binds allowlist to exact path and verified SHA-256 hash', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-cua-r6-01-'));
+  const installedExe = 'C:\\Users\\nguye\\AppData\\Local\\Governance\\v2\\app\\GovernanceV2Desktop.exe';
+  const expectedSha = '65c6dff7b8fd74d3230c2dd16b19e1f94219dd202607fe96e691b9808e2d1d49';
+  const badSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+  const parsed = parseCliArgs([
+    '--mode', 'background-only',
+    '--allow-executable-sha256', `${installedExe}=${expectedSha.toUpperCase()}`
+  ]);
+  assert.deepEqual(parsed.allowExecutableSha256, [{ path: installedExe, sha256: expectedSha }]);
+
+  assert.throws(
+    () => parseCliArgs(['--allow-executable-sha256', `${installedExe}=not-a-hash`]),
+    /Invalid --allow-executable-sha256/
+  );
+
+  // 1. Matching SHA-256 succeeds and records sha256Verified=true in audit
+  const auditOk = path.join(tmpDir, 'audit-ok.jsonl');
+  const repliesOk = [];
+  const countersOk = { toolCalls: 0, notifications: 0 };
+  const pOk = new GovernanceCuaProxy({
+    mode: 'background-only',
+    allowExecutables: ['C:\\PROJECT\\Governance\\build\\GovernanceV2Desktop.exe'],
+    allowExecutableSha256: [{ path: installedExe, sha256: expectedSha }],
+    auditLog: auditOk,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, countersOk),
+    inspectProcessFn: () => ({
+      processName: 'GovernanceV2Desktop.exe',
+      executablePath: installedExe,
+      creationDate: '20261219'
+    }),
+    hashFileFn: () => expectedSha,
+    onClientMessage: (m) => repliesOk.push(m)
+  });
+  pOk.start();
+  await pOk.handleClientMessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'get_window_state', arguments: { pid: 1001, window_id: 2001 } }
+  });
+  assert.ok(repliesOk[0].result, 'Matching SHA-256 must allow get_window_state');
+  const okAuditLines = fs.readFileSync(auditOk, 'utf8').trim().split(/\r?\n/).map((l) => JSON.parse(l));
+  const preOk = okAuditLines.find((r) => r.phase === 'pre_exec' && r.tool === 'get_window_state');
+  assert.equal(preOk.targetProcessIdentity.sha256Verified, true);
+  assert.equal(preOk.targetProcessIdentity.executableSha256, expectedSha);
+  pOk.stop();
+
+  // 2. Mismatched SHA-256 refuses fail-closed with EXECUTABLE_HASH_MISMATCH
+  const auditBad = path.join(tmpDir, 'audit-bad.jsonl');
+  const repliesBad = [];
+  const countersBad = { toolCalls: 0, notifications: 0 };
+  const pBad = new GovernanceCuaProxy({
+    mode: 'background-only',
+    allowExecutableSha256: [{ path: installedExe, sha256: expectedSha }],
+    auditLog: auditBad,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, countersBad),
+    inspectProcessFn: () => ({
+      processName: 'GovernanceV2Desktop.exe',
+      executablePath: installedExe,
+      creationDate: '20261219'
+    }),
+    hashFileFn: () => badSha,
+    onClientMessage: (m) => repliesBad.push(m)
+  });
+  pBad.start();
+  await pBad.handleClientMessage({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'get_window_state', arguments: { pid: 1001, window_id: 2001 } }
+  });
+  assert.equal(countersBad.toolCalls, 0);
+  assert.equal(repliesBad[0].error?.data?.reason, 'EXECUTABLE_HASH_MISMATCH');
+  pBad.stop();
+
+  // 3. Unlisted executable path still refused with TARGET_OUT_OF_ALLOWLIST
+  const repliesOther = [];
+  const pOther = new GovernanceCuaProxy({
+    mode: 'background-only',
+    allowExecutableSha256: [{ path: installedExe, sha256: expectedSha }],
+    auditLog: auditBad,
+    driverPath: 'mock',
+    driverHome: 'mock',
+    policyFile: 'mock',
+    spawnFn: createMockDriverSpawn(DEFAULT_WINDOWS, countersBad),
+    inspectProcessFn: () => ({
+      processName: 'GovernanceV2Desktop.exe',
+      executablePath: 'C:\\Temp\\GovernanceV2Desktop.exe',
+      creationDate: '20261219'
+    }),
+    hashFileFn: () => expectedSha,
+    onClientMessage: (m) => repliesOther.push(m)
+  });
+  pOther.start();
+  await pOther.handleClientMessage({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'get_window_state', arguments: { pid: 1001, window_id: 2001 } }
+  });
+  assert.equal(repliesOther[0].error?.data?.reason, 'TARGET_OUT_OF_ALLOWLIST');
+  pOther.stop();
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

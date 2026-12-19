@@ -466,6 +466,7 @@ function parseCliArgs(argv) {
     allowProcesses: ['GovernanceV2Desktop'],
     allowTitlePrefixes: ['Governance V2'],
     allowExecutables: [],
+    allowExecutableSha256: [],
     allowScreenshotDir: null,
     probeHostState: false,
     upstreamTimeoutMs: 15000,
@@ -480,6 +481,7 @@ function parseCliArgs(argv) {
   const customProcs = [];
   const customPrefixes = [];
   const customExes = [];
+  const customExeSha256 = [];
 
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -493,6 +495,18 @@ function parseCliArgs(argv) {
       customPrefixes.push(argv[++i]);
     } else if (a === '--allow-executable' && argv[i + 1]) {
       customExes.push(argv[++i]);
+    } else if (a === '--allow-executable-sha256' && argv[i + 1]) {
+      const spec = argv[++i];
+      const eqIdx = spec.lastIndexOf('=');
+      if (eqIdx <= 0) {
+        throw new Error(`Invalid --allow-executable-sha256 format (expected <path>=<sha256>): ${spec}`);
+      }
+      const exePath = spec.slice(0, eqIdx).trim();
+      const sha256 = spec.slice(eqIdx + 1).trim().toLowerCase();
+      if (!exePath || !/^[0-9a-f]{64}$/.test(sha256)) {
+        throw new Error(`Invalid --allow-executable-sha256 value (expected <path>=<64-hex-sha256>): ${spec}`);
+      }
+      customExeSha256.push({ path: exePath, sha256 });
     } else if (a === '--allow-screenshot-dir' && argv[i + 1]) {
       opts.allowScreenshotDir = argv[++i];
     } else if (a === '--probe-host-state') {
@@ -511,6 +525,7 @@ function parseCliArgs(argv) {
   if (customProcs.length > 0) opts.allowProcesses = customProcs;
   if (customPrefixes.length > 0) opts.allowTitlePrefixes = customPrefixes;
   if (customExes.length > 0) opts.allowExecutables = customExes;
+  if (customExeSha256.length > 0) opts.allowExecutableSha256 = customExeSha256;
   if (!['readonly', 'restricted', 'background-only'].includes(opts.mode)) {
     throw new Error(`Unsupported proxy mode: ${opts.mode}`);
   }
@@ -716,6 +731,27 @@ class GovernanceCuaProxy {
     this.allowProcesses = new Set((options.allowProcesses || ['GovernanceV2Desktop']).map(normalizeProcessName));
     this.allowTitlePrefixes = (options.allowTitlePrefixes || ['Governance V2']).map((s) => String(s));
     this.allowExecutables = new Set((options.allowExecutables || []).map(canonicalizeWindowsPath).filter(Boolean));
+    this.allowExecutableSha256 = new Map();
+    const rawPinned = options.allowExecutableSha256 instanceof Map
+      ? Array.from(options.allowExecutableSha256.entries()).map(([p, s]) => ({ path: p, sha256: s }))
+      : (options.allowExecutableSha256 || []);
+    for (const entry of rawPinned) {
+      if (!entry || !entry.path || !entry.sha256) continue;
+      const canon = canonicalizeWindowsPath(entry.path);
+      const sha = String(entry.sha256).trim().toLowerCase();
+      if (canon && /^[0-9a-f]{64}$/.test(sha)) {
+        this.allowExecutableSha256.set(canon, sha);
+        this.allowExecutables.add(canon);
+      }
+    }
+    this.hashFileFn = options.hashFileFn || ((filePath) => {
+      try {
+        const buf = fs.readFileSync(filePath);
+        return crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+      } catch {
+        return null;
+      }
+    });
     this.allowScreenshotDir = options.allowScreenshotDir ? path.resolve(options.allowScreenshotDir) : null;
     this.probeHostState = Boolean(options.probeHostState);
     this.upstreamTimeoutMs = options.upstreamTimeoutMs || 15000;
@@ -1107,6 +1143,7 @@ class GovernanceCuaProxy {
     const procMatch = this.allowProcesses.has(normalizeProcessName(info.processName));
     const canonExe = canonicalizeWindowsPath(info.executablePath);
     const exeMatch = this.allowExecutables.size === 0 || this.allowExecutables.has(canonExe);
+    const expectedSha256 = this.allowExecutableSha256.get(canonExe) || null;
     const identity = {
       pid: numPid,
       processName: info.processName,
@@ -1123,6 +1160,23 @@ class GovernanceCuaProxy {
         detail: `Process pid=${numPid} (${info.processName}, ${info.executablePath}) is outside the Governance V2 allowlist.`,
         identity
       };
+    }
+
+    if (expectedSha256) {
+      const actualSha256 = this.hashFileFn(info.executablePath);
+      const normActual = actualSha256 ? String(actualSha256).trim().toLowerCase() : null;
+      identity.executableSha256 = normActual;
+      identity.sha256Verified = Boolean(normActual && normActual === expectedSha256);
+      if (!identity.sha256Verified) {
+        identity.verified = false;
+        this.processIdentityCache.delete(numPid);
+        return {
+          ok: false,
+          reason: 'EXECUTABLE_HASH_MISMATCH',
+          detail: `Process pid=${numPid} (${info.executablePath}) failed SHA-256 verification (actual=${normActual || 'UNREADABLE'} expected=${expectedSha256}).`,
+          identity
+        };
+      }
     }
 
     this.processIdentityCache.set(numPid, { ...info, verifiedAtMs: Date.now() });
