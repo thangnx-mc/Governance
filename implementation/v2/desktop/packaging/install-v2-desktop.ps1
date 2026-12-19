@@ -1,11 +1,76 @@
 param(
+    [ValidateSet("Install", "Finalize", "Rollback")]
+    [string]$Action = "Install",
     [switch]$SkipBuild,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Governance\v2\app"),
+    [string]$DesktopShortcutDir = ([Environment]::GetFolderPath("Desktop")),
+    [string]$StartMenuShortcutDir = (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Governance"),
     [switch]$NoShortcut,
-    [switch]$SimulatePostSwapFailure
+    [switch]$SmokeVerified,
+    [switch]$SimulatePostSwapFailure,
+    [switch]$SimulateShortcutFailure
 )
 
 $ErrorActionPreference = "Stop"
+
+$PendingManifest = "$InstallDir.pending-backup.json"
+
+function Assert-NoRunningDesktop([string]$TargetDir) {
+    $normTarget = [System.IO.Path]::GetFullPath($TargetDir)
+    $running = Get-Process -Name "GovernanceV2Desktop" -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -like "$normTarget*")
+    }
+    if ($running) {
+        throw "GovernanceV2Desktop.exe is currently running under $TargetDir. Close it before continuing."
+    }
+}
+
+if ($Action -eq "Finalize") {
+    if (-not $SmokeVerified) {
+        throw "Finalize refused: -SmokeVerified is required after post-install launch and CUA smoke verification."
+    }
+    if (-not (Test-Path $PendingManifest)) {
+        throw "No pending backup manifest found at $PendingManifest"
+    }
+    $manifest = Get-Content -Raw -Path $PendingManifest | ConvertFrom-Json
+    if (-not (Test-Path $InstallDir)) {
+        throw "Installed directory $InstallDir is missing; cannot finalize."
+    }
+    if ($manifest.backupDir -and (Test-Path $manifest.backupDir)) {
+        Remove-Item -Recurse -Force $manifest.backupDir
+        Write-Output "BACKUP_CLEANED=True"
+    } else {
+        Write-Output "BACKUP_CLEANED=False"
+    }
+    Remove-Item -Force $PendingManifest
+    Write-Output "BACKUP_FINALIZED=True"
+    Write-Output "INSTALL_DIR=$InstallDir"
+    exit 0
+}
+
+if ($Action -eq "Rollback") {
+    if (-not (Test-Path $PendingManifest)) {
+        throw "No pending backup manifest found for rollback at $PendingManifest"
+    }
+    $manifest = Get-Content -Raw -Path $PendingManifest | ConvertFrom-Json
+    Assert-NoRunningDesktop $InstallDir
+    if (-not $manifest.backupDir -or -not (Test-Path $manifest.backupDir)) {
+        throw "Retained backup directory missing: $($manifest.backupDir)"
+    }
+    if (Test-Path $InstallDir) {
+        Remove-Item -Recurse -Force $InstallDir
+    }
+    Move-Item -Path $manifest.backupDir -Destination $InstallDir
+    Remove-Item -Force $PendingManifest
+    Write-Output "ROLLBACK_RESTORED=True"
+    Write-Output "INSTALL_DIR=$InstallDir"
+    exit 0
+}
+
+# Action -eq "Install"
+if (Test-Path $PendingManifest) {
+    throw "Pending backup manifest already exists at $PendingManifest. Run -Action Finalize -SmokeVerified or -Action Rollback first."
+}
 
 $RepoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\..\.."))
 $SlnPath = Join-Path $RepoRoot "implementation\v2\desktop\Governance.V2.Desktop.sln"
@@ -33,17 +98,12 @@ if (-not (Test-Path $BridgeSrc)) {
 $BuildExeHash = (Get-FileHash $BuildExe -Algorithm SHA256).Hash
 $BuildBridgeHash = (Get-FileHash $BridgeSrc -Algorithm SHA256).Hash
 
-$running = Get-Process -Name "GovernanceV2Desktop" -ErrorAction SilentlyContinue | Where-Object {
-    $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -like "$InstallDir*")
-}
-if ($running) {
-    throw "GovernanceV2Desktop.exe is currently running under $InstallDir. Close it before updating."
-}
+Assert-NoRunningDesktop $InstallDir
 
 $InstallParent = Split-Path -Parent $InstallDir
 New-Item -ItemType Directory -Path $InstallParent -Force | Out-Null
 
-# 1. Prepare and verify staging directory completely BEFORE touching any existing installation
+# 1. Stage and verify SHA-256 hashes completely BEFORE touching any existing installation
 $StageDir = "$InstallDir.staging"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
@@ -70,12 +130,18 @@ if ((Get-FileHash $StagedBridge -Algorithm SHA256).Hash -ne $BuildBridgeHash) {
     throw "Staged SHA256 mismatch on core-desktop-bridge.js"
 }
 
-# 2. Backup existing installation (if present) and atomically swap + verify, with full rollback on error
+# 2. Backup existing installation (if present), swap staged version in, verify hashes & shortcuts,
+#    and RETAIN backup until explicit -Action Finalize -SmokeVerified is run after CUA smoke testing.
 $BackupDir = $null
 if (Test-Path $InstallDir) {
     $BackupDir = "$InstallDir.backup-$PID-$(Get-Date -Format 'yyyyMMddHHmmss')"
     Move-Item -Path $InstallDir -Destination $BackupDir
 }
+
+$InstalledExe = Join-Path $InstallDir "GovernanceV2Desktop.exe"
+$InstalledBridge = Join-Path $InstallDir "implementation\v2\desktop\bridge\core-desktop-bridge.js"
+$InstExeHash = ""
+$InstBridgeHash = ""
 
 try {
     Move-Item -Path $StageDir -Destination $InstallDir
@@ -84,8 +150,6 @@ try {
         throw "Simulated post-swap deployment verification failure."
     }
 
-    $InstalledExe = Join-Path $InstallDir "GovernanceV2Desktop.exe"
-    $InstalledBridge = Join-Path $InstallDir "implementation\v2\desktop\bridge\core-desktop-bridge.js"
     $InstExeHash = (Get-FileHash $InstalledExe -Algorithm SHA256).Hash
     $InstBridgeHash = (Get-FileHash $InstalledBridge -Algorithm SHA256).Hash
 
@@ -94,6 +158,40 @@ try {
     }
     if ($BuildBridgeHash -ne $InstBridgeHash) {
         throw "SHA256 mismatch on core-desktop-bridge.js ($BuildBridgeHash != $InstBridgeHash)"
+    }
+
+    if (-not $NoShortcut) {
+        if ($SimulateShortcutFailure) {
+            throw "Simulated shortcut creation failure."
+        }
+        New-Item -ItemType Directory -Path $DesktopShortcutDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $StartMenuShortcutDir -Force | Out-Null
+
+        $WshShell = New-Object -ComObject WScript.Shell
+        $DesktopShortcutPath = Join-Path $DesktopShortcutDir "Governance.lnk"
+        $StartMenuShortcutPath = Join-Path $StartMenuShortcutDir "Governance.lnk"
+
+        foreach ($scPath in @($DesktopShortcutPath, $StartMenuShortcutPath)) {
+            $Shortcut = $WshShell.CreateShortcut($scPath)
+            $Shortcut.TargetPath = $InstalledExe
+            $Shortcut.WorkingDirectory = $InstallDir
+            $Shortcut.Description = "Governance V2 Native Desktop Workspace"
+            $Shortcut.Save()
+            $verifiedTarget = $WshShell.CreateShortcut($scPath).TargetPath
+            if ($verifiedTarget -ne $InstalledExe) {
+                throw "Shortcut verification failed for $scPath (target=$verifiedTarget != $InstalledExe)"
+            }
+            Write-Output "SHORTCUT_PATH=$scPath"
+        }
+
+        $OldV2Shortcut = Join-Path $DesktopShortcutDir "Governance V2 (MVP).lnk"
+        if (Test-Path $OldV2Shortcut) {
+            $oldSc = $WshShell.CreateShortcut($OldV2Shortcut)
+            if ($oldSc.TargetPath -eq $InstalledExe) {
+                Remove-Item -Force $OldV2Shortcut
+                Write-Output "REMOVED_REDUNDANT_SHORTCUT=$OldV2Shortcut"
+            }
+        }
     }
 } catch {
     if (Test-Path $InstallDir) {
@@ -106,41 +204,26 @@ try {
     if (Test-Path $StageDir) {
         Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
     }
+    if (Test-Path $PendingManifest) {
+        Remove-Item -Force $PendingManifest -ErrorAction SilentlyContinue
+    }
     throw
 }
 
-# 3. Clean up backup ONLY after post-install verification succeeded
 if ($BackupDir -and (Test-Path $BackupDir)) {
-    Remove-Item -Recurse -Force $BackupDir
-    Write-Output "BACKUP_CLEANED=True"
-}
-
-if (-not $NoShortcut) {
-    $DesktopDir = [Environment]::GetFolderPath("Desktop")
-    $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Governance"
-    New-Item -ItemType Directory -Path $StartMenuDir -Force | Out-Null
-
-    $WshShell = New-Object -ComObject WScript.Shell
-    $DesktopShortcutPath = Join-Path $DesktopDir "Governance.lnk"
-    $StartMenuShortcutPath = Join-Path $StartMenuDir "Governance.lnk"
-
-    foreach ($scPath in @($DesktopShortcutPath, $StartMenuShortcutPath)) {
-        $Shortcut = $WshShell.CreateShortcut($scPath)
-        $Shortcut.TargetPath = $InstalledExe
-        $Shortcut.WorkingDirectory = $InstallDir
-        $Shortcut.Description = "Governance V2 Native Desktop Workspace"
-        $Shortcut.Save()
-        Write-Output "SHORTCUT_PATH=$scPath"
-    }
-
-    $OldV2Shortcut = Join-Path $DesktopDir "Governance V2 (MVP).lnk"
-    if (Test-Path $OldV2Shortcut) {
-        $oldSc = $WshShell.CreateShortcut($OldV2Shortcut)
-        if ($oldSc.TargetPath -eq $InstalledExe) {
-            Remove-Item -Force $OldV2Shortcut
-            Write-Output "REMOVED_REDUNDANT_SHORTCUT=$OldV2Shortcut"
-        }
-    }
+    $manifestJson = @{
+        installDir = $InstallDir
+        backupDir = $BackupDir
+        createdAtUtc = (Get-Date).ToUniversalTime().ToString("o")
+        exeSha256 = $InstExeHash
+        bridgeSha256 = $InstBridgeHash
+    } | ConvertTo-Json
+    [System.IO.File]::WriteAllText($PendingManifest, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+    Write-Output "BACKUP_RETAINED=True"
+    Write-Output "BACKUP_DIR=$BackupDir"
+    Write-Output "PENDING_MANIFEST=$PendingManifest"
+} else {
+    Write-Output "BACKUP_RETAINED=False"
 }
 
 Write-Output "INSTALL_DIR=$InstallDir"

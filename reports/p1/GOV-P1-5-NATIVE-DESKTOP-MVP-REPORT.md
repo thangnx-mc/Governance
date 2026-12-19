@@ -1,16 +1,16 @@
 # GOV-P1-5 — Native Desktop Workspace MVP: Acceptance Readiness & Independent Review Report
 
-**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3`: CUA-Based Owner Acceptance, Remediation & Safe Desktop Upgrade)  
+**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4`: Report Reconciliation, Provenance & Rollback Safety)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Recommendation:** **`READY FOR OWNER ACCEPTANCE`**  
-**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3` Baseline: `12f7f3317e211b89174fbc220753d9c24b6a4ded`)  
-**Final Commit (`R3`):** `HEAD` on `main` (parent `12f7f3317e211b89174fbc220753d9c24b6a4ded`)  
+**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4` Baseline: `387ecd917d9827d921a06f7ef11bdac0034a03fe`)  
+**Final Commit (`R4`):** `HEAD` on `main` (parent `387ecd917d9827d921a06f7ef11bdac0034a03fe`)  
 
 ### Four-Part Completion Status (`GOV-P1-5`)
+- **Source-Level Automated Tests:** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `65/65` sequential P1 + CUA + Installer Node tests)
+- **CUA GUI Verification (`cua-driver v0.76.7`, `--mode background-only`):** `PASS` across all 8 areas (`A`–`H`) + `R4` post-install CUA smoke test (`PID 30680`)
 - **Independent Architect Review:** `PENDING`
-- **Automated / Source-Level Tests:** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `61/61` sequential P1 + CUA Node tests)
-- **CUA GUI Acceptance Evidence (`v0.76.7`, `--mode background-only`):** `PASS` across all 8 required areas (`A`–`H`) with captured screenshots
-- **Owner Acceptance:** `PENDING` (awaiting explicit Owner acceptance)
+- **Owner Acceptance:** `PENDING` (explicit Owner acceptance required)
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-19`
 
@@ -31,8 +31,9 @@
 - **Automated Tests:**
   - `implementation/v2/desktop/tests/Governance.V2.Desktop.Tests/WorkspaceViewModelTests.cs` — Expanded to `11` xUnit tests (including `Dashboard_PreservesUnknownSystemHealth_WhenCoreHealthyButMcpUnconfigured` and `Dashboard_PreservesUnknownSystemHealth_WhenMcpConnectedButChatGptWebUnverified`).
   - `implementation/v2/desktop/test/desktop-bridge.test.js` — Expanded to `4` Node.js tests (including `R1/R2` 5-case aggregate health matrix covering Core `PRESENT`/`ERROR`, MCP `NOT_CONFIGURED`/`CONNECTED`/`ERROR`, and `chatGptWebVerified: false/true`).
+  - `implementation/v2/desktop/test/installer-rollback.test.js` — `4` Node.js regression tests covering fresh install, backup retention + fail-closed `Finalize` without `-SmokeVerified`, `-Action Rollback` restoration, and shortcut failure automatic rollback inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`.
 - **Isolated V2 Packaging & Evidence:**
-  - `implementation/v2/desktop/packaging/install-v2-desktop.ps1` — Rollback-safe isolated V2 installer: stages and verifies SHA-256 hashes before touching `%LOCALAPPDATA%\Governance\v2\app\`, moves existing installation to a timestamped `.backup-*` directory, restores the backup on any swap/verification failure, deletes backup only after post-install SHA-256 verification succeeds, updates Desktop `Governance.lnk` and Start Menu `Governance.lnk` to `%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`, and removes the redundant `Governance V2 (MVP).lnk`.
+  - `implementation/v2/desktop/packaging/install-v2-desktop.ps1` — Two-phase rollback-safe isolated V2 installer (`-Action Install | Finalize | Rollback`): stages and verifies SHA-256 hashes before touching `%LOCALAPPDATA%\Governance\v2\app\`, moves existing installation to a timestamped `.backup-*` directory, verifies post-swap hashes and shortcuts (rolling back automatically on any failure), **retains the backup and `.pending-backup.json` manifest** after `-Action Install`, and deletes the backup **only** when `-Action Finalize -SmokeVerified` is explicitly invoked after post-install launch and CUA smoke verification.
   - `reports/p1/evidence/gov-p1-5/installed-dashboard.png` — DPI-aware background `PrintWindow` capture (`1550x975`).
   - `reports/p1/evidence/gov-p1-5/cua-acceptance/` — CUA background-only acceptance captures (`01-dashboard.png`, `02-projects.png`, `02b-projects-invalid.png`, `03-documents.png`, `04-tasks.png`, `05-evidence.png`, `06-mcp-status.png`, `07-activity.png`).
   - `reports/p1/GOV-P1-5-NATIVE-DESKTOP-MVP-REPORT.md` — This report.
@@ -56,7 +57,7 @@
 ## 3. Seven-Module Verification Matrix
 
 > [!IMPORTANT]
-> **Automated vs. GUI Acceptance Boundary:** Automated Core/bridge and ViewModel tests below verify backend/bridge contracts and data binding, **not** live Owner GUI interaction across every tab. Interactive visual and workflow sign-off remains **`OWNER MANUAL ACCEPTANCE REQUIRED`** (Section 9).
+> **Automated, CUA GUI & Owner Acceptance Boundary:** Source-level automated tests verify backend/bridge contracts; CUA Driver (`v0.76.7`, `--mode background-only`) verified all 8 GUI areas (`A`–`H`) visually and via UIA; **explicit Owner Acceptance** remains **`PENDING`** until granted by the Owner.
 
 | # | Module | Classification | Backing Implementation & Verification |
 |---|---|---|---|
@@ -97,8 +98,8 @@
    - `dotnet build C:\PROJECT\Governance\implementation\v2\desktop\Governance.V2.Desktop.sln -c Release` -> **`0 Warning(s), 0 Error(s)`**.
 2. **xUnit Desktop Tests:**
    - `dotnet test implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\Governance.V2.Desktop.Tests.csproj -c Release --no-build` -> **`Passed: 11, Failed: 0, Skipped: 0, Total: 11`**.
-3. **Full P1 + CUA Node Regression Suite (Sequential `node --test`):**
-   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `cua-proxy.test.js` (`16/16`) -> **`61/61` PASS (`0` failed, `0` skipped)**. *(Note: running all 5 files concurrently under `node --test` hit a transient child-process `SyntaxError: Unexpected end of JSON input` in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
+3. **Full P1 + CUA + Installer Node Regression Suite (Sequential `node --test`):**
+   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `installer-rollback.test.js` (`4/4`), `cua-proxy.test.js` (`16/16`) -> **`65/65` PASS (`0` failed, `0` skipped)**. *(Note: running all files concurrently under `node --test` previously hit a transient child-process JSON parse error in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
 4. **Isolated V2 Deployment, Rollback Safety, Safe Upgrade & Obsolete Cleanup (`R3`):**
    - **Installed Executable:** `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe` (`BACKUP_CLEANED=True`)
    - **Consolidated Shortcuts (Verified Targeting V2):**
@@ -138,7 +139,7 @@
 | **UI / Usability (Fixed)** | Active sidebar nav button did not highlight (`bool` vs string `Tag` trigger), missing empty-state messages, missing provenance fields in `Local Evidence`, missing `ConnectionHealth`/`ToolsCount`/`Error` in `MCP Status`. | **FIXED** — Remediated in `DarkTheme.xaml` & `MainWindow.xaml`; verified in `installed-dashboard.png`. |
 | **Functional (Fixed — R1/R2)** | `dashboard.summary` derived `systemHealth = HEALTHY` without requiring both verified MCP tunnel and `chatGptWebVerified === true`. | **FIXED (R1/R2)** — Separated `coreRuntimeHealth` from aggregate `systemHealth` (`UNKNOWN` unless Core is `PRESENT`, MCP is `CONNECTED`/`HEALTHY`, and `chatGptWebVerified === true`; `DEGRADED` on errors); verified with 5-case Node & xUnit regression tests. End-to-end verification remains pending `GOV-P1-4`. |
 | **Functional (Fixed — R1)** | `install-v2-desktop.ps1` lacked backup/rollback protection when replacing an existing V2 installation. | **FIXED (R1)** — Added pre-swap staging verification, timestamped backup, and automatic rollback on failure; tested both fresh install and simulated failure rollback. |
-| **Non-Blocking Gap** | Interactive multi-tab clicking, `MessageBox` confirmation dialogs, and Owner visual sign-off across all 7 modules require live human inspection. | **`OWNER MANUAL ACCEPTANCE REQUIRED`** (see Section 9). |
+| **Non-Blocking Gap** | CUA GUI verification (`A`–`H`) is complete (`R3`), while explicit Owner sign-off and `GOV-P1-4` ChatGPT Web E2E remain pending. | **CUA GUI VERIFIED (`R3`)**; **Owner Acceptance `PENDING`** (Section 9). |
 
 ---
 
@@ -150,12 +151,35 @@
 
 ---
 
-## 9. Owner GUI Acceptance Checklist (`OWNER MANUAL ACCEPTANCE REQUIRED`)
+## 9. Owner Acceptance Reference (Optional Spot-Check — CUA-Verified `A`–`H`)
 
-1. **Launch:** Double-click `Governance V2 (MVP).lnk` on Desktop -> opens `Governance V2 Workspace` directly with no login/unlock screen.
-2. **Dashboard:** Confirm `System Health`, `Registered Projects`, `Pending Owner Approvals`, `Recent Activity`, and `Inspect / Enroll Owner SID...` display cleanly without clipping.
+All 7 modules and lifecycle flows below were verified by CUA Driver (`v0.76.7`, `--mode background-only`) in `R3`/`R4` (Section 6.5). If the Owner wishes to spot-check manually before granting final Owner acceptance:
+
+1. **Launch:** Double-click **`Governance.lnk`** on Desktop (or Start Menu `Governance\Governance.lnk`) -> opens `Governance V2 Workspace` directly with no login/unlock screen.
+2. **Dashboard:** Confirm `Overall System Health` (`UNKNOWN`), `Core Runtime: HEALTHY | MCP: NOT_CONFIGURED`, `Registered Projects`, `Pending Owner Approvals`, `Recent Activity`, and `Inspect / Enroll Owner SID...` display cleanly.
 3. **Projects:** Register `C:\PROJECT\Governance` (e.g., ID `gov-core`, Name `Governance`) -> appears in list; clicking `Browse Project Documents` switches to `Documents`.
 4. **Documents:** Select `docs/README.md` -> readable UTF-8 content appears; no source trees copied.
 5. **Tasks / Kanban:** Confirm Inbox and Core Tasks render cleanly (`Approve Selected` / `Reject Selected` prompt explicit `MessageBox` confirmation when an Inbox item is selected).
-6. **Local Evidence & MCP Status & Activity:** Confirm 5-state evidence + provenance renders, `MCP Status` shows `NOT_CONFIGURED` / `ChatGptWebVerified=False` (not faked online), and `Activity` lists audit events.
-7. **Single-Instance & Exit:** Launching shortcut a second time shows `"already running"` notice; closing window exits cleanly.
+6. **Local Evidence & MCP Status & Activity:** Confirm 5-state evidence + provenance renders, `MCP Status` shows `NOT_CONFIGURED` / `ChatGptWebVerified=False` (pending `GOV-P1-4`), and `Activity` lists audit events.
+7. **Single-Instance & Exit:** Launching `Governance.lnk` a second time shows `"already running"` notice; closing window exits cleanly.
+
+---
+
+## 10. R4 Provenance, Controlled Test Workspace, Rollback Lifecycle & Cleanup Classification
+
+1. **`GOV-ACCEPT-1` Provenance (`[FACT]`):**
+   - Inspected live `%LOCALAPPDATA%\Governance\v2\inbox.json`: `{"schemaVersion": 1, "submissions": [], "rateLimitTimestamps": []}` (`0` submissions).
+   - `GOV-ACCEPT-1` was created **solely** inside an isolated temporary `--data-dir` fixture (`os.tmpdir()/gov-p1-5-cua-*`) during R3 CUA testing (`submissionSource: "chatgpt-web-tunnel:accept-fixture"`), and that temporary directory was deleted on harness exit. Zero test residue exists in the live Owner runtime store.
+2. **Controlled Test Workspace (`%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`):**
+   - Before R4 testing: `BEFORE_COUNT=0` (empty).
+   - Used for R4 live CUA smoke data (`r4-smoke-*`) and `installer-rollback.test.js` (`fresh-*`, `retain-*`, `rollback-*`, `shortcut-fail-*`), with nonexistent invalid-path tests confined under the same workspace.
+   - After R4 testing & cleanup: `AFTER_COUNT=0` (all R4-created artifacts removed after assertions passed).
+3. **Two-Phase Installer Backup Retention & Rollback Verification (`R4`):**
+   - Live Phase 1 (`install-v2-desktop.ps1 -Action Install -SkipBuild`): `PARITY_VERIFIED=True`, `BACKUP_RETAINED=True`, `.pending-backup.json` + `.backup-14032-20261219210957` retained on disk.
+   - Live Phase 2 (post-install CUA smoke test against installed `GovernanceV2Desktop.exe`): `r4CuaSmoke: "PASS"` (`PID 30680`, `wid 115674028`).
+   - Live Phase 3 (`install-v2-desktop.ps1 -Action Finalize -SmokeVerified`): `BACKUP_CLEANED=True`, `BACKUP_FINALIZED=True`, `PENDING_MANIFEST_EXISTS=False`.
+   - Automated `installer-rollback.test.js`: `4/4` PASS (fresh install, backup retention + fail-closed `Finalize` without `-SmokeVerified`, `-Action Rollback` restoration, and `-SimulateShortcutFailure` automatic rollback).
+4. **R3 Cleanup Reproducibility Classification:**
+   - **Reproducible from committed `install-v2-desktop.ps1`:** Creating/updating `Governance.lnk` (Desktop & Start Menu), verifying shortcut targets, and removing redundant `Governance V2 (MVP).lnk`.
+   - **One-time Agent host cleanup (not performed by `install-v2-desktop.ps1`):** Removing `%LOCALAPPDATA%\Governance\App` (`GovernanceLauncher.exe`) and `%LOCALAPPDATA%\Governance\Desktop.backup-38824` (`hasBrokerState=False`).
+   - **Intentionally retained (live or historical runtime state):** `%LOCALAPPDATA%\Governance\Desktop` (live Broker `33704`), `Desktop.backup-14888` & `Desktop.backup-21456` (historical `implementation/broker/state/`), `credentials/`, `pairings/`, `native-messaging/`, `owner-console/`, `cua-prototype/`, `v2/`, `implementation/broker/state/` (`True`), and `C:\PROJECT\broker-test` (`True`).
