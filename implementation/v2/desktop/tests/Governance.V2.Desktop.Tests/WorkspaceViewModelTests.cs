@@ -325,4 +325,32 @@ public sealed class WorkspaceViewModelTests
         Assert.Equal("HEALTHY", vm.CoreRuntimeHealth);
         Assert.Equal("NOT_CONFIGURED", vm.McpStatus.TunnelState);
     }
+
+    [Fact]
+    public async Task Dashboard_PreservesUnknownSystemHealth_WhenMcpConnectedButChatGptWebUnverified()
+    {
+        var fake = new FakeCoreBridgeClient
+        {
+            NextDashboard = new DashboardSummary
+            {
+                SystemHealth = "UNKNOWN",
+                CoreRuntimeHealth = "HEALTHY",
+                McpStatus = new McpStatusInfo
+                {
+                    GatewayImplemented = true,
+                    GatewayConfigured = true,
+                    TunnelState = "CONNECTED",
+                    ConnectionHealth = "HEALTHY",
+                    ChatGptWebVerified = false,
+                }
+            }
+        };
+        var vm = new WorkspaceViewModel(fake);
+        await vm.RefreshDashboardAsync();
+
+        Assert.Equal("UNKNOWN", vm.SystemHealth);
+        Assert.Equal("HEALTHY", vm.CoreRuntimeHealth);
+        Assert.Equal("CONNECTED", vm.McpStatus.TunnelState);
+        Assert.False(vm.McpStatus.ChatGptWebVerified);
+    }
 }

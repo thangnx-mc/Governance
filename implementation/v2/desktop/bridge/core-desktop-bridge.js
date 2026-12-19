@@ -99,7 +99,8 @@ function createDesktopBridgeDispatcher(core, gateway) {
           runtimeState.state === 'PRESENT' &&
           mcpStatus.gatewayConfigured === true &&
           mcpStatus.tunnelState === 'CONNECTED' &&
-          mcpStatus.connectionHealth === 'HEALTHY'
+          mcpStatus.connectionHealth === 'HEALTHY' &&
+          mcpStatus.chatGptWebVerified === true
         ) {
           systemHealth = 'HEALTHY';
         }

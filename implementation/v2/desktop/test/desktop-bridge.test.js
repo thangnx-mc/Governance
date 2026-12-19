@@ -212,8 +212,8 @@ describe('GOV-P1-5: Desktop Bridge & Task Rejection', () => {
     }
   });
 
-  test('R1: dashboard.summary never reports systemHealth HEALTHY when MCP Gateway is unconfigured or errored', async () => {
-    const tmp = makeTmpDir('gov-p1-5-r1-health-');
+  test('R1/R2: dashboard.summary aggregate systemHealth requires verified Core + MCP + chatGptWebVerified', async () => {
+    const tmp = makeTmpDir('gov-p1-5-r2-health-');
     try {
       const dataDir = path.join(tmp, 'v2');
       const { createDesktopBridgeDispatcher } = require('../bridge/core-desktop-bridge');
@@ -221,29 +221,62 @@ describe('GOV-P1-5: Desktop Bridge & Task Rejection', () => {
       const core = createGovernanceCore({ dataDir });
       const gateway = createMcpGateway(core);
       const dispatcher = createDesktopBridgeDispatcher(core, gateway);
-
-      // 1. Core runtime healthy, mcp-health.json absent -> systemHealth MUST be UNKNOWN
-      const unconf = await dispatcher.dispatch('dashboard.summary', {});
-      assert.equal(unconf.coreRuntimeHealth, 'HEALTHY');
-      assert.equal(unconf.systemHealth, 'UNKNOWN');
-      assert.equal(unconf.mcpStatus.tunnelState, 'NOT_CONFIGURED');
-
-      // 2. Configured & connected healthy MCP -> systemHealth becomes HEALTHY
       const healthPath = path.join(dataDir, 'mcp-health.json');
+
+      // Case 1: Core PRESENT, MCP NOT_CONFIGURED / UNKNOWN / chatGptWebVerified: false -> UNKNOWN
+      const c1 = await dispatcher.dispatch('dashboard.summary', {});
+      assert.equal(c1.coreRuntimeHealth, 'HEALTHY');
+      assert.equal(c1.systemHealth, 'UNKNOWN');
+      assert.equal(c1.mcpStatus.tunnelState, 'NOT_CONFIGURED');
+      assert.equal(c1.mcpStatus.chatGptWebVerified, false);
+
+      // Case 2: Core PRESENT, MCP CONNECTED / HEALTHY / chatGptWebVerified: false -> UNKNOWN
+      fs.writeFileSync(healthPath, JSON.stringify({
+        tunnelState: 'CONNECTED',
+        connectionHealth: 'HEALTHY',
+        chatGptWebVerified: false,
+      }), 'utf8');
+      const c2 = await dispatcher.dispatch('dashboard.summary', {});
+      assert.equal(c2.coreRuntimeHealth, 'HEALTHY');
+      assert.equal(c2.systemHealth, 'UNKNOWN');
+      assert.equal(c2.mcpStatus.tunnelState, 'CONNECTED');
+      assert.equal(c2.mcpStatus.connectionHealth, 'HEALTHY');
+      assert.equal(c2.mcpStatus.chatGptWebVerified, false);
+
+      // Case 3: Core PRESENT, MCP CONNECTED / HEALTHY / chatGptWebVerified: true -> HEALTHY
       fs.writeFileSync(healthPath, JSON.stringify({
         tunnelState: 'CONNECTED',
         connectionHealth: 'HEALTHY',
         chatGptWebVerified: true,
       }), 'utf8');
-      const healthy = await dispatcher.dispatch('dashboard.summary', {});
-      assert.equal(healthy.coreRuntimeHealth, 'HEALTHY');
-      assert.equal(healthy.systemHealth, 'HEALTHY');
+      const c3 = await dispatcher.dispatch('dashboard.summary', {});
+      assert.equal(c3.coreRuntimeHealth, 'HEALTHY');
+      assert.equal(c3.systemHealth, 'HEALTHY');
+      assert.equal(c3.mcpStatus.chatGptWebVerified, true);
 
-      // 3. Corrupt/malformed mcp-health.json -> systemHealth becomes DEGRADED
+      // Case 4: Core PRESENT, MCP ERROR / ERROR / chatGptWebVerified: false -> DEGRADED
       fs.writeFileSync(healthPath, '{bad json', 'utf8');
-      const degraded = await dispatcher.dispatch('dashboard.summary', {});
-      assert.equal(degraded.coreRuntimeHealth, 'HEALTHY');
-      assert.equal(degraded.systemHealth, 'DEGRADED');
+      const c4 = await dispatcher.dispatch('dashboard.summary', {});
+      assert.equal(c4.coreRuntimeHealth, 'HEALTHY');
+      assert.equal(c4.systemHealth, 'DEGRADED');
+      assert.equal(c4.mcpStatus.tunnelState, 'ERROR');
+      assert.equal(c4.mcpStatus.connectionHealth, 'ERROR');
+
+      // Case 5: Core ERROR, MCP CONNECTED / HEALTHY / chatGptWebVerified: true -> DEGRADED
+      fs.writeFileSync(healthPath, JSON.stringify({
+        tunnelState: 'CONNECTED',
+        connectionHealth: 'HEALTHY',
+        chatGptWebVerified: true,
+      }), 'utf8');
+      const origCollect = core.evidence.collectRuntimeState;
+      core.evidence.collectRuntimeState = () => ({ state: 'ERROR', error: { code: 'SIMULATED_CORE_ERROR', message: 'Simulated Core error' } });
+      try {
+        const c5 = await dispatcher.dispatch('dashboard.summary', {});
+        assert.equal(c5.coreRuntimeHealth, 'DEGRADED');
+        assert.equal(c5.systemHealth, 'DEGRADED');
+      } finally {
+        core.evidence.collectRuntimeState = origCollect;
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
