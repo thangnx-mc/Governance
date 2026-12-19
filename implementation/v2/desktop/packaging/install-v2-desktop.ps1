@@ -117,14 +117,30 @@ if ($BackupDir -and (Test-Path $BackupDir)) {
 
 if (-not $NoShortcut) {
     $DesktopDir = [Environment]::GetFolderPath("Desktop")
-    $ShortcutPath = Join-Path $DesktopDir "Governance V2 (MVP).lnk"
+    $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Governance"
+    New-Item -ItemType Directory -Path $StartMenuDir -Force | Out-Null
+
     $WshShell = New-Object -ComObject WScript.Shell
-    $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
-    $Shortcut.TargetPath = $InstalledExe
-    $Shortcut.WorkingDirectory = $InstallDir
-    $Shortcut.Description = "Governance V2 Native Desktop Workspace MVP"
-    $Shortcut.Save()
-    Write-Output "SHORTCUT_PATH=$ShortcutPath"
+    $DesktopShortcutPath = Join-Path $DesktopDir "Governance.lnk"
+    $StartMenuShortcutPath = Join-Path $StartMenuDir "Governance.lnk"
+
+    foreach ($scPath in @($DesktopShortcutPath, $StartMenuShortcutPath)) {
+        $Shortcut = $WshShell.CreateShortcut($scPath)
+        $Shortcut.TargetPath = $InstalledExe
+        $Shortcut.WorkingDirectory = $InstallDir
+        $Shortcut.Description = "Governance V2 Native Desktop Workspace"
+        $Shortcut.Save()
+        Write-Output "SHORTCUT_PATH=$scPath"
+    }
+
+    $OldV2Shortcut = Join-Path $DesktopDir "Governance V2 (MVP).lnk"
+    if (Test-Path $OldV2Shortcut) {
+        $oldSc = $WshShell.CreateShortcut($OldV2Shortcut)
+        if ($oldSc.TargetPath -eq $InstalledExe) {
+            Remove-Item -Force $OldV2Shortcut
+            Write-Output "REMOVED_REDUNDANT_SHORTCUT=$OldV2Shortcut"
+        }
+    }
 }
 
 Write-Output "INSTALL_DIR=$InstallDir"

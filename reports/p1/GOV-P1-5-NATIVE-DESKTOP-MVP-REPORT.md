@@ -1,10 +1,16 @@
 # GOV-P1-5 — Native Desktop Workspace MVP: Acceptance Readiness & Independent Review Report
 
-**Task ID:** `GOV-P1-5` (`R1` / `R2`: End-to-End MCP Health Verification)  
+**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3`: CUA-Based Owner Acceptance, Remediation & Safe Desktop Upgrade)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Recommendation:** **`READY FOR OWNER ACCEPTANCE`**  
-**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2` Baseline: `96047b180dc6d337d4586497eb8143ae2f6f8050`)  
-**Final Commit (`R2`):** `HEAD` on `main` (parent `96047b180dc6d337d4586497eb8143ae2f6f8050`)  
+**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3` Baseline: `12f7f3317e211b89174fbc220753d9c24b6a4ded`)  
+**Final Commit (`R3`):** `HEAD` on `main` (parent `12f7f3317e211b89174fbc220753d9c24b6a4ded`)  
+
+### Four-Part Completion Status (`GOV-P1-5`)
+- **Independent Architect Review:** `PENDING`
+- **Automated / Source-Level Tests:** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `61/61` sequential P1 + CUA Node tests)
+- **CUA GUI Acceptance Evidence (`v0.76.7`, `--mode background-only`):** `PASS` across all 8 required areas (`A`–`H`) with captured screenshots
+- **Owner Acceptance:** `PENDING` (awaiting explicit Owner acceptance)
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-19`
 
@@ -26,8 +32,9 @@
   - `implementation/v2/desktop/tests/Governance.V2.Desktop.Tests/WorkspaceViewModelTests.cs` — Expanded to `11` xUnit tests (including `Dashboard_PreservesUnknownSystemHealth_WhenCoreHealthyButMcpUnconfigured` and `Dashboard_PreservesUnknownSystemHealth_WhenMcpConnectedButChatGptWebUnverified`).
   - `implementation/v2/desktop/test/desktop-bridge.test.js` — Expanded to `4` Node.js tests (including `R1/R2` 5-case aggregate health matrix covering Core `PRESENT`/`ERROR`, MCP `NOT_CONFIGURED`/`CONNECTED`/`ERROR`, and `chatGptWebVerified: false/true`).
 - **Isolated V2 Packaging & Evidence:**
-  - `implementation/v2/desktop/packaging/install-v2-desktop.ps1` — Rollback-safe isolated V2 installer: stages and verifies SHA-256 hashes before touching `%LOCALAPPDATA%\Governance\v2\app\`, moves existing installation to a timestamped `.backup-*` directory, restores the backup on any swap/verification failure, deletes backup only after post-install SHA-256 verification succeeds, and creates `Governance V2 (MVP).lnk` (leaves frozen V1 untouched).
-  - `reports/p1/evidence/gov-p1-5/installed-dashboard.png` — DPI-aware background `PrintWindow` capture (`1550x975`) of the installed app.
+  - `implementation/v2/desktop/packaging/install-v2-desktop.ps1` — Rollback-safe isolated V2 installer: stages and verifies SHA-256 hashes before touching `%LOCALAPPDATA%\Governance\v2\app\`, moves existing installation to a timestamped `.backup-*` directory, restores the backup on any swap/verification failure, deletes backup only after post-install SHA-256 verification succeeds, updates Desktop `Governance.lnk` and Start Menu `Governance.lnk` to `%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe`, and removes the redundant `Governance V2 (MVP).lnk`.
+  - `reports/p1/evidence/gov-p1-5/installed-dashboard.png` — DPI-aware background `PrintWindow` capture (`1550x975`).
+  - `reports/p1/evidence/gov-p1-5/cua-acceptance/` — CUA background-only acceptance captures (`01-dashboard.png`, `02-projects.png`, `02b-projects-invalid.png`, `03-documents.png`, `04-tasks.png`, `05-evidence.png`, `06-mcp-status.png`, `07-activity.png`).
   - `reports/p1/GOV-P1-5-NATIVE-DESKTOP-MVP-REPORT.md` — This report.
 
 ---
@@ -92,17 +99,32 @@
    - `dotnet test implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\Governance.V2.Desktop.Tests.csproj -c Release --no-build` -> **`Passed: 11, Failed: 0, Skipped: 0, Total: 11`**.
 3. **Full P1 + CUA Node Regression Suite (Sequential `node --test`):**
    - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `cua-proxy.test.js` (`16/16`) -> **`61/61` PASS (`0` failed, `0` skipped)**. *(Note: running all 5 files concurrently under `node --test` hit a transient child-process `SyntaxError: Unexpected end of JSON input` in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
-4. **Isolated V2 Deployment, Rollback Safety & Installed-App Verification:**
+4. **Isolated V2 Deployment, Rollback Safety, Safe Upgrade & Obsolete Cleanup (`R3`):**
    - **Installed Executable:** `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe` (`BACKUP_CLEANED=True`)
-   - **Desktop Shortcut:** `C:\Users\nguye\OneDrive\Desktop\Governance V2 (MVP).lnk`
-   - **EXE SHA-256 Parity (`R2` `-SkipBuild` sync):** `4E691AA8B6D737318DD6B56AA018435C7208D45B22DA8F428B056C7ECAEBBE75` (`PARITY_VERIFIED=True`)
-   - **Bridge SHA-256 Parity (`R2` `-SkipBuild` sync):** `7E394C15A920026CB91E279482C7D91121EA6A4EA15B8BAE33DA7B90081E0ADD` (`PARITY_VERIFIED=True`)
+   - **Consolidated Shortcuts (Verified Targeting V2):**
+     - `C:\Users\nguye\OneDrive\Desktop\Governance.lnk` -> `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe`
+     - `C:\Users\nguye\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Governance\Governance.lnk` -> `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe`
+   - **EXE SHA-256 Parity (`R3` Release Build):** `6636EAF453EA7D1C91FCFD8CC709DDBC3B84E1B16EF92660DA687F2A99E50806` (`PARITY_VERIFIED=True`)
+   - **Bridge SHA-256 Parity (`R3`):** `7E394C15A920026CB91E279482C7D91121EA6A4EA15B8BAE33DA7B90081E0ADD` (`PARITY_VERIFIED=True`)
+   - **Obsolete Installation / Shortcut Inventory (Post-Verification Cleanup):**
+     - **Removed:** `C:\Users\nguye\OneDrive\Desktop\Governance V2 (MVP).lnk` (redundant temporary V2 shortcut replaced by `Governance.lnk`), `C:\Users\nguye\AppData\Local\Governance\App` (obsolete legacy `GovernanceLauncher.exe`, not running, zero broker state), and `C:\Users\nguye\AppData\Local\Governance\Desktop.backup-38824` (obsolete 1-item partial backup from `12/10/2026`, `hasBrokerState=False`).
+     - **Retained Intentionally:** `C:\Users\nguye\AppData\Local\Governance\Desktop` (actively running live Broker PID `33704`, `GovernanceHost.exe`, `owner-console`, and `implementation/broker/state/`), `Desktop.backup-14888` & `Desktop.backup-21456` (contain historical `implementation/broker/state/`), `credentials/`, `pairings/`, `native-messaging/`, `owner-console/`, `cua-prototype/`, `v2/`, `C:\PROJECT\Governance\implementation\broker\state\` (`True`), and `C:\PROJECT\broker-test` (`True`).
    - **Fresh Install & Simulated Failure Rollback Tests (`-SkipBuild -NoShortcut` on isolated temp dirs):**
      - Fresh install: `FRESH_EXIT=0`, `FRESH_EXE_EXISTS=True`, `PARITY_VERIFIED=True`.
      - Simulated post-swap failure (`-SimulatePostSwapFailure` over seeded `prior-version.txt`): `ROLLBACK_SIM_EXIT=1`, `ROLLBACK_RESTORED=True`, `PRIOR_SENTINEL_EXISTS=True` (`PRIOR_OK`), `STAGING_LEFTOVER=False`, `BACKUP_LEFTOVER=0`.
    - **Real-Host Smoke/Lifecycle Check (isolated `--data-dir`):** `DESKTOP_PID=37864`, `BRIDGE_PID=33928`, `DUPLICATE_EXIT_CODE=2`, `GRACEFUL_CLOSE=True`, `EXITED_CLEANLY=True`, `LINGERING_DESKTOP=0`, `LINGERING_BRIDGE=0`, `RESTART_EXIT_CODE=0`.
-5. **Reproducible Visual Evidence:**
-   - [installed-dashboard.png](evidence/gov-p1-5/installed-dashboard.png) (`1550x975` DPI-aware `PrintWindow` capture of installed `GovernanceV2Desktop.exe` showing active `Dashboard` highlight, `Overall System Health: UNKNOWN` with `Core Runtime: HEALTHY | MCP: NOT_CONFIGURED`, `Owner Local Approval Authority (R6)`, and `store_initialized` activity).
+5. **CUA GUI Acceptance Verification (`cua-driver v0.76.7`, `--mode background-only`, `R3`):**
+
+| Area | Status | Observable CUA & Screenshot Evidence |
+|---|---|---|
+| **A. Application Lifecycle** | **PASS** | Launched installed `GovernanceV2Desktop.exe` directly without login/unlock; `Refresh Workspace` clicked via CUA `element_token`; post-upgrade CUA smoke passed (`PID 31904`). ([01-dashboard.png](evidence/gov-p1-5/cua-acceptance/01-dashboard.png)) |
+| **B. Dashboard** | **PASS** | `Overall System Health: UNKNOWN` separated from `Core Runtime: HEALTHY | MCP: NOT_CONFIGURED`; `Registered Projects: 1`, `Pending Owner Approvals: 1`, real `Recent Activity` (`store_initialized`, `project_registered`, `inbox_submission_accepted`, `mcp_tool_invoked`), and `Owner Local Approval Authority (R6)` rendered. ([01-dashboard.png](evidence/gov-p1-5/cua-acceptance/01-dashboard.png)) |
+| **C. Projects** | **PASS** | Listed `Governance` (`gov-core`, `C:\PROJECT\Governance`); CUA `set_value` + `Register Project` on `C:\NONEXISTENT_GOV_ACCEPT_TEST` rejected fail-closed (`ROOT_NOT_FOUND`), project count stayed `1`. ([02-projects.png](evidence/gov-p1-5/cua-acceptance/02-projects.png), [02b-projects-invalid.png](evidence/gov-p1-5/cua-acceptance/02b-projects-invalid.png)) |
+| **D. Documents** | **PASS** | Listed permitted files (`46` UIA elements) and loaded real UTF-8 `docs/README.md` (`6453 bytes`) read-only. ([03-documents.png](evidence/gov-p1-5/cua-acceptance/03-documents.png)) |
+| **E. Tasks / Kanban** | **PASS** | Displayed `GOV-ACCEPT-1` (`INBOX_PENDING_OWNER_APPROVAL`) and empty Core Tasks; CUA click on `Approve Selected` was **REFUSED** by proxy (`OWNER_APPROVAL_ACTION_FORBIDDEN`, `auditRequestId: 57fc38bb-14bb-4159-9e7b-31e7d93b8141`). ([04-tasks.png](evidence/gov-p1-5/cua-acceptance/04-tasks.png)) |
+| **F. Local Evidence** | **PASS** | Post-upgrade CUA capture verified all 5 states (`PRESENT`, `UNKNOWN`, `ABSENT`, `ERROR`, `STALE`) with `Source`, `Scope`, `Target`, `Stale: True/False`, and UTC timestamps. ([05-evidence.png](evidence/gov-p1-5/cua-acceptance/05-evidence.png)) |
+| **G. MCP Status** | **PASS** | Distinctly displayed `Gateway Implemented: True`, `Gateway Configured: False`, `Tunnel State: NOT_CONFIGURED`, `Connection Health: UNKNOWN`, `Allowlisted Tools: 9 total`, `ChatGPT Web Live E2E Verified: False`, `Last Heartbeat: Never`. ([06-mcp-status.png](evidence/gov-p1-5/cua-acceptance/06-mcp-status.png)) |
+| **H. Activity** | **PASS** | Listed real Core audit events (`mcp_tool_invoked`, `inbox_submission_accepted`, `project_registered`, `store_initialized`) with UTC timestamps and JSON details. ([07-activity.png](evidence/gov-p1-5/cua-acceptance/07-activity.png)) |
 
 ---
 
