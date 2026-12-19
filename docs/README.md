@@ -3,7 +3,7 @@
 **Owner:** Project Owner  
 **Purpose:** Authoritative documentation index and source-of-truth rules for the Governance Personal AI Operations Platform.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-19`
+**Last Updated:** `2026-12-20`
 
 ---
 
@@ -39,8 +39,9 @@
 ### Planning & Decisions
 - [Roadmap](planning/ROADMAP.md) — Long-term strategic phases from Reset (`P0`) to Personal AI Operations Platform.
 - [Phase Plan](planning/PHASE-PLAN.md) — Current phase breakdown, entry/exit criteria, dependencies, and traceable nested-plan hierarchy.
+- [GOV-P1-0 Feasibility Task Specification](planning/GOV-P1-0-TASK-SPEC.md) — Bounded pre-implementation ChatGPT/Platform Org feasibility gate specification (`PROPOSED — PENDING REVIEW & OWNER APPROVAL`).
 - [ADR Index](decisions/ADR-INDEX.md) — Index of binding Architecture Decision Records (`ADR-001`–`ADR-014`).
-- [Decision Log](decisions/DECISION-LOG.md) — Chronological Owner-approved decisions, pending items, and unapproved Architect recommendations.
+- [Decision Log](decisions/DECISION-LOG.md) — Chronological Owner-approved decisions (`DEC-001`–`DEC-016`), pending items, and unapproved Architect recommendations.
 
 ### Reset & Legacy Reference (`GOV-RESET-P0` / `GOV-RESET-P0-C1`)
 - [Complete Workspace Inventory](reset/COMPLETE-WORKSPACE-INVENTORY.md) & [WORKSPACE-INVENTORY.json](reset/WORKSPACE-INVENTORY.json) — Full file/folder classification manifest (`C:\PROJECT\Governance`, `broker-test`, `%LOCALAPPDATA%\Governance`).
@@ -58,4 +59,6 @@
 - [GOV-P2-3 Prototype Plan](../reports/research/GOV-P2-3-PROTOTYPE-PLAN.md) — Approved bounded Hermes sidecar prototype & 7-category Resource Admission Controller design (`R1`).
 - [GOV-P2-3 Phase A Report](../reports/research/GOV-P2-3-PHASE-A-REPORT.md) — Resource Telemetry, Admission Controller & Windows Job Object Supervisor (`R1`–`R3`, `OWNER APPROVED`).
 - [GOV-P2-3 Phase B Report](../reports/research/GOV-P2-3-PHASE-B-REPORT.md) — Locked-down Hermes sidecar prototype, security/ACL/isolation tests, and native-loop pivot recommendation (`R1`–`R4`, `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL`).
+- [GOV-P1-5 Native Desktop MVP Report](../reports/p1/GOV-P1-5-NATIVE-DESKTOP-MVP-REPORT.md) — `.NET 10` WPF Desktop MVP acceptance, background-only CUA verification (`R3`/`R6`/`R7`), two-phase installer hardening (`R4`/`R5`), and controlled-workspace test consolidation (`R8`–`R11`, `OWNER ACCEPTED & CLOSED` via `DEC-016`).
 - [GOV-DOC-SYNC-01 Reconciliation Report](../reports/GOV-DOC-SYNC-01-RECONCILIATION-REPORT.md) — Comprehensive documentation audit and plan synchronization report (`OWNER APPROVED`, `6ed33a2`, `DEC-012`).
+- [GOV-STATUS-SYNC-03 Reconciliation Report](../reports/GOV-STATUS-SYNC-03-RECONCILIATION-REPORT.md) — Canonical documentation synchronization recording `GOV-P1-5` Owner acceptance (`DEC-016`) and preparing `GOV-P1-0` (`PENDING REVIEW & OWNER APPROVAL`).

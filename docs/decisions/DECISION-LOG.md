@@ -3,7 +3,7 @@
 **Owner:** Project Owner  
 **Purpose:** Chronological authoritative log distinguishing binding Owner-approved decisions from pending items and unapproved Architect recommendations.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-19`  
+**Last Updated:** `2026-12-20`  
 **Related:** [ADR Index](ADR-INDEX.md) | [Phase Plan](../planning/PHASE-PLAN.md) | [Roadmap](../planning/ROADMAP.md)
 
 ---
@@ -32,6 +32,7 @@
 | **DEC-013** | `2026-12-19` | **`P2` Temporarily Shelved (`ON HOLD — NOT AUTHORIZED FOR IMPLEMENTATION`):** Owner temporarily shelved `P2` implementation (deferred, NOT cancelled) to prioritize completing `P1` in the authoritative Phase Plan order. Do not start `P2` implementation or download/install Hermes, native tool loop, `llama.cpp`, model weights, or other `P2` runtime components during this hold. Existing `P2` research and prototype evidence remain preserved. | [Phase Plan](../planning/PHASE-PLAN.md), [Roadmap](../planning/ROADMAP.md) |
 | **DEC-014** | `2026-12-19` | **Selective Retention of Hermes Architectural Findings (Future Reference Only):** Owner accepted retaining five researched concepts as future architectural reference material for the Assistant/AI phase (after the basic app is complete): (1) agent conversation loop, (2) tool registry and dispatch, (3) context compression, (4) persistent memory concepts, and (5) skills / reusable procedural instructions. **Conditions:** Future architecture direction only — NOT authorization to integrate Hermes or implement `P2` now; Governance Core remains sole authority for policies, permissions, approvals, tasks, execution, and audit (no second independent task/policy authority); autonomous Skill creation/improvement decision is **explicitly deferred** until that phase. | [Hermes Research](../../reports/research/GOV-HERMES-INTEGRATION-RESEARCH-01.md), [Phase Plan](../planning/PHASE-PLAN.md) |
 | **DEC-015** | `2026-12-19` | **`P1` Execution Priority:** Owner directed completing `P1` strictly in the existing Phase Plan order: next active task is **`GOV-P1-5` (Native Desktop Workspace MVP acceptance and independent review)**, followed by `GOV-P1-0` / `GOV-P1-4` per documented dependencies, then `P1` Exit Review (no reordering or bypassing dependencies). | [Phase Plan](../planning/PHASE-PLAN.md) |
+| **DEC-016** | `2026-12-20` | **`GOV-P1-5: OWNER ACCEPTED — CLOSED`:** Owner explicitly accepted and closed **`GOV-P1-5` (Native Desktop Workspace MVP)** (`8772ebe`..`ac486384a612f7ce934dd0b115fdd6e8c9c6d0c3`, `R1`–`R11`; `11/11` xUnit, `76/76` sequential Node tests confined to controlled workspace, `R3`/`R6`/`R7` background-only CUA evidence, and `R10` independent Architect Review `PASS` based on review of committed code, report, and recorded evidence). **Scope:** Applies **exclusively to `GOV-P1-5`**; does **not** approve `GOV-P1-4`, `P1` Exit Review, or overall `P1` completion; `P2` remains `ON HOLD` (`DEC-013`). Next item in `DEC-015` order: `GOV-P1-0` (specification prepared, pending review & Owner approval). | [GOV-P1-5 Report](../../reports/p1/GOV-P1-5-NATIVE-DESKTOP-MVP-REPORT.md), [Phase Plan](../planning/PHASE-PLAN.md) |
 
 ---
 
@@ -40,8 +41,7 @@
 | Item ID | Current State | Baseline / Commit | Pending Owner Decision |
 | :--- | :--- | :--- | :--- |
 | **`GOV-P2-3` Phase B (`R1`–`R4`)** | `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL` *(P2 `ON HOLD` per `DEC-013`)* | `e781b43`..`497c232` | Accept/close Phase B prototype (mock Core bridge only; no live `llama.cpp` inference; no GGUF weights downloaded) and decide on the Pivot recommendation when `P2` resumes. |
-| **`GOV-P1-5` Native Desktop MVP** | `IMPLEMENTED & TESTED — NEXT ACTIVE TASK FOR ACCEPTANCE & REVIEW (DEC-015)` *(was paused during CUA work; CUA is now approved)* | `8772ebe` | Complete Desktop application acceptance & Independent Architect Review, then Owner acceptance. |
-| **`GOV-P1-0` & `GOV-P1-4`** | `NOT VERIFIED / PENDING` *(after `GOV-P1-5`, per `DEC-015`)* | — | Verify Owner's ChatGPT workspace (`Create plugins with MCPs`) & Platform Org tunnel permissions (`GOV-P1-0`), then authorize `GOV-P1-4` or fallback. |
+| **`GOV-P1-0` & `GOV-P1-4`** | `GOV-P1-0 SPEC PREPARED — PENDING REVIEW & OWNER APPROVAL` *(after `GOV-P1-5` closure under `DEC-016`)* | [GOV-P1-0 Spec](../planning/GOV-P1-0-TASK-SPEC.md) | Approve `GOV-P1-0` task specification, then verify Owner's ChatGPT workspace (`Create plugins with MCPs`) & Platform Org tunnel permissions (`GOV-P1-0`) before authorizing `GOV-P1-4` or fallback. |
 | **`GOV-PA-RESEARCH-01` Decisions** | `RESEARCH COMPLETE — PENDING OWNER DECISIONS` *(P2 `ON HOLD` per `DEC-013`)* | `0ce28de` | Approve or modify runtime, model, channel routing, and reconciled `P2` task breakdown proposals (see Section 3) when `P2` resumes. |
 
 ---

@@ -2,8 +2,8 @@
 
 **Owner:** Project Owner  
 **Purpose:** Authoritative phase breakdown, ordered MVP and proposed `P2` tasks, dependencies, verification status, and traceable hierarchy of nested research/prototype plans aligned with [Roadmap](ROADMAP.md).  
-**Status:** `AUTHORITATIVE — P1 ACTIVE (NEXT: GOV-P1-5) / P2 ON HOLD`  
-**Last Updated:** `2026-12-19`
+**Status:** `AUTHORITATIVE — P1 ACTIVE (NEXT: GOV-P1-0) / P2 ON HOLD`  
+**Last Updated:** `2026-12-20`
 
 ---
 
@@ -31,22 +31,22 @@
 
 - **Architecture Spec:** `GOV-P1-R6` (`0e8f6f5e67fb548cdd02997b4caa307351eba6e8`, `OWNER APPROVED` — [MVP Contracts & Connectivity](../architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md)).
 - **Dependency Graph:**
-  - `GOV-P1-1` (`OWNER APPROVED`) → `GOV-P1-2` (`OWNER APPROVED`) → `GOV-P1-3` (`OWNER APPROVED`) → `GOV-P1-5` (`IMPLEMENTED & TESTED`).
+  - `GOV-P1-1` (`OWNER APPROVED`) → `GOV-P1-2` (`OWNER APPROVED`) → `GOV-P1-3` (`OWNER APPROVED`) → `GOV-P1-5` (`OWNER ACCEPTED & CLOSED`, `DEC-016`).
   - `GOV-P1-0` gates **`GOV-P1-4` only** (does not block `P1-1`–`P1-3`, `P1-5`). Local MCP Gateway (`GOV-P1-3`) does **not** prove ChatGPT Web connectivity (`GOV-P1-4`).
-  - **Execution Priority (`DEC-015`):** Complete `P1` in the existing Phase Plan order. The **next active task** is **`GOV-P1-5` (Native Desktop Workspace MVP acceptance and independent review)**, followed by `GOV-P1-0` / `GOV-P1-4` per their documented dependencies, then `P1` Exit Review.
-  - **CUA / `GOV-P1-5` Clarification:** `GOV-P1-5` was temporarily paused while Computer Use feasibility and integration (`GOV-CUA-RESEARCH-01/02`, `GOV-CUA-INTEGRATION-01`) were researched and hardened. `GOV-CUA-INTEGRATION-01` (`R1`–`R5`, `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6`) is now **`INDEPENDENT REVIEW PASS & OWNER APPROVED`**, preserving the strict background-only boundary (zero foreground activation, zero Owner approval bypass). `GOV-P1-5` Desktop application acceptance and independent review remain **`PENDING`** and are the next active work.
+  - **Execution Priority (`DEC-015` / `DEC-016`):** Complete `P1` in the existing Phase Plan order. `GOV-P1-5` is **`OWNER ACCEPTED & CLOSED`** (`ac48638`, `DEC-016`). The **next active work item** is **`GOV-P1-0`** ([GOV-P1-0 Task Spec](GOV-P1-0-TASK-SPEC.md) — `SPEC PREPARED — PENDING REVIEW & OWNER APPROVAL`), followed by `GOV-P1-4` per documented dependencies, then `P1` Exit Review.
+  - **CUA / `GOV-P1-5` Closure Note:** `GOV-CUA-INTEGRATION-01` (`R1`–`R5`, `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6`) is **`INDEPENDENT REVIEW PASS & OWNER APPROVED`**, and `GOV-P1-5` (`R1`–`R11`, `ac486384a612f7ce934dd0b115fdd6e8c9c6d0c3`) is **`OWNER ACCEPTED & CLOSED`** (`DEC-016`, `11/11` xUnit, `76/76` sequential Node, `R3`/`R6`/`R7` CUA verified, `R10` Architect Review `PASS` on committed code/report/evidence).
 
 | Task ID | Scope | Dependencies | Final Commit | Status & Verification |
 |---|---|---|---|---|
-| **GOV-P1-0** | ChatGPT Plan/Workspace (`Create plugins with MCPs`) & OpenAI Platform Org (`Tunnels Read + Manage/Use`) feasibility check (gates `P1-4` only) | `GOV-P1-R6` | — | **`NOT VERIFIED / PENDING`** |
+| **GOV-P1-0** | ChatGPT Plan/Workspace (`Create plugins with MCPs`) & OpenAI Platform Org (`Tunnels Read + Manage/Use`) feasibility check (gates `P1-4` only) | `GOV-P1-R6`, `GOV-P1-5` (`DEC-015`) | — | **`SPEC PREPARED — PENDING REVIEW & OWNER APPROVAL`** ([Task Spec](GOV-P1-0-TASK-SPEC.md)) |
 | **GOV-P1-1** | Core Local Store (`%LOCALAPPDATA%\Governance\v2\`), Project Registry, Owner SID Bootstrap (`owner-policy.json`), & strict Task Inbox validator (`implementation/v2/core/`) | `GOV-P1-R6` | `2959ada705a7906b70bd57d58f71a5ed10b76921` (`R3`) | **`OWNER APPROVED`** (`core-foundation.test.js` 17/17, `extension.test.js` 13/13) |
 | **GOV-P1-2** | Local Evidence Collector (`PRESENT`, `ABSENT`, `UNKNOWN`, `ERROR`, `STALE` + SHA-256 provenance) | `GOV-P1-1` | `36c571754999f1dce959f545698e7b266902f9ba` (`R4`) | **`OWNER APPROVED`** (`evidence-collector.test.js` 13/13) |
 | **GOV-P1-3** | Minimal Stdio MCP Gateway (8 read-only tools + `submit_task_inbox`, bounded traversal, path jail, `25s`/`30s` timeouts) | `GOV-P1-1`, `GOV-P1-2` | `5b0e74ceaebd4d3a7ea58cb3d3fb89c1a318df45` (`R3`) | **`OWNER APPROVED`** (`mcp-gateway.test.js` 11/11) |
 | **GOV-P1-4** | Connectivity Adapter (`openai/tunnel-client` `run --mcp.command` preferred; Cloudflare/Tailscale fallback) & live ChatGPT Web E2E | `GOV-P1-0`, `GOV-P1-3` | — | **`NOT VERIFIED / PENDING GOV-P1-0`** *(never inferred from `P1-3`)* |
-| **GOV-P1-5** | Native Desktop Workspace MVP (`.NET 10` WPF direct launch, 7 modules + stdio Core Bridge; paused during CUA work, now unblocked) | `GOV-P1-1`–`P1-3` | `8772ebe` | **`IMPLEMENTED & TESTED — NEXT ACTIVE TASK (ACCEPTANCE & INDEPENDENT REVIEW PENDING)`** (`Desktop.Tests` 5/5, Node 56/56, WPF smoke `EXIT_CODE=0`) |
+| **GOV-P1-5** | Native Desktop Workspace MVP (`.NET 10` WPF direct launch, 7 modules + stdio Core Bridge, isolated two-phase V2 installer & controlled-workspace tests) | `GOV-P1-1`–`P1-3` | `ac486384a612f7ce934dd0b115fdd6e8c9c6d0c3` (`R11`) | **`OWNER ACCEPTED & CLOSED`** (`DEC-016`; `11/11` xUnit, `76/76` sequential Node, `R3`/`R6`/`R7` CUA verified, `R10` Architect Review `PASS`) |
 | **GOV-CUA-INTEGRATION-01** | Independent background-only CUA Adapter (`governance-cua-mcp-proxy.js --mode background-only` + `cua-driver 0.76.7` + `governance-cua-background` MCP) | `GOV-P1-5`, `CUA-RESEARCH-01/02` | `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6` (`R5`) | **`INDEPENDENT REVIEW PASS & OWNER APPROVED`** (`cua-proxy.test.js` 16/16, 14/14 Phase E acceptance, live MCP verified) |
 
-- **Overall `P1` Exit Criteria Status:** **`INCOMPLETE`** — requires `GOV-P1-5` acceptance & review, plus `GOV-P1-0`/`GOV-P1-4` live ChatGPT Web E2E verification (or documented fallback if `GOV-P1-0` blocks ChatGPT Web).
+- **Overall `P1` Exit Criteria Status:** **`INCOMPLETE`** — `GOV-P1-5` is **`OWNER ACCEPTED & CLOSED`** (`DEC-016`), while `GOV-P1-0`, `GOV-P1-4` live ChatGPT Web E2E verification (or documented fallback if `GOV-P1-0` blocks ChatGPT Web), and `P1` Exit Review remain **`PENDING`**.
 
 ---
 
