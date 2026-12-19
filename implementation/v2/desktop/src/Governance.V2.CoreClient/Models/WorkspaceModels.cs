@@ -103,6 +103,7 @@ public sealed class ActivityEntry
 public sealed class DashboardSummary
 {
     public string SystemHealth { get; set; } = "UNKNOWN";
+    public string CoreRuntimeHealth { get; set; } = "UNKNOWN";
     public int ProjectCount { get; set; }
     public int PendingApprovalsCount { get; set; }
     public EvidenceRecord? RuntimeState { get; set; }

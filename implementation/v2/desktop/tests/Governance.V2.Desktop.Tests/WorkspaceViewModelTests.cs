@@ -179,7 +179,8 @@ public sealed class WorkspaceViewModelTests
             var vm = new WorkspaceViewModel(client);
             await vm.InitializeWorkspaceAsync();
 
-            Assert.Equal("HEALTHY", vm.SystemHealth);
+            Assert.Equal("UNKNOWN", vm.SystemHealth);
+            Assert.Equal("HEALTHY", vm.CoreRuntimeHealth);
             Assert.True(vm.McpStatus.GatewayImplemented);
             Assert.False(vm.McpStatus.GatewayConfigured);
             Assert.Equal("NOT_CONFIGURED", vm.McpStatus.TunnelState);
@@ -297,5 +298,31 @@ public sealed class WorkspaceViewModelTests
         {
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public async Task Dashboard_PreservesUnknownSystemHealth_WhenCoreHealthyButMcpUnconfigured()
+    {
+        var fake = new FakeCoreBridgeClient
+        {
+            NextDashboard = new DashboardSummary
+            {
+                SystemHealth = "UNKNOWN",
+                CoreRuntimeHealth = "HEALTHY",
+                McpStatus = new McpStatusInfo
+                {
+                    GatewayImplemented = true,
+                    GatewayConfigured = false,
+                    TunnelState = "NOT_CONFIGURED",
+                    ConnectionHealth = "UNKNOWN",
+                }
+            }
+        };
+        var vm = new WorkspaceViewModel(fake);
+        await vm.RefreshDashboardAsync();
+
+        Assert.Equal("UNKNOWN", vm.SystemHealth);
+        Assert.Equal("HEALTHY", vm.CoreRuntimeHealth);
+        Assert.Equal("NOT_CONFIGURED", vm.McpStatus.TunnelState);
     }
 }

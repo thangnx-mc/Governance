@@ -1,7 +1,8 @@
 param(
     [switch]$SkipBuild,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Governance\v2\app"),
-    [switch]$NoShortcut
+    [switch]$NoShortcut,
+    [switch]$SimulatePostSwapFailure
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +26,12 @@ $BuildExe = Join-Path $ReleaseBinDir "GovernanceV2Desktop.exe"
 if (-not (Test-Path $BuildExe)) {
     throw "Release binary not found at $BuildExe"
 }
+if (-not (Test-Path $BridgeSrc)) {
+    throw "Bridge source not found at $BridgeSrc"
+}
+
+$BuildExeHash = (Get-FileHash $BuildExe -Algorithm SHA256).Hash
+$BuildBridgeHash = (Get-FileHash $BridgeSrc -Algorithm SHA256).Hash
 
 $running = Get-Process -Name "GovernanceV2Desktop" -ErrorAction SilentlyContinue | Where-Object {
     $_.Path -and ([System.IO.Path]::GetFullPath($_.Path) -like "$InstallDir*")
@@ -33,6 +40,10 @@ if ($running) {
     throw "GovernanceV2Desktop.exe is currently running under $InstallDir. Close it before updating."
 }
 
+$InstallParent = Split-Path -Parent $InstallDir
+New-Item -ItemType Directory -Path $InstallParent -Force | Out-Null
+
+# 1. Prepare and verify staging directory completely BEFORE touching any existing installation
 $StageDir = "$InstallDir.staging"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
@@ -48,25 +59,60 @@ Copy-Item -Path $BridgeSrc -Destination (Join-Path $BridgeDestDir "core-desktop-
 Copy-Item -Path (Join-Path $CoreSrcDir "*") -Destination $CoreDestDir -Recurse -Force
 Copy-Item -Path (Join-Path $McpSrcDir "*") -Destination $McpDestDir -Recurse -Force
 
+$StagedExe = Join-Path $StageDir "GovernanceV2Desktop.exe"
+$StagedBridge = Join-Path $StageDir "implementation\v2\desktop\bridge\core-desktop-bridge.js"
+if ((Get-FileHash $StagedExe -Algorithm SHA256).Hash -ne $BuildExeHash) {
+    Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
+    throw "Staged SHA256 mismatch on GovernanceV2Desktop.exe"
+}
+if ((Get-FileHash $StagedBridge -Algorithm SHA256).Hash -ne $BuildBridgeHash) {
+    Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
+    throw "Staged SHA256 mismatch on core-desktop-bridge.js"
+}
+
+# 2. Backup existing installation (if present) and atomically swap + verify, with full rollback on error
+$BackupDir = $null
 if (Test-Path $InstallDir) {
-    Remove-Item -Recurse -Force $InstallDir
+    $BackupDir = "$InstallDir.backup-$PID-$(Get-Date -Format 'yyyyMMddHHmmss')"
+    Move-Item -Path $InstallDir -Destination $BackupDir
 }
-New-Item -ItemType Directory -Path (Split-Path -Parent $InstallDir) -Force | Out-Null
-Move-Item -Path $StageDir -Destination $InstallDir
 
-$InstalledExe = Join-Path $InstallDir "GovernanceV2Desktop.exe"
-$InstalledBridge = Join-Path $InstallDir "implementation\v2\desktop\bridge\core-desktop-bridge.js"
+try {
+    Move-Item -Path $StageDir -Destination $InstallDir
 
-$BuildExeHash = (Get-FileHash $BuildExe -Algorithm SHA256).Hash
-$InstExeHash = (Get-FileHash $InstalledExe -Algorithm SHA256).Hash
-$BuildBridgeHash = (Get-FileHash $BridgeSrc -Algorithm SHA256).Hash
-$InstBridgeHash = (Get-FileHash $InstalledBridge -Algorithm SHA256).Hash
+    if ($SimulatePostSwapFailure) {
+        throw "Simulated post-swap deployment verification failure."
+    }
 
-if ($BuildExeHash -ne $InstExeHash) {
-    throw "SHA256 mismatch on GovernanceV2Desktop.exe ($BuildExeHash != $InstExeHash)"
+    $InstalledExe = Join-Path $InstallDir "GovernanceV2Desktop.exe"
+    $InstalledBridge = Join-Path $InstallDir "implementation\v2\desktop\bridge\core-desktop-bridge.js"
+    $InstExeHash = (Get-FileHash $InstalledExe -Algorithm SHA256).Hash
+    $InstBridgeHash = (Get-FileHash $InstalledBridge -Algorithm SHA256).Hash
+
+    if ($BuildExeHash -ne $InstExeHash) {
+        throw "SHA256 mismatch on GovernanceV2Desktop.exe ($BuildExeHash != $InstExeHash)"
+    }
+    if ($BuildBridgeHash -ne $InstBridgeHash) {
+        throw "SHA256 mismatch on core-desktop-bridge.js ($BuildBridgeHash != $InstBridgeHash)"
+    }
+} catch {
+    if (Test-Path $InstallDir) {
+        Remove-Item -Recurse -Force $InstallDir -ErrorAction SilentlyContinue
+    }
+    if ($BackupDir -and (Test-Path $BackupDir)) {
+        Move-Item -Path $BackupDir -Destination $InstallDir
+        Write-Output "ROLLBACK_RESTORED=True"
+    }
+    if (Test-Path $StageDir) {
+        Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
+    }
+    throw
 }
-if ($BuildBridgeHash -ne $InstBridgeHash) {
-    throw "SHA256 mismatch on core-desktop-bridge.js ($BuildBridgeHash != $InstBridgeHash)"
+
+# 3. Clean up backup ONLY after post-install verification succeeded
+if ($BackupDir -and (Test-Path $BackupDir)) {
+    Remove-Item -Recurse -Force $BackupDir
+    Write-Output "BACKUP_CLEANED=True"
 }
 
 if (-not $NoShortcut) {

@@ -16,6 +16,7 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
     private string _errorBanner = "";
 
     private string _systemHealth = "UNKNOWN";
+    private string _coreRuntimeHealth = "UNKNOWN";
     private int _projectCount;
     private int _pendingApprovalsCount;
 
@@ -85,6 +86,7 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
     public bool HasError => !string.IsNullOrEmpty(_errorBanner);
 
     public string SystemHealth { get => _systemHealth; private set => SetField(ref _systemHealth, value); }
+    public string CoreRuntimeHealth { get => _coreRuntimeHealth; private set => SetField(ref _coreRuntimeHealth, value); }
     public int ProjectCount { get => _projectCount; private set => SetField(ref _projectCount, value); }
     public int PendingApprovalsCount { get => _pendingApprovalsCount; private set => SetField(ref _pendingApprovalsCount, value); }
 
@@ -162,6 +164,7 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
     {
         var summary = await _client.GetDashboardSummaryAsync(ct);
         SystemHealth = string.IsNullOrWhiteSpace(summary.SystemHealth) ? "UNKNOWN" : summary.SystemHealth;
+        CoreRuntimeHealth = string.IsNullOrWhiteSpace(summary.CoreRuntimeHealth) ? "UNKNOWN" : summary.CoreRuntimeHealth;
         ProjectCount = summary.ProjectCount;
         PendingApprovalsCount = summary.PendingApprovalsCount;
         RuntimeState = summary.RuntimeState;
@@ -382,6 +385,7 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
         ErrorBanner = message;
         StatusMessage = "Startup error — see banner above.";
         SystemHealth = "UNKNOWN";
+        CoreRuntimeHealth = "UNKNOWN";
     }
 
     public async Task LoadOwnerPreviewAsync(CancellationToken ct = default)
@@ -414,6 +418,7 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
         {
             ErrorBanner = ex.Message;
             SystemHealth = "UNKNOWN";
+            CoreRuntimeHealth = "UNKNOWN";
         }
         finally
         {

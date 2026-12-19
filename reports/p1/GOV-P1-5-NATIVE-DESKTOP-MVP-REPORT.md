@@ -1,10 +1,10 @@
 # GOV-P1-5 — Native Desktop Workspace MVP: Acceptance Readiness & Independent Review Report
 
-**Task ID:** `GOV-P1-5` (Acceptance Readiness, Remediation, Isolated V2 Deployment & Review)  
+**Task ID:** `GOV-P1-5` (`R1`: Health Semantics, Installer Rollback & Resource Accounting)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Recommendation:** **`READY FOR OWNER ACCEPTANCE`**  
-**Baseline Commit:** `3b70731eed09806273c0b19235221aea7a90c7a2` *(prior implementation commit: `8772ebed5b98b070f5dbf51b68f728142492f9c8`)*  
-**Final Commit:** `HEAD` on `main` (parent `3b70731eed09806273c0b19235221aea7a90c7a2`)  
+**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial `GOV-P1-5` acceptance commit: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`, `R1` Baseline: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`)  
+**Final Commit (`R1`):** `HEAD` on `main` (parent `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`)  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-19`
 
@@ -13,18 +13,20 @@
 ## 1. Exact Source Files Changed / Created
 
 - **CoreClient (`implementation/v2/desktop/src/Governance.V2.CoreClient/`):**
+  - `Models/WorkspaceModels.cs` — Added `CoreRuntimeHealth` (`"UNKNOWN"` default) to `DashboardSummary`.
   - `Services/ICoreBridgeClient.cs` — Added `RegisterProjectAsync()`.
-  - `Services/StdioCoreBridgeClient.cs` — Implemented `RegisterProjectAsync()` (`projects.register`) and unified `error` / `message` fallback extraction across `tasks.approve`, `tasks.reject`, `projects.register`, and `owner.enroll`.
-  - `ViewModels/WorkspaceViewModel.cs` — Added `RegisterProjectAsync()`, `SafeRefresh*Async()` error-handled navigation wrappers, `ReportStartupError()`, `SelectedDoc`/`DocContent` reset on project switch, `EvidenceId` deduplication, and empty-state/error properties (`HasNoProjects`, `HasNoDocuments`, `HasNoInboxTasks`, `HasNoTasks`, `HasNoEvidence`, `HasNoActivity`, `HasMcpError`).
-- **Desktop WPF (`implementation/v2/desktop/src/Governance.V2.Desktop/`):**
-  - `App.xaml.cs` — Added per-`dataDir` single-instance `Mutex` guard (`Local\GovernanceV2Desktop_<sha256>`), `DispatcherUnhandledException` handler, explicit `core-desktop-bridge.js` existence check on startup, and synchronous `_bridgeClient.DisposeAsync()` + `Mutex` cleanup in `OnExit()`.
-  - `Themes/DarkTheme.xaml` — Added typed `sys:Boolean` active-navigation trigger (`#1E293B`) and `MutedEmptyTextStyle`.
-  - `MainWindow.xaml` & `MainWindow.xaml.cs` — Added active nav highlighting (`Tag="{Binding Is...}"`), `"Register Project"` form in `Projects`, empty-state messages across lists, provenance fields (`Source`, `Scope`, `Target`, `IsStale`) in `Local Evidence`, `ConnectionHealth`/`ToolsCount`/`Error` in `MCP Status`, and safe nav refresh wiring. Preserved exact `"Approve Selected"` and `"Reject Selected"` labels for CUA boundary compatibility.
+  - `Services/StdioCoreBridgeClient.cs` — Implemented `RegisterProjectAsync()`, parsed `coreRuntimeHealth`, and unified `error` / `message` fallback extraction across `tasks.approve`, `tasks.reject`, `projects.register`, and `owner.enroll`.
+  - `ViewModels/WorkspaceViewModel.cs` — Added `CoreRuntimeHealth`, `RegisterProjectAsync()`, `SafeRefresh*Async()` error-handled navigation wrappers, `ReportStartupError()`, `SelectedDoc`/`DocContent` reset on project switch, `EvidenceId` deduplication, and empty-state/error properties (`HasNoProjects`, `HasNoDocuments`, `HasNoInboxTasks`, `HasNoTasks`, `HasNoEvidence`, `HasNoActivity`, `HasMcpError`).
+- **Desktop WPF & Bridge (`implementation/v2/desktop/`):**
+  - `bridge/core-desktop-bridge.js` — Separated `coreRuntimeHealth` from aggregate `systemHealth` so `systemHealth` reports `UNKNOWN` (never `HEALTHY`) when MCP is `NOT_CONFIGURED` or unverified, and `DEGRADED` on Core/MCP errors.
+  - `src/Governance.V2.Desktop/App.xaml.cs` — Added per-`dataDir` single-instance `Mutex` guard (`Local\GovernanceV2Desktop_<sha256>`), `DispatcherUnhandledException` handler, explicit `core-desktop-bridge.js` existence check on startup, and synchronous `_bridgeClient.DisposeAsync()` + `Mutex` cleanup in `OnExit()`.
+  - `src/Governance.V2.Desktop/Themes/DarkTheme.xaml` — Added typed `sys:Boolean` active-navigation trigger (`#1E293B`) and `MutedEmptyTextStyle`.
+  - `src/Governance.V2.Desktop/MainWindow.xaml` & `MainWindow.xaml.cs` — Updated Dashboard KPI card #1 to display `Overall System Health` (`SystemHealth`) alongside `Core Runtime: {CoreRuntimeHealth} | MCP: {McpStatus.TunnelState}`, added active nav highlighting, `"Register Project"` form, empty-state messages, provenance fields in `Local Evidence`, `ConnectionHealth`/`ToolsCount`/`Error` in `MCP Status`, and safe nav refresh wiring. Preserved exact `"Approve Selected"` and `"Reject Selected"` labels for CUA boundary compatibility.
 - **Automated Tests:**
-  - `implementation/v2/desktop/tests/Governance.V2.Desktop.Tests/WorkspaceViewModelTests.cs` — Expanded from `5` to `9` xUnit tests.
-  - `implementation/v2/desktop/test/desktop-bridge.test.js` — Expanded from `2` to `3` Node.js tests.
+  - `implementation/v2/desktop/tests/Governance.V2.Desktop.Tests/WorkspaceViewModelTests.cs` — Expanded from `5` to `10` xUnit tests (including `Dashboard_PreservesUnknownSystemHealth_WhenCoreHealthyButMcpUnconfigured`).
+  - `implementation/v2/desktop/test/desktop-bridge.test.js` — Expanded from `2` to `4` Node.js tests (including `R1: dashboard.summary never reports systemHealth HEALTHY when MCP Gateway is unconfigured or errored`).
 - **Isolated V2 Packaging & Evidence:**
-  - `implementation/v2/desktop/packaging/install-v2-desktop.ps1` — Isolated V2 installer deploying to `%LOCALAPPDATA%\Governance\v2\app\` with SHA-256 parity verification and `Governance V2 (MVP).lnk` (leaves frozen V1 untouched).
+  - `implementation/v2/desktop/packaging/install-v2-desktop.ps1` — Rollback-safe isolated V2 installer: stages and verifies SHA-256 hashes before touching `%LOCALAPPDATA%\Governance\v2\app\`, moves existing installation to a timestamped `.backup-*` directory, restores the backup on any swap/verification failure, deletes backup only after post-install SHA-256 verification succeeds, and creates `Governance V2 (MVP).lnk` (leaves frozen V1 untouched).
   - `reports/p1/evidence/gov-p1-5/installed-dashboard.png` — DPI-aware background `PrintWindow` capture (`1550x975`) of the installed app.
   - `reports/p1/GOV-P1-5-NATIVE-DESKTOP-MVP-REPORT.md` — This report.
 
@@ -45,6 +47,9 @@
 ---
 
 ## 3. Seven-Module Verification Matrix
+
+> [!IMPORTANT]
+> **Automated vs. GUI Acceptance Boundary:** Automated Core/bridge and ViewModel tests below verify backend/bridge contracts and data binding, **not** live Owner GUI interaction across every tab. Interactive visual and workflow sign-off remains **`OWNER MANUAL ACCEPTANCE REQUIRED`** (Section 9).
 
 | # | Module | Classification | Backing Implementation & Verification |
 |---|---|---|---|
@@ -69,7 +74,12 @@
 ## 5. Security, Resource Safety & CUA Boundary Verification
 
 - **CUA Boundary (`GOV-CUA-INTEGRATION-01`, `04e0a5b`):** `C:\Users\nguye\.gemini\config\mcp_config.json` untouched; `"Approve Selected"` and `"Reject Selected"` button labels preserved in `MainWindow.xaml`; `cua-prototype` tests pass (`16/16`).
-- **Lifecycle & Resource Safety:** Installed `GovernanceV2Desktop.exe` measured `192.15 MiB` Working Set / `140.92 MiB` Private Bytes at idle; graceful `CloseMainWindow()` exited with `0` lingering `GovernanceV2Desktop.exe` processes and `0` lingering `core-desktop-bridge.js` Node processes; duplicate launch targeting the same `dataDir` exited cleanly with `DUPLICATE_EXIT_CODE=2`.
+- **Lifecycle & Resource Accounting (Desktop + Node Bridge):**
+  - Measured at idle (`3s` post-window settle) on `2026-12-19T08:05:01.3399471Z` via `Get-Process` + `Win32_Process` (`ParentProcessId` correlation):
+    - **Desktop (`GovernanceV2Desktop.exe`, PID `37864`):** Working Set **`193.97 MiB`** (`203,395,072 B`), Private Bytes **`142.39 MiB`** (`149,303,296 B`).
+    - **Node Bridge (`node.exe`, PID `33928`, parent `37864`, `core-desktop-bridge.js`):** Working Set **`46.43 MiB`** (`48,680,960 B`), Private Bytes **`23.86 MiB`** (`25,018,368 B`).
+    - **Combined Idle Total (`Desktop + Bridge`):** Combined Working Set **`240.40 MiB`**, Combined Private Bytes **`166.25 MiB`**.
+  - Graceful `CloseMainWindow()` exited with `0` lingering `GovernanceV2Desktop.exe` processes and `0` lingering `core-desktop-bridge.js` Node processes; duplicate launch targeting the same `dataDir` exited cleanly with `DUPLICATE_EXIT_CODE=2`.
 - **No Unwanted Background Services:** Bridge child process runs only while `GovernanceV2Desktop.exe` is open and terminates on exit.
 
 ---
@@ -79,17 +89,20 @@
 1. **Release Build (`install-v2-desktop.ps1`):**
    - `dotnet build C:\PROJECT\Governance\implementation\v2\desktop\Governance.V2.Desktop.sln -c Release` -> **`0 Warning(s), 0 Error(s)`**.
 2. **xUnit Desktop Tests:**
-   - `dotnet test implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\Governance.V2.Desktop.Tests.csproj -c Release --no-build` -> **`Passed: 9, Failed: 0, Skipped: 0, Total: 9`**.
-3. **Full P1 + CUA Node Regression Suite:**
-   - `node --test implementation/v2/core/test/*.test.js implementation/v2/mcp/test/*.test.js implementation/v2/desktop/test/*.test.js implementation/v2/cua-prototype/test/*.test.js` -> **`60/60` PASS (`0` failed, `0` skipped)** (`core`: `30`, `mcp`: `11`, `desktop`: `3`, `cua-prototype`: `16`).
-4. **Isolated V2 Deployment & Installed-App Verification:**
-   - **Installed Executable:** `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe`
+   - `dotnet test implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\Governance.V2.Desktop.Tests.csproj -c Release --no-build` -> **`Passed: 10, Failed: 0, Skipped: 0, Total: 10`**.
+3. **Full P1 + CUA Node Regression Suite (Sequential `node --test`):**
+   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `cua-proxy.test.js` (`16/16`) -> **`61/61` PASS (`0` failed, `0` skipped)**. *(Note: running all 5 files concurrently under `node --test` hit a transient child-process `SyntaxError: Unexpected end of JSON input` in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
+4. **Isolated V2 Deployment, Rollback Safety & Installed-App Verification:**
+   - **Installed Executable:** `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe` (`BACKUP_CLEANED=True`)
    - **Desktop Shortcut:** `C:\Users\nguye\OneDrive\Desktop\Governance V2 (MVP).lnk`
-   - **EXE SHA-256 Parity:** `C2F62BB5B4A9CD651B1F2648BB83BAF1650F5F22ECC8A50F4DED85A235D558AC` (`PARITY_VERIFIED=True`)
-   - **Bridge SHA-256 Parity:** `A266900B58FC5C45E9B7AE11E8309B0DA5CB0AF12B0991D049CE786DE83AC6ED` (`PARITY_VERIFIED=True`)
-   - **Real-Host Smoke/Lifecycle Check (isolated `--data-dir`):** `LAUNCH_PID=15640`, `WINDOW_TITLE=Governance V2 Workspace`, `STORE_INITIALIZED=True`, `DUPLICATE_EXIT_CODE=2`, `GRACEFUL_CLOSE=True`, `EXITED_CLEANLY=True`, `LINGERING_DESKTOP=0`, `LINGERING_BRIDGE=0`, `RESTART_EXIT_CODE=0`.
+   - **EXE SHA-256 Parity:** `3BB6C31493DA2AD3B80F6A695B80B355CD08D7E173B847DAA184C97961C9A3F7` (`PARITY_VERIFIED=True`)
+   - **Bridge SHA-256 Parity:** `6C0B22E96B449140E39D2E4A045F6977DEFE00DF6EB97A8C82378F6DB53195F0` (`PARITY_VERIFIED=True`)
+   - **Fresh Install & Simulated Failure Rollback Tests (`-SkipBuild -NoShortcut` on isolated temp dirs):**
+     - Fresh install: `FRESH_EXIT=0`, `FRESH_EXE_EXISTS=True`, `PARITY_VERIFIED=True`.
+     - Simulated post-swap failure (`-SimulatePostSwapFailure` over seeded `prior-version.txt`): `ROLLBACK_SIM_EXIT=1`, `ROLLBACK_RESTORED=True`, `PRIOR_SENTINEL_EXISTS=True` (`PRIOR_OK`), `STAGING_LEFTOVER=False`, `BACKUP_LEFTOVER=0`.
+   - **Real-Host Smoke/Lifecycle Check (isolated `--data-dir`):** `DESKTOP_PID=37864`, `BRIDGE_PID=33928`, `DUPLICATE_EXIT_CODE=2`, `GRACEFUL_CLOSE=True`, `EXITED_CLEANLY=True`, `LINGERING_DESKTOP=0`, `LINGERING_BRIDGE=0`, `RESTART_EXIT_CODE=0`.
 5. **Reproducible Visual Evidence:**
-   - [installed-dashboard.png](evidence/gov-p1-5/installed-dashboard.png) (`1550x975` DPI-aware `PrintWindow` capture of installed `GovernanceV2Desktop.exe` showing active `Dashboard` highlight, `System Health: HEALTHY`, `Owner Local Approval Authority (R6)`, and `store_initialized` activity).
+   - [installed-dashboard.png](evidence/gov-p1-5/installed-dashboard.png) (`1550x975` DPI-aware `PrintWindow` capture of installed `GovernanceV2Desktop.exe` showing active `Dashboard` highlight, `Overall System Health: UNKNOWN` with `Core Runtime: HEALTHY | MCP: NOT_CONFIGURED`, `Owner Local Approval Authority (R6)`, and `store_initialized` activity).
 
 ---
 
@@ -101,6 +114,8 @@
 | **Functional (Fixed)** | Missing single-instance `Mutex` guard, startup `bridgePath` check, `DispatcherUnhandledException`, and synchronous bridge disposal in `OnExit()`. | **FIXED** — Implemented in `App.xaml.cs` and verified on installed exe. |
 | **Functional (Fixed)** | `StdioCoreBridgeClient` error-message mismatch (`error` vs `message`) on `tasks.approve`/`tasks.reject`/`owner.enroll`; stale `SelectedDoc`/`DocContent` on project switch; `runtimeState` duplication in `RefreshEvidenceAsync`. | **FIXED** — Remediated and covered by xUnit tests. |
 | **UI / Usability (Fixed)** | Active sidebar nav button did not highlight (`bool` vs string `Tag` trigger), missing empty-state messages, missing provenance fields in `Local Evidence`, missing `ConnectionHealth`/`ToolsCount`/`Error` in `MCP Status`. | **FIXED** — Remediated in `DarkTheme.xaml` & `MainWindow.xaml`; verified in `installed-dashboard.png`. |
+| **Functional (Fixed — R1)** | `dashboard.summary` derived `systemHealth = HEALTHY` solely from `runtimeState.state === 'PRESENT'` even when MCP was unconfigured. | **FIXED (R1)** — Separated `coreRuntimeHealth` from aggregate `systemHealth` (`UNKNOWN` when MCP is `NOT_CONFIGURED`); added Node & xUnit regression tests. |
+| **Functional (Fixed — R1)** | `install-v2-desktop.ps1` lacked backup/rollback protection when replacing an existing V2 installation. | **FIXED (R1)** — Added pre-swap staging verification, timestamped backup, and automatic rollback on failure; tested both fresh install and simulated failure rollback. |
 | **Non-Blocking Gap** | Interactive multi-tab clicking, `MessageBox` confirmation dialogs, and Owner visual sign-off across all 7 modules require live human inspection. | **`OWNER MANUAL ACCEPTANCE REQUIRED`** (see Section 9). |
 
 ---

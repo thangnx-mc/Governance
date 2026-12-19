@@ -183,6 +183,7 @@ public sealed class StdioCoreBridgeClient : ICoreBridgeClient
         var summary = new DashboardSummary
         {
             SystemHealth = GetStr(el, "systemHealth", "UNKNOWN"),
+            CoreRuntimeHealth = GetStr(el, "coreRuntimeHealth", "UNKNOWN"),
             ProjectCount = GetInt(el, "projectCount"),
             PendingApprovalsCount = GetInt(el, "pendingApprovalsCount"),
             RuntimeState = el.TryGetProperty("runtimeState", out var rs) && rs.ValueKind == JsonValueKind.Object ? ParseEvidence(rs) : null,

@@ -84,13 +84,30 @@ function createDesktopBridgeDispatcher(core, gateway) {
         const runtimeState = core.evidence.collectRuntimeState({ persist: false });
         const mcpStatus = readMcpStatus(core);
 
+        let coreRuntimeHealth = 'UNKNOWN';
+        if (runtimeState.state === 'PRESENT') coreRuntimeHealth = 'HEALTHY';
+        else if (runtimeState.state === 'ERROR') coreRuntimeHealth = 'DEGRADED';
+
         let systemHealth = 'UNKNOWN';
-        if (runtimeState.state === 'PRESENT') systemHealth = 'HEALTHY';
-        else if (runtimeState.state === 'ERROR') systemHealth = 'DEGRADED';
+        if (
+          runtimeState.state === 'ERROR' ||
+          mcpStatus.tunnelState === 'ERROR' ||
+          mcpStatus.connectionHealth === 'ERROR'
+        ) {
+          systemHealth = 'DEGRADED';
+        } else if (
+          runtimeState.state === 'PRESENT' &&
+          mcpStatus.gatewayConfigured === true &&
+          mcpStatus.tunnelState === 'CONNECTED' &&
+          mcpStatus.connectionHealth === 'HEALTHY'
+        ) {
+          systemHealth = 'HEALTHY';
+        }
 
         return {
           ok: true,
           systemHealth,
+          coreRuntimeHealth,
           projectCount: projects.length,
           pendingApprovalsCount: inboxPending.length,
           runtimeState,

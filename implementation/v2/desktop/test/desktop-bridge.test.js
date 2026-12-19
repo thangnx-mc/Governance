@@ -138,7 +138,8 @@ describe('GOV-P1-5: Desktop Bridge & Task Rejection', () => {
       assert.equal(responses.length, 9);
 
       const byId = Object.fromEntries(responses.map((r) => [r.id, r.result]));
-      assert.equal(byId[1].systemHealth, 'HEALTHY');
+      assert.equal(byId[1].systemHealth, 'UNKNOWN');
+      assert.equal(byId[1].coreRuntimeHealth, 'HEALTHY');
       assert.equal(byId[1].projectCount, 1);
       assert.equal(byId[1].pendingApprovalsCount, 1);
       assert.equal(byId[2].projects.length, 1);
@@ -206,6 +207,43 @@ describe('GOV-P1-5: Desktop Bridge & Task Rejection', () => {
       assert.equal(projectsAfter, projectsBefore);
       assert.equal(tasksAfter, tasksBefore);
       assert.equal(inboxAfter, inboxBefore);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('R1: dashboard.summary never reports systemHealth HEALTHY when MCP Gateway is unconfigured or errored', async () => {
+    const tmp = makeTmpDir('gov-p1-5-r1-health-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const { createDesktopBridgeDispatcher } = require('../bridge/core-desktop-bridge');
+      const { createMcpGateway } = require('../../mcp/src/mcp-gateway');
+      const core = createGovernanceCore({ dataDir });
+      const gateway = createMcpGateway(core);
+      const dispatcher = createDesktopBridgeDispatcher(core, gateway);
+
+      // 1. Core runtime healthy, mcp-health.json absent -> systemHealth MUST be UNKNOWN
+      const unconf = await dispatcher.dispatch('dashboard.summary', {});
+      assert.equal(unconf.coreRuntimeHealth, 'HEALTHY');
+      assert.equal(unconf.systemHealth, 'UNKNOWN');
+      assert.equal(unconf.mcpStatus.tunnelState, 'NOT_CONFIGURED');
+
+      // 2. Configured & connected healthy MCP -> systemHealth becomes HEALTHY
+      const healthPath = path.join(dataDir, 'mcp-health.json');
+      fs.writeFileSync(healthPath, JSON.stringify({
+        tunnelState: 'CONNECTED',
+        connectionHealth: 'HEALTHY',
+        chatGptWebVerified: true,
+      }), 'utf8');
+      const healthy = await dispatcher.dispatch('dashboard.summary', {});
+      assert.equal(healthy.coreRuntimeHealth, 'HEALTHY');
+      assert.equal(healthy.systemHealth, 'HEALTHY');
+
+      // 3. Corrupt/malformed mcp-health.json -> systemHealth becomes DEGRADED
+      fs.writeFileSync(healthPath, '{bad json', 'utf8');
+      const degraded = await dispatcher.dispatch('dashboard.summary', {});
+      assert.equal(degraded.coreRuntimeHealth, 'HEALTHY');
+      assert.equal(degraded.systemHealth, 'DEGRADED');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
