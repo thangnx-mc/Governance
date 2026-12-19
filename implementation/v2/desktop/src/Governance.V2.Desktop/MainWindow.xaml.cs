@@ -28,28 +28,30 @@ public partial class MainWindow : Window
     private async void OnNavTasks(object sender, RoutedEventArgs e)
     {
         _vm.ActiveSection = WorkspaceSection.Tasks;
-        await _vm.RefreshTasksAsync();
+        await _vm.SafeRefreshTasksAsync();
     }
 
     private async void OnNavEvidence(object sender, RoutedEventArgs e)
     {
         _vm.ActiveSection = WorkspaceSection.Evidence;
-        await _vm.RefreshEvidenceAsync();
+        await _vm.SafeRefreshEvidenceAsync();
     }
 
     private async void OnNavMcpStatus(object sender, RoutedEventArgs e)
     {
         _vm.ActiveSection = WorkspaceSection.McpStatus;
-        await _vm.RefreshMcpStatusAsync();
+        await _vm.SafeRefreshMcpStatusAsync();
     }
 
     private async void OnNavActivity(object sender, RoutedEventArgs e)
     {
         _vm.ActiveSection = WorkspaceSection.Activity;
-        await _vm.RefreshActivityAsync();
+        await _vm.SafeRefreshActivityAsync();
     }
 
     private async void OnRefreshAll(object sender, RoutedEventArgs e) => await _vm.InitializeWorkspaceAsync();
+
+    private async void OnRegisterProject(object sender, RoutedEventArgs e) => await _vm.RegisterProjectAsync();
 
     private async void OnOpenProjectDocs(object sender, RoutedEventArgs e)
     {
@@ -87,10 +89,10 @@ public partial class MainWindow : Window
     }
 
     private async void OnEvidenceFilterChanged(object sender, SelectionChangedEventArgs e)
-        => await _vm.RefreshEvidenceAsync();
+        => await _vm.SafeRefreshEvidenceAsync();
 
     private async void OnRefreshEvidence(object sender, RoutedEventArgs e)
-        => await _vm.RefreshEvidenceAsync();
+        => await _vm.SafeRefreshEvidenceAsync();
 
     private async void OnEnrollOwnerSid(object sender, RoutedEventArgs e)
     {

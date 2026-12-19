@@ -29,6 +29,15 @@ internal sealed class FakeCoreBridgeClient : ICoreBridgeClient
 
     public Task<DashboardSummary> GetDashboardSummaryAsync(CancellationToken ct = default) => Task.FromResult(NextDashboard);
     public Task<IReadOnlyList<ProjectInfo>> ListProjectsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<ProjectInfo>>(Projects);
+    public Task<OperationResult> RegisterProjectAsync(string projectId, string name, string canonicalRootPath, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(canonicalRootPath))
+        {
+            return Task.FromResult(new OperationResult { Ok = false, Code = "VALIDATION_FAILED", Message = "Invalid project input." });
+        }
+        Projects.Add(new ProjectInfo { ProjectId = projectId, Name = name, CanonicalRootPath = canonicalRootPath, Status = "ACTIVE", AccessibilityStatus = "PRESENT", Accessible = true });
+        return Task.FromResult(new OperationResult { Ok = true });
+    }
     public Task<(IReadOnlyList<DocEntry> Files, bool Truncated, string? TruncationReason)> ListProjectDocsAsync(string projectId, CancellationToken ct = default)
         => Task.FromResult<(IReadOnlyList<DocEntry>, bool, string?)>((Docs, false, null));
     public Task<DocContentResult> ReadProjectFileAsync(string projectId, string relativePath, CancellationToken ct = default)
@@ -175,6 +184,114 @@ public sealed class WorkspaceViewModelTests
             Assert.False(vm.McpStatus.GatewayConfigured);
             Assert.Equal("NOT_CONFIGURED", vm.McpStatus.TunnelState);
             Assert.False(vm.McpStatus.ChatGptWebVerified);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task Projects_RegisterProject_ValidatesAndUpdatesRegistry()
+    {
+        var fake = new FakeCoreBridgeClient();
+        var vm = new WorkspaceViewModel(fake);
+
+        var invalid = await vm.RegisterProjectAsync();
+        Assert.False(invalid.Ok);
+        Assert.Equal("VALIDATION_FAILED", invalid.Code);
+        Assert.True(vm.HasError);
+
+        vm.NewProjectId = "gov-new";
+        vm.NewProjectName = "New Gov";
+        vm.NewProjectPath = "C:\\PROJECT\\Governance";
+        var ok = await vm.RegisterProjectAsync();
+        Assert.True(ok.Ok);
+        Assert.Single(vm.Projects);
+        Assert.Equal("gov-new", vm.SelectedProject?.ProjectId);
+        Assert.False(vm.HasNoProjects);
+    }
+
+    [Fact]
+    public async Task Documents_SwitchingProjects_ClearsPreviousSelection()
+    {
+        var fake = new FakeCoreBridgeClient();
+        fake.Projects.Add(new ProjectInfo { ProjectId = "p1", Name = "P1", CanonicalRootPath = "C:\\P1" });
+        fake.Docs.Add(new DocEntry { RelativePath = "docs/a.md", ByteLength = 10 });
+        fake.DocContents["docs/a.md"] = new DocContentResult { Ok = true, RelativePath = "docs/a.md", ByteLength = 10, Content = "Doc A" };
+
+        var vm = new WorkspaceViewModel(fake);
+        await vm.RefreshProjectsAsync();
+        await vm.LoadSelectedProjectDocsAsync();
+        Assert.Equal("Doc A", vm.DocContent);
+
+        vm.SelectedProject = null;
+        await vm.LoadSelectedProjectDocsAsync();
+        Assert.Null(vm.SelectedDoc);
+        Assert.Equal("", vm.DocContent);
+        Assert.True(vm.HasNoDocuments);
+    }
+
+    [Fact]
+    public async Task Evidence_DeduplicatesRuntimeStateAndPreservesProvenance()
+    {
+        var fake = new FakeCoreBridgeClient();
+        fake.Evidence.Add(new EvidenceRecord
+        {
+            EvidenceId = "ev-1",
+            EvidenceType = "runtime_state",
+            State = "PRESENT",
+            Source = "core-store",
+            Scope = "v2",
+            Target = "store",
+            Summary = "Store OK"
+        });
+        fake.Evidence.Add(new EvidenceRecord { EvidenceId = "ev-2", EvidenceType = "service_health", State = "UNKNOWN", Source = "loopback" });
+
+        var vm = new WorkspaceViewModel(fake);
+        await vm.RefreshEvidenceAsync();
+        Assert.Equal(2, vm.EvidenceRecords.Count);
+        Assert.Equal("core-store", vm.EvidenceRecords[0].Source);
+    }
+
+    [Fact]
+    public async Task StdioCoreBridgeClient_FullSevenModuleReadAndWriteIntegration()
+    {
+        var tempRoot = Path.Combine(Path.GetTempPath(), $"gov-v2-dotnet-full-{Guid.NewGuid():N}");
+        var dataDir = Path.Combine(tempRoot, "v2");
+        var projDir = Path.Combine(tempRoot, "proj");
+        Directory.CreateDirectory(Path.Combine(projDir, "docs"));
+        File.WriteAllText(Path.Combine(projDir, "docs", "README.md"), "# Full 7-Module Doc");
+
+        try
+        {
+            var bridgePath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "bridge", "core-desktop-bridge.js"));
+            Assert.True(File.Exists(bridgePath), $"Bridge not found at {bridgePath}");
+
+            await using var client = new StdioCoreBridgeClient(bridgePath, dataDir);
+            var vm = new WorkspaceViewModel(client);
+
+            vm.NewProjectId = "gov-full";
+            vm.NewProjectName = "Governance Full";
+            vm.NewProjectPath = projDir;
+            var reg = await vm.RegisterProjectAsync();
+            Assert.True(reg.Ok);
+            Assert.Equal(1, vm.ProjectCount);
+
+            await vm.LoadSelectedProjectDocsAsync();
+            Assert.Single(vm.Documents);
+            Assert.Equal("# Full 7-Module Doc", vm.DocContent);
+
+            await vm.SafeRefreshTasksAsync();
+            await vm.SafeRefreshEvidenceAsync();
+            await vm.SafeRefreshMcpStatusAsync();
+            await vm.SafeRefreshActivityAsync();
+            var preview = await client.PrepareOwnerEnrollmentAsync();
+
+            Assert.NotEmpty(vm.EvidenceRecords);
+            Assert.Equal(9, vm.McpStatus.ToolsCount);
+            Assert.NotEmpty(vm.ActivityEntries);
+            Assert.False(string.IsNullOrWhiteSpace(preview.Sid));
         }
         finally
         {

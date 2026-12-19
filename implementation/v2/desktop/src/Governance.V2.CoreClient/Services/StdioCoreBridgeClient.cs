@@ -231,6 +231,17 @@ public sealed class StdioCoreBridgeClient : ICoreBridgeClient
         return list;
     }
 
+    public async Task<OperationResult> RegisterProjectAsync(string projectId, string name, string canonicalRootPath, CancellationToken ct = default)
+    {
+        var el = await InvokeAsync("projects.register", new { projectId, name, canonicalRootPath }, ct).ConfigureAwait(false);
+        return new OperationResult
+        {
+            Ok = GetBool(el, "ok"),
+            Code = GetStr(el, "code"),
+            Message = GetStr(el, "message", GetStr(el, "error")),
+        };
+    }
+
     public async Task<(IReadOnlyList<DocEntry> Files, bool Truncated, string? TruncationReason)> ListProjectDocsAsync(string projectId, CancellationToken ct = default)
     {
         var el = await InvokeAsync("docs.list", new { projectId }, ct).ConfigureAwait(false);
@@ -282,13 +293,13 @@ public sealed class StdioCoreBridgeClient : ICoreBridgeClient
     public async Task<OperationResult> ApproveInboxTaskAsync(string projectId, string taskId, bool confirm, CancellationToken ct = default)
     {
         var el = await InvokeAsync("tasks.approve", new { projectId, taskId, confirm }, ct).ConfigureAwait(false);
-        return new OperationResult { Ok = GetBool(el, "ok"), Code = GetStr(el, "code"), Message = GetStr(el, "error") };
+        return new OperationResult { Ok = GetBool(el, "ok"), Code = GetStr(el, "code"), Message = GetStr(el, "error", GetStr(el, "message")) };
     }
 
     public async Task<OperationResult> RejectInboxTaskAsync(string projectId, string taskId, bool confirm, string reason, CancellationToken ct = default)
     {
         var el = await InvokeAsync("tasks.reject", new { projectId, taskId, confirm, reason }, ct).ConfigureAwait(false);
-        return new OperationResult { Ok = GetBool(el, "ok"), Code = GetStr(el, "code"), Message = GetStr(el, "error") };
+        return new OperationResult { Ok = GetBool(el, "ok"), Code = GetStr(el, "code"), Message = GetStr(el, "error", GetStr(el, "message")) };
     }
 
     public async Task<(IReadOnlyList<EvidenceRecord> Records, EvidenceRecord? RuntimeState)> ListEvidenceAsync(string? evidenceType = null, CancellationToken ct = default)
@@ -335,7 +346,7 @@ public sealed class StdioCoreBridgeClient : ICoreBridgeClient
     public async Task<OperationResult> EnrollOwnerSidAsync(bool confirm, string expectedSid, CancellationToken ct = default)
     {
         var el = await InvokeAsync("owner.enroll", new { confirm, expectedSid }, ct).ConfigureAwait(false);
-        return new OperationResult { Ok = GetBool(el, "ok"), Code = GetStr(el, "code"), Message = GetStr(el, "message") };
+        return new OperationResult { Ok = GetBool(el, "ok"), Code = GetStr(el, "code"), Message = GetStr(el, "error", GetStr(el, "message")) };
     }
 
     public ValueTask DisposeAsync()

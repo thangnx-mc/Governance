@@ -157,4 +157,57 @@ describe('GOV-P1-5: Desktop Bridge & Task Rejection', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('projects.register validates path and read-only views do not mutate Core audit state', async () => {
+    const tmp = makeTmpDir('gov-p1-5-ro-');
+    try {
+      const dataDir = path.join(tmp, 'v2');
+      const projRoot = path.join(tmp, 'proj');
+      fs.mkdirSync(path.join(projRoot, 'docs'), { recursive: true });
+      fs.writeFileSync(path.join(projRoot, 'docs', 'README.md'), '# ReadOnly Check\n', 'utf8');
+
+      const { createDesktopBridgeDispatcher } = require('../bridge/core-desktop-bridge');
+      const { createMcpGateway } = require('../../mcp/src/mcp-gateway');
+      const core = createGovernanceCore({ dataDir });
+      const gateway = createMcpGateway(core);
+      const dispatcher = createDesktopBridgeDispatcher(core, gateway);
+
+      const reg = await dispatcher.dispatch('projects.register', {
+        projectId: 'gov-ro',
+        name: 'Gov ReadOnly',
+        canonicalRootPath: projRoot,
+        allowedReadRoots: ['docs'],
+      });
+      assert.equal(reg.ok, true);
+
+      const projectsBefore = fs.readFileSync(core.store.paths.projects, 'utf8');
+      const tasksBefore = fs.readFileSync(core.store.paths.tasks, 'utf8');
+      const inboxBefore = fs.readFileSync(core.store.paths.inbox, 'utf8');
+      const dash = await dispatcher.dispatch('dashboard.summary', {});
+      const projs = await dispatcher.dispatch('projects.list', {});
+      const docs = await dispatcher.dispatch('docs.list', { projectId: 'gov-ro' });
+      const docRead = await dispatcher.dispatch('docs.read', { projectId: 'gov-ro', relativePath: 'docs/README.md' });
+      const tasks = await dispatcher.dispatch('tasks.list', {});
+      const ev = await dispatcher.dispatch('evidence.list', {});
+      const mcp = await dispatcher.dispatch('mcp.status', {});
+      const act = await dispatcher.dispatch('activity.list', {});
+      const projectsAfter = fs.readFileSync(core.store.paths.projects, 'utf8');
+      const tasksAfter = fs.readFileSync(core.store.paths.tasks, 'utf8');
+      const inboxAfter = fs.readFileSync(core.store.paths.inbox, 'utf8');
+
+      assert.equal(dash.ok, true);
+      assert.equal(projs.projects.length, 1);
+      assert.equal(docs.files.length, 1);
+      assert.equal(docRead.content, '# ReadOnly Check\n');
+      assert.equal(tasks.ok, true);
+      assert.equal(ev.ok, true);
+      assert.equal(mcp.ok, true);
+      assert.equal(act.ok, true);
+      assert.equal(projectsAfter, projectsBefore);
+      assert.equal(tasksAfter, tasksBefore);
+      assert.equal(inboxAfter, inboxBefore);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

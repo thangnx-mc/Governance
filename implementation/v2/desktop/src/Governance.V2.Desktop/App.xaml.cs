@@ -1,5 +1,9 @@
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
 using System.Windows;
+using System.Windows.Threading;
 using Governance.V2.CoreClient.Services;
 using Governance.V2.CoreClient.ViewModels;
 
@@ -8,10 +12,13 @@ namespace Governance.V2.Desktop;
 public partial class App : Application
 {
     private StdioCoreBridgeClient? _bridgeClient;
+    private Mutex? _instanceMutex;
+    private bool _ownsMutex;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        DispatcherUnhandledException += OnDispatcherUnhandledException;
 
         string? dataDir = null;
         int? smokeExitMs = null;
@@ -28,6 +35,29 @@ public partial class App : Application
             }
         }
 
+        var effectiveDataDir = Path.GetFullPath(
+            string.IsNullOrWhiteSpace(dataDir)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Governance", "v2")
+                : dataDir);
+
+        var mutexName = BuildInstanceMutexName(effectiveDataDir);
+        _instanceMutex = new Mutex(initiallyOwned: true, name: mutexName, createdNew: out _ownsMutex);
+        if (!_ownsMutex)
+        {
+            _instanceMutex.Dispose();
+            _instanceMutex = null;
+            if (smokeExitMs is null or <= 0)
+            {
+                MessageBox.Show(
+                    "Governance V2 Workspace is already running for this data directory.",
+                    "Governance V2 Workspace",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+            Shutdown(2);
+            return;
+        }
+
         var bridgePath = ResolveBridgePath();
         _bridgeClient = new StdioCoreBridgeClient(bridgePath, dataDir);
         var vm = new WorkspaceViewModel(_bridgeClient);
@@ -36,7 +66,14 @@ public partial class App : Application
         MainWindow = window;
         window.Show();
 
-        _ = vm.InitializeWorkspaceAsync();
+        if (!File.Exists(bridgePath))
+        {
+            vm.ReportStartupError($"Core Desktop Bridge not found at '{bridgePath}'. Re-run the V2 installer or verify installation files.");
+        }
+        else
+        {
+            _ = vm.InitializeWorkspaceAsync();
+        }
 
         if (smokeExitMs is > 0)
         {
@@ -45,13 +82,42 @@ public partial class App : Application
         }
     }
 
-    protected override async void OnExit(ExitEventArgs e)
+    protected override void OnExit(ExitEventArgs e)
     {
-        if (_bridgeClient is not null)
+        try
         {
-            await _bridgeClient.DisposeAsync();
+            _bridgeClient?.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
-        base.OnExit(e);
+        catch
+        {
+            // Ignore shutdown races
+        }
+        finally
+        {
+            if (_ownsMutex && _instanceMutex is not null)
+            {
+                try { _instanceMutex.ReleaseMutex(); } catch { }
+            }
+            _instanceMutex?.Dispose();
+            _instanceMutex = null;
+            base.OnExit(e);
+        }
+    }
+
+    private void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
+    {
+        MessageBox.Show(
+            $"Unexpected Governance UI error:\n{e.Exception.Message}",
+            "Governance V2 Workspace Error",
+            MessageBoxButton.OK,
+            MessageBoxImage.Error);
+        e.Handled = true;
+    }
+
+    private static string BuildInstanceMutexName(string normalizedDataDir)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedDataDir.ToUpperInvariant()));
+        return $"Local\\GovernanceV2Desktop_{Convert.ToHexString(hash)[..16]}";
     }
 
     private static string ResolveBridgePath()

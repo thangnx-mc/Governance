@@ -6,6 +6,7 @@ public interface ICoreBridgeClient : IAsyncDisposable
 {
     Task<DashboardSummary> GetDashboardSummaryAsync(CancellationToken ct = default);
     Task<IReadOnlyList<ProjectInfo>> ListProjectsAsync(CancellationToken ct = default);
+    Task<OperationResult> RegisterProjectAsync(string projectId, string name, string canonicalRootPath, CancellationToken ct = default);
     Task<(IReadOnlyList<DocEntry> Files, bool Truncated, string? TruncationReason)> ListProjectDocsAsync(string projectId, CancellationToken ct = default);
     Task<DocContentResult> ReadProjectFileAsync(string projectId, string relativePath, CancellationToken ct = default);
     Task<(IReadOnlyList<TaskRecord> Tasks, IReadOnlyList<TaskRecord> Inbox, bool Truncated)> ListTasksAsync(string? projectId = null, CancellationToken ct = default);

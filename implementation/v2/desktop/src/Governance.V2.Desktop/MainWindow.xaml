@@ -22,13 +22,13 @@
                 </StackPanel>
 
                 <StackPanel DockPanel.Dock="Top">
-                    <Button Content="Dashboard" Style="{StaticResource NavButtonStyle}" Click="OnNavDashboard" />
-                    <Button Content="Projects" Style="{StaticResource NavButtonStyle}" Click="OnNavProjects" />
-                    <Button Content="Documents" Style="{StaticResource NavButtonStyle}" Click="OnNavDocuments" />
-                    <Button Content="Tasks / Kanban" Style="{StaticResource NavButtonStyle}" Click="OnNavTasks" />
-                    <Button Content="Local Evidence" Style="{StaticResource NavButtonStyle}" Click="OnNavEvidence" />
-                    <Button Content="MCP Status" Style="{StaticResource NavButtonStyle}" Click="OnNavMcpStatus" />
-                    <Button Content="Activity" Style="{StaticResource NavButtonStyle}" Click="OnNavActivity" />
+                    <Button Content="Dashboard" Style="{StaticResource NavButtonStyle}" Tag="{Binding IsDashboard}" Click="OnNavDashboard" />
+                    <Button Content="Projects" Style="{StaticResource NavButtonStyle}" Tag="{Binding IsProjects}" Click="OnNavProjects" />
+                    <Button Content="Documents" Style="{StaticResource NavButtonStyle}" Tag="{Binding IsDocuments}" Click="OnNavDocuments" />
+                    <Button Content="Tasks / Kanban" Style="{StaticResource NavButtonStyle}" Tag="{Binding IsTasks}" Click="OnNavTasks" />
+                    <Button Content="Local Evidence" Style="{StaticResource NavButtonStyle}" Tag="{Binding IsEvidence}" Click="OnNavEvidence" />
+                    <Button Content="MCP Status" Style="{StaticResource NavButtonStyle}" Tag="{Binding IsMcpStatus}" Click="OnNavMcpStatus" />
+                    <Button Content="Activity" Style="{StaticResource NavButtonStyle}" Tag="{Binding IsActivity}" Click="OnNavActivity" />
                 </StackPanel>
 
                 <StackPanel DockPanel.Dock="Bottom" Margin="6,0">
@@ -117,28 +117,48 @@
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
                     <Border Grid.Column="0" Style="{StaticResource SurfaceCardStyle}" Margin="0,0,12,0">
-                        <ListBox ItemsSource="{Binding Projects}" SelectedItem="{Binding SelectedProject}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
-                            <ListBox.ItemTemplate>
-                                <DataTemplate>
-                                    <StackPanel Margin="0,4">
-                                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
-                                        <TextBlock Text="{Binding ProjectId}" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" />
-                                    </StackPanel>
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="No projects registered yet." Style="{StaticResource MutedEmptyTextStyle}"
+                                       Visibility="{Binding HasNoProjects, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}" />
+                            <ListBox ItemsSource="{Binding Projects}" SelectedItem="{Binding SelectedProject}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Margin="0,4">
+                                            <TextBlock Text="{Binding Name}" FontWeight="SemiBold" />
+                                            <TextBlock Text="{Binding ProjectId}" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </DockPanel>
                     </Border>
-                    <Border Grid.Column="1" Style="{StaticResource SurfaceCardStyle}">
+                    <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
                         <StackPanel>
-                            <TextBlock Text="{Binding SelectedProject.Name, FallbackValue='Select a project'}" FontSize="18" FontWeight="SemiBold" />
-                            <TextBlock Text="{Binding SelectedProject.ProjectId}" Foreground="{StaticResource TextMutedBrush}" Margin="0,2,0,12" />
-                            <TextBlock Text="Canonical Root Path" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
-                            <TextBlock Text="{Binding SelectedProject.CanonicalRootPath}" Margin="0,2,0,10" TextWrapping="Wrap" />
-                            <TextBlock Text="Status / Accessibility" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
-                            <TextBlock Text="{Binding SelectedProject.AccessibilityStatus}" Margin="0,2,0,14" />
-                            <Button Content="Browse Project Documents" HorizontalAlignment="Left" Style="{StaticResource PrimaryButtonStyle}" Click="OnOpenProjectDocs" />
+                            <Border Style="{StaticResource SurfaceCardStyle}" Margin="0,0,0,14">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding SelectedProject.Name, FallbackValue='Select a project'}" FontSize="18" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding SelectedProject.ProjectId}" Foreground="{StaticResource TextMutedBrush}" Margin="0,2,0,12" />
+                                    <TextBlock Text="Canonical Root Path" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
+                                    <TextBlock Text="{Binding SelectedProject.CanonicalRootPath}" Margin="0,2,0,10" TextWrapping="Wrap" />
+                                    <TextBlock Text="Status / Accessibility" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
+                                    <TextBlock Text="{Binding SelectedProject.AccessibilityStatus}" Margin="0,2,0,14" />
+                                    <Button Content="Browse Project Documents" HorizontalAlignment="Left" Style="{StaticResource PrimaryButtonStyle}" Click="OnOpenProjectDocs" />
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource SurfaceCardStyle}">
+                                <StackPanel>
+                                    <TextBlock Text="Register Project (By Canonical Path — No Source Copy)" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8" />
+                                    <TextBlock Text="Project ID (lowercase alphanumeric / hyphens)" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" />
+                                    <TextBox Text="{Binding NewProjectId, UpdateSourceTrigger=PropertyChanged}" Background="#0B0D11" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" Padding="6" Margin="0,2,0,8" />
+                                    <TextBlock Text="Display Name" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" />
+                                    <TextBox Text="{Binding NewProjectName, UpdateSourceTrigger=PropertyChanged}" Background="#0B0D11" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" Padding="6" Margin="0,2,0,8" />
+                                    <TextBlock Text="Canonical Absolute Path" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}" />
+                                    <TextBox Text="{Binding NewProjectPath, UpdateSourceTrigger=PropertyChanged}" Background="#0B0D11" Foreground="{StaticResource TextPrimaryBrush}" BorderBrush="{StaticResource BorderSubtleBrush}" Padding="6" Margin="0,2,0,10" />
+                                    <Button Content="Register Project" HorizontalAlignment="Left" Style="{StaticResource PrimaryButtonStyle}" Click="OnRegisterProject" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
-                    </Border>
+                    </ScrollViewer>
                 </Grid>
             </Grid>
 
@@ -158,14 +178,18 @@
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
                     <Border Grid.Column="0" Style="{StaticResource SurfaceCardStyle}" Margin="0,0,12,0">
-                        <ListBox ItemsSource="{Binding Documents}" SelectedItem="{Binding SelectedDoc}" SelectionChanged="OnDocSelectionChanged"
-                                 Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
-                            <ListBox.ItemTemplate>
-                                <DataTemplate>
-                                    <TextBlock Text="{Binding RelativePath}" Margin="0,3" />
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="No documents found under allowed read roots." Style="{StaticResource MutedEmptyTextStyle}"
+                                       Visibility="{Binding HasNoDocuments, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}" />
+                            <ListBox ItemsSource="{Binding Documents}" SelectedItem="{Binding SelectedDoc}" SelectionChanged="OnDocSelectionChanged"
+                                     Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding RelativePath}" Margin="0,3" TextTrimming="CharacterEllipsis" />
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </DockPanel>
                     </Border>
                     <Border Grid.Column="1" Style="{StaticResource SurfaceCardStyle}">
                         <DockPanel>
@@ -201,6 +225,8 @@
                                     <Button Content="Reject Selected" Background="#991B1B" Foreground="#FFFFFF" BorderThickness="0" Padding="12,7" Click="OnRejectTask" />
                                 </StackPanel>
                             </StackPanel>
+                            <TextBlock DockPanel.Dock="Top" Text="No Task Inbox submissions." Style="{StaticResource MutedEmptyTextStyle}"
+                                       Visibility="{Binding HasNoInboxTasks, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}" />
                             <ListBox ItemsSource="{Binding InboxTasks}" SelectedItem="{Binding SelectedInboxTask}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
@@ -217,6 +243,8 @@
                     <Border Grid.Column="1" Style="{StaticResource SurfaceCardStyle}" Margin="10,0,0,0">
                         <DockPanel>
                             <TextBlock DockPanel.Dock="Top" Text="Core Tasks" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8" />
+                            <TextBlock DockPanel.Dock="Top" Text="No Core tasks recorded yet." Style="{StaticResource MutedEmptyTextStyle}"
+                                       Visibility="{Binding HasNoTasks, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}" />
                             <ListBox ItemsSource="{Binding Tasks}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
@@ -247,21 +275,31 @@
                     </StackPanel>
                 </DockPanel>
                 <Border Grid.Row="1" Style="{StaticResource SurfaceCardStyle}">
-                    <ListBox ItemsSource="{Binding EvidenceRecords}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <StackPanel Margin="0,5">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="{Binding State}" FontWeight="Bold" Width="90" />
-                                        <TextBlock Text="{Binding EvidenceType}" FontWeight="SemiBold" Width="150" />
-                                        <TextBlock Text="{Binding CollectedAtUtc}" Foreground="{StaticResource TextMutedBrush}" />
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="No evidence records match the selected category." Style="{StaticResource MutedEmptyTextStyle}"
+                                   Visibility="{Binding HasNoEvidence, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}" />
+                        <ListBox ItemsSource="{Binding EvidenceRecords}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Margin="0,6">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="{Binding State}" FontWeight="Bold" Width="90" />
+                                            <TextBlock Text="{Binding EvidenceType}" FontWeight="SemiBold" Width="150" />
+                                            <TextBlock Text="{Binding Source}" Foreground="{StaticResource TextMutedBrush}" Width="180" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="{Binding CollectedAtUtc}" Foreground="{StaticResource TextMutedBrush}" />
+                                        </StackPanel>
+                                        <TextBlock Text="{Binding Summary}" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                        <TextBlock Foreground="{StaticResource TextMutedBrush}" FontSize="11.5" TextWrapping="Wrap">
+                                            <Run Text="Scope: " /><Run Text="{Binding Scope, Mode=OneWay}" />
+                                            <Run Text=" | Target: " /><Run Text="{Binding Target, Mode=OneWay}" />
+                                            <Run Text=" | Stale: " /><Run Text="{Binding IsStale, Mode=OneWay}" />
+                                        </TextBlock>
+                                        <TextBlock Text="{Binding ErrorMessage}" Foreground="#FCA5A5" TextWrapping="Wrap" />
                                     </StackPanel>
-                                    <TextBlock Text="{Binding Summary}" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" />
-                                    <TextBlock Text="{Binding ErrorMessage}" Foreground="#FCA5A5" TextWrapping="Wrap" />
-                                </StackPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
                 </Border>
             </Grid>
 
@@ -280,6 +318,14 @@
                             <TextBlock Text="Tunnel State (GOV-P1-4)" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
                             <TextBlock Text="{Binding McpStatus.TunnelState}" FontSize="16" FontWeight="SemiBold" Margin="0,2,0,10" />
 
+                            <TextBlock Text="Connection Health" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
+                            <TextBlock Text="{Binding McpStatus.ConnectionHealth}" FontSize="16" FontWeight="SemiBold" Margin="0,2,0,10" />
+
+                            <TextBlock Text="Allowlisted Tools" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
+                            <TextBlock FontSize="14" Margin="0,2,0,10">
+                                <Run Text="{Binding McpStatus.ToolsCount, Mode=OneWay}" /><Run Text=" total (" /><Run Text="{Binding McpStatus.ReadOnlyToolsCount, Mode=OneWay}" /><Run Text=" read-only, " /><Run Text="{Binding McpStatus.WriteToolsCount, Mode=OneWay}" /><Run Text=" write-only)" />
+                            </TextBlock>
+
                             <TextBlock Text="ChatGPT Web Live E2E Verified" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
                             <TextBlock Text="{Binding McpStatus.ChatGptWebVerified}" FontSize="16" FontWeight="SemiBold" Margin="0,2,0,10" />
 
@@ -287,7 +333,12 @@
                             <TextBlock Text="{Binding McpStatus.ExchangeChannel}" FontSize="14" Margin="0,2,0,10" TextWrapping="Wrap" />
 
                             <TextBlock Text="Last Heartbeat (UTC)" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
-                            <TextBlock Text="{Binding McpStatus.LastHeartbeatUtc, TargetNullValue='Never'}" FontSize="14" />
+                            <TextBlock Text="{Binding McpStatus.LastHeartbeatUtc, TargetNullValue='Never'}" FontSize="14" Margin="0,2,0,10" />
+
+                            <StackPanel Visibility="{Binding HasMcpError, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}">
+                                <TextBlock Text="MCP Error" FontSize="12" Foreground="#FCA5A5" />
+                                <TextBlock Text="{Binding McpStatus.Error}" Foreground="#FCA5A5" TextWrapping="Wrap" Margin="0,2,0,0" />
+                            </StackPanel>
                         </StackPanel>
                     </Border>
                 </StackPanel>
@@ -301,17 +352,21 @@
                 </Grid.RowDefinitions>
                 <TextBlock Text="Activity &amp; Audit Log" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,14" />
                 <Border Grid.Row="1" Style="{StaticResource SurfaceCardStyle}">
-                    <ListBox ItemsSource="{Binding ActivityEntries}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
-                        <ListBox.ItemTemplate>
-                            <DataTemplate>
-                                <StackPanel Orientation="Horizontal" Margin="0,3">
-                                    <TextBlock Text="{Binding TimestampUtc}" Foreground="{StaticResource TextMutedBrush}" Width="190" />
-                                    <TextBlock Text="{Binding EventType}" FontWeight="SemiBold" Width="210" />
-                                    <TextBlock Text="{Binding DetailsJson}" Foreground="{StaticResource TextMutedBrush}" />
-                                </StackPanel>
-                            </DataTemplate>
-                        </ListBox.ItemTemplate>
-                    </ListBox>
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Text="No audit activity recorded yet." Style="{StaticResource MutedEmptyTextStyle}"
+                                   Visibility="{Binding HasNoActivity, Converter={StaticResource BoolToVis}, FallbackValue=Collapsed}" />
+                        <ListBox ItemsSource="{Binding ActivityEntries}" Background="Transparent" BorderThickness="0" Foreground="{StaticResource TextPrimaryBrush}">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" Margin="0,3">
+                                        <TextBlock Text="{Binding TimestampUtc}" Foreground="{StaticResource TextMutedBrush}" Width="190" />
+                                        <TextBlock Text="{Binding EventType}" FontWeight="SemiBold" Width="210" />
+                                        <TextBlock Text="{Binding DetailsJson}" Foreground="{StaticResource TextMutedBrush}" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                    </DockPanel>
                 </Border>
             </Grid>
         </Grid>

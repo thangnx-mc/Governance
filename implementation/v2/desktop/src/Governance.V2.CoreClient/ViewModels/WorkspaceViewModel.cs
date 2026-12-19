@@ -20,6 +20,9 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
     private int _pendingApprovalsCount;
 
     private ProjectInfo? _selectedProject;
+    private string _newProjectId = "";
+    private string _newProjectName = "";
+    private string _newProjectPath = "";
     private DocEntry? _selectedDoc;
     private string _docContent = "";
     private string _docHeader = "Select a project and document to inspect.";
@@ -91,6 +94,18 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
         set => SetField(ref _selectedProject, value);
     }
 
+    public string NewProjectId { get => _newProjectId; set => SetField(ref _newProjectId, value); }
+    public string NewProjectName { get => _newProjectName; set => SetField(ref _newProjectName, value); }
+    public string NewProjectPath { get => _newProjectPath; set => SetField(ref _newProjectPath, value); }
+
+    public bool HasNoProjects => Projects.Count == 0;
+    public bool HasNoDocuments => Documents.Count == 0;
+    public bool HasNoInboxTasks => InboxTasks.Count == 0;
+    public bool HasNoTasks => Tasks.Count == 0;
+    public bool HasNoEvidence => EvidenceRecords.Count == 0;
+    public bool HasNoActivity => ActivityEntries.Count == 0;
+    public bool HasMcpError => !string.IsNullOrWhiteSpace(McpStatus.Error);
+
     public DocEntry? SelectedDoc
     {
         get => _selectedDoc;
@@ -119,7 +134,14 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
     }
 
     public EvidenceRecord? RuntimeState { get => _runtimeState; private set => SetField(ref _runtimeState, value); }
-    public McpStatusInfo McpStatus { get => _mcpStatus; private set => SetField(ref _mcpStatus, value); }
+    public McpStatusInfo McpStatus
+    {
+        get => _mcpStatus;
+        private set
+        {
+            if (SetField(ref _mcpStatus, value)) OnPropertyChanged(nameof(HasMcpError));
+        }
+    }
     public OwnerEnrollmentPreview? OwnerPreview { get => _ownerPreview; private set => SetField(ref _ownerPreview, value); }
 
     public async Task InitializeWorkspaceAsync(CancellationToken ct = default)
@@ -153,19 +175,56 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
         var projects = await _client.ListProjectsAsync(ct);
         Projects.Clear();
         foreach (var p in projects) Projects.Add(p);
+        OnPropertyChanged(nameof(HasNoProjects));
         if (SelectedProject is null && Projects.Count > 0)
         {
             SelectedProject = Projects[0];
         }
     }
 
+    public async Task<OperationResult> RegisterProjectAsync(CancellationToken ct = default)
+    {
+        var id = NewProjectId.Trim();
+        var name = NewProjectName.Trim();
+        var root = NewProjectPath.Trim();
+        if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(root))
+        {
+            var err = new OperationResult { Ok = false, Code = "VALIDATION_FAILED", Message = "Project ID, Name, and Canonical Root Path are required." };
+            ErrorBanner = $"{err.Code}: {err.Message}";
+            return err;
+        }
+
+        OperationResult res = new();
+        await RunBusyAsync(async () =>
+        {
+            res = await _client.RegisterProjectAsync(id, name, root, ct);
+            if (!res.Ok)
+            {
+                ErrorBanner = $"{res.Code}: {res.Message}";
+            }
+            else
+            {
+                StatusMessage = $"Registered project '{name}' ({id}).";
+                NewProjectId = "";
+                NewProjectName = "";
+                NewProjectPath = "";
+                await RefreshProjectsAsync(ct);
+                await RefreshDashboardAsync(ct);
+                SelectedProject = Projects.FirstOrDefault(p => p.ProjectId == id) ?? SelectedProject;
+            }
+        });
+        return res;
+    }
+
     public async Task LoadSelectedProjectDocsAsync(CancellationToken ct = default)
     {
+        SelectedDoc = null;
+        DocContent = "";
         if (SelectedProject is null)
         {
             Documents.Clear();
+            OnPropertyChanged(nameof(HasNoDocuments));
             DocHeader = "No project selected.";
-            DocContent = "";
             return;
         }
         await RunBusyAsync(async () =>
@@ -173,12 +232,14 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
             var (files, truncated, reason) = await _client.ListProjectDocsAsync(SelectedProject.ProjectId, ct);
             Documents.Clear();
             foreach (var f in files) Documents.Add(f);
+            OnPropertyChanged(nameof(HasNoDocuments));
             DocHeader = truncated
                 ? $"{SelectedProject.Name} — {files.Count} file(s) listed (truncated: {reason})"
                 : $"{SelectedProject.Name} — {files.Count} file(s) listed";
-            if (Documents.Count > 0 && SelectedDoc is null)
+            if (Documents.Count > 0)
             {
                 SelectedDoc = Documents[0];
+                await ReadSelectedDocumentCoreAsync(ct);
             }
         });
     }
@@ -186,21 +247,24 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
     public async Task ReadSelectedDocumentAsync(CancellationToken ct = default)
     {
         if (SelectedProject is null || SelectedDoc is null) return;
-        await RunBusyAsync(async () =>
+        await RunBusyAsync(() => ReadSelectedDocumentCoreAsync(ct));
+    }
+
+    private async Task ReadSelectedDocumentCoreAsync(CancellationToken ct)
+    {
+        if (SelectedProject is null || SelectedDoc is null) return;
+        var res = await _client.ReadProjectFileAsync(SelectedProject.ProjectId, SelectedDoc.RelativePath, ct);
+        if (!res.Ok)
         {
-            var res = await _client.ReadProjectFileAsync(SelectedProject.ProjectId, SelectedDoc.RelativePath, ct);
-            if (!res.Ok)
-            {
-                ErrorBanner = $"{res.Code}: {res.Message}";
-                DocHeader = $"Failed to read {SelectedDoc.RelativePath}";
-                DocContent = "";
-                return;
-            }
-            DocHeader = res.Truncated
-                ? $"{res.RelativePath} ({res.ByteLength} / {res.TotalFileBytes} bytes — truncated at 128 KB)"
-                : $"{res.RelativePath} ({res.ByteLength} bytes)";
-            DocContent = res.Content;
-        });
+            ErrorBanner = $"{res.Code}: {res.Message}";
+            DocHeader = $"Failed to read {SelectedDoc.RelativePath}";
+            DocContent = "";
+            return;
+        }
+        DocHeader = res.Truncated
+            ? $"{res.RelativePath} ({res.ByteLength} / {res.TotalFileBytes} bytes — truncated at 128 KB)"
+            : $"{res.RelativePath} ({res.ByteLength} bytes)";
+        DocContent = res.Content;
     }
 
     public async Task RefreshTasksAsync(CancellationToken ct = default)
@@ -210,7 +274,11 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
         foreach (var t in tasks) Tasks.Add(t);
         InboxTasks.Clear();
         foreach (var i in inbox) InboxTasks.Add(i);
+        OnPropertyChanged(nameof(HasNoTasks));
+        OnPropertyChanged(nameof(HasNoInboxTasks));
     }
+
+    public Task SafeRefreshTasksAsync(CancellationToken ct = default) => RunBusyAsync(() => RefreshTasksAsync(ct));
 
     public async Task<OperationResult> ApproveSelectedInboxTaskAsync(bool ownerConfirmed, CancellationToken ct = default)
     {
@@ -276,26 +344,44 @@ public sealed class WorkspaceViewModel : INotifyPropertyChanged
         var (records, runtime) = await _client.ListEvidenceAsync(SelectedEvidenceCategory, ct);
         RuntimeState = runtime;
         EvidenceRecords.Clear();
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
         if (runtime is not null && (SelectedEvidenceCategory == "ALL" || SelectedEvidenceCategory == "runtime_state"))
         {
             EvidenceRecords.Add(runtime);
+            if (!string.IsNullOrEmpty(runtime.EvidenceId)) seenIds.Add(runtime.EvidenceId);
         }
         foreach (var r in records)
         {
+            if (!string.IsNullOrEmpty(r.EvidenceId) && !seenIds.Add(r.EvidenceId)) continue;
             EvidenceRecords.Add(r);
         }
+        OnPropertyChanged(nameof(HasNoEvidence));
     }
+
+    public Task SafeRefreshEvidenceAsync(CancellationToken ct = default) => RunBusyAsync(() => RefreshEvidenceAsync(ct));
 
     public async Task RefreshMcpStatusAsync(CancellationToken ct = default)
     {
         McpStatus = await _client.GetMcpStatusAsync(ct);
     }
 
+    public Task SafeRefreshMcpStatusAsync(CancellationToken ct = default) => RunBusyAsync(() => RefreshMcpStatusAsync(ct));
+
     public async Task RefreshActivityAsync(CancellationToken ct = default)
     {
         var entries = await _client.ListActivityAsync(100, ct);
         ActivityEntries.Clear();
         foreach (var e in entries) ActivityEntries.Add(e);
+        OnPropertyChanged(nameof(HasNoActivity));
+    }
+
+    public Task SafeRefreshActivityAsync(CancellationToken ct = default) => RunBusyAsync(() => RefreshActivityAsync(ct));
+
+    public void ReportStartupError(string message)
+    {
+        ErrorBanner = message;
+        StatusMessage = "Startup error — see banner above.";
+        SystemHealth = "UNKNOWN";
     }
 
     public async Task LoadOwnerPreviewAsync(CancellationToken ct = default)
