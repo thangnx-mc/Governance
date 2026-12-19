@@ -1,13 +1,13 @@
 # GOV-P1-5 — Native Desktop Workspace MVP: Acceptance Readiness & Independent Review Report
 
-**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4`: Report Reconciliation, Provenance & Rollback Safety)  
+**Task ID:** `GOV-P1-5` (`R1` / `R2` / `R3` / `R4` / `R5`: Finalize Manifest Integrity, Backup Deletion Guard & Test Accuracy)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Recommendation:** **`READY FOR OWNER ACCEPTANCE`**  
-**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4` Baseline: `387ecd917d9827d921a06f7ef11bdac0034a03fe`)  
-**Final Commit (`R4`):** `HEAD` on `main` (parent `387ecd917d9827d921a06f7ef11bdac0034a03fe`)  
+**Original `GOV-P1-5` Acceptance Baseline:** `3b70731eed09806273c0b19235221aea7a90c7a2` (Initial: `1daffb8bbbbe15dce66a98a30a2a0c1d024eb3bc`; `R1`: `96047b180dc6d337d4586497eb8143ae2f6f8050`; `R2`: `12f7f3317e211b89174fbc220753d9c24b6a4ded`; `R3`: `387ecd917d9827d921a06f7ef11bdac0034a03fe`; `R4`: `1becfd7ed5a664167b531697e00cd8594f22878c`; `R5` Baseline: `1becfd7ed5a664167b531697e00cd8594f22878c`)  
+**Final Commit (`R5`):** `HEAD` on `main` (parent `1becfd7ed5a664167b531697e00cd8594f22878c`)  
 
 ### Four-Part Completion Status (`GOV-P1-5`)
-- **Source-Level Automated Tests:** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `65/65` sequential P1 + CUA + Installer Node tests)
+- **Source-Level Automated Tests:** `PASS` (`11/11` xUnit `Governance.V2.Desktop.Tests`; `73/73` sequential P1 + CUA + Installer Node tests)
 - **CUA GUI Verification (`cua-driver v0.76.7`, `--mode background-only`):** `PASS` across all 8 areas (`A`–`H`) + `R4` post-install CUA smoke test (`PID 30680`)
 - **Independent Architect Review:** `PENDING`
 - **Owner Acceptance:** `PENDING` (explicit Owner acceptance required)
@@ -31,7 +31,7 @@
 - **Automated Tests:**
   - `implementation/v2/desktop/tests/Governance.V2.Desktop.Tests/WorkspaceViewModelTests.cs` — Expanded to `11` xUnit tests (including `Dashboard_PreservesUnknownSystemHealth_WhenCoreHealthyButMcpUnconfigured` and `Dashboard_PreservesUnknownSystemHealth_WhenMcpConnectedButChatGptWebUnverified`).
   - `implementation/v2/desktop/test/desktop-bridge.test.js` — Expanded to `4` Node.js tests (including `R1/R2` 5-case aggregate health matrix covering Core `PRESENT`/`ERROR`, MCP `NOT_CONFIGURED`/`CONNECTED`/`ERROR`, and `chatGptWebVerified: false/true`).
-  - `implementation/v2/desktop/test/installer-rollback.test.js` — `4` Node.js regression tests covering fresh install, backup retention + fail-closed `Finalize` without `-SmokeVerified`, `-Action Rollback` restoration, and shortcut failure automatic rollback inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`.
+  - `implementation/v2/desktop/test/installer-rollback.test.js` — `12` Node.js regression tests (`R4`/`R5`) covering fresh install, backup retention + fail-closed `Finalize` without `-SmokeVerified`, manual `-Action Rollback`, shortcut/post-swap/manifest-write failure automatic rollback, and `Finalize` manifest/path/reparse-point/SHA-256 tamper refusals inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`.
 - **Isolated V2 Packaging & Evidence:**
   - `implementation/v2/desktop/packaging/install-v2-desktop.ps1` — Two-phase rollback-safe isolated V2 installer (`-Action Install | Finalize | Rollback`): stages and verifies SHA-256 hashes before touching `%LOCALAPPDATA%\Governance\v2\app\`, moves existing installation to a timestamped `.backup-*` directory, verifies post-swap hashes and shortcuts (rolling back automatically on any failure), **retains the backup and `.pending-backup.json` manifest** after `-Action Install`, and deletes the backup **only** when `-Action Finalize -SmokeVerified` is explicitly invoked after post-install launch and CUA smoke verification.
   - `reports/p1/evidence/gov-p1-5/installed-dashboard.png` — DPI-aware background `PrintWindow` capture (`1550x975`).
@@ -99,7 +99,7 @@
 2. **xUnit Desktop Tests:**
    - `dotnet test implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\Governance.V2.Desktop.Tests.csproj -c Release --no-build` -> **`Passed: 11, Failed: 0, Skipped: 0, Total: 11`**.
 3. **Full P1 + CUA + Installer Node Regression Suite (Sequential `node --test`):**
-   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `installer-rollback.test.js` (`4/4`), `cua-proxy.test.js` (`16/16`) -> **`65/65` PASS (`0` failed, `0` skipped)**. *(Note: running all files concurrently under `node --test` previously hit a transient child-process JSON parse error in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
+   - `core-foundation.test.js` (`17/17`), `evidence-collector.test.js` (`13/13`), `mcp-gateway.test.js` (`11/11`), `desktop-bridge.test.js` (`4/4`), `installer-rollback.test.js` (`12/12`), `cua-proxy.test.js` (`16/16`) -> **`73/73` PASS (`0` failed, `0` skipped)**. *(Note: running all files concurrently under `node --test` previously hit a transient child-process JSON parse error in `core-foundation.test.js:458`; sequential execution passed `17/17` cleanly.)*
 4. **Isolated V2 Deployment, Rollback Safety, Safe Upgrade & Obsolete Cleanup (`R3`):**
    - **Installed Executable:** `C:\Users\nguye\AppData\Local\Governance\v2\app\GovernanceV2Desktop.exe` (`BACKUP_CLEANED=True`)
    - **Consolidated Shortcuts (Verified Targeting V2):**
@@ -183,3 +183,44 @@ All 7 modules and lifecycle flows below were verified by CUA Driver (`v0.76.7`, 
    - **Reproducible from committed `install-v2-desktop.ps1`:** Creating/updating `Governance.lnk` (Desktop & Start Menu), verifying shortcut targets, and removing redundant `Governance V2 (MVP).lnk`.
    - **One-time Agent host cleanup (not performed by `install-v2-desktop.ps1`):** Removing `%LOCALAPPDATA%\Governance\App` (`GovernanceLauncher.exe`) and `%LOCALAPPDATA%\Governance\Desktop.backup-38824` (`hasBrokerState=False`).
    - **Intentionally retained (live or historical runtime state):** `%LOCALAPPDATA%\Governance\Desktop` (live Broker `33704`), `Desktop.backup-14888` & `Desktop.backup-21456` (historical `implementation/broker/state/`), `credentials/`, `pairings/`, `native-messaging/`, `owner-console/`, `cua-prototype/`, `v2/`, `implementation/broker/state/` (`True`), and `C:\PROJECT\broker-test` (`True`).
+
+---
+
+## 11. R5 Finalize Manifest Integrity, Backup Deletion Guard & Test Accuracy
+
+1. **Distinction Between `-SmokeVerified` and Independent Integrity Checks:**
+   - **`-SmokeVerified` (caller assertion):** Confirms the caller asserts post-install launch and CUA smoke verification passed; required first by `-Action Finalize`.
+   - **Independent installer verification (`Resolve-ValidatedPendingManifest` in `install-v2-desktop.ps1`):** Independently enforces all of the following before `-Action Finalize` deletes `$backupDir` or `$PendingManifest` (and enforces manifest/path/reparse-point rules in `-Action Rollback` before moving `$backupDir`):
+     1. **Canonical path & traversal rejection (`Get-CanonicalPath`):** Rejects empty/NUL/non-rooted paths and `..` segments; canonicalizes requested `$InstallDir`, `manifest.installDir`, and `manifest.backupDir`.
+     2. **Reparse-point / junction / symlink guard (`Assert-NotReparsePoint`):** Rejects `FileAttributes.ReparsePoint` on `$expectedParent`, `$PendingManifest`, `$backupDir`, `$InstallDir`, intermediate layout directories (`implementation`, `implementation\v2`, `implementation\v2\desktop`, `implementation\v2\desktop\bridge`), `GovernanceV2Desktop.exe`, and `core-desktop-bridge.js`.
+     3. **Schema & field validation:** Fails closed on malformed JSON, null manifest, missing/non-string `installDir`, `backupDir`, `createdAtUtc`, `exeSha256`, `bridgeSha256`, unparseable `createdAtUtc`, or non-64-hex SHA-256 digests.
+     4. **Install & backup boundary:** Requires `manifest.installDir` to exact-match canonical `$InstallDir` (case-insensitive), requires `backupDir` to be a direct sibling inside `$expectedParent` (`backupParent == expectedParent`, `backupDir != installDir`), requires `backupLeaf` to match `^<installLeaf>\.backup-\d+-\d{14}$`, and requires `backupDir` to exist as a non-reparse-point directory.
+     5. **Installed-file SHA-256 verification (`-Action Finalize`):** Recomputes SHA-256 hashes of installed `GovernanceV2Desktop.exe` and `implementation\v2\desktop\bridge\core-desktop-bridge.js` and requires exact case-insensitive matches with `manifest.exeSha256` and `manifest.bridgeSha256`.
+   - **Fail-closed guarantee:** Every validation failure throws nonzero (`MANIFEST_VERIFIED`/`BACKUP_CLEANED` not emitted) and preserves `$InstallDir`, `$backupDir`, and any unrelated target directory.
+
+2. **Manifest-Write Failure Recovery (`-Action Install`):**
+   - `$PendingManifest` creation now runs **inside** the `try` block of `-Action Install` via atomic temp-file write (`$PendingManifest.tmp-$PID`, UTF-8 without BOM) followed by `Move-Item -Force`, with optional `-SimulateManifestWriteFailure` for automated testing.
+   - If manifest creation fails after `$StageDir` has been swapped into `$InstallDir`, the `catch` block cleans up temp/partial manifest files and `$StageDir`, removes the swapped `$InstallDir`, and automatically restores `$BackupDir` -> `$InstallDir` (`ROLLBACK_RESTORED=True`). If rollback itself fails, `$BackupDir` is **never deleted** (`ROLLBACK_RESTORED=False`, `BACKUP_PRESERVED=<path>`).
+
+3. **Expanded `installer-rollback.test.js` (`12/12` PASS, all artifacts under `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`):**
+   - Tests `1`–`2`, `4`: Fresh install (`BACKUP_RETAINED=False`), backup retention + fail-closed `Finalize` without `-SmokeVerified` + valid `Finalize` (`MANIFEST_VERIFIED=True`, `HASHES_VERIFIED=True`, `BACKUP_CLEANED=True`), and `-SimulateShortcutFailure` automatic rollback.
+   - Test `3` (renamed for accuracy): `Manual -Action Rollback after successful upgrade restores prior installation`.
+   - Test `5`: `-SimulatePostSwapFailure` exercises the actual post-swap failure switch and proves automatic rollback (`ROLLBACK_RESTORED=True`).
+   - Test `6`: `-SimulateManifestWriteFailure` proves manifest write failure automatically rolls back and preserves the prior installation (`ROLLBACK_RESTORED=True`).
+   - Tests `7`–`12` (refusal & preservation proofs):
+     - Test `7`: Mismatched `manifest.installDir` refused; backup, install dir, and manifest preserved.
+     - Test `8`: `backupDir` outside expected install parent refused; both real backup and unrelated target directory (`important.txt`) preserved.
+     - Test `9`: Sibling `backupDir` not matching `.backup-<pid>-<timestamp>` naming convention refused; real backup and sibling directory (`keep.txt`) preserved.
+     - Test `10`: Junction (`cmd /c mklink /J`) `backupDir` with valid `.backup-*` name refused; real backup and junction target (`victim.txt`) preserved.
+     - Test `11`: Malformed JSON and missing-field (`exeSha256`) manifests refused; backup preserved.
+     - Test `12`: Tampered installed `GovernanceV2Desktop.exe` and tampered `core-desktop-bridge.js` refused; backup preserved; restoring valid files allows `Finalize` (`HASHES_VERIFIED=True`).
+
+4. **R5 Live Verification & Controlled Workspace Inventory:**
+   - Release build: `0 Warning(s), 0 Error(s)`.
+   - xUnit `Governance.V2.Desktop.Tests`: `11/11` PASS.
+   - Sequential Node regression suite: `73/73` PASS (`core-foundation` `17/17`, `evidence-collector` `13/13`, `mcp-gateway` `11/11`, `desktop-bridge` `4/4`, `installer-rollback` `12/12`, `cua-proxy` `16/16`).
+   - Live Phase 1 (`install-v2-desktop.ps1 -Action Install -SkipBuild`): `PARITY_VERIFIED=True`, `BACKUP_RETAINED=True`, `EXE_SHA256=65C6DFF7B8FD74D3230C2DD16B19E1F94219DD202607FE96E691B9808E2D1D49`, `BRIDGE_SHA256=7E394C15A920026CB91E279482C7D91121EA6A4EA15B8BAE33DA7B90081E0ADD`.
+   - Live Phase 2 (installed `GovernanceV2Desktop.exe` launched with isolated `--data-dir %LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\r5-smoke`): `governance-cua-background` `list_windows` observed `"Governance V2 Workspace"` (`pid 33436`, `window_id: 98632400`); graceful `CloseMainWindow()` exited with `GRACEFUL_EXIT=True`, `LINGERING_DESKTOP=0`. *(Note: `governance-cua-background` `get_window_state` refuses `%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe` with `TARGET_OUT_OF_ALLOWLIST` because its proxy allowlist is scoped to the repo build path.)*
+   - Live Phase 3 (`install-v2-desktop.ps1 -Action Finalize -SmokeVerified`): `MANIFEST_VERIFIED=True`, `HASHES_VERIFIED=True`, `BACKUP_CLEANED=True`, `BACKUP_FINALIZED=True`.
+   - Controlled workspace `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`: `BEFORE_COUNT=0`, `AFTER_COUNT=0` (all temporary R5 artifacts removed).
+   - Protected state verified untouched: `%LOCALAPPDATA%\Governance\v2\inbox.json` (`submissions: []`), live V1 Broker (`PID 33704`), `implementation/broker/state/` (`True`), and `C:\PROJECT\broker-test` (`True`).
