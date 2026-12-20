@@ -1,14 +1,14 @@
 # Target Architecture
 
 **Owner:** Project Owner  
-**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and proposed post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3` & `GOV-CUA-INTEGRATION-01` Owner-approved; `P1-5` Desktop MVP implemented/tested pending acceptance; `P2` prototype Phase A Owner-approved, Phase B reviewed PASS pending Owner approval).  
+**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and proposed post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3`, `GOV-CUA-INTEGRATION-01`, & `P1-5` Owner-accepted; `GOV-P1-0` executed with outcome `UNKNOWN`; `P2` prototype Phase A Owner-approved, Phase B reviewed PASS pending Owner approval).  
 **Status:** `AUTHORITATIVE — GOV-P1-R6 APPROVED`  
-**Last Updated:** `2026-12-19`
+**Last Updated:** `2026-12-20`
 
 ---
 
 > [!IMPORTANT]
-> `GOV-P1-1` (Core), `GOV-P1-2` (Local Evidence), `GOV-P1-3` (Minimal MCP Gateway), and `GOV-CUA-INTEGRATION-01` (`04e0a5b`) are **Owner-approved**. `GOV-P1-5` (`.NET 10 WPF` Desktop Workspace MVP under `implementation/v2/desktop/`) is **implemented & tested** (`8772ebe`), unblocked after CUA approval, with Desktop acceptance and independent review pending. `GOV-P1-0` and `GOV-P1-4` (ChatGPT Web connectivity) remain **not verified**. The frozen v1 runtime remains isolated in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
+> `GOV-P1-1` (Core), `GOV-P1-2` (Local Evidence), `GOV-P1-3` (Minimal MCP Gateway), `GOV-CUA-INTEGRATION-01` (`04e0a5b`), and `GOV-P1-5` (`ac48638`, `DEC-016`) are **Owner-approved / accepted**. `GOV-P1-0` (`4dd7796`) executed with deterministic outcome `UNKNOWN` (`PENDING REVIEW & OWNER ACCEPTANCE`); `GOV-P1-4` (ChatGPT Web connectivity) remains **not verified**. The frozen v1 runtime remains isolated in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
 
 ## 1. MVP Vertical Slice Topology (`P1`)
 
@@ -33,6 +33,16 @@
       (Sole Authorized Executor)                   v
                                           ChatGPT Web (Remote)
 ```
+
+### 1.1 Direct-Launch & Fast Workspace Startup Sequence
+
+1. Launch `GovernanceV2Desktop.exe` directly into `MainWindow` with no Governance account, login, default lock/unlock screen, or startup machine scan (`ADR-007`, `ADR-015`).
+2. Display the main application window and usable navigation shell immediately (`window.Show()`), before nonessential module initialization completes.
+3. Load essential local Workspace state asynchronously (Dashboard summary + minimal local status) without blocking UI rendering.
+4. Initialize nonessential modules (`Projects`, `Documents`, `Tasks / Kanban`, `Local Evidence`, `MCP Status`, `Activity`) lazily when opened or needed; if any module is unavailable, surface its status without blocking unrelated modules.
+5. Start Assistant/model runtime (`P2`, `ON HOLD`) only when the Owner explicitly uses or enables it, running Resource Admission (`ADR-013`) immediately before launching resource-intensive AI/model processes (never as an app-startup gate).
+
+Startup MUST NOT wait for: AI model loading or inference runtime, MCP Gateway connection, Telegram connection, resource telemetry or hardware scanning, external network access, or project-wide indexing / full document scanning.
 
 ## 2. Trust Boundary & Migration Boundary
 - **Local Trust Boundary (`ADR-007`):** Governance Desktop and Core operate inside the enrolled Windows account's trusted local boundary (`owner-desktop` channel + explicit Owner confirmation, no mandatory login screen; same-account processes share the OS SID).

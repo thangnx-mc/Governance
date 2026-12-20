@@ -1,0 +1,75 @@
+# GOV — Direct Launch & Fast Workspace Reconciliation & Impact Analysis Report
+
+**Task ID:** `GOV-DIRECT-LAUNCH-FAST-WORKSPACE`  
+**Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
+**Baseline Commit:** `5450223d31c2297e5f9b7fbbac2d2c36be8d3408` (`HEAD == origin/main`)  
+**Final Commit:** `HEAD` on `main` (parent `5450223d31c2297e5f9b7fbbac2d2c36be8d3408`)  
+**Repository / Branch:** `thangnx-mc/Governance` (`main`)  
+**Date:** `2026-12-20`
+
+---
+
+## 1. Impact Analysis of Current Implementation
+
+Read-only inspection of the current `GOV-P1-5` V2 Desktop codebase (`5450223d31c2297e5f9b7fbbac2d2c36be8d3408`) established the following `[FACT]` behaviors:
+
+| Area | Current Behavior (`[FACT]`) | Alignment / Gap vs. Direct Launch & Fast Workspace |
+|---|---|---|
+| **Login / Unlock Screen** (`App.xaml.cs` L18–83) | Launches directly into `MainWindow` (`window.Show()`) with per-`dataDir` single-instance `Mutex` and zero Governance account, login, or unlock screen. | **Aligned** (`ADR-007`). No login/unlock screen to remove in V2. |
+| **Essential vs. Nonessential Startup Init** (`WorkspaceViewModel.cs` L149–160) | `App.OnStartup` calls `_ = vm.InitializeWorkspaceAsync()` after `window.Show()`, which **serially awaits all 6 modules** (`RefreshDashboardAsync`, `RefreshProjectsAsync`, `RefreshTasksAsync`, `RefreshEvidenceAsync`, `RefreshMcpStatusAsync`, `RefreshActivityAsync`) under `IsBusy = true`. | **Gap:** Eagerly initializes nonessential modules at startup instead of loading `Dashboard` essentials first and lazy-loading other modules on navigation (`Projects` also lacks lazy refresh in `MainWindow.xaml.cs` `OnNavProjects`). |
+| **Network Calls / Full Scans / Model Loading** (`core-desktop-bridge.js` L79–118) | `dashboard.summary` reads local JSON/audit files only (`listProjects`, `listSubmissions`, `readAuditEntries`, `collectRuntimeState`, `readMcpStatus` on `mcp-health.json`). Zero synchronous network calls, zero full project scans, zero model/AI runtime loading. | **Aligned.** Must remain non-blocking as `P1-4` / `P2` evolve. |
+| **Resource Admission & Hardware Scan** (`implementation/v2/assistant-prototype/`) | `resource-telemetry.js`, `resource-admission.js`, and `runtime-supervisor.js` are isolated in `assistant-prototype/` and **not** invoked during Desktop startup. | **Aligned** (`ADR-015`). When `P2` resumes (`DEC-013`), Resource Admission must run only immediately before AI/model launches, never at app startup. |
+| **Authorization & Local Security** (`core-desktop-bridge.js`, `MainWindow.xaml.cs`) | Retains Windows user identity, `owner-policy.json` SID + NTFS ACLs, Core audit, explicit `MessageBox` confirmation for Inbox approvals/rejections, and MCP/Task Inbox validation. | **Aligned** (`DEC-018`). Preserved unchanged. |
+
+---
+
+## 2. Exact Source Files & Modules Requiring Changes (Next Authorized Step)
+
+Documentation-only reconciliation made **zero** source-code changes. The next bounded implementation task ([GOV-P1-5-FAST-STARTUP-SPEC.md](../docs/planning/GOV-P1-5-FAST-STARTUP-SPEC.md), pending review & Owner authorization) targets ONLY:
+1. `implementation/v2/desktop/src/Governance.V2.CoreClient/ViewModels/WorkspaceViewModel.cs`
+2. `implementation/v2/desktop/src/Governance.V2.Desktop/MainWindow.xaml.cs`
+3. `implementation/v2/desktop/src/Governance.V2.Desktop/App.xaml.cs`
+4. `implementation/v2/desktop/tests/Governance.V2.Desktop.Tests/WorkspaceViewModelTests.cs`
+
+---
+
+## 3. Startup Benchmark Methodology & Baseline Measurements
+
+### Methodology
+- **Target:** Installed `%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe` using an isolated `--data-dir` inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\` (cleaned after measurement, `AFTER_COUNT=0`).
+- **Runs:** 1 cold-start run (`cold-1`, first launch in session) + 2 consecutive warm-start runs (`warm-2`, `warm-3`) after graceful `CloseMainWindow()`.
+- **Metrics:**
+  - `windowMs`: Wall-clock milliseconds from `Start-Process` until `MainWindowHandle != 0` (`"Governance V2 Workspace"`), polled at `20 ms` intervals via `Stopwatch`.
+  - Future implementation (`GOV-P1-5-FAST-STARTUP`) will additionally separate `windowShownMs` and `dashboardReadyMs` from per-module time-to-ready (`projectsReadyMs`, `tasksReadyMs`, etc.).
+
+### Measured Baseline (`2026-12-20T15:05:07Z`)
+
+| Run | Mode | PID | Window Title | `windowMs` (ms) |
+|---|---|---|---|---|
+| `cold-1` | Cold start | `16376` | `Governance V2 Workspace` | **`2,198`** |
+| `warm-2` | Warm start | `29988` | `Governance V2 Workspace` | **`1,228`** |
+| `warm-3` | Warm start | `16264` | `Governance V2 Workspace` | **`1,201`** |
+
+*(No premature optimization claims: these baseline numbers establish the pre-refactor `windowMs` reference on the Owner's machine.)*
+
+---
+
+## 4. Canonical Documentation Updated / Created
+
+| File | Action | Summary |
+|---|---|---|
+| [PRODUCT-REQUIREMENTS.md](../docs/product/PRODUCT-REQUIREMENTS.md) | Modified | Strengthened `MVP-01` (single-user direct launch, no Governance account/login/unlock/startup scan, on-demand AI/resource admission) and added `NFR-04` (startup performance & module isolation). |
+| [TARGET-ARCHITECTURE.md](../docs/architecture/TARGET-ARCHITECTURE.md) | Modified | Updated `P1-5`/`P1-0` status note and added Section 1.1 (`Direct-Launch & Fast Workspace Startup Sequence`). |
+| [ADR-INDEX.md](../docs/decisions/ADR-INDEX.md) | Modified | Updated `ADR-007` and added `ADR-015` (fast startup, lazy module init, cold/warm benchmarks, on-demand resource admission). |
+| [DECISION-LOG.md](../docs/decisions/DECISION-LOG.md) | Modified | Added `DEC-018` recording Owner's Direct Launch & Fast Workspace product direction (reconciliation authorized; source changes await separate authorization). |
+| [PHASE-PLAN.md](../docs/planning/PHASE-PLAN.md) | Modified | Added `GOV-P1-5-FAST-STARTUP` (`SPEC PREPARED — PENDING REVIEW & OWNER AUTHORIZATION`), preserving `GOV-P1-5` closed (`DEC-016`), `GOV-P1-0` (`UNKNOWN`), `GOV-P1-4` (`PENDING`), and `P2` (`ON HOLD`). |
+| [docs/README.md](../docs/README.md) | Modified | Updated ADR/Decision Log ranges and added links to `GOV-P1-5-FAST-STARTUP-SPEC.md` and this report. |
+| [GOV-P1-5-FAST-STARTUP-SPEC.md](../docs/planning/GOV-P1-5-FAST-STARTUP-SPEC.md) | Created | Bounded implementation & benchmark specification for `GOV-P1-5-FAST-STARTUP`. |
+| [GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md](GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md) | Created | This impact analysis, benchmark baseline, and reconciliation report. |
+
+---
+
+## 5. Validation & Protected-State Confirmation
+
+- **Markdown Link Validation:** Verified all relative Markdown links across all 8 changed/created files (`0` broken links).
+- **Source & Runtime Untouched:** Zero source-code, installer, MCP, OpenAI/tunnel, broker, or `inbox.json` modifications; `implementation/broker/state/` (`True`) and `C:\PROJECT\broker-test` (`True`) remain untouched; controlled test workspace `AFTER_COUNT=0`.

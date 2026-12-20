@@ -3,12 +3,12 @@
 **Owner:** Project Owner  
 **Purpose:** Canonical functional and non-functional requirements split cleanly between `P1` MVP Scope and Post-MVP Scope.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-19`
+**Last Updated:** `2026-12-20`
 
 ---
 
 ## 1. MVP Scope (`P1` — Immediate Priority)
-- **MVP-01 Direct-Launch Desktop Workspace:** Launch directly into the Governance Desktop application without a mandatory login or default unlock screen (optional app lock may be added later as an Owner-controlled setting).
+- **MVP-01 Direct-Launch & Fast Desktop Workspace:** Governance is a single-user, personal desktop application. It MUST open directly into its usable main Workspace shell without requiring a Governance-specific account, login, default lock/unlock screen, or startup machine scan. Essential local Workspace state loads asynchronously; nonessential modules initialize lazily when opened or needed; Assistant/model runtime starts only when the Owner explicitly uses or enables it; and resource admission checks run strictly before resource-intensive AI/model launches (never as an application-startup gate). Do not introduce another account system or startup authentication workflow.
 - **MVP-02 Project Registry:** Register projects by canonical absolute path without duplicating or moving source trees.
 - **MVP-03 Docs, Kanban & Activity:** Basic document navigation, project context view, task list / simple Kanban status view, execution status, and recent activity.
 - **MVP-04 Minimal MCP Gateway:** Primary stdio MCP (`mcp-stdio-server`) spawned by `openai/tunnel-client` (`run --mcp.command`), with Streamable HTTP `/mcp` + OAuth 2.1 + PKCE as conditional fallback only; exposes 8 read-only tools (registry, docs, approved source, tasks, reports, local evidence) and 1 write-only `submit_task_inbox` tool with strict schema validation.
@@ -25,3 +25,4 @@
 - **NFR-01 Single Canonical Root:** Governance source, docs, tasks, and managed records live under `C:\PROJECT\Governance`.
 - **NFR-02 Secret Hygiene:** Zero plaintext secrets, DPAPI blobs, runtime locks, or caches committed to Git.
 - **NFR-03 Transition Safety:** Frozen legacy v1 (`implementation/`) and `%LOCALAPPDATA%\Governance` production runtime remain untouched until replaced by an accepted release.
+- **NFR-04 Startup Performance & Module Isolation:** Main window appearance MUST NOT wait for AI model loading/inference runtime, MCP Gateway connection, Telegram connection, resource telemetry/hardware scanning, external network calls, or project-wide indexing/full document scanning. Use asynchronous I/O, lazy module initialization, and background work; measure cold-start and warm-start time-to-first-usable-Workspace separately from per-module time-to-ready on the Owner's machine; and ensure any unavailable module shows its status without blocking unrelated Workspace functions.
