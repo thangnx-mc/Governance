@@ -1,9 +1,12 @@
 # GOV — Direct Launch & Fast Workspace Reconciliation & Impact Analysis Report
 
-**Task ID:** `GOV-DIRECT-LAUNCH-FAST-WORKSPACE`  
+**Task ID:** `GOV-DIRECT-LAUNCH-FAST-WORKSPACE` (`R0`–`R3`)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
-**Baseline Commit:** `5450223d31c2297e5f9b7fbbac2d2c36be8d3408` (`HEAD == origin/main`)  
-**Final Commit:** `HEAD` on `main` (parent `5450223d31c2297e5f9b7fbbac2d2c36be8d3408`)  
+**Original Task Baseline (`R0`):** `5450223d31c2297e5f9b7fbbac2d2c36be8d3408`  
+**`R0` Result / `R1` Baseline:** `f06feeef4effc37ae75ad32626e215c8f54be261`  
+**`R1` Result / `R2` Baseline:** `bad409970ee8250b9522d5648c30320df65f91f9`  
+**`R2` Result / `R3` Baseline:** `e02e3217a0ca6f51a9d33c6702d18ee6260ffa2f` *(parent: `bad409970ee8250b9522d5648c30320df65f91f9`)*  
+**Final Commit (`R3`):** `HEAD` on `main` (parent `e02e3217a0ca6f51a9d33c6702d18ee6260ffa2f`)  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-20`
 
@@ -90,4 +93,13 @@ Following independent Architect review of `f06feee`, `GOV-P1-5-FAST-STARTUP-SPEC
 Following independent Architect review of `bad4099`, `GOV-P1-5-FAST-STARTUP-SPEC.md` (`R2`), `PHASE-PLAN.md`, and `ROADMAP.md` were reconciled (documentation-only; zero source-code changes; `R0` baseline measurements preserved verbatim):
 1. **Performance Comparability & Instrumented Baseline:** Explicitly documented that `R0` `MainWindowHandle != 0` measurements cannot be directly compared with `ContentRendered` (`windowShownMs`) or `dashboardReadyMs`; removed the unconditional `zero regression vs R0` claim; required a comparable pre-implementation instrumented baseline before claiming improvement; and separated comparison rules for `windowShownMs` and `dashboardReadyMs`.
 2. **Statistical Methodology & `processStartMs` Origin:** Standardized `processStartMs` at OS process creation (`t = 0 ms`); restricted small exploratory samples (`N >= 3` cold, `N >= 5` warm) to raw values + median (never treating small-sample `p95` as reliable); required `N >= 20` per category with nearest-rank calculation if `p95` is used for acceptance; and distinguished true OS cold starts from first-in-session launches.
-3. **Full-Body Phase Plan & Roadmap Reconciliation:** Removed remaining `NEXT: GOV-P1-0` / `next active work item is GOV-P1-0` contradictions in `PHASE-PLAN.md` Section 2 and `ROADMAP.md` `P1` row while keeping `GOV-P1-0` (`UNKNOWN` pending review/acceptance), `GOV-P1-4` (unverified/unauthorized), `GOV-P1-5` (accepted/closed), `P2` (`ON HOLD`), and `GOV-P1-5-FAST-STARTUP` (proposed post-acceptance enhancement pending authorization).
+3. **Full-Body Phase Plan & Roadmap Reconciliation:** Removed remaining `NEXT: GOV-P1-0` / `next active work item is GOV-P1-0` contradictions in `PHASE-PLAN.md` Section 2 and `ROADMAP.md` `P1` row while keeping `GOV-P1-0` (`UNKNOWN` pending review/acceptance), `GOV-P1-4` (unverified/unauthorized), `P2` (`ON HOLD`), and `GOV-P1-5-FAST-STARTUP` (proposed post-acceptance enhancement pending authorization).
+
+---
+
+## 8. R3 Architect Review Remediation Summary
+
+Following independent Architect review of `e02e321`, this reconciliation report and `GOV-P1-5-FAST-STARTUP-SPEC.md` (`R3`) were updated (documentation-only; zero source-code changes; `R0` baseline measurements preserved verbatim):
+1. **Accurate Commit Lineage:** Preserved `5450223d31c2297e5f9b7fbbac2d2c36be8d3408` as the original `R0` impact-analysis baseline, recorded `R0` (`f06feee`), `R1` (`bad4099`), and `R2` (`e02e3217a0ca6f51a9d33c6702d18ee6260ffa2f`, parent `bad409970ee8250b9522d5648c30320df65f91f9`) accurately, and set `R3` parent to `e02e3217a0ca6f51a9d33c6702d18ee6260ffa2f`.
+2. **Standardized `processStartMs` vs. Monotonic `Stopwatch`:** Separated kernel-recorded `osProcessStartUtc` (`Process.GetCurrentProcess().StartTime.ToUniversalTime()`, yielding `appOnStartupFromOsMs`) from the `App.OnStartup` monotonic `Stopwatch` deltas (`windowShownDeltaMs`, `dashboardReadyDeltaMs`, `moduleReadyMs`), without conflating harness `Process.Start` with OS process creation or claiming precision beyond OS wall-clock granularity.
+3. **Exact Startup RPC Count (`6` → `1` + `5` Deferred):** Corrected Section 4.3 from `"4 redundant/nonessential startup RPCs"` to **`5` deferred startup RPCs** (`2` redundant with `dashboard.summary`: `mcp.status`, `activity.list`; `3` nonessential at startup: `projects.list`, `tasks.list`, `evidence.list`), leaving only `dashboard.summary` (`1` of `6`) on the startup path.

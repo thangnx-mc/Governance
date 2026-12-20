@@ -1,7 +1,7 @@
 # GOV-P1-5-FAST-STARTUP — Direct Launch & Lazy Workspace Initialization Specification
 
 **Task ID:** `GOV-P1-5-FAST-STARTUP`  
-**Revision:** `R2` (`2026-12-20`, baseline `bad409970ee8250b9522d5648c30320df65f91f9`)  
+**Revision:** `R3` (`2026-12-20`, baseline `e02e3217a0ca6f51a9d33c6702d18ee6260ffa2f`)  
 **Phase:** `P1 — MVP Architecture & Vertical Slice` (Post-Acceptance Enhancement Proposal)  
 **Status:** **`PROPOSED — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER AUTHORIZATION`** *(Do NOT implement until authorized)*  
 **Authority:** `DEC-018`, `ADR-007`, `ADR-015`, `NFR-04`  
@@ -62,10 +62,11 @@ Align `Governance.V2.Desktop` and `Governance.V2.CoreClient` with the approved *
 
 | Metric | Precise Measurement Boundary |
 |---|---|
-| **`processStartMs`** | **Single consistent origin (`t = 0 ms`):** OS process creation timestamp (`Process.GetCurrentProcess().StartTime.ToUniversalTime()` / harness `Process.Start` timestamp). `App.OnStartup` entry may be recorded separately as a diagnostic sub-milestone (`appOnStartupMs`), never conflated with `t = 0 ms`. |
-| **`windowShownMs`** | Elapsed ms from `processStartMs` (`t = 0`) until `MainWindow.ContentRendered` fires with the interactive navigation shell rendered (WPF layout + render pass complete, not merely `MainWindowHandle != 0`). |
-| **`dashboardReadyMs`** | **Precise definition of First Usable Workspace:** elapsed ms from `processStartMs` (`t = 0`) until `RefreshDashboardAsync()` completes, Dashboard summary metrics are bound, `IsBusy == false`, and navigation buttons are responsive. |
-| **`moduleReadyMs`** | Per-module elapsed ms measured from navigation click to module data-bound completion (`projectsReadyMs`, `documentsReadyMs`, `tasksReadyMs`, `evidenceReadyMs`, `mcpStatusReadyMs`, `activityReadyMs`). |
+| **`osProcessStartUtc` & `appOnStartupFromOsMs`** | Kernel-recorded OS process creation timestamp (`Process.GetCurrentProcess().StartTime.ToUniversalTime()`, backed by Win32 `GetProcessTimes`). At `App.OnStartup` entry, record `appOnStartupFromOsMs = (DateTime.UtcNow - osProcessStartUtc).TotalMilliseconds` as a diagnostic milestone. *(Explicitly separated from the in-process monotonic `Stopwatch` and subject to OS wall-clock granularity; harness `Process.Start` is NOT treated as OS process creation.)* |
+| **`monotonicOrigin` (`0 ms` in-app)** | Single monotonic `System.Diagnostics.Stopwatch` started at `App.OnStartup` entry, providing clock-skew-free internal deltas `windowShownDeltaMs` (`ContentRendered`) and `dashboardReadyDeltaMs` (`RefreshDashboardAsync()` bound & `IsBusy == false`). |
+| **`windowShownMs`** | Consistent total elapsed ms from `osProcessStartUtc` until `MainWindow.ContentRendered` fires (`appOnStartupFromOsMs + windowShownDeltaMs`), always reported alongside `appOnStartupFromOsMs` and `windowShownDeltaMs` (WPF layout + render pass complete, not merely `MainWindowHandle != 0`). |
+| **`dashboardReadyMs`** | **Precise definition of First Usable Workspace:** consistent total elapsed ms from `osProcessStartUtc` until `RefreshDashboardAsync()` completes, Dashboard summary metrics are bound, `IsBusy == false`, and navigation buttons are responsive (`appOnStartupFromOsMs + dashboardReadyDeltaMs`), always reported alongside `dashboardReadyDeltaMs`. |
+| **`moduleReadyMs`** | Per-module monotonic `Stopwatch` elapsed ms measured from navigation click to module data-bound completion (`projectsReadyMs`, `documentsReadyMs`, `tasksReadyMs`, `evidenceReadyMs`, `mcpStatusReadyMs`, `activityReadyMs`). |
 
 ### 4.2 Performance Comparability, Pre-Implementation Baseline & Statistical Methodology
 
@@ -87,7 +88,7 @@ Align `Governance.V2.Desktop` and `Governance.V2.CoreClient` with the approved *
    - Zero synchronous network calls, zero full project scans, zero AI/model loading, and zero hardware/resource telemetry scans on startup.
 3. **Separate Comparable Regression Rules (vs. Pre-Implementation Instrumented Baseline):**
    - **`windowShownMs`:** Median (and `p95` if `N >= 20`) `<=` comparable pre-implementation instrumented `windowShownMs` baseline (no regression in UI shell render).
-   - **`dashboardReadyMs`:** Median (and `p95` if `N >= 20`) `<=` comparable pre-implementation instrumented `dashboardReadyMs` baseline (expected improvement once 4 redundant/nonessential startup RPCs are deferred, verified empirically only after comparable measurement).
+   - **`dashboardReadyMs`:** Median (and `p95` if `N >= 20`) `<=` comparable pre-implementation instrumented `dashboardReadyMs` baseline (expected improvement once the **`5` deferred startup RPCs** — `2` redundant with `dashboard.summary`: `mcp.status`, `activity.list`; and `3` nonessential at startup: `projects.list`, `tasks.list`, `evidence.list` — are removed from the startup path, leaving only `dashboard.summary`; verified empirically only after comparable measurement).
 4. **Owner Threshold Decision Gate (Required Before Implementation Sign-Off):**
    - Provisional `[PROPOSED — PENDING OWNER THRESHOLD SIGN-OFF]` targets for Owner review: warm `windowShownMs` median `<= 1,500 ms` and warm `dashboardReadyMs` median `<= 2,500 ms` on the Owner's machine (`i5-12500H`). Owner must confirm or adjust exact numerical thresholds (and whether `N >= 20` `p95` is required) when authorizing `GOV-P1-5-FAST-STARTUP`.
 5. **CUA GUI Verification:** Background-only CUA verification confirms `MainWindow` renders cleanly on direct launch and lazy navigation loads `Projects`, `Documents`, `MCP Status`, and `Refresh Workspace` without blocking.
@@ -101,3 +102,4 @@ Align `Governance.V2.Desktop` and `Governance.V2.CoreClient` with the approved *
 | `R0` | `2026-12-20` | `5450223` | Initial `GOV-P1-5-FAST-STARTUP-SPEC.md` created under `DEC-018` (`f06feee`). |
 | `R1` | `2026-12-20` | `f06feee` | Reconciled 6 startup RPCs vs 7 Workspace navigation areas (`Documents` already lazy-only; `McpStatus`/`RecentActivity` already in `dashboard.summary`; `OnNavProjects` & `Documents`→`Projects` dependency); separated `processStartMs`, `windowShownMs` (`ContentRendered`), `dashboardReadyMs` (first usable Workspace), and per-module `moduleReadyMs`; added multi-run median/p95 benchmark methodology and Owner threshold gate; preserved `R0` baseline measurements. |
 | `R2` | `2026-12-20` | `bad4099` | `GOV-DIRECT-LAUNCH-FAST-WORKSPACE-R2`: Standardized `processStartMs` at OS process creation (`t = 0`); barred direct comparison between `R0` `MainWindowHandle` and `ContentRendered`/`dashboardReadyMs`; required comparable pre-implementation instrumented baseline; separated `windowShownMs` vs `dashboardReadyMs` comparison rules; restricted small samples (`N >= 3` cold / `N >= 5` warm) to raw + median (requiring `N >= 20` nearest-rank for `p95`); defined true OS cold start vs first-in-session launch. |
+| `R3` | `2026-12-20` | `e02e321` | `GOV-DIRECT-LAUNCH-FAST-WORKSPACE-R3`: Separated kernel `osProcessStartUtc` (`appOnStartupFromOsMs`) from `App.OnStartup` monotonic `Stopwatch` deltas (`windowShownDeltaMs`, `dashboardReadyDeltaMs`) without conflating harness `Process.Start`; corrected startup RPC deferral count from `4` to `5` (`2` redundant: `mcp.status`, `activity.list`; `3` nonessential: `projects.list`, `tasks.list`, `evidence.list`; retaining `dashboard.summary`). |
