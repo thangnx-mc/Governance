@@ -38,7 +38,7 @@
 
 | Task ID | Scope | Dependencies | Final Commit | Status & Verification |
 |---|---|---|---|---|
-| **GOV-P1-0** | ChatGPT Plan/Workspace (`Create plugins with MCPs`) & OpenAI Platform Org (`Tunnels Read + Manage/Use`) feasibility check (gates `P1-4` only) | `GOV-P1-R6`, `GOV-P1-5` (`DEC-015`) | — | **`SPEC PREPARED — PENDING REVIEW & OWNER APPROVAL`** ([Task Spec](GOV-P1-0-TASK-SPEC.md)) |
+| **GOV-P1-0** | ChatGPT Plan/Workspace (`Create plugins with MCPs`) & OpenAI Platform Org (`Tunnels Read + Manage/Use`) feasibility check (gates `P1-4` only) | `GOV-P1-R6`, `GOV-P1-5` (`DEC-015`) | `HEAD` (`R3` execution) | **`EXECUTED (OUTCOME: UNKNOWN — PENDING REVIEW & OWNER ACCEPTANCE)`** ([Task Spec](GOV-P1-0-TASK-SPEC.md), [Feasibility Report](../../reports/p1/GOV-P1-0-FEASIBILITY-REPORT.md)) |
 | **GOV-P1-1** | Core Local Store (`%LOCALAPPDATA%\Governance\v2\`), Project Registry, Owner SID Bootstrap (`owner-policy.json`), & strict Task Inbox validator (`implementation/v2/core/`) | `GOV-P1-R6` | `2959ada705a7906b70bd57d58f71a5ed10b76921` (`R3`) | **`OWNER APPROVED`** (`core-foundation.test.js` 17/17, `extension.test.js` 13/13) |
 | **GOV-P1-2** | Local Evidence Collector (`PRESENT`, `ABSENT`, `UNKNOWN`, `ERROR`, `STALE` + SHA-256 provenance) | `GOV-P1-1` | `36c571754999f1dce959f545698e7b266902f9ba` (`R4`) | **`OWNER APPROVED`** (`evidence-collector.test.js` 13/13) |
 | **GOV-P1-3** | Minimal Stdio MCP Gateway (8 read-only tools + `submit_task_inbox`, bounded traversal, path jail, `25s`/`30s` timeouts) | `GOV-P1-1`, `GOV-P1-2` | `5b0e74ceaebd4d3a7ea58cb3d3fb89c1a318df45` (`R3`) | **`OWNER APPROVED`** (`mcp-gateway.test.js` 11/11) |

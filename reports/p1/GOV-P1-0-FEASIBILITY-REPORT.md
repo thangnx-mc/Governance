@@ -1,0 +1,78 @@
+# GOV-P1-0 — ChatGPT Workspace & OpenAI Platform Tunnel Feasibility Report
+
+**Task ID:** `GOV-P1-0`  
+**Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
+**Deterministic Outcome (`R3`):** **`UNKNOWN`** *(Fail-Closed — `GOV-P1-4` remains `NOT VERIFIED / PENDING GOV-P1-0`)*  
+**Approved Specification:** [GOV-P1-0 Task Spec (R3)](../../docs/planning/GOV-P1-0-TASK-SPEC.md)  
+**Baseline / Spec Commit:** `5a58a43b748f6beb12688143d39cfef33c887b6c`  
+**Execution Commit:** `HEAD` on `main` (parent `5a58a43b748f6beb12688143d39cfef33c887b6c`)  
+**Observation Timestamp:** `2026-12-20T11:22:35.4955191Z`  
+**Repository / Branch:** `thangnx-mc/Governance` (`main`)
+
+---
+
+## 1. Environment & Observation Summary
+
+- **Host OS Architecture (`[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture`):** `X64` (`[FACT]`).
+- **Official `openai/tunnel-client` Latest Release (`api.github.com/repos/openai/tunnel-client/releases/latest`):** `v0.0.23` (`published_at: 2026-12-11T18:26:22Z`), including `tunnel-client-runtime-v0.0.23-windows-amd64.zip` (`8,806,723` bytes) and `tunnel-client-v0.0.23-windows-amd64.zip` (`29,739,647` bytes) (`[FACT]`).
+- **Tunnel-Specific Outbound TCP 443 Probes:** `api.openai.com:443` (`TcpTestSucceeded=True`, `2606:4700:7::f3`) and `mtls.api.openai.com:443` (`TcpTestSucceeded=True`, `162.159.140.245`) (`[FACT]`).
+- **Non-Secret Boundary:** No OpenAI/ChatGPT credentials, API keys, OAuth tokens, or browser session cookies were accessed, requested, logged, or stored. Account-side checks (`P1-0-A`, `P1-0-B`, `P1-0-C`) require authenticated Owner/admin inspection and were **not** fabricated or assumed (`UNKNOWN`).
+
+---
+
+## 2. R3 Per-Check Evidence Table
+
+> [!NOTE]
+> Per `GOV-P1-0-TASK-SPEC.md` (`R3`) Section 2.1, `NOT_APPLICABLE` was **not** assigned to any check because no earlier prerequisite produced a positively confirmed `FAIL` / `BLOCKED` result. All unverified account-side checks remain `UNKNOWN`.
+
+| `checkId` | `state` | `observedAtUtc` | Source | `evidenceSummary` | `notApplicableReason` | `supersededByCheckId` |
+|---|---|---|---|---|---|---|
+| **`P1-0-A`** | **`UNKNOWN`** | `2026-12-20T11:22:35Z` | Local non-authenticated host check (no ChatGPT session inspected) | Owner's ChatGPT plan/workspace tier (`Business`/`Enterprise`/`Edu` vs `Free`/`Plus`/`Pro`) cannot be observed without authenticated ChatGPT account inspection. Entitlement not assumed. | `—` | `—` |
+| **`P1-0-B`** | **`UNKNOWN`** | `2026-12-20T11:22:35Z` | Local non-authenticated host check (no ChatGPT workspace UI inspected) | `observedUiFlow=unknown`, `customMcpEnabled=unknown`, `tunnelConnectionAvailable=unknown`, `httpsConnectionAvailable=unknown`, `legacyDeveloperModeObserved=unknown`. Requires Owner/admin inspection of `Plugins → Add custom MCP server` (`Create plugins with MCPs`). | `—` | `—` |
+| **`P1-0-C`** | **`UNKNOWN`** | `2026-12-20T11:22:35Z` | Local non-authenticated host check (no OpenAI Platform Org inspected) | `platformOrgAvailable=unknown`, `tunnelsManageCapability=unknown` (`tunnelsManagePrincipalCategory=unknown`), `tunnelsUseCapability=unknown` (`tunnelsUsePrincipalCategory=unknown`), `workspaceTunnelAssociationSupported=unknown`. Requires Owner/Org-admin verification without disclosing credentials. | `—` | `—` |
+| **`P1-0-D.1`** | **`PASS`** | `2026-12-20T11:22:35Z` | PowerShell `[RuntimeInformation]::OSArchitecture` + GitHub Releases API (`openai/tunnel-client`) | `osArchitecture=X64` matches official `openai/tunnel-client` `v0.0.23` (`2026-12-11T18:26:22Z`) Windows `amd64` assets (`tunnel-client-runtime-v0.0.23-windows-amd64.zip`, `8,806,723` B; `tunnel-client-v0.0.23-windows-amd64.zip`, `29,739,647` B). | `—` | `—` |
+| **`P1-0-D.2`** | **`PASS`** | `2026-12-20T11:22:48Z` | PowerShell `Test-NetConnection -Port 443` | `tunnelOutboundReachability=REACHABLE`: `api.openai.com:443` (`TcpTestSucceeded=True`, `2606:4700:7::f3`) and `mtls.api.openai.com:443` (`TcpTestSucceeded=True`, `162.159.140.245`). *(Proves TCP 443 network path to OpenAI tunnel endpoints only; does NOT prove fallback endpoint readiness or OpenAI API authentication.)* | `—` | `—` |
+| **`selectedFallbackArchitecture`** | **`UNKNOWN`** | `2026-12-20T11:22:35Z` | Canonical `docs/` & `DECISION-LOG.md` inspection | No Owner selection between `cloudflare` or `tailscale` fallback architectures is recorded (`UNSELECTED`). Not inferred. | `—` | `—` |
+
+---
+
+## 3. Deterministic R3 Outcome Precedence Walkthrough
+
+Evaluating `GOV-P1-0-TASK-SPEC.md` (`R3`) Section 3.1 precedence (`1` → `4`):
+
+1. **Rule 1 (`BLOCKED`) — Not Met:** No positive `FAIL`/`BLOCKED` evidence exists on `P1-0-A` or `P1-0-B` (`customMcpEnabled`, `tunnelConnectionAvailable`, `httpsConnectionAvailable`).
+2. **Rule 2 (`PASS`) — Not Met:** Although `P1-0-D.1` and `P1-0-D.2` are `PASS`, `P1-0-A`, `P1-0-B`, and `P1-0-C` are `UNKNOWN`.
+3. **Rule 3 (`HTTPS_FALLBACK_CANDIDATE`) — Not Met:** Shared HTTPS prerequisites (`P1-0-A`, `P1-0-B` `customMcpEnabled` & `httpsConnectionAvailable`) and `selectedFallbackArchitecture` are `UNKNOWN`, and no tunnel prerequisite is positively `FAIL`/`BLOCKED`.
+4. **Rule 4 (`UNKNOWN`) — Selected (Fail-Closed):** Default fail-closed outcome is **`UNKNOWN`**.
+
+### Three-Concept Separation Confirmation
+- **OpenAI Secure MCP Tunnel availability:** `UNKNOWN` (`P1-0-D.1` & `P1-0-D.2` = `PASS`; `P1-0-B` Tunnel UI & `P1-0-C` Platform Org permissions = `UNKNOWN`).
+- **ChatGPT custom MCP public HTTPS connection availability:** `UNKNOWN` (`P1-0-A` & `P1-0-B` HTTPS mode = `UNKNOWN`).
+- **Selected fallback endpoint reachability & operational readiness:** Out of scope for `GOV-P1-0` (belongs to `GOV-P1-4` under separate authorization).
+
+---
+
+## 4. Explicit Limitations & Unresolved `UNKNOWN` States
+
+1. **Unverified Account/Workspace Entitlements (`P1-0-A`, `P1-0-B`, `P1-0-C`):** Cannot be observed from local host checks without Owner/admin inspection of authenticated ChatGPT and OpenAI Platform Organization settings.
+2. **Outbound TCP 443 Scope (`P1-0-D.2`):** `Test-NetConnection` verifies TCP reachability to `api.openai.com:443` and `mtls.api.openai.com:443` only; it does not verify mTLS/API authentication, ChatGPT workspace entitlements, or Cloudflare/Tailscale fallback connectivity.
+3. **PowerShell 5.1 Type Loading Note:** `Add-Type -AssemblyName System.Runtime.InteropServices.RuntimeInformation` raised a non-fatal assembly-load warning in Windows PowerShell 5.1, while `[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture` resolved directly via .NET Framework runtime as `X64`.
+
+---
+
+## 5. Boundary & Protected-State Confirmation
+
+- **No Prohibited Changes:** Did not modify OpenAI/ChatGPT account, org, workspace, role, permission, or billing settings; did not create/deploy tunnels, endpoints, DNS, TLS, OAuth apps, or public services; did not start `GOV-P1-4` or `P2`; did not download `tunnel-client` or AI models; did not modify production code.
+- **Protected State Untouched:** `C:\PROJECT\Governance\implementation\broker\state` (`True`), `C:\PROJECT\broker-test` (`True`), `%LOCALAPPDATA%\Governance\v2\inbox.json` (`submissions: []`), and live V1 Broker (`PID 33704`) remain untouched.
+
+---
+
+## 6. Recommended Next Authorized Step (Without Executing It)
+
+1. Obtain independent Architect review and Owner acceptance of this `GOV-P1-0` feasibility report.
+2. To resolve the remaining `UNKNOWN` checks without disclosing secrets, the Owner can provide non-secret boolean/categorical answers for:
+   - `P1-0-A`: ChatGPT plan/workspace tier (`Business` / `Enterprise` / `Edu` vs `Free` / `Plus` / `Pro`).
+   - `P1-0-B`: Observed UI flow (`Plugins → Add custom MCP server` vs legacy Developer Mode vs neither), `customMcpEnabled`, `tunnelConnectionAvailable`, `httpsConnectionAvailable`.
+   - `P1-0-C`: `platformOrgAvailable`, `tunnelsManageCapability` + principal category, `tunnelsUseCapability` + principal category, `workspaceTunnelAssociationSupported`.
+   - *(Only if Tunnel is unavailable and HTTPS mode is available)*: Owner selection of `cloudflare` vs `tailscale`.
+3. Do **not** start `GOV-P1-4` until `GOV-P1-0` reaches `PASS` or `HTTPS_FALLBACK_CANDIDATE` and receives explicit Owner authorization.
