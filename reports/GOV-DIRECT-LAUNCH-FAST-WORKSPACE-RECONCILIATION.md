@@ -1,13 +1,14 @@
 # GOV — Direct Launch & Fast Workspace Reconciliation & Impact Analysis Report
 
-**Task ID:** `GOV-DIRECT-LAUNCH-FAST-WORKSPACE` (`R0`–`R4`)  
+**Task ID:** `GOV-DIRECT-LAUNCH-FAST-WORKSPACE` (`R0`–`R5`)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
 **Original Task Baseline (`R0`):** `5450223d31c2297e5f9b7fbbac2d2c36be8d3408`  
 **`R0` Result / `R1` Baseline:** `f06feeef4effc37ae75ad32626e215c8f54be261`  
 **`R1` Result / `R2` Baseline:** `bad409970ee8250b9522d5648c30320df65f91f9`  
 **`R2` Result / `R3` Baseline:** `e02e3217a0ca6f51a9d33c6702d18ee6260ffa2f` *(parent: `bad409970ee8250b9522d5648c30320df65f91f9`)*  
 **`R3` Result / `R4` Baseline:** `7f0fc21d3a54022b68c15fef0a544b8462443e5f` *(parent: `e02e3217a0ca6f51a9d33c6702d18ee6260ffa2f`)*  
-**Final Commit (`R4`):** `HEAD` on `main` (parent `7f0fc21d3a54022b68c15fef0a544b8462443e5f`)  
+**`R4` Result / `R5` Baseline:** `d82db46d2acef7921d0ba486c621abbf313b29aa` *(parent: `7f0fc21d3a54022b68c15fef0a544b8462443e5f`)*  
+**Final Commit (`R5`):** `HEAD` on `main` (parent `d82db46d2acef7921d0ba486c621abbf313b29aa`)  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)  
 **Date:** `2026-12-21`
 
@@ -113,3 +114,13 @@ Following independent Architect review of `7f0fc21`, `GOV-P1-5-FAST-STARTUP-SPEC
 1. **Option A — Separate Measurements (No Mixed-Clock Sums):** Removed the `appOnStartupFromOsMs + *DeltaMs` mixed-clock sums. `osProcessStartUtc`, `appOnStartupUtc`, and `appOnStartupFromOsMs` are strictly diagnostic wall-clock estimates (never summed into monotonic metrics). `windowShownMs` and `dashboardReadyMs` are pure in-process monotonic `System.Diagnostics.Stopwatch` deltas from `App.OnStartup` entry and serve as the normative metrics for pre/post regression comparisons and Owner acceptance thresholds.
 2. **Reconciled Naming & Exact `--startup-metrics-out <path>` JSON Schema:** Removed all remaining `processStartMs`, `windowShownDeltaMs`, and `dashboardReadyDeltaMs` mismatches across Sections 1, 2, 4.1, 4.2, and 4.3 of `GOV-P1-5-FAST-STARTUP-SPEC.md`, and specified the exact emitted JSON fields (`osProcessStartUtc`, `appOnStartupUtc`, `appOnStartupFromOsMs`, `windowShownMs`, `dashboardReadyMs`, and `moduleReadyMs` containing `projectsReadyMs`, `documentsReadyMs`, `tasksReadyMs`, `evidenceReadyMs`, `mcpStatusReadyMs`, `activityReadyMs`).
 3. **Preserved Decisions:** `P1-0` (`EXECUTED: UNKNOWN — PENDING REVIEW & OWNER ACCEPTANCE`), `P1-4` (unverified/unauthorized), `P1-5` (Owner accepted & closed), `P2` (`ON HOLD`), `GOV-P1-5-FAST-STARTUP` (proposed, pending independent review and Owner authorization), provisional numerical thresholds (not Owner-approved), and startup RPC architecture (`1` essential `dashboard.summary` + `5` deferred RPCs) remain unchanged.
+
+---
+
+## 10. R5 Architect Review Remediation Summary
+
+Following independent Architect review of `d82db46`, `GOV-P1-5-FAST-STARTUP-SPEC.md` (`R5`) and this reconciliation report were updated (documentation-only; zero source-code changes; `R0` historical measurements and all existing Governance decisions preserved unchanged):
+1. **Separated `dashboardDataReadyMs` from Combined `dashboardReadyMs`:** Retained the single in-process monotonic `System.Diagnostics.Stopwatch` origin at `App.OnStartup` and separated `dashboardDataReadyMs` (diagnostic monotonic data milestone: `RefreshDashboardAsync()` complete, Dashboard data bound, `IsBusy == false`) from `dashboardReadyMs` (combined First Usable Workspace milestone: first point where BOTH `MainWindow.ContentRendered` has fired AND Dashboard data is bound with `IsBusy == false`).
+2. **Definitional Ordering Invariants (No Assumed Scheduling Order):** Replaced the scheduling-order assumption `windowShownMs <= dashboardReadyMs` with the definitional invariants `dashboardReadyMs >= windowShownMs` and `dashboardReadyMs >= dashboardDataReadyMs`, holding by definition regardless of whether the local RPC finishes before or after `ContentRendered`.
+3. **Reconciled Schema, Pre-Implementation Baseline & Acceptance Criteria:** Added `dashboardDataReadyMs` to the `--startup-metrics-out <path>` JSON schema and pre-implementation instrumented baseline requirement; kept `windowShownMs` and `dashboardReadyMs` as the primary Owner-facing metrics while reporting `appOnStartupFromOsMs` and `dashboardDataReadyMs` separately for diagnosis.
+4. **Preserved Decisions:** `P1-0` (`EXECUTED — UNKNOWN — PENDING REVIEW & OWNER ACCEPTANCE`), `P1-4` (unverified/unauthorized), `P1-5` (Owner accepted & closed), `P2` (`ON HOLD`), `GOV-P1-5-FAST-STARTUP` (proposed, pending independent review and Owner authorization), provisional numerical thresholds (not Owner-approved), startup RPC architecture (`1` essential `dashboard.summary` + `5` deferred RPCs), and `R0` historical measurements (`2,198 ms`, `1,228 ms`, `1,201 ms`) remain unchanged.
