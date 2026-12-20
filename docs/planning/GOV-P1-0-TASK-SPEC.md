@@ -1,7 +1,7 @@
 # GOV-P1-0 — ChatGPT Workspace & OpenAI Platform Tunnel Feasibility Task Specification
 
 **Task ID:** `GOV-P1-0`  
-**Revision:** `R2` (`2026-12-20`, baseline `05384d2a23bae1eaf1a8f62fc31e67f0ef62e72c` via `GOV-P1-0-SPEC-R2`)  
+**Revision:** `R3` (`2026-12-20`, baseline `c3455ed368edf93168a7170f696d0e36f094d107` via `GOV-P1-0-SPEC-R3`)  
 **Phase:** `P1 — MVP Architecture & Vertical Slice`  
 **Status:** **`PROPOSED — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`** *(Do NOT execute until approved)*  
 **Prepared Under:** `GOV-STATUS-SYNC-03` (`2026-12-20`)  
@@ -28,9 +28,20 @@ Establish, without assuming entitlements or modifying external accounts, whether
 | **P1-0-C** | **OpenAI Platform Organization & Principal-Separated Tunnel Permissions** | Separately verify: (1) **Tunnel Administration** (`Tunnels Read + Manage`), (2) **Tunnel Operation / Connector Selection** (`Tunnels Read + Use`), and (3) **Workspace Association** (whether the tunnel can be associated with the intended ChatGPT workspace). **Do NOT require one Owner identity to hold both permission sets** if separate authorized principals cover `Read + Manage` and `Read + Use`. | Non-secret role/identity categories without credentials: `platformOrgAvailable`, `tunnelsManageCapability` (`true` \| `false` \| `unknown`) + `tunnelsManagePrincipalCategory` (`owner_self` \| `org_admin` \| `dedicated_admin_principal` \| `none` \| `unknown`), `tunnelsUseCapability` (`true` \| `false` \| `unknown`) + `tunnelsUsePrincipalCategory` (`owner_self` \| `runtime_service_principal` \| `workspace_member` \| `none` \| `unknown`), and `workspaceTunnelAssociationSupported` (`true` \| `false` \| `unknown`). |
 | **P1-0-D** | **OpenAI Tunnel-Specific Network & Windows Host Architecture Compatibility (Read-Only)** | Scope strictly to **OpenAI Secure MCP Tunnel** prerequisites: confirm outbound `HTTPS` (`port 443`) reachability policy to `api.openai.com` / `mtls.api.openai.com` (`tunnelOutboundReachability`) and verify the host OS architecture using `[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture` (`X64`, `Arm64`, etc.), comparing it directly against official `openai/tunnel-client` binary release assets (`windows-amd64` / `windows-arm64` `tunnel-client-runtime.exe`). **Do NOT use `Is64BitOperatingSystem` as proof of architecture compatibility, and do NOT interpret a failed tunnel-client route or incompatible tunnel-client asset as proof that a public HTTPS fallback works.** | Exact `osArchitecture` (`X64`, `Arm64`, etc.), matched `tunnelClientAsset` (`windows-amd64` \| `windows-arm64` \| `UNSUPPORTED` \| `UNKNOWN`), and tunnel-specific network policy result (`tunnelOutboundReachability`: `REACHABLE` \| `BLOCKED` \| `UNKNOWN`). *(Fallback-specific endpoint reachability, DNS/TLS, OAuth 2.1, and inbound exposure are outside `P1-0` and belong to `P1-4`.)* |
 
+### 2.1 Check-Level Evidence States & `NOT_APPLICABLE` Rules
+
+Every check (`P1-0-A` through `P1-0-D`, and sub-checks where split) MUST be assigned exactly one of four evidence states:
+
+| State | Meaning | Requirements |
+|---|---|---|
+| **`PASS`** | Positively verified supported/compatible. | Must record `observedAtUtc` and non-secret supporting observation. |
+| **`FAIL` / `BLOCKED`** | Positively verified prerequisite failure or unsupported capability. | Must record `observedAtUtc` and positive evidence showing the capability/asset is unavailable or denied. |
+| **`UNKNOWN`** | Applicable check was attempted or remains required, but evidence is insufficient or cannot distinguish unsupported from unverified. | Fails closed. Must **never** be converted into `FAIL`/`BLOCKED` or `NOT_APPLICABLE`. |
+| **`NOT_APPLICABLE`** | Check is legitimately unnecessary because an earlier positively confirmed `FAIL` / `BLOCKED` result makes that branch irrelevant. | Permitted **only** when `supersededByCheckId` (referencing the earlier confirmed `FAIL`/`BLOCKED` check) and `notApplicableReason` are explicitly recorded. Must **never** be used to conceal an unperformed but still applicable check. If a check was actually performed before/independently, preserve its original observed evidence and `observedAtUtc` rather than overwriting it with `NOT_APPLICABLE`. |
+
 ---
 
-## 3. Feasibility Outcomes (Fail-Closed Classification)
+## 3. Feasibility Outcomes, Precedence & Decision Table
 
 `GOV-P1-0` strictly separates three distinct concepts and never infers one from another:
 1. **OpenAI Secure MCP Tunnel availability** (`P1-0-B` `tunnelConnectionAvailable` + `P1-0-C` permissions/workspace association + `P1-0-D` tunnel-client asset & tunnel outbound reachability).
@@ -38,14 +49,28 @@ Establish, without assuming entitlements or modifying external accounts, whether
 3. **Actual selected fallback endpoint reachability & operational readiness** (deployment, DNS/TLS, OAuth 2.1 + PKCE, inbound exposure, and E2E tool calls — **strictly outside `GOV-P1-0`**; requires separate `GOV-P1-4` authorization and validation).
 
 > [!IMPORTANT]
-> **Eligibility vs. Proven Connectivity:** `HTTPS_FALLBACK_CANDIDATE` indicates **eligibility for subsequent `GOV-P1-4` fallback validation only** — never proof that the fallback path works operationally. Unresolved `UNKNOWN` conditions must **never** be treated as negative (`false`) results to force a fallback classification.
+> **Eligibility vs. Proven Connectivity:** `HTTPS_FALLBACK_CANDIDATE` indicates **eligibility for subsequent `GOV-P1-4` fallback validation only** — never proof that the fallback path works operationally. Unresolved `UNKNOWN` conditions must **never** be treated as negative (`FAIL`/`BLOCKED`) results to force a fallback classification.
 
-| Outcome | Criteria | Impact on `GOV-P1-4` & `P1` |
-|---|---|---|
-| **`PASS`** | `P1-0-A` is eligible (`Business`/`Enterprise`/`Edu`), `P1-0-B` confirms `customMcpEnabled=true` and `tunnelConnectionAvailable=true` (via `Plugins → Add custom MCP server` or observed account flow, without requiring Developer Mode), `P1-0-C` confirms both `tunnelsManageCapability=true` and `tunnelsUseCapability=true` (whether held by one or two separate authorized principals) plus `workspaceTunnelAssociationSupported=true`, and `P1-0-D` confirms `OSArchitecture` matches an official `tunnel-client` Windows release asset and `tunnelOutboundReachability=REACHABLE`. | Unblocks `GOV-P1-4` using the **preferred** OpenAI Secure MCP Tunnel (`openai/tunnel-client run --mcp.command ...`). |
-| **`HTTPS_FALLBACK_CANDIDATE`** | `P1-0-A` is eligible, `P1-0-B` confirms `customMcpEnabled=true` and `httpsConnectionAvailable=true`, **at least one** OpenAI Secure MCP Tunnel prerequisite is positively **`false`** / **`UNSUPPORTED`** / **`BLOCKED`** (not `unknown`), **zero** unresolved `UNKNOWN` conditions are treated as negative results, and the Owner has explicitly selected an allowed fallback architecture (`selectedFallbackArchitecture`: `cloudflare` \| `tailscale`). | OpenAI Secure MCP Tunnel is unavailable; `GOV-P1-4` is **eligible for subsequent fallback validation** under separate `GOV-P1-4` authorization (Cloudflare or Tailscale + Loopback Streamable HTTP + OAuth 2.1 + PKCE). Does **not** prove fallback operational readiness. |
-| **`BLOCKED`** | Positive evidence shows `P1-0-A` is ineligible or `P1-0-B` has `customMcpEnabled=false` (ChatGPT Web custom MCP connectors unsupported on Owner's account/workspace), or both `tunnelConnectionAvailable=false` and `httpsConnectionAvailable=false`. | Mark **only `GOV-P1-4` (ChatGPT Web E2E)** as `BLOCKED`. Retain Git (`origin/main`) as official exchange channel (`ADR-003` / `DEC-002`) without blocking `GOV-P1-1..3` or `GOV-P1-5`. |
-| **`UNKNOWN`** | Any required check in `P1-0-A`..`P1-0-D` remains unverified (`unknown`), evidence cannot distinguish unsupported from unverified, or `HTTPS_FALLBACK_CANDIDATE` preconditions lack explicit Owner fallback selection. | Remain `UNKNOWN / PENDING` fail-closed; do **not** proceed to `GOV-P1-4`, assume entitlement, or downgrade `UNKNOWN` into a fallback trigger. |
+### 3.1 Deterministic Outcome Precedence & Decision Table
+
+Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence order (`1` → `4`):
+
+| Precedence | Overall Outcome | Exact Deterministic Criteria | Impact on `GOV-P1-4` & `P1` |
+|---|---|---|---|
+| **1** | **`BLOCKED`** | Positive `FAIL`/`BLOCKED` evidence on shared prerequisites (`P1-0-A` ineligible OR `P1-0-B` `customMcpEnabled=false`), OR positive `FAIL`/`BLOCKED` on **both** ChatGPT connection modes (`tunnelConnectionAvailable=false` AND `httpsConnectionAvailable=false`). *(Downstream `P1-0-C`/`P1-0-D` may be `NOT_APPLICABLE` if `P1-0-A`/`P1-0-B` already closed both modes.)* | Mark **only `GOV-P1-4` (ChatGPT Web E2E)** as `BLOCKED`. Retain Git (`origin/main`) as official exchange channel (`ADR-003` / `DEC-002`) without blocking `GOV-P1-1..3` or `GOV-P1-5`. |
+| **2** | **`PASS`** | Every shared and tunnel prerequisite is positively **`PASS`**: `P1-0-A` eligible (`Business`/`Enterprise`/`Edu`), `P1-0-B` `customMcpEnabled=true` & `tunnelConnectionAvailable=true`, `P1-0-C` `tunnelsManageCapability=true` & `tunnelsUseCapability=true` & `workspaceTunnelAssociationSupported=true`, and `P1-0-D` `OSArchitecture` matches an official `tunnel-client` Windows asset & `tunnelOutboundReachability=REACHABLE`. *(Zero `UNKNOWN`, zero `FAIL`/`BLOCKED`, zero `NOT_APPLICABLE` on tunnel checks.)* | Unblocks `GOV-P1-4` using the **preferred** OpenAI Secure MCP Tunnel (`openai/tunnel-client run --mcp.command ...`). |
+| **3** | **`HTTPS_FALLBACK_CANDIDATE`** | All shared HTTPS prerequisites are positively **`PASS`** (`P1-0-A` eligible, `P1-0-B` `customMcpEnabled=true`, `P1-0-B` `httpsConnectionAvailable=true`, explicit Owner `selectedFallbackArchitecture`: `cloudflare` \| `tailscale`), **AND** at least one OpenAI Tunnel prerequisite (`tunnelConnectionAvailable`, `P1-0-C`, or `P1-0-D`) is positively **`FAIL` / `BLOCKED`**, **AND** any remaining tunnel-only checks are either performed (`PASS`/`FAIL`/`BLOCKED`) or legitimately **`NOT_APPLICABLE`** with documented `supersededByCheckId` + `notApplicableReason`. *(An `UNKNOWN` on any shared HTTPS prerequisite or Owner selection blocks this outcome; an `UNKNOWN` tunnel check must never be treated as a negative tunnel blocker.)* | OpenAI Secure MCP Tunnel is unavailable; `GOV-P1-4` is **eligible for subsequent fallback validation** under separate `GOV-P1-4` authorization (Cloudflare or Tailscale + Loopback Streamable HTTP + OAuth 2.1 + PKCE). Does **not** prove fallback operational readiness. |
+| **4** | **`UNKNOWN`** | Default fail-closed outcome whenever Rules 1–3 are not satisfied (e.g., any shared prerequisite `P1-0-A` / `customMcpEnabled` / `httpsConnectionAvailable` is `UNKNOWN`, `selectedFallbackArchitecture` is missing for a fallback candidate, or `tunnelConnectionAvailable=true` while `P1-0-C`/`P1-0-D` remains `UNKNOWN`). | Remain `UNKNOWN / PENDING` fail-closed; do **not** proceed to `GOV-P1-4`, assume entitlement, or downgrade `UNKNOWN` into a negative result. |
+
+### 3.2 Normative Classification Examples
+
+| Example | `P1-0-A` | `P1-0-B` (`customMcp` / `Tunnel` / `HTTPS`) | `P1-0-C` (Tunnel Perms & Assoc.) | `P1-0-D` (Asset & Tunnel Outbound) | Owner Fallback Selection | Resulting Outcome & Rationale |
+|---|---|---|---|---|---|---|
+| **1. Tunnel unavailable in ChatGPT UI** | `PASS` | `PASS` / **`FAIL`** / `PASS` | `NOT_APPLICABLE` (`supersededByCheckId: P1-0-B.tunnelConnectionAvailable`) | `NOT_APPLICABLE` (`supersededByCheckId: P1-0-B.tunnelConnectionAvailable`) | `cloudflare` | **`HTTPS_FALLBACK_CANDIDATE`** — Tunnel mode is positively absent in UI, so downstream tunnel-only checks are legitimately `NOT_APPLICABLE`. |
+| **2. Tunnel UI available, perms unknown** | `PASS` | `PASS` / `PASS` / `PASS` | **`UNKNOWN`** | `PASS` | `—` | **`UNKNOWN`** — Tunnel UI is available, so `P1-0-C` is applicable and cannot be marked `NOT_APPLICABLE` or treated as negative. |
+| **3. Tunnel asset unsupported, HTTPS available** | `PASS` | `PASS` / `PASS` / `PASS` | `PASS` | **`FAIL`** (`OSArchitecture` unsupported) | `tailscale` | **`HTTPS_FALLBACK_CANDIDATE`** — `P1-0-D` positively failed; all shared HTTPS checks and Owner selection are `PASS`. |
+| **4. HTTPS connector availability unknown** | `PASS` | `PASS` / `FAIL` / **`UNKNOWN`** | `NOT_APPLICABLE` (`supersededByCheckId: P1-0-B.tunnelConnectionAvailable`) | `NOT_APPLICABLE` (`supersededByCheckId: P1-0-B.tunnelConnectionAvailable`) | `cloudflare` | **`UNKNOWN`** — Unresolved `UNKNOWN` on required shared `httpsConnectionAvailable` prevents `HTTPS_FALLBACK_CANDIDATE` and `BLOCKED`. |
+| **5. All tunnel prerequisites verified** | `PASS` | `PASS` / `PASS` / `PASS` (or `FAIL`) | `PASS` | `PASS` | `—` | **`PASS`** — Precedence Rule 2 satisfied; all tunnel prerequisites positively verified. |
 
 ---
 
@@ -67,10 +92,12 @@ Establish, without assuming entitlements or modifying external accounts, whether
 
 ---
 
-## 6. Deliverables & Acceptance Criteria
+## 6. Deliverables, Report Schema & Acceptance Criteria
 
-- **Deliverable:** `reports/p1/GOV-P1-0-FEASIBILITY-REPORT.md` recording `P1-0-A`..`P1-0-D` results, explicit `PASS` / `HTTPS_FALLBACK_CANDIDATE` / `BLOCKED` / `UNKNOWN` outcome, non-secret evidence only, and (when applicable) Owner-selected `GOV-P1-4` candidate path.
-- **Acceptance:** Zero secrets committed; `UNKNOWN` remains strictly fail-closed (never converted into a negative result or fallback trigger); `HTTPS_FALLBACK_CANDIDATE` requires positive `customMcpEnabled=true`, `httpsConnectionAvailable=true`, Owner fallback selection, and positive `false`/`UNSUPPORTED`/`BLOCKED` on tunnel prerequisites without claiming operational fallback readiness; independent Architect review `PASS` and explicit Owner approval.
+- **Deliverable:** `reports/p1/GOV-P1-0-FEASIBILITY-REPORT.md` recording:
+  - Per-check evidence records for `P1-0-A`..`P1-0-D` with fields: `checkId`, `state` (`PASS` | `FAIL` | `BLOCKED` | `UNKNOWN` | `NOT_APPLICABLE`), `observedAtUtc`, `evidenceSummary` (non-secret), and whenever `state == NOT_APPLICABLE`, required `notApplicableReason` and `supersededByCheckId`.
+  - Overall deterministic classification (`PASS` | `HTTPS_FALLBACK_CANDIDATE` | `BLOCKED` | `UNKNOWN`) following Section 3.1 precedence and (when applicable) Owner-selected `selectedFallbackArchitecture`.
+- **Acceptance:** Zero secrets committed; `UNKNOWN` remains strictly fail-closed (never converted into `FAIL`/`BLOCKED` or `NOT_APPLICABLE`); every `NOT_APPLICABLE` entry cites a valid `supersededByCheckId` and `notApplicableReason` without overwriting already-performed checks; `HTTPS_FALLBACK_CANDIDATE` satisfies Section 3.1 Rule 3 without claiming operational fallback readiness; independent Architect review `PASS` and explicit Owner approval.
 
 ---
 
@@ -81,3 +108,4 @@ Establish, without assuming entitlements or modifying external accounts, whether
 | `R0` | `2026-12-20` | `ac48638` | Initial `GOV-P1-0` task specification created under `GOV-STATUS-SYNC-03` (`e586308`). |
 | `R1` | `2026-12-20` | `e586308` | `GOV-P1-0-SPEC-R1`: Separated `Plugins → Add custom MCP server` flow from optional legacy Developer Mode (`P1-0-B`); separated Tunnel `Read + Manage` vs `Read + Use` by principal/role category plus workspace association (`P1-0-C`); replaced `Is64BitOperatingSystem` with `RuntimeInformation.OSArchitecture` compared against official `tunnel-client` release assets (`P1-0-D`); reconciled Section 3 outcome criteria. |
 | `R2` | `2026-12-20` | `05384d2` | `GOV-P1-0-SPEC-R2`: Separated OpenAI Tunnel availability, ChatGPT custom MCP HTTPS availability, and P1-4 fallback operational readiness; renamed `PASS_HTTPS_FALLBACK_ONLY` to `HTTPS_FALLBACK_CANDIDATE` (eligibility for P1-4 validation only, requiring positive custom MCP + HTTPS + Owner fallback selection + zero `UNKNOWN`-as-negative); split tunnel-specific connectivity (`P1-0-D`) from P1-4 fallback endpoint deployment/DNS/TLS/OAuth/E2E checks; preserved fail-closed `UNKNOWN` acceptance criteria. |
+| `R3` | `2026-12-20` | `c3455ed` | `GOV-P1-0-SPEC-R3`: Defined explicit check-level states (`PASS`, `FAIL`/`BLOCKED`, `UNKNOWN`, `NOT_APPLICABLE`), `supersededByCheckId`/`notApplicableReason` rules, deterministic Section 3.1 outcome precedence (`BLOCKED` → `PASS` → `HTTPS_FALLBACK_CANDIDATE` → `UNKNOWN`), 5 normative classification examples (Section 3.2), and per-check report schema (Section 6). |
