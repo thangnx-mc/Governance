@@ -39,9 +39,9 @@
 ### Planning & Decisions
 - [Roadmap](planning/ROADMAP.md) — Long-term strategic phases from Reset (`P0`) to Personal AI Operations Platform.
 - [Phase Plan](planning/PHASE-PLAN.md) — Current phase breakdown, entry/exit criteria, dependencies, and traceable nested-plan hierarchy.
-- [GOV-P1-0 Feasibility Task Specification](planning/GOV-P1-0-TASK-SPEC.md) — Bounded pre-implementation ChatGPT/Platform Org feasibility gate specification (`PROPOSED — PENDING REVIEW & OWNER APPROVAL`).
+- [GOV-P1-0 Feasibility Task Specification](planning/GOV-P1-0-TASK-SPEC.md) — Bounded pre-implementation ChatGPT/Platform Org feasibility gate specification (`R3 OWNER APPROVED — EXECUTION AUTHORIZED`, `DEC-017`; feasibility check only, does not authorize `GOV-P1-4`).
 - [ADR Index](decisions/ADR-INDEX.md) — Index of binding Architecture Decision Records (`ADR-001`–`ADR-014`).
-- [Decision Log](decisions/DECISION-LOG.md) — Chronological Owner-approved decisions (`DEC-001`–`DEC-016`), pending items, and unapproved Architect recommendations.
+- [Decision Log](decisions/DECISION-LOG.md) — Chronological Owner-approved decisions (`DEC-001`–`DEC-017`), pending items, and unapproved Architect recommendations.
 
 ### Reset & Legacy Reference (`GOV-RESET-P0` / `GOV-RESET-P0-C1`)
 - [Complete Workspace Inventory](reset/COMPLETE-WORKSPACE-INVENTORY.md) & [WORKSPACE-INVENTORY.json](reset/WORKSPACE-INVENTORY.json) — Full file/folder classification manifest (`C:\PROJECT\Governance`, `broker-test`, `%LOCALAPPDATA%\Governance`).

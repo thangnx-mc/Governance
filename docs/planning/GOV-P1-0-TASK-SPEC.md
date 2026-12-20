@@ -3,7 +3,7 @@
 **Task ID:** `GOV-P1-0`  
 **Revision:** `R3` (`2026-12-20`, baseline `c3455ed368edf93168a7170f696d0e36f094d107` via `GOV-P1-0-SPEC-R3`)  
 **Phase:** `P1 — MVP Architecture & Vertical Slice`  
-**Status:** **`PROPOSED — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER APPROVAL`** *(Do NOT execute until approved)*  
+**Status:** **`OWNER APPROVED — EXECUTION AUTHORIZED`** *(Feasibility check only per `DEC-017`; does **NOT** authorize `GOV-P1-4`; `R3` executed at `4dd7796` with outcome `UNKNOWN`)*  
 **Prepared Under:** `GOV-STATUS-SYNC-03` (`2026-12-20`)  
 **Prerequisite Satisfied:** `GOV-P1-R6` (`0e8f6f5`, `OWNER APPROVED`), `GOV-P1-5` (`ac48638`, `OWNER ACCEPTED & CLOSED` via `DEC-016`)  
 **Gates:** **`GOV-P1-4` ONLY** (ChatGPT Web ↔ Governance MCP Gateway connectivity & live E2E)
