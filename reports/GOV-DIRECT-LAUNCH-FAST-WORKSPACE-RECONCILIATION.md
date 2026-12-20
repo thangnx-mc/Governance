@@ -72,4 +72,13 @@ Documentation-only reconciliation made **zero** source-code changes. The next bo
 ## 5. Validation & Protected-State Confirmation
 
 - **Markdown Link Validation:** Verified all relative Markdown links across all 8 changed/created files (`0` broken links).
-- **Source & Runtime Untouched:** Zero source-code, installer, MCP, OpenAI/tunnel, broker, or `inbox.json` modifications; `implementation/broker/state/` (`True`) and `C:\PROJECT\broker-test` (`True`) remain untouched; controlled test workspace `AFTER_COUNT=0`.
+- **Protected State:** Zero source-code, installer, MCP, OpenAI/tunnel, broker, or `inbox.json` changes; `implementation/broker/state/` (`True`) and `C:\PROJECT\broker-test` (`True`) remain untouched; controlled test workspace `AFTER_COUNT=0`.
+
+---
+
+## 6. R1 Architect Review Remediation Summary
+
+Following independent Architect review of `f06feee`, `GOV-P1-5-FAST-STARTUP-SPEC.md` (`R1`), `PHASE-PLAN.md`, and `ROADMAP.md` were reconciled (documentation-only; zero source-code changes; `R0` baseline measurements preserved verbatim):
+1. **Six Startup RPCs vs. Seven Workspace Navigation Areas:** Documented the complete 7-module inventory (`Dashboard`, `Projects`, `Documents`, `Tasks / Kanban`, `Local Evidence`, `MCP Status`, `Activity`), clarifying that `Documents` is already lazy-only, `dashboard.summary` already returns `McpStatus`/`RuntimeState`/top-20 `RecentActivity`, `OnNavProjects` requires lazy-load wiring, `LoadSelectedProjectDocsAsync()` must ensure `Projects` is loaded when `Documents` is opened first, and per-module errors must not reset unrelated `Dashboard` health.
+2. **Separated Startup Timing & Owner Threshold Gate:** Defined `processStartMs`, `windowShownMs` (`ContentRendered`, replacing `MainWindowHandle != 0` as UI readiness), `dashboardReadyMs` (precise definition of First Usable Workspace), and per-module `moduleReadyMs`, with multi-run cold (`N >= 3`) / warm (`N >= 5`) median/p95 methodology and an explicit Owner threshold sign-off gate before implementation.
+3. **Phase Plan & Roadmap Header Consistency:** Updated `PHASE-PLAN.md` and `ROADMAP.md` header status from stale `NEXT: GOV-P1-0` to `GOV-P1-0 EXECUTED: UNKNOWN — PENDING REVIEW & OWNER ACCEPTANCE`, keeping `GOV-P1-0` unaccepted, `GOV-P1-4` unverified/unauthorized, `P2` on hold, `GOV-P1-5` accepted/closed, and `GOV-P1-5-FAST-STARTUP` proposed/pending authorization.
