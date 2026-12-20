@@ -1,8 +1,8 @@
 # GOV-P1-5-FAST-STARTUP — Direct Launch & Lazy Workspace Initialization Specification
 
 **Task ID:** `GOV-P1-5-FAST-STARTUP`  
-**Revision:** `R1` (`2026-12-20`, baseline `f06feeef4effc37ae75ad32626e215c8f54be261`)  
-**Phase:** `P1 — MVP Architecture & Vertical Slice` (Post-Acceptance Enhancement)  
+**Revision:** `R2` (`2026-12-20`, baseline `bad409970ee8250b9522d5648c30320df65f91f9`)  
+**Phase:** `P1 — MVP Architecture & Vertical Slice` (Post-Acceptance Enhancement Proposal)  
 **Status:** **`PROPOSED — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER AUTHORIZATION`** *(Do NOT implement until authorized)*  
 **Authority:** `DEC-018`, `ADR-007`, `ADR-015`, `NFR-04`  
 **Reconciliation Report:** [GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md](../../reports/GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md)
@@ -62,18 +62,22 @@ Align `Governance.V2.Desktop` and `Governance.V2.CoreClient` with the approved *
 
 | Metric | Precise Measurement Boundary |
 |---|---|
-| **`processStartMs`** | `0 ms` reference at `App` entry (`Stopwatch.GetTimestamp()` at start of `OnStartup` / process spawn delta). |
-| **`windowShownMs`** | Elapsed ms until `MainWindow.ContentRendered` fires with interactive navigation shell visible (WPF layout + render pass complete, not merely `MainWindowHandle != 0`). |
-| **`dashboardReadyMs`** | **Precise definition of First Usable Workspace:** elapsed ms until `RefreshDashboardAsync()` completes, Dashboard summary metrics are bound, `IsBusy == false`, and navigation buttons are responsive. |
-| **`moduleReadyMs`** | Per-module elapsed ms measured independently on first lazy navigation (`projectsReadyMs`, `documentsReadyMs`, `tasksReadyMs`, `evidenceReadyMs`, `mcpStatusReadyMs`, `activityReadyMs`). |
+| **`processStartMs`** | **Single consistent origin (`t = 0 ms`):** OS process creation timestamp (`Process.GetCurrentProcess().StartTime.ToUniversalTime()` / harness `Process.Start` timestamp). `App.OnStartup` entry may be recorded separately as a diagnostic sub-milestone (`appOnStartupMs`), never conflated with `t = 0 ms`. |
+| **`windowShownMs`** | Elapsed ms from `processStartMs` (`t = 0`) until `MainWindow.ContentRendered` fires with the interactive navigation shell rendered (WPF layout + render pass complete, not merely `MainWindowHandle != 0`). |
+| **`dashboardReadyMs`** | **Precise definition of First Usable Workspace:** elapsed ms from `processStartMs` (`t = 0`) until `RefreshDashboardAsync()` completes, Dashboard summary metrics are bound, `IsBusy == false`, and navigation buttons are responsive. |
+| **`moduleReadyMs`** | Per-module elapsed ms measured from navigation click to module data-bound completion (`projectsReadyMs`, `documentsReadyMs`, `tasksReadyMs`, `evidenceReadyMs`, `mcpStatusReadyMs`, `activityReadyMs`). |
 
-### 4.2 Repeatable Cold / Warm Benchmark Methodology & Baseline Reference
+### 4.2 Performance Comparability, Pre-Implementation Baseline & Statistical Methodology
 
-- **Environment:** Installed `%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe` with isolated `--data-dir` inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\` (`BEFORE_COUNT=0`, `AFTER_COUNT=0`).
-- **Run Counts & Statistics:**
-  - **Cold-start (`N >= 3`):** Separate launches distinguishing first-in-session cold start from subsequent runs (recording min, median, p95, max).
-  - **Warm-start (`N >= 5`):** Consecutive launches after graceful `CloseMainWindow()` (recording min, median, p95, max for `windowShownMs`, `dashboardReadyMs`, and per-module `moduleReadyMs`).
-- **Preserved `R0` Historical Baseline (`2026-12-20T15:05:07Z`, `MainWindowHandle != 0` probe only):** `cold-1 = 2,198 ms`, `warm-2 = 1,228 ms`, `warm-3 = 1,201 ms`. *(Preserved unchanged; `R0` measured `MainWindowHandle != 0`, not `ContentRendered` or `dashboardReadyMs`.)*
+- **Comparability Rule (`[NORMATIVE]`):**
+  - Historical `R0` measurements (`2026-12-20T15:05:07Z`: `cold-1 = 2,198 ms`, `warm-2 = 1,228 ms`, `warm-3 = 1,201 ms` to `MainWindowHandle != 0`) are preserved unchanged as historical reference **only** and **cannot be directly compared** with `R1`/`R2` `ContentRendered` (`windowShownMs`) or `dashboardReadyMs`.
+  - Before evaluating post-refactor performance, the implementation task MUST first capture a **comparable pre-implementation instrumented baseline** on the unrefactored `GOV-P1-5` startup path using the exact same `processStartMs` → `windowShownMs` (`ContentRendered`) and `dashboardReadyMs` boundaries and isolated environment. Do **not** claim performance improvement until comparable pre/post instrumented measurements exist.
+- **Cold-Start vs. Warm-Start Conditions:**
+  - **Cold-start:** Zero running `GovernanceV2Desktop.exe` or `core-desktop-bridge.js` processes, fresh isolated `--data-dir` inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`, and explicit classification of **true OS cold start** (post-reboot or OS file-cache eviction) vs. **first-in-session launch** (consecutive launches in the same OS session retain warm OS/.NET file caches and are warm starts, not reproducible cold starts).
+  - **Warm-start:** Consecutive launches in the same OS session after graceful `CloseMainWindow()` and `0` lingering processes.
+- **Statistical Rules:**
+  - **Exploratory small samples (`N >= 3` cold, `N >= 5` warm):** Report **all raw measurements and the median** only. **Do NOT present `p95` from small samples (`N < 20`) as statistically reliable.**
+  - **Acceptance `p95` (if selected by Owner at the threshold gate):** Requires **`N >= 20` observations per category** using the **nearest-rank** percentile formula (`rank = ceil(0.95 * N)` on 1-based sorted values).
 
 ### 4.3 Acceptance Criteria & Owner Threshold Decision Gate
 
@@ -81,10 +85,12 @@ Align `Governance.V2.Desktop` and `Governance.V2.CoreClient` with the approved *
 2. **Hard Structural Startup Invariants (Mandatory):**
    - `windowShownMs <= dashboardReadyMs` (window renders before Dashboard async load finishes).
    - Zero synchronous network calls, zero full project scans, zero AI/model loading, and zero hardware/resource telemetry scans on startup.
-   - Zero regression in warm/cold startup responsiveness vs the `R0` baseline.
-3. **Owner Threshold Decision Gate (Required Before Implementation Sign-Off):**
-   - Provisional `[PROPOSED — PENDING OWNER THRESHOLD SIGN-OFF]` targets for Owner review: warm `windowShownMs` median `<= 1,500 ms` and warm `dashboardReadyMs` median `<= 2,500 ms` on the Owner's machine (`i5-12500H`). Owner must confirm or adjust exact numerical thresholds when authorizing `GOV-P1-5-FAST-STARTUP`.
-4. **CUA GUI Verification:** Background-only CUA verification confirms `MainWindow` renders cleanly on direct launch and lazy navigation loads `Projects`, `Documents`, `MCP Status`, and `Refresh Workspace` without blocking.
+3. **Separate Comparable Regression Rules (vs. Pre-Implementation Instrumented Baseline):**
+   - **`windowShownMs`:** Median (and `p95` if `N >= 20`) `<=` comparable pre-implementation instrumented `windowShownMs` baseline (no regression in UI shell render).
+   - **`dashboardReadyMs`:** Median (and `p95` if `N >= 20`) `<=` comparable pre-implementation instrumented `dashboardReadyMs` baseline (expected improvement once 4 redundant/nonessential startup RPCs are deferred, verified empirically only after comparable measurement).
+4. **Owner Threshold Decision Gate (Required Before Implementation Sign-Off):**
+   - Provisional `[PROPOSED — PENDING OWNER THRESHOLD SIGN-OFF]` targets for Owner review: warm `windowShownMs` median `<= 1,500 ms` and warm `dashboardReadyMs` median `<= 2,500 ms` on the Owner's machine (`i5-12500H`). Owner must confirm or adjust exact numerical thresholds (and whether `N >= 20` `p95` is required) when authorizing `GOV-P1-5-FAST-STARTUP`.
+5. **CUA GUI Verification:** Background-only CUA verification confirms `MainWindow` renders cleanly on direct launch and lazy navigation loads `Projects`, `Documents`, `MCP Status`, and `Refresh Workspace` without blocking.
 
 ---
 
@@ -94,3 +100,4 @@ Align `Governance.V2.Desktop` and `Governance.V2.CoreClient` with the approved *
 |---|---|---|---|
 | `R0` | `2026-12-20` | `5450223` | Initial `GOV-P1-5-FAST-STARTUP-SPEC.md` created under `DEC-018` (`f06feee`). |
 | `R1` | `2026-12-20` | `f06feee` | Reconciled 6 startup RPCs vs 7 Workspace navigation areas (`Documents` already lazy-only; `McpStatus`/`RecentActivity` already in `dashboard.summary`; `OnNavProjects` & `Documents`→`Projects` dependency); separated `processStartMs`, `windowShownMs` (`ContentRendered`), `dashboardReadyMs` (first usable Workspace), and per-module `moduleReadyMs`; added multi-run median/p95 benchmark methodology and Owner threshold gate; preserved `R0` baseline measurements. |
+| `R2` | `2026-12-20` | `bad4099` | `GOV-DIRECT-LAUNCH-FAST-WORKSPACE-R2`: Standardized `processStartMs` at OS process creation (`t = 0`); barred direct comparison between `R0` `MainWindowHandle` and `ContentRendered`/`dashboardReadyMs`; required comparable pre-implementation instrumented baseline; separated `windowShownMs` vs `dashboardReadyMs` comparison rules; restricted small samples (`N >= 3` cold / `N >= 5` warm) to raw + median (requiring `N >= 20` nearest-rank for `p95`); defined true OS cold start vs first-in-session launch. |
