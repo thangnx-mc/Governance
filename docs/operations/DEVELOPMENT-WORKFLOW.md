@@ -123,6 +123,16 @@ A Phase is eligible for `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND O
 - Record exact commands run, observed pass/fail counts, and file/evidence paths.
 - Classify claims honestly (`[FACT]`, `[OBSERVATION]`, `[UNKNOWN]`, `[REQUIRES EXTERNAL VERIFICATION]`); never mark a Phase `OWNER APPROVED` without explicit Owner approval.
 - Report baseline SHA, final commit SHA, parent SHA, test results, and evidence locations in the Phase completion report.
+- **Review-Efficient Requirement Traceability Matrix (Mandatory in Every Phase Completion Report):**
+  Every future Phase completion report MUST include a requirement traceability matrix in the following format:
+
+| Requirement ID | Acceptance Criterion | Result | Evidence Reference | Verification |
+|---|---|---|---|---|
+| `REQ-001` | Explicit expected behavior | `PASS`/`FAIL`/`BLOCKED` | Evidence path | Test/method |
+
+  - Every acceptance criterion in the Phase specification MUST appear in the matrix (no missing or silently omitted criteria).
+  - Every `PASS` MUST cite an actual observed artifact; unverified behavior MUST remain `UNKNOWN` or `NOT VERIFIED`; any `FAIL` or `BLOCKED` entry MUST include reason and impact.
+  - Agent self-review/Orchestrator inspection MUST remain explicitly distinguishable from independent Architect review, and Owner acceptance remains a separate final gate.
 
 ---
 

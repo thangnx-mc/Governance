@@ -64,6 +64,9 @@ When `P2` (or a subsequent multi-agent Phase) is authorized (`DEC-013` hold curr
 
 ## 4. Consolidation Plan for Existing Task-Level Specifications
 
-Under [Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md), major Phases are the primary unit of Owner approval and independent review:
-- [GOV-P1-5-FAST-STARTUP-SPEC.md](GOV-P1-5-FAST-STARTUP-SPEC.md) (`R6` frozen baseline) will be folded into the next authorized Desktop/Hardening Phase Specification rather than expanded via `R7+` doc-only tasks.
-- Deferred `P2-1`–`P2-7` task outlines in [Phase Plan §3.1](PHASE-PLAN.md) will be consolidated into a complete `P2` Phase Specification when `P1` completes and the Owner lifts `DEC-013`.
+Under [Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md), major Phases are the primary unit of Owner approval and independent review. All backlog items above are now mapped to consolidated Phase Specifications under `docs/planning/phases/` (all **`PROPOSED / ON HOLD — NOT AUTHORIZED`**):
+- [GOV-P1-5-FAST-STARTUP-SPEC.md](GOV-P1-5-FAST-STARTUP-SPEC.md) (`R6` frozen baseline) and all R6/R7 findings → [PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md](phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md).
+- `GOV-P1-0` resolution + `GOV-P1-4` + `P1` Exit Closure → [PHASE-P1-CLOSE-SPEC.md](phases/PHASE-P1-CLOSE-SPEC.md).
+- Deferred `P2-1`–`P2-4` backend/runtime/Resource Admission → [PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md](phases/PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md) (`ON HOLD` per `DEC-013`).
+- Deferred `P2-5`–`P2-7` Desktop Chat, Telegram & live calibration → [PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md](phases/PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md) (`ON HOLD` per `DEC-013`).
+- Future runtime `Orchestrator + Executor` under Governance Core control plane (`ADR-017`) → [PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md](phases/PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md).

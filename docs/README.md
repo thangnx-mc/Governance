@@ -42,6 +42,12 @@
 - [Roadmap](planning/ROADMAP.md) — Long-term strategic phases from Reset (`P0`) to Personal AI Operations Platform.
 - [Phase Plan](planning/PHASE-PLAN.md) — Current phase breakdown, entry/exit criteria, dependencies, and traceable nested-plan hierarchy.
 - [Future Implementation Backlog](planning/FUTURE-IMPLEMENTATION-BACKLOG.md) — Proposed backlog items, R6/R7 fast-startup reconciliations, unresolved decisions, and Phase consolidation plan (`PROPOSED — NOT AUTHORIZED`).
+- **Consolidated Major-Phase Specifications (`docs/planning/phases/` — All `PROPOSED / ON HOLD — NOT AUTHORIZED`):**
+  - [PHASE-P1-CLOSE-SPEC.md](planning/phases/PHASE-P1-CLOSE-SPEC.md) — `GOV-P1-0` resolution, `GOV-P1-4` external connectivity & `P1` Exit Closure.
+  - [PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md](planning/phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md) — Direct-Launch Fast Startup & Lazy Workspace (consolidates `R6` + R6/R7 findings).
+  - [PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md](planning/phases/PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md) — Assistant Core, `Command Contract v1`, Runtime & Resource Admission (`ON HOLD`).
+  - [PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md](planning/phases/PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md) — Desktop Chat UI, Telegram Long-Polling & Live Calibration (`ON HOLD`).
+  - [PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md](planning/phases/PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md) — Runtime `Orchestrator + Executor` Foundation Under Core Control Plane (`ADR-017`).
 - [GOV-P1-0 Feasibility Task Specification](planning/GOV-P1-0-TASK-SPEC.md) — Bounded pre-implementation ChatGPT/Platform Org feasibility gate specification (`R3 OWNER APPROVED — EXECUTION AUTHORIZED`, `DEC-017`; feasibility check only, does not authorize `GOV-P1-4`).
 - [GOV-P1-5 Fast Startup Specification](planning/GOV-P1-5-FAST-STARTUP-SPEC.md) — Bounded Direct Launch & Fast Workspace implementation & benchmark specification (`R6` frozen baseline; R6/R7 findings consolidated in `FUTURE-IMPLEMENTATION-BACKLOG.md`, `DEC-018`/`DEC-019`).
 - [ADR Index](decisions/ADR-INDEX.md) — Index of binding Architecture Decision Records (`ADR-001`–`ADR-017`).
@@ -68,5 +74,7 @@
 - [GOV-DOC-SYNC-01 Reconciliation Report](../reports/GOV-DOC-SYNC-01-RECONCILIATION-REPORT.md) — Comprehensive documentation audit and plan synchronization report (`OWNER APPROVED`, `6ed33a2`, `DEC-012`).
 - [GOV-STATUS-SYNC-03 Reconciliation Report](../reports/GOV-STATUS-SYNC-03-RECONCILIATION-REPORT.md) — Canonical documentation synchronization recording `GOV-P1-5` Owner acceptance (`DEC-016`) and preparing `GOV-P1-0` (`PENDING REVIEW & OWNER APPROVAL`).
 - [Direct Launch & Fast Workspace Reconciliation](../reports/GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md) — Impact analysis, exact target source files, startup benchmark methodology & baseline measurements (`DEC-018`, `ADR-015`).
-- [GOV-PROCESS-REFORM-01 Documentation Inventory & Reconciliation Report](../reports/GOV-PROCESS-REFORM-01-DOC-INVENTORY-REPORT.md) — Full documentation inventory, conflict/gap audit, and disposition table (`DEC-019`).
-- [GOV-PROCESS-REFORM-01 Phase Completion Report](../reports/GOV-PROCESS-REFORM-01-COMPLETION-REPORT.md) — Consolidated completion report for Phase-Based Autonomous Execution & Documentation Standardization (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
+- [GOV-PROCESS-REFORM-01 Documentation Inventory & Reconciliation Report](../reports/GOV-PROCESS-REFORM-01-DOC-INVENTORY-REPORT.md) — Full documentation inventory, conflict/gap audit, and disposition table (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`, `8cc2484`).
+- [GOV-PROCESS-REFORM-01 Phase Completion Report](../reports/GOV-PROCESS-REFORM-01-COMPLETION-REPORT.md) — Consolidated completion report for Phase-Based Autonomous Execution & Documentation Standardization (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`, `8cc2484`).
+- [GOV-PHASE-PLAN-RESTRUCTURE-01 State, Coverage & Decision Reconciliation Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-STATE-AND-COVERAGE-REPORT.md) — Consolidated project-state, Phase-spec coverage matrix, and `DEC-019`/`8cc2484` status reconciliation (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
+- [GOV-PHASE-PLAN-RESTRUCTURE-01 Phase Completion Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-COMPLETION-REPORT.md) — Consolidated completion report with requirement-to-result traceability matrix (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
