@@ -3,7 +3,7 @@
 **Task ID:** `GOV-P1-0`  
 **Current Authoritative Status (`R4` / `DEC-020`, `2026-12-23`):** **`FEASIBILITY APPROVED — OWNER ACCEPTED`** (`P1-0-A`: `NOT_APPLICABLE`, `P1-0-B`: `PASS`, `P1-0-C`: `NOT_APPLICABLE`, `P1-0-D`: `PASS` — see Section 7; **`GOV-P1-4` remains NOT implemented / NOT authorized** pending [PHASE-1-SPEC.md](../../docs/planning/phases/PHASE-1-SPEC.md))  
 **Historical Execution Status (`R3`, `2026-12-20`, `4dd7796`):** `COMPLETE — Deterministic Outcome: UNKNOWN` *(Superseded by `DEC-020`; preserved intact in Sections 1–6 for audit traceability)*  
-**Specification:** [GOV-P1-0 Task Spec (R4)](../../docs/planning/GOV-P1-0-TASK-SPEC.md) *(executed under `R3` `5a58a43b748f6beb12688143d39cfef33c887b6c`)*  
+**Specification:** [GOV-P1-0 Task Spec (R5)](../../docs/planning/GOV-P1-0-TASK-SPEC.md) *(executed under `R3` `5a58a43b748f6beb12688143d39cfef33c887b6c`)*  
 **Historical Execution Commit:** `4dd77969638e3c4cf9f97e078a06bbfe5c28ecef` (`R3`)  
 **Historical Observation Timestamp:** `2026-12-20T11:22:35.4955191Z`  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)

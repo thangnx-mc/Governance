@@ -1,28 +1,51 @@
-# GOV-P1-0 — ChatGPT Workspace & OpenAI Platform Tunnel Feasibility Task Specification
+# GOV-P1-0 — Custom MCP & Host Feasibility Assessment (Owner Accepted)
 
 **Task ID:** `GOV-P1-0`  
-**Revision:** `R4` (`2026-12-23`, reconciled under `DEC-020` / `GOV-PHASE-PLAN-REBASELINE-01`; `R3` execution preserved at `4dd7796`)  
+**Revision:** `R5` (`2026-12-23`, reconciled under `GOV-PHASE-PLAN-REBASELINE-01-R2` / `DEC-020`; `R3` execution preserved at `4dd7796`)  
 **Phase:** `Phase 1 — Core & Desktop MVP Completion`  
-**Status:** **`FEASIBILITY APPROVED — OWNER ACCEPTED`** *(Resolved via `DEC-020`; `GOV-P1-4` is consolidated into [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) and awaits explicit `Phase 1` authorization)*  
+**Status:** **`FEASIBILITY APPROVED — OWNER ACCEPTED`** *(Closed via `DEC-020`; no further account eligibility or OpenAI Tunnel permission checks are required; `GOV-P1-4` is consolidated into [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) and remains `PROPOSED — NOT AUTHORIZED`)*  
 **Prepared Under:** `GOV-STATUS-SYNC-03` (`2026-12-20`)  
 **Prerequisite Satisfied:** `GOV-P1-R6` (`0e8f6f5`, `OWNER APPROVED`), `GOV-P1-5` (`ac48638`, `OWNER ACCEPTED & CLOSED` via `DEC-016`)  
 **Gates:** **`GOV-P1-4` ONLY** (ChatGPT Web ↔ Governance MCP Gateway connectivity & live E2E)
 
 ---
 
-## 1. Objective & Scope Boundary
+## 1. Current Objective, Architecture Position & Authoritative Result (`DEC-020`, `ADR-018`)
 
-Establish, without assuming entitlements or modifying external accounts, whether the Owner's actual ChatGPT workspace and OpenAI Platform Organization satisfy the prerequisites for **OpenAI Secure MCP Tunnel** (`openai/tunnel-client` + ChatGPT Web `Connection: Tunnel`), or whether one of the documented fallback paths must be selected for `GOV-P1-4`.
+`GOV-P1-0` is **closed and Owner accepted** via `DEC-020`. No further ChatGPT account eligibility (`P1-0-A`) or OpenAI Platform Tunnel permission (`P1-0-C`) checks are required.
 
-> [!NOTE]
-> **`R4` / `DEC-020` Reconciliation (`2026-12-23`):** Owner decision `DEC-020` (`ADR-018`) resolved `GOV-P1-0` as **`FEASIBILITY APPROVED — OWNER ACCEPTED`** (`P1-0-A`: `NOT_APPLICABLE` — no ChatGPT subscription-tier dependency; `P1-0-B`: `PASS` — Free-account custom HTTPS MCP verified via Owner-provided `SUHUL MCP Test` read-only tool evidence; `P1-0-C`: `NOT_APPLICABLE` — OpenAI Secure MCP Tunnel optional, not mandatory; `P1-0-D`: `PASS` preserved). Standard-compatible HTTPS custom MCP is the preferred `GOV-P1-4` path, and **`GOV-P1-4` implementation remains separate and NOT AUTHORIZED** pending `Phase 1` approval ([PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md)).
+### 1.1 Authoritative Current Position
+- **Subscription-Tier Independence:** Governance MCP is independent of ChatGPT subscription tier (`Free`, `Plus`, `Pro`, `Business`, `Enterprise`, `Edu`).
+- **Preferred Integration Path:** Standard-compatible **HTTPS custom MCP** is the preferred ChatGPT Web integration path (Cloudflare, Tailscale, or equivalent HTTPS infrastructure evaluable under `GOV-P1-4`).
+- **OpenAI Secure MCP Tunnel Optionality:** OpenAI Secure MCP Tunnel (`openai/tunnel-client`) is **optional, not mandatory**.
+- **Owner-Provided Feasibility Evidence (`P1-0-B`):** Owner-provided Free-account `SUHUL MCP Test` (`https://mcp.suhul.us/demo/mcp`) demonstrated successful custom HTTPS connection and read-only hotel search tool execution (`[FACT]` for ChatGPT Web custom HTTPS MCP capability only; does **not** claim Governance MCP implementation or write permissions).
+- **Governance Core Authority:** Governance Core remains the sole authority for permissions, approvals, task lifecycle, execution, and audit.
+- **Separate Implementation Scope:** `GOV-P1-4` is a separate implementation scope in `Phase 1` ([PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md)) and remains **`PROPOSED — NOT AUTHORIZED`**.
+
+### 1.2 Authoritative Current Result (`DEC-020`, `2026-12-23`)
+
+| Check | Current State | Basis / Provenance |
+|---|---|---|
+| **`P1-0-A`** | **`NOT_APPLICABLE`** | `supersededByCheckId: DEC-020` — Governance MCP is subscription-tier independent. |
+| **`P1-0-B`** | **`PASS`** | Owner-provided Free-account `SUHUL MCP Test` (`https://mcp.suhul.us/demo/mcp`) read-only HTTPS MCP connection and tool execution evidence. |
+| **`P1-0-C`** | **`NOT_APPLICABLE`** | `supersededByCheckId: DEC-020` — OpenAI Secure MCP Tunnel is optional, not mandatory (`ADR-018`). |
+| **`P1-0-D`** | **`PASS`** | Preserved `2026-12-20` (`R3`, `4dd7796`) host compatibility evidence (`osArchitecture=X64`, outbound TCP 443 reachable). |
+
+### 1.3 Closure Boundary
+- `GOV-P1-0` feasibility is **closed and Owner accepted**.
+- `GOV-P1-4` is **not implemented**.
+- `Phase 1` implementation still requires **explicit Owner authorization**.
+- No OpenAI account, organization, tunnel, or external infrastructure setup is authorized by this document.
 
 ---
 
-## 2. Required Account-Side Checks & Non-Secret Evidence
+## 2. Historical Checks & Evidence Definitions (`SUPERSEDED — HISTORICAL FEASIBILITY PROCEDURE — NO LONGER REQUIRED`)
+
+> [!WARNING]
+> **Historical Audit Reference Only:** The `P1-0-A` through `P1-0-D` inspection procedures, account-tier checks, and OpenAI Tunnel permission checks below are **`SUPERSEDED — HISTORICAL FEASIBILITY PROCEDURE — NO LONGER REQUIRED`**. They are preserved intact for audit traceability alongside the `R3` execution (`4dd7796`, `2026-12-20`) and are **not** active outstanding tasks or prerequisites.
 
 > [!CAUTION]
-> **Secret & Credential Prohibition:** Do **not** request, collect, log, or store passwords, API keys (`CONTROL_PLANE_API_KEY`, `OPENAI_ADMIN_KEY`), OAuth tokens, or session cookies in Git, reports, or chat. Record only categorical/boolean capability states, plan/role names, and timestamped Owner-confirmed observations or redacted UI confirmations.
+> **Secret & Credential Prohibition (Preserved Invariant):** Do **not** request, collect, log, or store passwords, API keys (`CONTROL_PLANE_API_KEY`, `OPENAI_ADMIN_KEY`), OAuth tokens, or session cookies in Git, reports, or chat. Record only categorical/boolean capability states, plan/role names, and timestamped Owner-confirmed observations or redacted UI confirmations.
 
 | Check ID | Target System & Capability | What Must Be Verified | Allowed Non-Secret Evidence |
 |---|---|---|---|
@@ -44,20 +67,17 @@ Every check (`P1-0-A` through `P1-0-D`, and sub-checks where split) MUST be assi
 
 ---
 
-## 3. Feasibility Outcomes, Precedence & Decision Table
+## 3. Historical `R3` Feasibility Outcomes, Precedence & Decision Table (`SUPERSEDED — HISTORICAL FEASIBILITY PROCEDURE — NO LONGER REQUIRED`)
 
-> [!NOTE]
-> **Authoritative `R4` (`DEC-020`) Outcome:** `GOV-P1-0` is **`FEASIBILITY APPROVED — OWNER ACCEPTED`** (`P1-0-A`: `NOT_APPLICABLE`, `P1-0-B`: `PASS`, `P1-0-C`: `NOT_APPLICABLE`, `P1-0-D`: `PASS`). Feasibility acceptance proves ChatGPT Web custom HTTPS MCP capability only and does **not** implement or authorize `GOV-P1-4`.
+> [!WARNING]
+> **Superseded Historical `R3` Procedure (`§§3–3.2`):** The three-concept separation, deterministic precedence table (§3.1), and examples (§3.2) below preserve the original `R3` (`2026-12-20`) procedure **for historical audit reference only**. They are **`SUPERSEDED — HISTORICAL FEASIBILITY PROCEDURE — NO LONGER REQUIRED`** under `DEC-020` (`ADR-018`). See Section 1 for the authoritative Owner-accepted result.
 
-`GOV-P1-0` strictly separates three distinct concepts and never infers one from another:
+`GOV-P1-0` (`R3`) separated three distinct concepts:
 1. **OpenAI Secure MCP Tunnel availability** (`P1-0-B` `tunnelConnectionAvailable` + `P1-0-C` permissions/workspace association + `P1-0-D` tunnel-client asset & tunnel outbound reachability — optional under `ADR-018`).
 2. **ChatGPT custom MCP public HTTPS connection availability** (`P1-0-B` `customMcpEnabled` & `httpsConnectionAvailable`; independent of ChatGPT subscription tier under `DEC-020`).
 3. **Actual selected endpoint reachability & operational readiness** (deployment, DNS/TLS, Governance Core auth / OAuth 2.1 + PKCE, inbound exposure, and E2E tool calls — **strictly outside `GOV-P1-0`**; requires separate `Phase 1` / `GOV-P1-4` authorization and validation).
 
-> [!WARNING]
-> **Superseded Historical `R3` Specification (`§§3.1–3.2`):** Sections 3.1 and 3.2 below preserve the original `R3` (`2026-12-20`) deterministic precedence table and examples **for historical audit reference only**. They are **superseded and non-normative** under `DEC-020` (`ADR-018`).
-
-### 3.1 Historical `R3` Deterministic Outcome Precedence & Decision Table (`SUPERSEDED — AUDIT REFERENCE ONLY`)
+### 3.1 Historical `R3` Deterministic Outcome Precedence & Decision Table (`SUPERSEDED — HISTORICAL FEASIBILITY PROCEDURE — NO LONGER REQUIRED`)
 
 Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence order (`1` → `4`):
 
@@ -68,7 +88,7 @@ Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence ord
 | **3** | **`HTTPS_FALLBACK_CANDIDATE`** | All shared HTTPS prerequisites are positively **`PASS`** (`P1-0-A` eligible, `P1-0-B` `customMcpEnabled=true`, `P1-0-B` `httpsConnectionAvailable=true`, explicit Owner `selectedFallbackArchitecture`: `cloudflare` \| `tailscale`), **AND** at least one OpenAI Tunnel prerequisite (`tunnelConnectionAvailable`, `P1-0-C`, or `P1-0-D`) is positively **`FAIL` / `BLOCKED`**, **AND** any remaining tunnel-only checks are either performed (`PASS`/`FAIL`/`BLOCKED`) or legitimately **`NOT_APPLICABLE`** with documented `supersededByCheckId` + `notApplicableReason`. *(An `UNKNOWN` on any shared HTTPS prerequisite or Owner selection blocks this outcome; an `UNKNOWN` tunnel check must never be treated as a negative tunnel blocker.)* | OpenAI Secure MCP Tunnel is unavailable; `GOV-P1-4` is **eligible for subsequent fallback validation** under separate `GOV-P1-4` authorization (Cloudflare or Tailscale + Loopback Streamable HTTP + OAuth 2.1 + PKCE). Does **not** prove fallback operational readiness. |
 | **4** | **`UNKNOWN`** | Default fail-closed outcome whenever Rules 1–3 are not satisfied (e.g., any shared prerequisite `P1-0-A` / `customMcpEnabled` / `httpsConnectionAvailable` is `UNKNOWN`, `selectedFallbackArchitecture` is missing for a fallback candidate, or `tunnelConnectionAvailable=true` while `P1-0-C`/`P1-0-D` remains `UNKNOWN`). | Remain `UNKNOWN / PENDING` fail-closed; do **not** proceed to `GOV-P1-4`, assume entitlement, or downgrade `UNKNOWN` into a negative result. |
 
-### 3.2 Historical `R3` Normative Classification Examples (`SUPERSEDED — AUDIT REFERENCE ONLY`)
+### 3.2 Historical `R3` Normative Classification Examples (`SUPERSEDED — HISTORICAL FEASIBILITY PROCEDURE — NO LONGER REQUIRED`)
 
 | Example | `P1-0-A` | `P1-0-B` (`customMcp` / `Tunnel` / `HTTPS`) | `P1-0-C` (Tunnel Perms & Assoc.) | `P1-0-D` (Asset & Tunnel Outbound) | Owner Fallback Selection | Resulting Outcome & Rationale |
 |---|---|---|---|---|---|---|
@@ -82,9 +102,10 @@ Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence ord
 
 ## 4. Preferred HTTPS & Optional Connectivity Options (`ADR-018`, `DEC-020`)
 
-1. **Cloudflare Named / Quick Tunnel + Loopback Streamable HTTP + OAuth 2.1 + PKCE:** Requires ChatGPT Web custom `HTTPS` MCP connector support (`P1-0-A`/`P1-0-B`) and Governance OAuth 2.1 server (`127.0.0.1:<port>/mcp`).
-2. **Tailscale Funnel + Loopback Streamable HTTP + OAuth 2.1 + PKCE:** Same ChatGPT Web `HTTPS` connector + OAuth 2.1 requirement; exposes `*.ts.net/mcp`.
-3. **Git-Only Exchange Channel (`origin/main`):** Existing binding fallback (`ADR-003` / `DEC-002`) if ChatGPT Web custom MCP connectors are unavailable.
+1. **Cloudflare Named / Quick Tunnel + Loopback Streamable HTTP + Core Auth (`OAuth 2.1 + PKCE`):** Preferred standard-compatible HTTPS option evaluable in `GOV-P1-4` (`127.0.0.1:<port>/mcp`; subscription-tier independent).
+2. **Tailscale Funnel + Loopback Streamable HTTP + Core Auth (`OAuth 2.1 + PKCE`):** Preferred standard-compatible HTTPS option evaluable in `GOV-P1-4`; exposes `*.ts.net/mcp`.
+3. **OpenAI Secure MCP Tunnel (`openai/tunnel-client`):** Optional, not mandatory (`ADR-018`).
+4. **Git-Only Exchange Channel (`origin/main`):** Existing binding exchange channel (`ADR-003` / `DEC-002`) until `GOV-P1-4` is authorized, implemented, and verified.
 
 ---
 
@@ -98,12 +119,10 @@ Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence ord
 
 ---
 
-## 6. Deliverables, Report Schema & Acceptance Criteria
+## 6. Historical Deliverable & Closure Record
 
-- **Deliverable:** `reports/p1/GOV-P1-0-FEASIBILITY-REPORT.md` recording:
-  - Per-check evidence records for `P1-0-A`..`P1-0-D` with fields: `checkId`, `state` (`PASS` | `FAIL` | `BLOCKED` | `UNKNOWN` | `NOT_APPLICABLE`), `observedAtUtc`, `evidenceSummary` (non-secret), and whenever `state == NOT_APPLICABLE`, required `notApplicableReason` and `supersededByCheckId`.
-  - Overall deterministic classification (`PASS` | `HTTPS_FALLBACK_CANDIDATE` | `BLOCKED` | `UNKNOWN`) following Section 3.1 precedence and (when applicable) Owner-selected `selectedFallbackArchitecture`.
-- **Acceptance:** Zero secrets committed; `UNKNOWN` remains strictly fail-closed (never converted into `FAIL`/`BLOCKED` or `NOT_APPLICABLE`); every `NOT_APPLICABLE` entry cites a valid `supersededByCheckId` and `notApplicableReason` without overwriting already-performed checks; `HTTPS_FALLBACK_CANDIDATE` satisfies Section 3.1 Rule 3 without claiming operational fallback readiness; independent Architect review `PASS` and explicit Owner approval.
+- **Delivered Report:** [reports/p1/GOV-P1-0-FEASIBILITY-REPORT.md](../../reports/p1/GOV-P1-0-FEASIBILITY-REPORT.md) preserves the `R3` (`2026-12-20`, `4dd7796`) per-check evidence records (`P1-0-A`..`P1-0-D`, `UNKNOWN` fail-closed outcome) in Sections 1–6 and records the authoritative **`DEC-020` Owner acceptance (`FEASIBILITY APPROVED — OWNER ACCEPTED`)** in the header and Section 7.
+- **Closure Status:** `GOV-P1-0` is closed and Owner accepted. `GOV-P1-4` remains separate, unimplemented, and **`PROPOSED — NOT AUTHORIZED`** under [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md).
 
 ---
 
@@ -116,3 +135,4 @@ Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence ord
 | `R2` | `2026-12-20` | `05384d2` | `GOV-P1-0-SPEC-R2`: Separated OpenAI Tunnel availability, ChatGPT custom MCP HTTPS availability, and P1-4 fallback operational readiness; renamed `PASS_HTTPS_FALLBACK_ONLY` to `HTTPS_FALLBACK_CANDIDATE` (eligibility for P1-4 validation only, requiring positive custom MCP + HTTPS + Owner fallback selection + zero `UNKNOWN`-as-negative); split tunnel-specific connectivity (`P1-0-D`) from P1-4 fallback endpoint deployment/DNS/TLS/OAuth/E2E checks; preserved fail-closed `UNKNOWN` acceptance criteria. |
 | `R3` | `2026-12-20` | `c3455ed` | `GOV-P1-0-SPEC-R3`: Defined explicit check-level states (`PASS`, `FAIL`/`BLOCKED`, `UNKNOWN`, `NOT_APPLICABLE`), `supersededByCheckId`/`notApplicableReason` rules, deterministic Section 3.1 outcome precedence (`BLOCKED` → `PASS` → `HTTPS_FALLBACK_CANDIDATE` → `UNKNOWN`), 5 normative classification examples (Section 3.2), and per-check report schema (Section 6). |
 | `R4` | `2026-12-23` | `863019e` | `GOV-PHASE-PLAN-REBASELINE-01`: Updated `NOT_APPLICABLE` rules to allow explicit Owner-approved architecture selection (`DEC-020`, `ADR-018`: ChatGPT subscription-tier independence & OpenAI Secure MCP Tunnel optionality) and recorded overall status `FEASIBILITY APPROVED — OWNER ACCEPTED` (preserving `R3` historical evidence). |
+| `R5` | `2026-12-23` | `acffbe2` | `GOV-PHASE-PLAN-REBASELINE-01-R2`: Retitled spec to `(Owner Accepted)`, moved authoritative `DEC-020` / `ADR-018` position, current check table (`P1-0-A/C` `NOT_APPLICABLE`, `P1-0-B/D` `PASS`), and explicit closure boundaries to Section 1; marked historical `R3` account-tier and OpenAI Tunnel procedures (`§§2–3`) as `SUPERSEDED — HISTORICAL FEASIBILITY PROCEDURE — NO LONGER REQUIRED`. |
