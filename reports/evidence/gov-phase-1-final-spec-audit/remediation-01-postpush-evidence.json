@@ -1,0 +1,64 @@
+{
+    "repository":  "thangnx-mc/Governance",
+    "branch":  "main",
+    "mode":  "PostPush",
+    "timestampWithTimezone":  "2026-12-23T03:29:42.7313502+07:00",
+    "commandExecuted":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\reports\\evidence\\gov-phase-1-final-spec-audit\\verify-phase-1-spec-audit.ps1 -Mode PostPush -WriteEvidence -EvidencePrefix remediation-01-postpush",
+    "scriptSha256":  "9343bec4461a2cdaa84452574ddb065513cc2f86ec7792a3bdda919db1c7c2a7",
+    "baselineSha":  "41529b1f0422f8ef46c271c7c87b35136d781319",
+    "headSha":  "868097719e5cbab0d37c8c74fc73cd50349ef238",
+    "originMain":  "868097719e5cbab0d37c8c74fc73cd50349ef238",
+    "headEqualsOriginMain":  true,
+    "workingTreeClean":  true,
+    "checkedFilesCount":  32,
+    "p1Requirements":  [
+                           "REQ-P1-001",
+                           "REQ-P1-002",
+                           "REQ-P1-003",
+                           "REQ-P1-004",
+                           "REQ-P1-005",
+                           "REQ-P1-006",
+                           "REQ-P1-007",
+                           "REQ-P1-008"
+                       ],
+    "missingSections":  [
+
+                        ],
+    "missingReqFields":  [
+
+                         ],
+    "traceabilityParityOk":  true,
+    "mcpTransportVersionOk":  true,
+    "originValidationOk":  true,
+    "testMatrixSequentialOk":  true,
+    "foundVagueTerms":  [
+
+                        ],
+    "p1NotAuthorized":  true,
+    "p2OnHold":  true,
+    "p2RequirementsCount":  8,
+    "missingDecs":  [
+
+                    ],
+    "missingAdrs":  [
+
+                    ],
+    "brokenLinks":  [
+
+                    ],
+    "utf8Errors":  [
+
+                   ],
+    "mojibake":  [
+
+                 ],
+    "implChangesCount":  0,
+    "brokerStateExists":  true,
+    "brokerTestExists":  true,
+    "exitCode":  0,
+    "allPassed":  true,
+    "limitations":  [
+                        "Git status cannot cryptographically prove non-modification of gitignored implementation/broker/state/ or out-of-repo C:\\PROJECT\\broker-test.",
+                        "A committed PostPush evidence file can verify the pushed remediation commit SHA prior to the evidence commit; a subsequent read-only PostPush run verifies the final HEAD."
+                    ]
+}
