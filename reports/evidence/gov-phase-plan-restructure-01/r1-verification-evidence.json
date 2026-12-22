@@ -1,0 +1,51 @@
+﻿{
+    "taskId":  "GOV-PHASE-PLAN-RESTRUCTURE-01-R1",
+    "baselineSha":  "e9d7392dd36a31b69e12b894a91f91a15b2345b3",
+    "verifiedAtUtc":  "2026-12-22T15:19:47Z",
+    "checkedMarkdownFiles":  34,
+    "brokenLinks":  0,
+    "phaseSpecsChecked":  5,
+    "incompleteSpecs":  0,
+    "allReq1To1Match":  true,
+    "r0HistoricalMeasurementsIntact":  true,
+    "brokerStatePresent":  true,
+    "brokerTestPresent":  true,
+    "nonDocChangesCount":  0,
+    "phaseSpecDetails":  [
+                             {
+                                 "file":  "PHASE-P1-CLOSE-SPEC.md",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqCount":  6,
+                                 "req1To1Match":  true
+                             },
+                             {
+                                 "file":  "PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqCount":  6,
+                                 "req1To1Match":  true
+                             },
+                             {
+                                 "file":  "PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqCount":  6,
+                                 "req1To1Match":  true
+                             },
+                             {
+                                 "file":  "PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqCount":  5,
+                                 "req1To1Match":  true
+                             },
+                             {
+                                 "file":  "PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqCount":  5,
+                                 "req1To1Match":  true
+                             }
+                         ]
+}

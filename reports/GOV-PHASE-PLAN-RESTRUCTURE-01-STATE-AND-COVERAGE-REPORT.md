@@ -1,8 +1,8 @@
 # GOV-PHASE-PLAN-RESTRUCTURE-01 — Consolidated Project State, Phase Coverage & Decision Reconciliation Report
 
-**Task ID:** `GOV-PHASE-PLAN-RESTRUCTURE-01`  
+**Task ID:** `GOV-PHASE-PLAN-RESTRUCTURE-01` (`R0`–`R1`)  
 **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
-**Baseline SHA:** `8cc2484005ff97ad827f9deba0c186d389258b99`  
+**`R0` Commit / `R1` Baseline SHA:** `e9d7392dd36a31b69e12b894a91f91a15b2345b3`  
 **Date:** `2026-12-22`
 
 ---
@@ -46,3 +46,10 @@ Every new Phase specification under `docs/planning/phases/` was verified to cont
 1. **`DEC-019` & `8cc2484` Status Reconciliation:** Reconciled [Decision Log](../docs/decisions/DECISION-LOG.md), [ADR Index](../docs/decisions/ADR-INDEX.md), [Phase Plan](../docs/planning/PHASE-PLAN.md), [Roadmap](../docs/planning/ROADMAP.md), and [docs/README.md](../docs/README.md) so `DEC-019` (approved operating-model direction) is explicitly separated from the `GOV-PROCESS-REFORM-01` deliverable commit (`8cc2484005ff97ad827f9deba0c186d389258b99`), which remains **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**.
 2. **R6 Fast-Startup Preservation:** Preserved `GOV-P1-5-FAST-STARTUP-SPEC.md` (`R6`, `a4bedfe`) and historical `R0` measurements (`2,198 ms`, `1,228 ms`, `1,201 ms`) without creating a separate `R7` doc task; assigned all R6/R7 startup distinctions (process/window launch, first usable Workspace, module readiness, Dashboard data readiness, RPC failure/timeout, process exit, and observation timeout) to [PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md](../docs/planning/phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md) and [Future Implementation Backlog](../docs/planning/FUTURE-IMPLEMENTATION-BACKLOG.md).
 3. **Runtime Multi-Agent Architecture:** Preserved `Orchestrator + Executor` as the initial reference model under Governance Core as authoritative control plane (`ADR-017`) in `PHASE-P2C` without prematurely overengineering additional roles.
+
+---
+
+## Part D — `R1` Evidence & Dependency Remediation (`e9d7392` → `R1`)
+
+1. **`PHASE-P1-CLOSE` / `PHASE-P1B` Technical Independence:** Verified that `PHASE-P1B` (4 Desktop C# files) does not depend on `PHASE-P1-CLOSE` (`GOV-P1-0`, `GOV-P1-4`, or `implementation/v2/mcp/`). Both Phases are independently gated (`PHASE-P1B` depends on accepted `GOV-P1-5` + its own Owner timeout/threshold decisions); their displayed order in `PHASE-PLAN.md` and `ROADMAP.md` is a proposed execution sequence only.
+2. **Retrievable Verification Evidence Artifact:** Persisted fresh `R1` automated verification results (Markdown links, 9-section + 5-column matrix completeness, `1:1` `REQ-*` ID consistency across §§3/6/7/9, `R0` measurements intact, and protected-state/scope checks) to [r1-verification-evidence.json](evidence/gov-phase-plan-restructure-01/r1-verification-evidence.json).

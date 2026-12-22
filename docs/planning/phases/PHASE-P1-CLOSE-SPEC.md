@@ -45,6 +45,7 @@
 
 ## 4. Dependencies and Prerequisites
 - **Completed Prerequisites:** `GOV-P1-1` (`2959ada`), `GOV-P1-2` (`36c5717`), `GOV-P1-3` (`5b0e74c`), `GOV-CUA-INTEGRATION-01` (`04e0a5b`), `GOV-P1-5` (`ac48638`, `DEC-016`), `GOV-P1-0` execution (`4dd7796`).
+- **Independence from `PHASE-P1B`:** `PHASE-P1-CLOSE` and `PHASE-P1B` are **independently gated**; neither technically blocks the other.
 - **Blocking Decisions Required Before Start:**
   1. Owner acceptance of `GOV-P1-0` report (`4dd7796`) and non-secret `P1-0-A..C` confirmations (or fallback path approval).
   2. Explicit Owner authorization of `PHASE-P1-CLOSE`.

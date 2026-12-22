@@ -24,6 +24,9 @@
 | **P3** | Token, Context, Quota & Cost Telemetry | `P2` Assistant/Runtime foundation | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`) |
 | **P4** | Policy Automation & Optional Wakeup-Only Notification Extension | `P3`, explicit Owner policy approval | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`) |
 
+> [!NOTE]
+> **Independence of `PHASE-P1-CLOSE` and `PHASE-P1B` (`[FACT]`):** `PHASE-P1B` modifies only Desktop UI/startup instrumentation (`WorkspaceViewModel.cs`, `MainWindow.xaml.cs`, `App.xaml.cs`, `WorkspaceViewModelTests.cs`) and has **no technical dependency** on `PHASE-P1-CLOSE` (`GOV-P1-0`/`GOV-P1-4`/MCP tunnel). `PHASE-P1B` depends only on accepted `GOV-P1-5` (`DEC-016`), `GOV-CUA-INTEGRATION-01`, and its own Owner timeout/threshold decisions & authorization. `PHASE-P1-CLOSE` and `PHASE-P1B` are **independently gated**; their displayed table order is a proposed execution sequence, not a hard dependency.
+
 ---
 
 ## Status Semantics Legend (Never Interchangeable)
