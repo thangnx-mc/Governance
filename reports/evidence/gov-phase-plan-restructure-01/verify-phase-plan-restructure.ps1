@@ -1,6 +1,8 @@
 ﻿[CmdletBinding()]
 param(
   [string]$BaselineSha = '69f9c7f5aa26a83c152e876e51e85c2e27c47fe3',
+  [ValidateSet('PostPushAcceptance','PrePushEvidenceExport')]
+  [string]$VerificationMode = 'PostPushAcceptance',
   [string]$OutputJsonPath = '',
   [switch]$IncludeExternalProtectedPaths,
   [string]$ExternalBrokerTestPath = 'C:\PROJECT\broker-test'
@@ -22,11 +24,24 @@ if (-not $repoRoot) {
   $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 }
 
-$executionMode = if ([string]::IsNullOrWhiteSpace($OutputJsonPath)) { 'READ_ONLY' } else { 'EVIDENCE_EXPORT_WRITE' }
+$ioMode = if ([string]::IsNullOrWhiteSpace($OutputJsonPath)) { 'READ_ONLY' } else { 'EVIDENCE_EXPORT_WRITE' }
 
 Push-Location $repoRoot
 try {
   $failures = New-Object System.Collections.Generic.List[string]
+
+  # Normalize OutputJsonPath to repo-relative forward-slash path (if provided) so script's own export file is separated from pre-existing dirtiness
+  $normalizedOutputRel = ''
+  if (-not [string]::IsNullOrWhiteSpace($OutputJsonPath)) {
+    if ([System.IO.Path]::IsPathRooted($OutputJsonPath)) {
+      $fullOut = [System.IO.Path]::GetFullPath($OutputJsonPath)
+      if ($fullOut.StartsWith($repoRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $normalizedOutputRel = $fullOut.Substring($repoRoot.Length + 1).Replace('\', '/')
+      }
+    } else {
+      $normalizedOutputRel = $OutputJsonPath.Trim().TrimStart('.','/','\').Replace('\', '/')
+    }
+  }
 
   # 0. Git commit-range & working-tree checks
   $headSha = (git rev-parse HEAD).Trim()
@@ -36,6 +51,7 @@ try {
     if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($o)) { $originSha = $o.Trim() }
   } catch { }
   $branchName = (git rev-parse --abbrev-ref HEAD).Trim()
+  $headEqualsOriginMain = (-not [string]::IsNullOrWhiteSpace($originSha) -and ($headSha -eq $originSha))
 
   $baselineValid = $false
   $committedChangedFiles = @()
@@ -59,10 +75,28 @@ try {
   }
 
   $statusLines = @(git status --short)
-  $workingTreeClean = ($statusLines.Count -eq 0)
+  $rawWorkingTreeClean = ($statusLines.Count -eq 0)
+  $preExistingDirtyLines = @(
+    $statusLines | Where-Object {
+      $line = $_
+      if ([string]::IsNullOrWhiteSpace($normalizedOutputRel)) { return $true }
+      $pathPart = ($line.Substring(3)).Trim().Replace('\', '/')
+      return ($pathPart -ne $normalizedOutputRel)
+    }
+  )
+  $workingTreeClean = ($preExistingDirtyLines.Count -eq 0)
   $uncommittedImplChanges = @($statusLines | Where-Object { $_ -match '^\s*[AMDR?]+\s+implementation/' })
   if ($uncommittedImplChanges.Count -gt 0) {
     $failures.Add("Uncommitted production source changes detected under implementation/: $($uncommittedImplChanges.Count)")
+  }
+
+  if ($VerificationMode -eq 'PostPushAcceptance') {
+    if (-not $workingTreeClean) {
+      $failures.Add("PostPushAcceptance requires clean working tree (dirty entries excluding explicit export: $($preExistingDirtyLines.Count))")
+    }
+    if (-not $headEqualsOriginMain) {
+      $failures.Add("PostPushAcceptance requires HEAD == origin/main (HEAD=$headSha, origin/main=$originSha)")
+    }
   }
 
   # 1. Active Markdown relative link validation + strict UTF-8 & mojibake validation
@@ -89,7 +123,9 @@ try {
     $relJ = $jf.FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
     try {
       $jText = [System.IO.File]::ReadAllText($jf.FullName, $utf8Strict)
-      if ($jf.Name -eq 'r4-verification-evidence.json' -and $jText -match $mojibakeRegex) { $mojibakeErrors.Add($relJ) }
+      if (($jf.Name -in @('r4-verification-evidence.json','r4-reconciled-verification-evidence.json')) -and $jText -match $mojibakeRegex) {
+        $mojibakeErrors.Add($relJ)
+      }
     } catch {
       $utf8Errors.Add($relJ)
     }
@@ -260,9 +296,10 @@ try {
 
   $exitCode = if ($failures.Count -eq 0) { 0 } else { 1 }
   $result = [ordered]@{
-    taskId = 'GOV-PHASE-PLAN-RESTRUCTURE-01-R4'
+    taskId = 'GOV-PHASE-PLAN-RESTRUCTURE-01-R4-RECONCILED'
     executedAtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    executionMode = $executionMode
+    verificationMode = $VerificationMode
+    ioMode = $ioMode
     scriptPath = $scriptPathRel
     scriptSha256 = $scriptSha256
     exitCode = $exitCode
@@ -273,12 +310,14 @@ try {
       baselineValid = $baselineValid
       headSha = $headSha
       originMain = $originSha
-      headEqualsOriginMain = ($headSha -eq $originSha)
+      headEqualsOriginMain = $headEqualsOriginMain
       committedChangedFilesCount = $committedChangedFiles.Count
       committedChangedFiles = $committedChangedFiles
       committedImplChangesCount = $committedImplChanges.Count
       uncommittedImplChangesCount = $uncommittedImplChanges.Count
+      rawWorkingTreeClean = $rawWorkingTreeClean
       workingTreeClean = $workingTreeClean
+      excludedExportOutputPath = $normalizedOutputRel
     }
     utf8Validation = [ordered]@{
       checkedMarkdownAndJsonCount = ($allFiles.Count + $jsonCheckFiles.Count)
@@ -319,14 +358,14 @@ try {
     failures = @($failures)
   }
 
-  if ($executionMode -eq 'EVIDENCE_EXPORT_WRITE') {
+  if ($ioMode -eq 'EVIDENCE_EXPORT_WRITE') {
     $outFull = if ([System.IO.Path]::IsPathRooted($OutputJsonPath)) { $OutputJsonPath } else { Join-Path $repoRoot $OutputJsonPath }
     [System.IO.File]::WriteAllText($outFull, ($result | ConvertTo-Json -Depth 6), $utf8NoBom)
   }
 
-  Write-Output "EXECUTION_MODE=$executionMode"
+  Write-Output "VERIFICATION_MODE=$VerificationMode IO_MODE=$ioMode"
   Write-Output "SCRIPT_SHA256=$scriptSha256"
-  Write-Output "BASELINE_SHA=$BaselineSha HEAD_SHA=$headSha"
+  Write-Output "BASELINE_SHA=$BaselineSha HEAD_SHA=$headSha ORIGIN_MAIN=$originSha HEAD_EQUALS_ORIGIN_MAIN=$headEqualsOriginMain"
   Write-Output "COMMITTED_CHANGED_FILES=$($committedChangedFiles.Count) COMMITTED_IMPL_CHANGES=$($committedImplChanges.Count) UNCOMMITTED_IMPL_CHANGES=$($uncommittedImplChanges.Count) WORKING_TREE_CLEAN=$workingTreeClean"
   Write-Output "UTF8_INVALID=$($utf8Errors.Count) MOJIBAKE=$($mojibakeErrors.Count)"
   Write-Output "CHECKED_FILES=$($checkedFilesRel.Count) TOTAL_LINKS=$totalLinks BROKEN_LINKS=$($brokenLinks.Count)"
