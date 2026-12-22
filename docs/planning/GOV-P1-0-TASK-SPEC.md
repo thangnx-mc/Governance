@@ -14,6 +14,9 @@
 
 Establish, without assuming entitlements or modifying external accounts, whether the Owner's actual ChatGPT workspace and OpenAI Platform Organization satisfy the prerequisites for **OpenAI Secure MCP Tunnel** (`openai/tunnel-client` + ChatGPT Web `Connection: Tunnel`), or whether one of the documented fallback paths must be selected for `GOV-P1-4`.
 
+> [!NOTE]
+> **`R4` / `DEC-020` Reconciliation (`2026-12-23`):** Owner decision `DEC-020` (`ADR-018`) resolved `GOV-P1-0` as **`FEASIBILITY APPROVED — OWNER ACCEPTED`** (`P1-0-A`: `NOT_APPLICABLE` — no ChatGPT subscription-tier dependency; `P1-0-B`: `PASS` — Free-account custom HTTPS MCP verified via Owner-provided `SUHUL MCP Test` read-only tool evidence; `P1-0-C`: `NOT_APPLICABLE` — OpenAI Secure MCP Tunnel optional, not mandatory; `P1-0-D`: `PASS` preserved). Standard-compatible HTTPS custom MCP is the preferred `GOV-P1-4` path, and **`GOV-P1-4` implementation remains separate and NOT AUTHORIZED** pending `Phase 1` approval ([PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md)).
+
 ---
 
 ## 2. Required Account-Side Checks & Non-Secret Evidence
@@ -43,15 +46,18 @@ Every check (`P1-0-A` through `P1-0-D`, and sub-checks where split) MUST be assi
 
 ## 3. Feasibility Outcomes, Precedence & Decision Table
 
+> [!NOTE]
+> **Authoritative `R4` (`DEC-020`) Outcome:** `GOV-P1-0` is **`FEASIBILITY APPROVED — OWNER ACCEPTED`** (`P1-0-A`: `NOT_APPLICABLE`, `P1-0-B`: `PASS`, `P1-0-C`: `NOT_APPLICABLE`, `P1-0-D`: `PASS`). Feasibility acceptance proves ChatGPT Web custom HTTPS MCP capability only and does **not** implement or authorize `GOV-P1-4`.
+
 `GOV-P1-0` strictly separates three distinct concepts and never infers one from another:
-1. **OpenAI Secure MCP Tunnel availability** (`P1-0-B` `tunnelConnectionAvailable` + `P1-0-C` permissions/workspace association + `P1-0-D` tunnel-client asset & tunnel outbound reachability).
-2. **ChatGPT custom MCP public HTTPS connection availability** (`P1-0-A` eligibility + `P1-0-B` `customMcpEnabled` & `httpsConnectionAvailable`).
-3. **Actual selected fallback endpoint reachability & operational readiness** (deployment, DNS/TLS, OAuth 2.1 + PKCE, inbound exposure, and E2E tool calls — **strictly outside `GOV-P1-0`**; requires separate `GOV-P1-4` authorization and validation).
+1. **OpenAI Secure MCP Tunnel availability** (`P1-0-B` `tunnelConnectionAvailable` + `P1-0-C` permissions/workspace association + `P1-0-D` tunnel-client asset & tunnel outbound reachability — optional under `ADR-018`).
+2. **ChatGPT custom MCP public HTTPS connection availability** (`P1-0-B` `customMcpEnabled` & `httpsConnectionAvailable`; independent of ChatGPT subscription tier under `DEC-020`).
+3. **Actual selected endpoint reachability & operational readiness** (deployment, DNS/TLS, Governance Core auth / OAuth 2.1 + PKCE, inbound exposure, and E2E tool calls — **strictly outside `GOV-P1-0`**; requires separate `Phase 1` / `GOV-P1-4` authorization and validation).
 
-> [!IMPORTANT]
-> **Eligibility vs. Proven Connectivity:** `HTTPS_FALLBACK_CANDIDATE` indicates **eligibility for subsequent `GOV-P1-4` fallback validation only** — never proof that the fallback path works operationally. Unresolved `UNKNOWN` conditions must **never** be treated as negative (`FAIL`/`BLOCKED`) results to force a fallback classification.
+> [!WARNING]
+> **Superseded Historical `R3` Specification (`§§3.1–3.2`):** Sections 3.1 and 3.2 below preserve the original `R3` (`2026-12-20`) deterministic precedence table and examples **for historical audit reference only**. They are **superseded and non-normative** under `DEC-020` (`ADR-018`).
 
-### 3.1 Deterministic Outcome Precedence & Decision Table
+### 3.1 Historical `R3` Deterministic Outcome Precedence & Decision Table (`SUPERSEDED — AUDIT REFERENCE ONLY`)
 
 Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence order (`1` → `4`):
 
@@ -62,7 +68,7 @@ Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence ord
 | **3** | **`HTTPS_FALLBACK_CANDIDATE`** | All shared HTTPS prerequisites are positively **`PASS`** (`P1-0-A` eligible, `P1-0-B` `customMcpEnabled=true`, `P1-0-B` `httpsConnectionAvailable=true`, explicit Owner `selectedFallbackArchitecture`: `cloudflare` \| `tailscale`), **AND** at least one OpenAI Tunnel prerequisite (`tunnelConnectionAvailable`, `P1-0-C`, or `P1-0-D`) is positively **`FAIL` / `BLOCKED`**, **AND** any remaining tunnel-only checks are either performed (`PASS`/`FAIL`/`BLOCKED`) or legitimately **`NOT_APPLICABLE`** with documented `supersededByCheckId` + `notApplicableReason`. *(An `UNKNOWN` on any shared HTTPS prerequisite or Owner selection blocks this outcome; an `UNKNOWN` tunnel check must never be treated as a negative tunnel blocker.)* | OpenAI Secure MCP Tunnel is unavailable; `GOV-P1-4` is **eligible for subsequent fallback validation** under separate `GOV-P1-4` authorization (Cloudflare or Tailscale + Loopback Streamable HTTP + OAuth 2.1 + PKCE). Does **not** prove fallback operational readiness. |
 | **4** | **`UNKNOWN`** | Default fail-closed outcome whenever Rules 1–3 are not satisfied (e.g., any shared prerequisite `P1-0-A` / `customMcpEnabled` / `httpsConnectionAvailable` is `UNKNOWN`, `selectedFallbackArchitecture` is missing for a fallback candidate, or `tunnelConnectionAvailable=true` while `P1-0-C`/`P1-0-D` remains `UNKNOWN`). | Remain `UNKNOWN / PENDING` fail-closed; do **not** proceed to `GOV-P1-4`, assume entitlement, or downgrade `UNKNOWN` into a negative result. |
 
-### 3.2 Normative Classification Examples
+### 3.2 Historical `R3` Normative Classification Examples (`SUPERSEDED — AUDIT REFERENCE ONLY`)
 
 | Example | `P1-0-A` | `P1-0-B` (`customMcp` / `Tunnel` / `HTTPS`) | `P1-0-C` (Tunnel Perms & Assoc.) | `P1-0-D` (Asset & Tunnel Outbound) | Owner Fallback Selection | Resulting Outcome & Rationale |
 |---|---|---|---|---|---|---|
@@ -74,7 +80,7 @@ Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence ord
 
 ---
 
-## 4. Alternative Connectivity Options (If Secure MCP Tunnel Is Unavailable)
+## 4. Preferred HTTPS & Optional Connectivity Options (`ADR-018`, `DEC-020`)
 
 1. **Cloudflare Named / Quick Tunnel + Loopback Streamable HTTP + OAuth 2.1 + PKCE:** Requires ChatGPT Web custom `HTTPS` MCP connector support (`P1-0-A`/`P1-0-B`) and Governance OAuth 2.1 server (`127.0.0.1:<port>/mcp`).
 2. **Tailscale Funnel + Loopback Streamable HTTP + OAuth 2.1 + PKCE:** Same ChatGPT Web `HTTPS` connector + OAuth 2.1 requirement; exposes `*.ts.net/mcp`.

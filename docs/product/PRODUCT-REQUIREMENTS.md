@@ -3,7 +3,7 @@
 **Owner:** Project Owner  
 **Purpose:** Canonical functional and non-functional requirements split cleanly between `P1` MVP Scope and Post-MVP Scope.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-22`
+**Last Updated:** `2026-12-23`
 
 ---
 
@@ -11,7 +11,7 @@
 - **MVP-01 Direct-Launch & Fast Desktop Workspace:** Governance is a single-user, personal desktop application. It MUST open directly into its usable main Workspace shell without requiring a Governance-specific account, login, default lock/unlock screen, or startup machine scan. Essential local Workspace state loads asynchronously; nonessential modules initialize lazily when opened or needed; Assistant/model runtime starts only when the Owner explicitly uses or enables it; and resource admission checks run strictly before resource-intensive AI/model launches (never as an application-startup gate). Do not introduce another account system or startup authentication workflow.
 - **MVP-02 Project Registry:** Register projects by canonical absolute path without duplicating or moving source trees.
 - **MVP-03 Docs, Kanban & Activity:** Basic document navigation, project context view, task list / simple Kanban status view, execution status, and recent activity.
-- **MVP-04 Minimal MCP Gateway:** Primary stdio MCP (`mcp-stdio-server`) spawned by `openai/tunnel-client` (`run --mcp.command`), with Streamable HTTP `/mcp` + OAuth 2.1 + PKCE as conditional fallback only; exposes 8 read-only tools (registry, docs, approved source, tasks, reports, local evidence) and 1 write-only `submit_task_inbox` tool with strict schema validation.
+- **MVP-04 Minimal MCP Gateway:** Standard-compatible HTTPS custom MCP (`Streamable HTTP /mcp` exposed via Cloudflare, Tailscale, or equivalent under Governance Core auth, independent of ChatGPT subscription tier per `ADR-018` / `DEC-020`; `GOV-P1-4` `PROPOSED — NOT AUTHORIZED`), alongside local stdio MCP (`mcp-stdio-server`, `GOV-P1-3` `OWNER APPROVED`) and optional `openai/tunnel-client`; exposes 8 read-only tools (registry, docs, approved source, tasks, reports, local evidence) and 1 write-only `submit_task_inbox` tool with strict schema validation.
 - **MVP-05 Local Evidence Layer:** Explicit provenance-tracked collection distinguishing `PRESENT`, `ABSENT`, `UNKNOWN`, `STALE`, and `ERROR`.
 - **MVP-06 Binding Executor:** Antigravity Desktop Agent remains the sole authorized development Executor, operating under the Phase-Based Orchestrator + Executor workflow ([Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md)).
 

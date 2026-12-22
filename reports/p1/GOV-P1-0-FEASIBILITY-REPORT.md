@@ -1,13 +1,15 @@
 # GOV-P1-0 — ChatGPT Workspace & OpenAI Platform Tunnel Feasibility Report
 
 **Task ID:** `GOV-P1-0`  
-**Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**  
-**Deterministic Outcome (`R3`):** **`UNKNOWN`** *(Fail-Closed — `GOV-P1-4` remains `NOT VERIFIED / PENDING GOV-P1-0`)*  
-**Approved Specification:** [GOV-P1-0 Task Spec (R3)](../../docs/planning/GOV-P1-0-TASK-SPEC.md)  
-**Baseline / Spec Commit:** `5a58a43b748f6beb12688143d39cfef33c887b6c`  
-**Execution Commit:** `HEAD` on `main` (parent `5a58a43b748f6beb12688143d39cfef33c887b6c`)  
-**Observation Timestamp:** `2026-12-20T11:22:35.4955191Z`  
+**Current Authoritative Status (`R4` / `DEC-020`, `2026-12-23`):** **`FEASIBILITY APPROVED — OWNER ACCEPTED`** (`P1-0-A`: `NOT_APPLICABLE`, `P1-0-B`: `PASS`, `P1-0-C`: `NOT_APPLICABLE`, `P1-0-D`: `PASS` — see Section 7; **`GOV-P1-4` remains NOT implemented / NOT authorized** pending [PHASE-1-SPEC.md](../../docs/planning/phases/PHASE-1-SPEC.md))  
+**Historical Execution Status (`R3`, `2026-12-20`, `4dd7796`):** `COMPLETE — Deterministic Outcome: UNKNOWN` *(Superseded by `DEC-020`; preserved intact in Sections 1–6 for audit traceability)*  
+**Specification:** [GOV-P1-0 Task Spec (R4)](../../docs/planning/GOV-P1-0-TASK-SPEC.md) *(executed under `R3` `5a58a43b748f6beb12688143d39cfef33c887b6c`)*  
+**Historical Execution Commit:** `4dd77969638e3c4cf9f97e078a06bbfe5c28ecef` (`R3`)  
+**Historical Observation Timestamp:** `2026-12-20T11:22:35.4955191Z`  
 **Repository / Branch:** `thangnx-mc/Governance` (`main`)
+
+> [!NOTE]
+> **Historical Record Preservation:** Sections 1–6 below preserve the exact `2026-12-20T11:22:35Z` (`R3`) observations and fail-closed `UNKNOWN` walkthrough unchanged. The subsequent **`2026-12-23` Owner Decision (`DEC-020`, `ADR-018`)** in Section 7 supersedes the `R3` `UNKNOWN` outcome and establishes **`FEASIBILITY APPROVED — OWNER ACCEPTED`**.
 
 ---
 

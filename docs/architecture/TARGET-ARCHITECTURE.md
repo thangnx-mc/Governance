@@ -1,7 +1,7 @@
 # Target Architecture
 
 **Owner:** Project Owner  
-**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and proposed post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3`, `GOV-CUA-INTEGRATION-01`, & `P1-5` Owner-accepted; `GOV-P1-0` executed with outcome `UNKNOWN`; `P2` prototype Phase A Owner-approved, Phase B reviewed PASS pending Owner approval).  
+**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and proposed post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3`, `GOV-CUA-INTEGRATION-01`, & `P1-5` Owner-accepted; `GOV-P1-0` `FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`; `P2` prototype Phase A Owner-approved, Phase B reviewed PASS pending Owner approval).  
 **Status:** `AUTHORITATIVE — GOV-P1-R6 APPROVED; ADR-018`  
 **Last Updated:** `2026-12-23`
 

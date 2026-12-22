@@ -49,7 +49,7 @@ Future implementation and benchmark instrumentation (`--startup-metrics-out <pat
 ### 2.3 Unresolved Fast-Startup Decisions (`[PENDING OWNER/IMPLEMENTATION DECISION]`)
 1. **Startup RPC Timeout & External Observation Timeout Durations:** No timeout constant currently exists in `implementation/v2/desktop/src/**/*.cs`. Exact values for internal `RPC_TIMEOUT` and external harness `OBSERVATION_TIMEOUT` must be decided when authorizing the containing Phase.
 2. **Provisional Numerical Thresholds:** Owner confirmation/adjustment of warm `windowShownMs` median `<= 1,500 ms`, warm `dashboardReadyMs` median `<= 2,500 ms` (`i5-12500H`), and whether `N_ready >= 20` `p95` is required.
-3. **Target Phase Assignment:** Consolidate `GOV-P1-5-FAST-STARTUP` into a bounded post-`P1` Desktop Hardening Phase (or pre-`P2` Desktop readiness gate) rather than running fragmented standalone micro-tasks.
+3. **Target Phase Assignment (`DEC-020` / `ADR-019`):** `GOV-P1-5-FAST-STARTUP` is consolidated into **`Phase 2`** (`WP-2.1` in [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md), `ON HOLD` per `DEC-013`) rather than remaining a standalone micro-task or `Phase 1` item.
 
 ---
 
