@@ -29,7 +29,7 @@ This standard governs all documentation under `C:\PROJECT\Governance\docs\` and 
 | **2** | **Target Architecture** | `docs/architecture/TARGET-ARCHITECTURE.md`, `MVP-CONTRACTS-AND-CONNECTIVITY.md`, `COMPONENT-BOUNDARIES.md`, `DATA-AND-STORAGE-ARCHITECTURE.md`, `SECURITY-AND-PERMISSION-MODEL.md` | **How** the system is structured, component boundaries, technical contracts, storage, and security model. |
 | **3** | **ADRs & Decision Log** | `docs/decisions/ADR-INDEX.md`, `docs/decisions/DECISION-LOG.md` | **Why** architectural/operational decisions were made and **which** decisions are Owner-approved vs. pending/recommended. |
 | **4** | **Phase Plan, Roadmap & Backlog** | `docs/planning/ROADMAP.md`, `PHASE-PLAN.md`, `FUTURE-IMPLEMENTATION-BACKLOG.md` | Project sequence, dependencies, entry/exit gates, future backlog, and current Phase status. |
-| **5** | **Phase Specifications** | `docs/planning/GOV-*.md` | Detailed requirements, scope, non-goals, and acceptance criteria for an approved major Phase (or consolidated proposal). |
+| **5** | **Phase Specifications** | `docs/planning/phases/PHASE-*.md`, `docs/planning/GOV-*.md` | Detailed requirements, scope, non-goals, and acceptance criteria for an approved major Phase (or consolidated proposal). |
 | **6** | **Operational Standards** | `docs/operations/OPERATING-RULES.md`, `DEVELOPMENT-WORKFLOW.md`, `DOCUMENTATION-GOVERNANCE.md`, `AGENT-EXECUTION-POLICY.md`, `MCP-ACCESS-POLICY.md`, `PROJECT-LIFECYCLE.md`, `TASK-CONTRACT.md` | **How** Agents plan, execute, verify, report, recover, and manage documentation. |
 | **7** | **Evidence & Completion Reports** | `reports/*.md`, `reports/p1/*.md`, `reports/research/*.md`, `reports/reset/*.md`, `reports/environment/*.md` | **What actually happened**, exact commit SHAs, test/verification results, and review evidence. |
 
@@ -70,7 +70,7 @@ Use exact, non-interchangeable status labels:
 ### 5.2 Naming & Identifier Conventions
 - **Tasks / Phases:** `GOV-<PHASE>-<ID>` (e.g., `GOV-P1-5`, `GOV-PROCESS-REFORM-01`).
 - **Decisions & Records:** `ADR-NNN`, `DEC-NNN`, `REC-NNN`, `MVP-NN`, `NFR-NN`.
-- **Filenames:** `UPPER-KEBAB-CASE.md` for canonical docs and reports (preserving existing `docs/README.md` filename).
+- **Filenames:** `UPPER-KEBAB-CASE.md` for canonical docs and reports (preserving existing `docs/README.md` filename), with consolidated major-Phase specifications named `docs/planning/phases/PHASE-<ID>-<NAME>-SPEC.md`.
 
 ---
 

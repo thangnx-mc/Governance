@@ -25,7 +25,9 @@
 | **P4** | Policy Automation & Optional Wakeup-Only Notification Extension | `P3`, explicit Owner policy approval | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`) |
 
 > [!NOTE]
-> **Independence of `PHASE-P1-CLOSE` and `PHASE-P1B` (`[FACT]`):** `PHASE-P1B` modifies only Desktop UI/startup instrumentation (`WorkspaceViewModel.cs`, `MainWindow.xaml.cs`, `App.xaml.cs`, `WorkspaceViewModelTests.cs`) and has **no technical dependency** on `PHASE-P1-CLOSE` (`GOV-P1-0`/`GOV-P1-4`/MCP tunnel). `PHASE-P1B` depends only on accepted `GOV-P1-5` (`DEC-016`), `GOV-CUA-INTEGRATION-01`, and its own Owner timeout/threshold decisions & authorization. `PHASE-P1-CLOSE` and `PHASE-P1B` are **independently gated**; their displayed table order is a proposed execution sequence, not a hard dependency.
+> **Technical Independence vs. `DEC-015` Governance Execution Ordering (`[FACT]`):**
+> 1. **Technical Dependency:** `PHASE-P1B` modifies only Desktop UI/startup instrumentation (`WorkspaceViewModel.cs`, `MainWindow.xaml.cs`, `App.xaml.cs`, `WorkspaceViewModelTests.cs`) and has **no technical dependency** on `PHASE-P1-CLOSE` (`GOV-P1-0`/`GOV-P1-4`/MCP tunnel).
+> 2. **Governance / Execution Ordering (`DEC-015`):** `DEC-015` directs completing `P1` strictly in Phase Plan order (`GOV-P1-5` → `GOV-P1-0`/`GOV-P1-4` → `P1` Exit Review, with no reordering or bypassing dependencies) and does **not** explicitly permit `PHASE-P1B` to execute before `P1` Exit is completed. Technical independence does not override `DEC-015`. Therefore, `DEC-015` order is preserved (`PHASE-P1-CLOSE` / `P1` Exit first), and executing `PHASE-P1B` before `P1` Exit is **`PENDING EXPLICIT OWNER DECISION`**. Both Phases remain **`PROPOSED — NOT AUTHORIZED`**.
 
 ---
 

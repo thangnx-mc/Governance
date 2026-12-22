@@ -43,7 +43,7 @@
 
 ## 4. Dependencies and Prerequisites
 - **Completed Prerequisites:** `GOV-P1-5` (`ac48638`, `OWNER ACCEPTED & CLOSED` via `DEC-016`); `GOV-CUA-INTEGRATION-01` (`04e0a5b`).
-- **Independence from `PHASE-P1-CLOSE` (`[FACT]`):** `PHASE-P1B` does **not** depend technically on `PHASE-P1-CLOSE` (`GOV-P1-0`, `GOV-P1-4`, or `implementation/v2/mcp/`). `PHASE-P1B` and `PHASE-P1-CLOSE` are **independently gated**; any displayed ordering in [Phase Plan](../PHASE-PLAN.md) or [Roadmap](../ROADMAP.md) is a proposed execution sequence only, not a hard dependency.
+- **Technical Independence vs. `DEC-015` Governance Ordering (`[FACT]`):** `PHASE-P1B` has **no technical dependency** on `PHASE-P1-CLOSE` (`GOV-P1-0`, `GOV-P1-4`, or `implementation/v2/mcp/`). However, `DEC-015` directs completing `P1` strictly in Phase Plan order (`P1-5` → `P1-0`/`P1-4` → `P1` Exit Review) and does **not** explicitly permit `PHASE-P1B` to execute before `P1` Exit. Therefore, `DEC-015` order is preserved (`PHASE-P1-CLOSE` / `P1` Exit first), and executing `PHASE-P1B` before `P1` Exit is **`PENDING EXPLICIT OWNER DECISION`** alongside the pending timeout/threshold decisions below.
 - **Pending Decisions Required Before Execution (`[PENDING OWNER DECISION]`):**
   1. Exact `dashboard.summary` `RPC_TIMEOUT` and external harness `OBSERVATION_TIMEOUT` durations (zero timeout constants exist in current C# source).
   2. Confirmation/adjustment of provisional `[PROPOSED]` warm-start median thresholds (`windowShownMs <= 1,500 ms`, `dashboardReadyMs <= 2,500 ms` on `i5-12500H`) and whether `N_ready >= 20` nearest-rank `p95` is required.
