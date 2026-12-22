@@ -7,6 +7,9 @@
 **Final Delivery Commit:** Consolidated commit on `main` (parent `765983719cd628dac672bb49959789366e2c384f`; verified via `PostPush` run against committed `HEAD`)  
 **Date:** `2026-12-23`
 
+> [!NOTE]
+> **Remediation Follow-Up (`GOV-PHASE-1-FINAL-AUDIT-REMEDIATION-01`):** This report preserves the original `41529b1` audit findings and `PreCommit` evidence record intact. Subsequent targeted remediation of the 4 independent-review findings (MCP Streamable HTTP `2025-03-26`/`2025-06-18` vs `2024-11-05`, Origin/DNS-rebinding protection, PostPush evidence provenance, and §7 testing matrix numbering) is documented in [GOV-PHASE-1-FINAL-AUDIT-REMEDIATION-01-REPORT.md](GOV-PHASE-1-FINAL-AUDIT-REMEDIATION-01-REPORT.md).
+
 ---
 
 ## 1. Audit Scope & Cross-Document Baseline Check
