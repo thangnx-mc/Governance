@@ -1,39 +1,132 @@
 ﻿param(
-  [ValidateSet('PreCommit', 'PostPush')]
+  [ValidateSet('PreCommit', 'PostPush', 'SelfTest')]
   [string]$Mode = 'PreCommit',
-  [switch]$WriteEvidence,
-  [string]$EvidencePrefix = '',
-  [string]$BaselineSha = '41529b1f0422f8ef46c271c7c87b35136d781319'
+  [string]$RepoRoot = 'C:\PROJECT\Governance',
+  [string]$AuditBaselineSha = '765983719cd628dac672bb49959789366e2c384f',
+  [string]$BaselineSha = '41529b1f0422f8ef46c271c7c87b35136d781319',
+  [string]$RemediationC1Sha = '868097719e5cbab0d37c8c74fc73cd50349ef238',
+  [string]$RemediationC2Sha = '0b86683f03ae0bafe3afc51d3a9c241477078ab9',
+  [string]$ExternalOutputDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
-$repoRoot = 'C:\PROJECT\Governance'
-Set-Location $repoRoot
-
 $utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
-$evidenceDir = Join-Path $repoRoot 'reports\evidence\gov-phase-1-final-spec-audit'
-
-if ([string]::IsNullOrWhiteSpace($EvidencePrefix)) {
-  $EvidencePrefix = if ($Mode -eq 'PreCommit') { 'remediation-01-precommit' } else { 'remediation-01-postpush' }
-}
-
-$evidenceJsonPath = Join-Path $evidenceDir "$EvidencePrefix-evidence.json"
-$evidenceLogPath = Join-Path $evidenceDir "$EvidencePrefix-log.txt"
+$scriptPath = $MyInvocation.MyCommand.Path
+$scriptSha256 = (Get-FileHash -Path $scriptPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 function Read-StrictUtf8([string]$Path) {
   return [System.IO.File]::ReadAllText($Path, $utf8Strict)
 }
 
+function Get-ImplChangeSummary([string]$TargetRepoRoot, [string]$CompareBaseSha) {
+  Push-Location $TargetRepoRoot
+  try {
+    $committedLines = @(git diff --name-status --find-renames --find-copies "$CompareBaseSha..HEAD" -- implementation/ | Where-Object { $_ -and $_.Trim().Length -gt 0 })
+    $uncommittedLines = @(git status --porcelain=v1 -- implementation/ | Where-Object { $_ -and $_.Trim().Length -gt 0 })
+    return [pscustomobject]@{
+      CommittedLines = $committedLines
+      CommittedCount = $committedLines.Count
+      UncommittedLines = $uncommittedLines
+      UncommittedCount = $uncommittedLines.Count
+      TotalCount = ($committedLines.Count + $uncommittedLines.Count)
+    }
+  } finally {
+    Pop-Location
+  }
+}
+
+if ($Mode -eq 'SelfTest') {
+  if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    throw 'LOCALAPPDATA is required for SelfTest controlled workspace.'
+  }
+  $testBase = Join-Path $env:LOCALAPPDATA 'Governance\v2\test-workspace\gov-p1-5'
+  if (-not (Test-Path $testBase)) { New-Item -ItemType Directory -Path $testBase -Force | Out-Null }
+  $fixtureDir = Join-Path $testBase ("spec-audit-selftest-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+  $results = @()
+
+  try {
+    New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
+    Push-Location $fixtureDir
+    git init -q
+    git config user.email "selftest@local"
+    git config user.name "SelfTest"
+    New-Item -ItemType Directory -Path (Join-Path $fixtureDir 'docs') -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $fixtureDir 'implementation\v2\core') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $fixtureDir 'docs\README.md'), "# Doc`n", $utf8Strict)
+    [System.IO.File]::WriteAllText((Join-Path $fixtureDir 'implementation\v2\core\base.js'), "// base`n", $utf8Strict)
+    git add -A
+    git commit -q -m "base"
+    $baseSha = (git rev-parse HEAD).Trim()
+
+    # Case 1: Clean doc-only commit
+    [System.IO.File]::WriteAllText((Join-Path $fixtureDir 'docs\README.md'), "# Doc v2`n", $utf8Strict)
+    git add docs/README.md
+    git commit -q -m "doc only"
+    $c1 = Get-ImplChangeSummary $fixtureDir $baseSha
+    $results += [pscustomobject]@{ Case = '1_clean_doc_only'; Pass = ($c1.TotalCount -eq 0); Committed = $c1.CommittedCount; Uncommitted = $c1.UncommittedCount }
+
+    # Case 2: Committed Add under implementation/
+    [System.IO.File]::WriteAllText((Join-Path $fixtureDir 'implementation\v2\core\added.js'), "// added`n", $utf8Strict)
+    git add implementation/v2/core/added.js
+    git commit -q -m "add impl"
+    $c2 = Get-ImplChangeSummary $fixtureDir $baseSha
+    $results += [pscustomobject]@{ Case = '2_committed_add'; Pass = ($c2.CommittedCount -eq 1 -and ($c2.CommittedLines -join ';') -match '^A\s+'); Committed = $c2.CommittedCount; Uncommitted = $c2.UncommittedCount }
+
+    # Case 3: Committed Modify under implementation/
+    [System.IO.File]::WriteAllText((Join-Path $fixtureDir 'implementation\v2\core\base.js'), "// modified`n", $utf8Strict)
+    git add implementation/v2/core/base.js
+    git commit -q -m "modify impl"
+    $c3 = Get-ImplChangeSummary $fixtureDir $baseSha
+    $results += [pscustomobject]@{ Case = '3_committed_modify'; Pass = ($c3.CommittedCount -eq 2 -and ($c3.CommittedLines -join ';') -match 'M\s+implementation/v2/core/base\.js'); Committed = $c3.CommittedCount; Uncommitted = $c3.UncommittedCount }
+
+    # Case 4: Committed Rename under implementation/
+    git mv implementation/v2/core/added.js implementation/v2/core/renamed.js
+    git commit -q -m "rename impl"
+    $b3 = (git rev-parse HEAD~1).Trim()
+    $c4 = Get-ImplChangeSummary $fixtureDir $b3
+    $results += [pscustomobject]@{ Case = '4_committed_rename'; Pass = ($c4.CommittedCount -eq 1 -and ($c4.CommittedLines -join ';') -match '^R\d*\s+'); Committed = $c4.CommittedCount; Uncommitted = $c4.UncommittedCount }
+
+    # Case 5: Committed Delete under implementation/
+    git rm -q implementation/v2/core/renamed.js
+    git commit -q -m "delete impl"
+    $b4 = (git rev-parse HEAD~1).Trim()
+    $c5 = Get-ImplChangeSummary $fixtureDir $b4
+    $results += [pscustomobject]@{ Case = '5_committed_delete'; Pass = ($c5.CommittedCount -eq 1 -and ($c5.CommittedLines -join ';') -match '^D\s+'); Committed = $c5.CommittedCount; Uncommitted = $c5.UncommittedCount }
+
+    # Case 6: Uncommitted change under implementation/
+    [System.IO.File]::WriteAllText((Join-Path $fixtureDir 'implementation\v2\core\untracked.js'), "// dirty`n", $utf8Strict)
+    $c6 = Get-ImplChangeSummary $fixtureDir $baseSha
+    $results += [pscustomobject]@{ Case = '6_uncommitted_impl'; Pass = ($c6.UncommittedCount -eq 1 -and $c6.TotalCount -ge 1); Committed = $c6.CommittedCount; Uncommitted = $c6.UncommittedCount }
+  } finally {
+    Pop-Location -ErrorAction SilentlyContinue
+    if (Test-Path $fixtureDir) { Remove-Item -Path $fixtureDir -Recurse -Force }
+  }
+
+  $allSelfOk = (($results | Where-Object { -not $_.Pass }).Count -eq 0)
+  Write-Host "MODE=SelfTest"
+  Write-Host "SCRIPT_SHA256=$scriptSha256"
+  foreach ($r in $results) {
+    Write-Host "SELFTEST_$($r.Case)=$($r.Pass) (Committed=$($r.Committed), Uncommitted=$($r.Uncommitted))"
+  }
+  Write-Host "SELFTEST_ALL_PASSED=$allSelfOk"
+  if (-not $allSelfOk) { exit 1 }
+  exit 0
+}
+
+Set-Location $RepoRoot
+
 $headSha = (git rev-parse HEAD).Trim()
 $originMainSha = (git rev-parse origin/main).Trim()
 $branchName = (git rev-parse --abbrev-ref HEAD).Trim()
-$statusLines = @(git status --short)
-$implChanges = @(git status --short -- implementation/)
+$statusLines = @(git status --short | Where-Object { $_ -and $_.Trim().Length -gt 0 })
 
-$p1SpecPath = Join-Path $repoRoot 'docs\planning\phases\PHASE-1-SPEC.md'
-$p2SpecPath = Join-Path $repoRoot 'docs\planning\phases\PHASE-2-SPEC.md'
-$decLogPath = Join-Path $repoRoot 'docs\decisions\DECISION-LOG.md'
-$adrIdxPath = Join-Path $repoRoot 'docs\decisions\ADR-INDEX.md'
+$implSummary = Get-ImplChangeSummary $RepoRoot $BaselineSha
+$implAuditSummary = Get-ImplChangeSummary $RepoRoot $AuditBaselineSha
+
+$p1SpecPath = Join-Path $RepoRoot 'docs\planning\phases\PHASE-1-SPEC.md'
+$p2SpecPath = Join-Path $RepoRoot 'docs\planning\phases\PHASE-2-SPEC.md'
+$decLogPath = Join-Path $RepoRoot 'docs\decisions\DECISION-LOG.md'
+$adrIdxPath = Join-Path $RepoRoot 'docs\decisions\ADR-INDEX.md'
 
 $p1Text = Read-StrictUtf8 $p1SpecPath
 $p2Text = Read-StrictUtf8 $p2SpecPath
@@ -134,15 +227,16 @@ $citedAdrs = @(([regex]'ADR-\d{3}').Matches($p1Text) | ForEach-Object { $_.Value
 $missingDecs = @($citedDecs | Where-Object { $decText -notmatch [regex]::Escape($_) })
 $missingAdrs = @($citedAdrs | Where-Object { $adrText -notmatch [regex]::Escape($_) })
 
-# 9. Markdown links & UTF-8 / mojibake across active docs + audit reports
+# 9. Markdown links & UTF-8 / mojibake across active docs + audit/remediation/closure reports
 $targets = @()
-$targets += Get-ChildItem -Path (Join-Path $repoRoot 'docs') -Recurse -Filter *.md | Where-Object { $_.FullName -notmatch '\\docs\\archive\\' }
+$targets += Get-ChildItem -Path (Join-Path $RepoRoot 'docs') -Recurse -Filter *.md | Where-Object { $_.FullName -notmatch '\\docs\\archive\\' }
 foreach ($rep in @(
   'reports\GOV-PHASE-1-FINAL-SPECIFICATION-AUDIT-REPORT.md',
   'reports\GOV-PHASE-1-FINAL-AUDIT-REMEDIATION-01-REPORT.md',
+  'reports\GOV-PHASE-1-FINAL-AUDIT-CLOSURE-01-REPORT.md',
   'reports\p1\GOV-P1-0-FEASIBILITY-REPORT.md'
 )) {
-  $rp = Join-Path $repoRoot $rep
+  $rp = Join-Path $RepoRoot $rep
   if (Test-Path $rp) { $targets += Get-Item $rp }
 }
 
@@ -166,16 +260,15 @@ foreach ($f in $targets) {
     if ($rel -match '^(https?:|mailto:|file:)') { continue }
     $resolved = [System.IO.Path]::GetFullPath((Join-Path $f.DirectoryName $rel))
     if (-not (Test-Path $resolved)) {
-      $brokenLinks += "$($f.FullName.Replace($repoRoot + '\','')) -> $rel"
+      $brokenLinks += "$($f.FullName.Replace($RepoRoot + '\','')) -> $rel"
     }
   }
 }
 
 $brokerStateExists = Test-Path 'C:\PROJECT\Governance\implementation\broker\state'
 $brokerTestExists = Test-Path 'C:\PROJECT\broker-test'
-$scriptSha256 = (Get-FileHash -Path $MyInvocation.MyCommand.Path -Algorithm SHA256).Hash.ToLowerInvariant()
 $timestampTz = [DateTimeOffset]::Now.ToString('yyyy-MM-ddTHH:mm:ss.fffffffzzz')
-$commandExecuted = "powershell -NoProfile -ExecutionPolicy Bypass -File .\reports\evidence\gov-phase-1-final-spec-audit\verify-phase-1-spec-audit.ps1 -Mode $Mode" + $(if ($WriteEvidence) { " -WriteEvidence -EvidencePrefix $EvidencePrefix" } else { "" })
+$commandExecuted = "powershell -NoProfile -ExecutionPolicy Bypass -File .\reports\evidence\gov-phase-1-final-spec-audit\verify-phase-1-spec-audit.ps1 -Mode $Mode" + $(if (-not [string]::IsNullOrWhiteSpace($ExternalOutputDir)) { " -ExternalOutputDir `"$ExternalOutputDir`"" } else { "" })
 
 $headEqualsOriginMain = ($headSha -eq $originMainSha)
 $workingTreeClean = ($statusLines.Count -eq 0)
@@ -202,7 +295,8 @@ $allPassed = (
   ($brokenLinks.Count -eq 0) -and
   ($utf8Errors.Count -eq 0) -and
   ($mojibake.Count -eq 0) -and
-  ($implChanges.Count -eq 0) -and
+  ($implSummary.TotalCount -eq 0) -and
+  ($implAuditSummary.TotalCount -eq 0) -and
   $brokerStateExists -and
   $brokerTestExists -and
   $postPushOk
@@ -217,7 +311,10 @@ $summaryLines = @(
   "TIMESTAMP=$timestampTz",
   "COMMAND=$commandExecuted",
   "SCRIPT_SHA256=$scriptSha256",
+  "AUDIT_BASELINE_SHA=$AuditBaselineSha",
   "BASELINE_SHA=$BaselineSha",
+  "REMEDIATION_C1_SHA=$RemediationC1Sha",
+  "REMEDIATION_C2_SHA=$RemediationC2Sha",
   "HEAD_SHA=$headSha",
   "ORIGIN_MAIN=$originMainSha",
   "HEAD_EQUALS_ORIGIN_MAIN=$headEqualsOriginMain",
@@ -240,14 +337,20 @@ $summaryLines = @(
   "BROKEN_LINKS=$($brokenLinks.Count)",
   "UTF8_ERRORS=$($utf8Errors.Count)",
   "MOJIBAKE=$($mojibake.Count)",
-  "IMPL_CHANGES=$($implChanges.Count)",
+  "COMMITTED_IMPL_CHANGES=$($implSummary.CommittedCount)",
+  "COMMITTED_IMPL_CHANGES_FROM_AUDIT_BASE=$($implAuditSummary.CommittedCount)",
+  "UNCOMMITTED_IMPL_CHANGES=$($implSummary.UncommittedCount)",
+  "IMPL_CHANGES=$($implSummary.TotalCount)",
   "BROKER_STATE_EXISTS=$brokerStateExists",
   "BROKER_TEST_EXISTS=$brokerTestExists",
   "EXIT_CODE=$exitCode",
   "ALL_PASSED=$allPassed"
 )
 
-if ($WriteEvidence -or ($Mode -eq 'PreCommit')) {
+if (-not [string]::IsNullOrWhiteSpace($ExternalOutputDir)) {
+  if (-not (Test-Path $ExternalOutputDir)) { New-Item -ItemType Directory -Path $ExternalOutputDir -Force | Out-Null }
+  $extJsonPath = Join-Path $ExternalOutputDir 'closure-01-postpush-evidence.json'
+  $extLogPath = Join-Path $ExternalOutputDir 'closure-01-postpush-log.txt'
   $payload = [ordered]@{
     repository = 'thangnx-mc/Governance'
     branch = $branchName
@@ -255,7 +358,10 @@ if ($WriteEvidence -or ($Mode -eq 'PreCommit')) {
     timestampWithTimezone = $timestampTz
     commandExecuted = $commandExecuted
     scriptSha256 = $scriptSha256
-    baselineSha = $BaselineSha
+    auditBaselineSha = $AuditBaselineSha
+    remediationBaselineSha = $BaselineSha
+    remediationC1Sha = $RemediationC1Sha
+    remediationC2Sha = $RemediationC2Sha
     headSha = $headSha
     originMain = $originMainSha
     headEqualsOriginMain = $headEqualsOriginMain
@@ -277,18 +383,21 @@ if ($WriteEvidence -or ($Mode -eq 'PreCommit')) {
     brokenLinks = $brokenLinks
     utf8Errors = $utf8Errors
     mojibake = $mojibake
-    implChangesCount = $implChanges.Count
+    committedImplChanges = $implSummary.CommittedCount
+    committedImplChangesFromAuditBase = $implAuditSummary.CommittedCount
+    uncommittedImplChanges = $implSummary.UncommittedCount
+    implChangesTotal = $implSummary.TotalCount
     brokerStateExists = $brokerStateExists
     brokerTestExists = $brokerTestExists
     exitCode = $exitCode
     allPassed = $allPassed
     limitations = @(
-      'Git status cannot cryptographically prove non-modification of gitignored implementation/broker/state/ or out-of-repo C:\PROJECT\broker-test.',
-      'A committed PostPush evidence file can verify the pushed remediation commit SHA prior to the evidence commit; a subsequent read-only PostPush run verifies the final HEAD.'
+      'Git cannot cryptographically prove non-modification of gitignored implementation/broker/state/ or out-of-repo C:\PROJECT\broker-test.',
+      'This PostPush evidence is stored externally outside the Git repository so no self-referential evidence commit is created.'
     )
   }
-  [System.IO.File]::WriteAllText($evidenceJsonPath, ($payload | ConvertTo-Json -Depth 5), $utf8Strict)
-  [System.IO.File]::WriteAllLines($evidenceLogPath, $summaryLines, $utf8Strict)
+  [System.IO.File]::WriteAllText($extJsonPath, ($payload | ConvertTo-Json -Depth 5), $utf8Strict)
+  [System.IO.File]::WriteAllLines($extLogPath, $summaryLines, $utf8Strict)
 }
 
 $summaryLines | ForEach-Object { Write-Host $_ }
