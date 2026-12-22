@@ -4,7 +4,7 @@
 **Purpose:** Canonical operational specification for Phase-Based Autonomous Execution with Orchestrator + Executor role separation, Phase-end-only remote Git pushes, and independent Phase review.  
 **Status:** `AUTHORITATIVE`  
 **Authority:** `DEC-019`, `ADR-016`  
-**Last Updated:** `2026-12-22`
+**Last Updated:** `2026-12-23`
 
 ---
 
@@ -19,7 +19,7 @@ This specification governs **development-time execution** using the authorized A
 ## 2. Status and Authority
 
 - **Status:** `AUTHORITATIVE` (Owner-approved via `DEC-019`, `ADR-016`).
-- **Scope:** All Governance development phases (`P1`–`P4`) and documentation/engineering work under `C:\PROJECT\Governance`.
+- **Scope & Naming (`ADR-019`, `DEC-020`):** All Governance development phases use **numeric-only Major Phase identifiers** (`Phase 1`, `Phase 2`, `Phase 3`, `Phase 4`) under `C:\PROJECT\Governance`. Alphabetic Major Phase identifiers are prohibited; internal task IDs (`GOV-P1-4`, `GOV-P2-1..7`) remain inside Phase specifications for traceability only.
 - **Binding Executor Rule:** **Antigravity Desktop Agent** remains the sole authorized development Executor until the Governance application reaches its basic officially accepted release (`ADR-002`, `DEC-002`). Do not replace it with Antigravity CLI.
 
 ---

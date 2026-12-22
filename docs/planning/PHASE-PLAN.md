@@ -2,11 +2,11 @@
 
 **Owner:** Project Owner  
 **Purpose:** Authoritative phase breakdown, ordered MVP and proposed `P2` tasks, dependencies, verification status, and traceable hierarchy of nested research/prototype plans aligned with [Roadmap](ROADMAP.md).  
-**Status:** `AUTHORITATIVE — P1 ACTIVE (GOV-P1-0 EXECUTED: UNKNOWN — PENDING REVIEW & OWNER ACCEPTANCE) / P2 ON HOLD`  
-**Last Updated:** `2026-12-22`
+**Status:** `AUTHORITATIVE — PHASE 1 ACTIVE (GOV-P1-0 ACCEPTED VIA DEC-020; GOV-P1-4 PROPOSED) / PHASE 2 ON HOLD (DEC-013)`  
+**Last Updated:** `2026-12-23`
 
 > [!NOTE]
-> **Operating Model (`DEC-019`, `ADR-016`):** Major Phases are the primary unit of Owner approval and independent Architect review ([Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md)). `GOV-PROCESS-REFORM-01` (`8cc2484005ff97ad827f9deba0c186d389258b99`) and `GOV-PHASE-PLAN-RESTRUCTURE-01` deliverables are **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`**. Consolidated future Major-Phase Specifications live under `docs/planning/phases/` and remain **`PROPOSED / NOT AUTHORIZED`** (or **`ON HOLD`** per `DEC-013`) until explicitly approved by the Owner.
+> **Operating Model (`DEC-019`, `DEC-020`, `ADR-016`, `ADR-019`):** Major Phases are the primary unit of Owner approval and independent Architect review ([Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md)) and use **numeric-only Major Phase identifiers** (`Phase 1`, `Phase 2`, `Phase 3`, `Phase 4`). Consolidated Phase specifications live under `docs/planning/phases/` (`PHASE-1-SPEC.md`, `PHASE-2-SPEC.md`) and remain **`PROPOSED / NOT AUTHORIZED`** (or **`ON HOLD`** per `DEC-013`) until explicitly approved by the Owner.
 
 ---
 
@@ -14,20 +14,14 @@
 
 | Major Phase | Scope & Consolidated Items | Dependencies | Specification | Authorization & Current State |
 |---|---|---|---|---|
-| **P0 / P0-C1** | Reset, Workspace Audit & Canonical Docs (`GOV-RESET-P0`, `GOV-RESET-P0-C1/R1/R2`) | — | Section 1 below | **`OWNER APPROVED & CLOSED`** (`b111a67`..`dc78c64`) |
-| **P1 (Core & Desktop MVP)** | `GOV-P1-1` (Core), `P1-2` (Evidence), `P1-3` (Stdio MCP), `CUA-INTEGRATION-01`, `P1-5` (Desktop MVP) | `P0` | Section 2 below | **`OWNER ACCEPTED & CLOSED`** (`DEC-016`, `ac48638`) |
-| **PHASE-P1-CLOSE** | `GOV-P1-0` (`4dd7796` `UNKNOWN`) resolution, `GOV-P1-4` (ChatGPT Web tunnel/fallback + E2E), & `P1` Exit Closure | `P1` Core/Desktop (`DEC-016`), Owner `P1-0` resolution | [PHASE-P1-CLOSE-SPEC.md](phases/PHASE-P1-CLOSE-SPEC.md) | **`PROPOSED — NOT AUTHORIZED`** *(P1 Exit remains `INCOMPLETE`)* |
-| **PHASE-P1B** | Desktop Direct-Launch Fast Startup, Lazy Modules & Benchmark Instrumentation (consolidates `GOV-P1-5-FAST-STARTUP-SPEC.md` `R6` + R6/R7 findings; no separate `R7` task) | `GOV-P1-5` (`DEC-016`), Owner timeout/threshold decisions | [PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md](phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md) | **`PROPOSED — NOT AUTHORIZED`** *(Pending Owner timeout & threshold gate)* |
-| **PHASE-P2A** | Assistant Core (`P2-1`), `Command Contract v1` (`P2-2`), On-Demand Model Runtime (`P2-3`), Production Resource Admission (`P2-4`) | `P1` gate, `DEC-013` hold lifted, `Phase B` closure, `REC-001/002/004` | [PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md](phases/PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md) | **`ON HOLD — NOT AUTHORIZED`** (`DEC-013`) |
-| **PHASE-P2B** | Desktop Chat UI (`P2-5`), Telegram Long-Polling (`P2-6`), Empirical Local Benchmark Calibration (`P2-7`) | `PHASE-P2A` accepted, `DEC-013` hold lifted, `REC-003` | [PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md](phases/PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md) | **`ON HOLD — NOT AUTHORIZED`** (`DEC-013`) |
-| **PHASE-P2C** | Governance Runtime `Orchestrator + Executor` Foundation Under Authoritative Core Control Plane (`ADR-017`) | `P1` Core, `PHASE-P2A` (or Owner slice), `DEC-013` lifted | [PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md](phases/PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md) | **`PROPOSED — NOT AUTHORIZED`** |
-| **P3** | Token, Context, Quota & Cost Telemetry | `P2` Assistant/Runtime foundation | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`) |
-| **P4** | Policy Automation & Optional Wakeup-Only Notification Extension | `P3`, explicit Owner policy approval | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`) |
+| **Phase 0** | Reset, Workspace Audit & Canonical Docs (`GOV-RESET-P0`, `GOV-RESET-P0-C1/R1/R2`) | — | Section 1 below | **`OWNER APPROVED & CLOSED`** (`b111a67`..`dc78c64`) |
+| **Phase 1** | **Core & Desktop MVP Completion:** Accepted foundation (`GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` `DEC-016`, `GOV-P1-0` `DEC-020`) + remaining `GOV-P1-4` HTTPS custom MCP, security/E2E & `P1` Exit | `Phase 0`; `GOV-P1-0` accepted (`DEC-020`) | [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) | **`ACTIVE: Foundation & P1-0 OWNER ACCEPTED; Remaining Phase 1 (GOV-P1-4 & P1 Exit) PROPOSED — NOT AUTHORIZED`** |
+| **Phase 2** | **Desktop Hardening & Assistant Runtime:** Consolidates `GOV-P1-5-FAST-STARTUP` (`R6`), Assistant Core (`GOV-P2-1`), `Command Contract v1` (`P2-2`), on-demand runtime (`P2-3`), Resource Admission (`P2-4`), Desktop Chat UI (`P2-5`), Telegram (`P2-6`), live calibration (`P2-7`), & runtime `Orchestrator + Executor` (`ADR-017`) | `Phase 1` Exit (`DEC-015`), `DEC-013` hold lifted, `Phase B` closure, `REC-001`–`REC-004`, `WP-2.1` timeout/threshold gate | [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md) | **`ON HOLD — PROPOSED / NOT AUTHORIZED`** (`DEC-013`) |
+| **Phase 3** | **Resource, Token, Context, Quota & Cost Intelligence** | `Phase 2` consolidated runtime | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`) |
+| **Phase 4** | **Policy Automation & Optional Wakeup-Only Notification Extension** | `Phase 3`, explicit Owner policy approval | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`, `DEC-011`) |
 
 > [!NOTE]
-> **Technical Independence vs. `DEC-015` Governance Execution Ordering (`[FACT]`):**
-> 1. **Technical Dependency:** `PHASE-P1B` modifies only Desktop UI/startup instrumentation (`WorkspaceViewModel.cs`, `MainWindow.xaml.cs`, `App.xaml.cs`, `WorkspaceViewModelTests.cs`) and has **no technical dependency** on `PHASE-P1-CLOSE` (`GOV-P1-0`/`GOV-P1-4`/MCP tunnel).
-> 2. **Governance / Execution Ordering (`DEC-015`):** `DEC-015` directs completing `P1` strictly in Phase Plan order (`GOV-P1-5` → `GOV-P1-0`/`GOV-P1-4` → `P1` Exit Review, with no reordering or bypassing dependencies) and does **not** explicitly permit `PHASE-P1B` to execute before `P1` Exit is completed. Technical independence does not override `DEC-015`. Therefore, `DEC-015` order is preserved (`PHASE-P1-CLOSE` / `P1` Exit first), and executing `PHASE-P1B` before `P1` Exit is **`PENDING EXPLICIT OWNER DECISION`**. Both Phases remain **`PROPOSED — NOT AUTHORIZED`**.
+> **`DEC-015` Execution Order & `GOV-P1-0` Reconciliation (`DEC-020`):** `DEC-015` directs completing `Phase 1` (`P1`) in Phase Plan order (`GOV-P1-5` → `GOV-P1-0`/`GOV-P1-4` → `P1` Exit Review) before `Phase 2` begins. With `GOV-P1-0` resolved (`FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`) and `GOV-P1-4` consolidated into [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md), `Phase 1` completion remains the next ordered Major Phase ahead of `Phase 2` (`ON HOLD` per `DEC-013`). Superseded alphabetic specs (`PHASE-P1-CLOSE`, `PHASE-P1B`, `PHASE-P2A`/`P2B`/`P2C`) are archived under [docs/archive/superseded-phase-specs/](../archive/superseded-phase-specs/README.md).
 
 ---
 

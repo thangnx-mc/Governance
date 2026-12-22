@@ -1,9 +1,9 @@
 # GOV-P1-0 — ChatGPT Workspace & OpenAI Platform Tunnel Feasibility Task Specification
 
 **Task ID:** `GOV-P1-0`  
-**Revision:** `R3` (`2026-12-20`, baseline `c3455ed368edf93168a7170f696d0e36f094d107` via `GOV-P1-0-SPEC-R3`)  
-**Phase:** `P1 — MVP Architecture & Vertical Slice`  
-**Status:** **`OWNER APPROVED — EXECUTION AUTHORIZED`** *(Feasibility check only per `DEC-017`; does **NOT** authorize `GOV-P1-4`; `R3` executed at `4dd7796` with outcome `UNKNOWN`)*  
+**Revision:** `R4` (`2026-12-23`, reconciled under `DEC-020` / `GOV-PHASE-PLAN-REBASELINE-01`; `R3` execution preserved at `4dd7796`)  
+**Phase:** `Phase 1 — Core & Desktop MVP Completion`  
+**Status:** **`FEASIBILITY APPROVED — OWNER ACCEPTED`** *(Resolved via `DEC-020`; `GOV-P1-4` is consolidated into [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) and awaits explicit `Phase 1` authorization)*  
 **Prepared Under:** `GOV-STATUS-SYNC-03` (`2026-12-20`)  
 **Prerequisite Satisfied:** `GOV-P1-R6` (`0e8f6f5`, `OWNER APPROVED`), `GOV-P1-5` (`ac48638`, `OWNER ACCEPTED & CLOSED` via `DEC-016`)  
 **Gates:** **`GOV-P1-4` ONLY** (ChatGPT Web ↔ Governance MCP Gateway connectivity & live E2E)
@@ -37,7 +37,7 @@ Every check (`P1-0-A` through `P1-0-D`, and sub-checks where split) MUST be assi
 | **`PASS`** | Positively verified supported/compatible. | Must record `observedAtUtc` and non-secret supporting observation. |
 | **`FAIL` / `BLOCKED`** | Positively verified prerequisite failure or unsupported capability. | Must record `observedAtUtc` and positive evidence showing the capability/asset is unavailable or denied. |
 | **`UNKNOWN`** | Applicable check was attempted or remains required, but evidence is insufficient or cannot distinguish unsupported from unverified. | Fails closed. Must **never** be converted into `FAIL`/`BLOCKED` or `NOT_APPLICABLE`. |
-| **`NOT_APPLICABLE`** | Check is legitimately unnecessary because an earlier positively confirmed `FAIL` / `BLOCKED` result makes that branch irrelevant. | Permitted **only** when `supersededByCheckId` (referencing the earlier confirmed `FAIL`/`BLOCKED` check) and `notApplicableReason` are explicitly recorded. Must **never** be used to conceal an unperformed but still applicable check. If a check was actually performed before/independently, preserve its original observed evidence and `observedAtUtc` rather than overwriting it with `NOT_APPLICABLE`. |
+| **`NOT_APPLICABLE`** | Check is legitimately unnecessary because either (a) an earlier positively confirmed `FAIL` / `BLOCKED` result makes that branch irrelevant, **or (b)** an explicit Owner-approved architecture selection (`DEC-020`, `ADR-018`) removes that branch as a mandatory design prerequisite. | Permitted **only** when `supersededByCheckId` (referencing the earlier confirmed `FAIL`/`BLOCKED` check or Owner decision such as `DEC-020`) and `notApplicableReason` are explicitly recorded. Must **never** be used to conceal an unperformed check outside an explicit Owner architecture decision. Historical observed evidence and `observedAtUtc` remain preserved intact. |
 
 ---
 
@@ -109,3 +109,4 @@ Evaluate the overall `GOV-P1-0` outcome strictly in the following precedence ord
 | `R1` | `2026-12-20` | `e586308` | `GOV-P1-0-SPEC-R1`: Separated `Plugins → Add custom MCP server` flow from optional legacy Developer Mode (`P1-0-B`); separated Tunnel `Read + Manage` vs `Read + Use` by principal/role category plus workspace association (`P1-0-C`); replaced `Is64BitOperatingSystem` with `RuntimeInformation.OSArchitecture` compared against official `tunnel-client` release assets (`P1-0-D`); reconciled Section 3 outcome criteria. |
 | `R2` | `2026-12-20` | `05384d2` | `GOV-P1-0-SPEC-R2`: Separated OpenAI Tunnel availability, ChatGPT custom MCP HTTPS availability, and P1-4 fallback operational readiness; renamed `PASS_HTTPS_FALLBACK_ONLY` to `HTTPS_FALLBACK_CANDIDATE` (eligibility for P1-4 validation only, requiring positive custom MCP + HTTPS + Owner fallback selection + zero `UNKNOWN`-as-negative); split tunnel-specific connectivity (`P1-0-D`) from P1-4 fallback endpoint deployment/DNS/TLS/OAuth/E2E checks; preserved fail-closed `UNKNOWN` acceptance criteria. |
 | `R3` | `2026-12-20` | `c3455ed` | `GOV-P1-0-SPEC-R3`: Defined explicit check-level states (`PASS`, `FAIL`/`BLOCKED`, `UNKNOWN`, `NOT_APPLICABLE`), `supersededByCheckId`/`notApplicableReason` rules, deterministic Section 3.1 outcome precedence (`BLOCKED` → `PASS` → `HTTPS_FALLBACK_CANDIDATE` → `UNKNOWN`), 5 normative classification examples (Section 3.2), and per-check report schema (Section 6). |
+| `R4` | `2026-12-23` | `863019e` | `GOV-PHASE-PLAN-REBASELINE-01`: Updated `NOT_APPLICABLE` rules to allow explicit Owner-approved architecture selection (`DEC-020`, `ADR-018`: ChatGPT subscription-tier independence & OpenAI Secure MCP Tunnel optionality) and recorded overall status `FEASIBILITY APPROVED — OWNER ACCEPTED` (preserving `R3` historical evidence). |

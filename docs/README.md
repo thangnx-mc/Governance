@@ -3,7 +3,7 @@
 **Owner:** Project Owner  
 **Purpose:** Authoritative documentation index and source-of-truth rules for the Governance Personal AI Operations Platform.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-22`
+**Last Updated:** `2026-12-23`
 
 ---
 
@@ -42,16 +42,14 @@
 - [Roadmap](planning/ROADMAP.md) — Long-term strategic phases from Reset (`P0`) to Personal AI Operations Platform.
 - [Phase Plan](planning/PHASE-PLAN.md) — Current phase breakdown, entry/exit criteria, dependencies, and traceable nested-plan hierarchy.
 - [Future Implementation Backlog](planning/FUTURE-IMPLEMENTATION-BACKLOG.md) — Proposed backlog items, R6/R7 fast-startup reconciliations, unresolved decisions, and Phase consolidation plan (`PROPOSED — NOT AUTHORIZED`).
-- **Consolidated Major-Phase Specifications (`docs/planning/phases/` — All `PROPOSED / ON HOLD — NOT AUTHORIZED`):**
-  - [PHASE-P1-CLOSE-SPEC.md](planning/phases/PHASE-P1-CLOSE-SPEC.md) — `GOV-P1-0` resolution, `GOV-P1-4` external connectivity & `P1` Exit Closure ([Execution Handoff](planning/phases/PHASE-P1-CLOSE-EXECUTION-HANDOFF.md)).
-  - [PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md](planning/phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md) — Direct-Launch Fast Startup & Lazy Workspace (consolidates `R6` + R6/R7 findings).
-  - [PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md](planning/phases/PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md) — Assistant Core, `Command Contract v1`, Runtime & Resource Admission (`ON HOLD`).
-  - [PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md](planning/phases/PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md) — Desktop Chat UI, Telegram Long-Polling & Live Calibration (`ON HOLD`).
-  - [PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md](planning/phases/PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md) — Runtime `Orchestrator + Executor` Foundation Under Core Control Plane (`ADR-017`).
-- [GOV-P1-0 Feasibility Task Specification](planning/GOV-P1-0-TASK-SPEC.md) — Bounded pre-implementation ChatGPT/Platform Org feasibility gate specification (`R3 OWNER APPROVED — EXECUTION AUTHORIZED`, `DEC-017`; feasibility check only, does not authorize `GOV-P1-4`).
-- [GOV-P1-5 Fast Startup Specification](planning/GOV-P1-5-FAST-STARTUP-SPEC.md) — Bounded Direct Launch & Fast Workspace implementation & benchmark specification (`R6` frozen baseline; R6/R7 findings consolidated in `FUTURE-IMPLEMENTATION-BACKLOG.md`, `DEC-018`/`DEC-019`).
-- [ADR Index](decisions/ADR-INDEX.md) — Index of binding Architecture Decision Records (`ADR-001`–`ADR-017`).
-- [Decision Log](decisions/DECISION-LOG.md) — Chronological Owner-approved decisions (`DEC-001`–`DEC-019`), pending items, and unapproved Architect recommendations.
+- **Consolidated Numeric Major Phase Specifications (`docs/planning/phases/` — `ADR-019`, `DEC-020`):**
+  - [PHASE-1-SPEC.md](planning/phases/PHASE-1-SPEC.md) — `Phase 1: Core & Desktop MVP Completion` (consolidates `GOV-P1-4` HTTPS custom MCP & `P1` Exit; `PROPOSED — NOT AUTHORIZED`).
+  - [PHASE-2-SPEC.md](planning/phases/PHASE-2-SPEC.md) — `Phase 2: Desktop Hardening & Assistant Runtime` (consolidates `GOV-P1-5-FAST-STARTUP`, `GOV-P2-1`–`GOV-P2-7`, & `ADR-017` runtime `Orchestrator + Executor`; `ON HOLD — NOT AUTHORIZED` per `DEC-013`).
+  - [Superseded Alphabetic Phase Specs Archive](archive/superseded-phase-specs/README.md) — Archived historical `PHASE-P1-CLOSE`/`P1B`/`P2A`/`P2B`/`P2C` specs (`SUPERSEDED`).
+- [GOV-P1-0 Feasibility Task Specification](planning/GOV-P1-0-TASK-SPEC.md) — Bounded ChatGPT/MCP feasibility specification (`R4`: `FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`).
+- [GOV-P1-5 Fast Startup Specification](planning/GOV-P1-5-FAST-STARTUP-SPEC.md) — Bounded Direct Launch & Fast Workspace specification (`R6` frozen baseline; consolidated into [PHASE-2-SPEC.md](planning/phases/PHASE-2-SPEC.md)).
+- [ADR Index](decisions/ADR-INDEX.md) — Index of binding Architecture Decision Records (`ADR-001`–`ADR-019`).
+- [Decision Log](decisions/DECISION-LOG.md) — Chronological Owner-approved decisions (`DEC-001`–`DEC-020`), pending items, and unapproved Architect recommendations.
 
 ### Reset & Legacy Reference (`GOV-RESET-P0` / `GOV-RESET-P0-C1`)
 - [Complete Workspace Inventory](reset/COMPLETE-WORKSPACE-INVENTORY.md) & [WORKSPACE-INVENTORY.json](reset/WORKSPACE-INVENTORY.json) — Full file/folder classification manifest (`C:\PROJECT\Governance`, `broker-test`, `%LOCALAPPDATA%\Governance`).
@@ -69,7 +67,7 @@
 - [GOV-P2-3 Prototype Plan](../reports/research/GOV-P2-3-PROTOTYPE-PLAN.md) — Approved bounded Hermes sidecar prototype & 7-category Resource Admission Controller design (`R1`).
 - [GOV-P2-3 Phase A Report](../reports/research/GOV-P2-3-PHASE-A-REPORT.md) — Resource Telemetry, Admission Controller & Windows Job Object Supervisor (`R1`–`R3`, `OWNER APPROVED`).
 - [GOV-P2-3 Phase B Report](../reports/research/GOV-P2-3-PHASE-B-REPORT.md) — Locked-down Hermes sidecar prototype, security/ACL/isolation tests, and native-loop pivot recommendation (`R1`–`R4`, `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL`).
-- [GOV-P1-0 Feasibility Report](../reports/p1/GOV-P1-0-FEASIBILITY-REPORT.md) — Bounded `GOV-P1-0` (`R3`) feasibility execution (`P1-0-D` `OSArchitecture=X64` & `443` `PASS`; `P1-0-A..C` `UNKNOWN`, fail-closed outcome `UNKNOWN`, `PENDING REVIEW & OWNER ACCEPTANCE`).
+- [GOV-P1-0 Feasibility Report](../reports/p1/GOV-P1-0-FEASIBILITY-REPORT.md) — Bounded `GOV-P1-0` (`R3`) execution + `2026-12-23` Owner acceptance (`DEC-020`: `FEASIBILITY APPROVED — OWNER ACCEPTED`, Free-account custom HTTPS MCP verified).
 - [GOV-P1-5 Native Desktop MVP Report](../reports/p1/GOV-P1-5-NATIVE-DESKTOP-MVP-REPORT.md) — `.NET 10` WPF Desktop MVP acceptance, background-only CUA verification (`R3`/`R6`/`R7`), two-phase installer hardening (`R4`/`R5`), and controlled-workspace test consolidation (`R8`–`R11`, `OWNER ACCEPTED & CLOSED` via `DEC-016`).
 - [GOV-DOC-SYNC-01 Reconciliation Report](../reports/GOV-DOC-SYNC-01-RECONCILIATION-REPORT.md) — Comprehensive documentation audit and plan synchronization report (`OWNER APPROVED`, `6ed33a2`, `DEC-012`).
 - [GOV-STATUS-SYNC-03 Reconciliation Report](../reports/GOV-STATUS-SYNC-03-RECONCILIATION-REPORT.md) — Canonical documentation synchronization recording `GOV-P1-5` Owner acceptance (`DEC-016`) and preparing `GOV-P1-0` (`PENDING REVIEW & OWNER APPROVAL`).
@@ -80,4 +78,5 @@
 - [GOV-PHASE-PLAN-RESTRUCTURE-01 Phase Completion Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-COMPLETION-REPORT.md) — Consolidated completion report with requirement-to-result traceability matrix (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
 - [GOV-PHASE-PLAN-RESTRUCTURE-01-R2 Evidence Completeness Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R2-COMPLETION-REPORT.md) — `R2` evidence completeness, protected-state limitation, and `P1-CLOSE`/`P1B` independence remediation (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
 - [GOV-PHASE-PLAN-RESTRUCTURE-01-R3 Final Remediation Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R3-COMPLETION-REPORT.md) — `R3` `DEC-015` ordering, reproducible verification script, and Tier 5 canonical path remediation (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
-- [GOV-PHASE-PLAN-RESTRUCTURE-01-R4 & P1-CLOSE Readiness Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R4-COMPLETION-REPORT.md) — `R4` committed-diff/UTF-8 script remediation and `PHASE-P1-CLOSE` execution handoff (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
+- [GOV-PHASE-PLAN-RESTRUCTURE-01-R4 & P1-CLOSE Readiness Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R4-COMPLETION-REPORT.md) — `R4` committed-diff/UTF-8 script remediation (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
+- [GOV-PHASE-PLAN-REBASELINE-01 Completion Report](../reports/GOV-PHASE-PLAN-REBASELINE-01-COMPLETION-REPORT.md) — Numeric-only Major Phase consolidation (`Phase 1`–`Phase 4`), `DEC-020` `GOV-P1-0` acceptance, and `ADR-018`/`ADR-019` reconciliation (`DOCUMENTATION REBASELINE COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).

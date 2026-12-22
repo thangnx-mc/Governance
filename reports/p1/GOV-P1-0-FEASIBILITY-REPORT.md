@@ -76,3 +76,19 @@ Evaluating `GOV-P1-0-TASK-SPEC.md` (`R3`) Section 3.1 precedence (`1` → `4`):
    - `P1-0-C`: `platformOrgAvailable`, `tunnelsManageCapability` + principal category, `tunnelsUseCapability` + principal category, `workspaceTunnelAssociationSupported`.
    - *(Only if Tunnel is unavailable and HTTPS mode is available)*: Owner selection of `cloudflare` vs `tailscale`.
 3. Do **not** start `GOV-P1-4` until `GOV-P1-0` reaches `PASS` or `HTTPS_FALLBACK_CANDIDATE` and receives explicit Owner authorization.
+
+---
+
+## 7. Owner Acceptance & Rebaseline Reconciliation (`DEC-020`, `2026-12-23`)
+
+> [!IMPORTANT]
+> Sections 1–6 above preserve the exact historical `2026-12-20T11:22:35Z` (`R3`) observations unchanged. This section records the subsequent **`2026-12-23` Owner Decision (`DEC-020`, `ADR-018`)** resolving `GOV-P1-0` as **`FEASIBILITY APPROVED — OWNER ACCEPTED`**.
+
+| Check | Reconciled State (`DEC-020`) | Rationale / Owner-Provided Evidence |
+|---|---|---|
+| **`P1-0-A`** (Account / Plan Eligibility) | **`NOT_APPLICABLE`** | `supersededByCheckId: DEC-020` — Governance must not depend on ChatGPT subscription tier (`Free`/`Plus`/`Pro`/`Business`/`Enterprise`/`Edu`). |
+| **`P1-0-B`** (Custom MCP Connection & Tool Execution) | **`PASS`** | Owner-provided real-world Free-account screenshots (`SUHUL MCP Test` connected via `https://mcp.suhul.us/demo/mcp`) confirm ChatGPT Free connected to a custom HTTPS MCP server, invoked a read-only hotel search tool, and received structured output (no booking, purchasing, or data-modification actions executed). *Note: Proves ChatGPT Web HTTPS custom MCP capability on a Free account only; does NOT claim Governance MCP implementation, write permissions, or Secure MCP Tunnel functionality.* |
+| **`P1-0-C`** (OpenAI Secure MCP Tunnel Permissions) | **`NOT_APPLICABLE`** | `supersededByCheckId: DEC-020` — OpenAI Secure MCP Tunnel is optional, not a mandatory Governance architecture dependency (`ADR-018`). |
+| **`P1-0-D`** (Host Architecture / Network) | **`PASS`** | Preserves previously recorded `2026-12-20` positive host verification (`osArchitecture=X64`, outbound TCP 443 reachable). |
+
+**Overall Reconciled Result:** **`GOV-P1-0 = FEASIBILITY APPROVED — OWNER ACCEPTED`** (`GOV-P1-4` is consolidated into [PHASE-1-SPEC.md](../../docs/planning/phases/PHASE-1-SPEC.md), awaiting explicit `Phase 1` implementation authorization).

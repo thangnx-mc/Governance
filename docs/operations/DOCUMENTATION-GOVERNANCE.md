@@ -4,7 +4,7 @@
 **Purpose:** Canonical documentation hierarchy, authority rules, quality standards, naming conventions, cross-reference discipline, and archival/supersession rules for Governance.  
 **Status:** `AUTHORITATIVE`  
 **Authority:** `DEC-019`, `ADR-016`  
-**Last Updated:** `2026-12-22`
+**Last Updated:** `2026-12-23`
 
 ---
 
@@ -68,9 +68,9 @@ Use exact, non-interchangeable status labels:
 - `SUPERSEDED` / `ARCHIVED` — Historical reference only; not operationally authoritative.
 
 ### 5.2 Naming & Identifier Conventions
-- **Tasks / Phases:** `GOV-<PHASE>-<ID>` (e.g., `GOV-P1-5`, `GOV-PROCESS-REFORM-01`).
+- **Tasks / Phases (`ADR-019`):** Major Phases use **numeric-only** identifiers (`Phase 1`, `Phase 2`, `Phase 3`, `Phase 4`); internal tasks use `GOV-<PHASE>-<ID>` (e.g., `GOV-P1-4`, `GOV-PHASE-PLAN-REBASELINE-01`).
 - **Decisions & Records:** `ADR-NNN`, `DEC-NNN`, `REC-NNN`, `MVP-NN`, `NFR-NN`.
-- **Filenames:** `UPPER-KEBAB-CASE.md` for canonical docs and reports (preserving existing `docs/README.md` filename), with consolidated major-Phase specifications named `docs/planning/phases/PHASE-<ID>-<NAME>-SPEC.md`.
+- **Filenames:** `UPPER-KEBAB-CASE.md` for canonical docs and reports (preserving existing `docs/README.md` filename), with consolidated Major Phase specifications named `docs/planning/phases/PHASE-<N>-SPEC.md` (`PHASE-1-SPEC.md`, `PHASE-2-SPEC.md`).
 
 ---
 

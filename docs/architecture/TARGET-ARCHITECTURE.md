@@ -2,13 +2,13 @@
 
 **Owner:** Project Owner  
 **Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and proposed post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3`, `GOV-CUA-INTEGRATION-01`, & `P1-5` Owner-accepted; `GOV-P1-0` executed with outcome `UNKNOWN`; `P2` prototype Phase A Owner-approved, Phase B reviewed PASS pending Owner approval).  
-**Status:** `AUTHORITATIVE — GOV-P1-R6 APPROVED`  
-**Last Updated:** `2026-12-22`
+**Status:** `AUTHORITATIVE — GOV-P1-R6 APPROVED; ADR-018`  
+**Last Updated:** `2026-12-23`
 
 ---
 
 > [!IMPORTANT]
-> `GOV-P1-1` (Core), `GOV-P1-2` (Local Evidence), `GOV-P1-3` (Minimal MCP Gateway), `GOV-CUA-INTEGRATION-01` (`04e0a5b`), and `GOV-P1-5` (`ac48638`, `DEC-016`) are **Owner-approved / accepted**. `GOV-P1-0` (`4dd7796`) executed with deterministic outcome `UNKNOWN` (`PENDING REVIEW & OWNER ACCEPTANCE`); `GOV-P1-4` (ChatGPT Web connectivity) remains **not verified**. The frozen v1 runtime remains isolated in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
+> `GOV-P1-1` (Core), `GOV-P1-2` (Local Evidence), `GOV-P1-3` (Minimal MCP Gateway), `GOV-CUA-INTEGRATION-01` (`04e0a5b`), `GOV-P1-5` (`ac48638`, `DEC-016`), and `GOV-P1-0` (`FEASIBILITY APPROVED — OWNER ACCEPTED`, `DEC-020`) are **Owner-approved / accepted**. `GOV-P1-4` (HTTPS custom MCP connectivity, consolidated into `Phase 1`) remains **not verified / not authorized**. The frozen v1 runtime remains isolated in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
 
 ## 1. MVP Vertical Slice Topology (`P1`)
 
@@ -22,13 +22,13 @@
 | Governance Core (`%LOCALAPPDATA%\Governance\v2\`)                 |
 |  - Project Registry (canonical paths) & Task Inbox Validator      |
 |  - Local Evidence Collector (PRESENT/ABSENT/UNKNOWN/STALE/ERROR)  |
-|  - Minimal MCP Gateway (Primary: stdio via tunnel-client run --mcp.command;
-|    Conditional Fallback: 127.0.0.1:<port>/mcp Streamable HTTP + OAuth)
+|  - Minimal MCP Gateway (`GOV-P1-3` stdio; `GOV-P1-4` HTTPS `/mcp` |
+|    preferred via Cloudflare/Tailscale; OpenAI Tunnel optional)     |
 +----------------+---------------------------------+----------------+
                  |                                 |
-    Owner Approves Task               Primary: openai/tunnel-client
-                 |                    (Stdio child + Outbound HTTPS 443)
-                 v                    [Fallback: Cloudflare/Tailscale + OAuth 2.1]
+    Owner Approves Task               Preferred: HTTPS Custom MCP
+                 |                    (Cloudflare / Tailscale / equiv.)
+                 v                    [Optional: openai/tunnel-client]
     Antigravity Desktop Agent                      |
       (Sole Authorized Executor)                   v
                                           ChatGPT Web (Remote)

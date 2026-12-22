@@ -4,7 +4,7 @@
 **Purpose:** Consolidated backlog of proposed implementation work, unresolved Owner/implementation decisions, and R6/R7 fast-startup reconciliations awaiting future major-Phase specification and Owner authorization.  
 **Status:** **`AUTHORITATIVE BACKLOG — PROPOSED / NOT AUTHORIZED FOR IMPLEMENTATION`**  
 **Authority:** `DEC-018`, `DEC-019`, `ADR-015`, `ADR-016`, `ADR-017`  
-**Last Updated:** `2026-12-22`
+**Last Updated:** `2026-12-23`
 
 ---
 
@@ -64,9 +64,7 @@ When `P2` (or a subsequent multi-agent Phase) is authorized (`DEC-013` hold curr
 
 ## 4. Consolidation Plan for Existing Task-Level Specifications
 
-Under [Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md), major Phases are the primary unit of Owner approval and independent review. All backlog items above are now mapped to consolidated Phase Specifications under `docs/planning/phases/` (all **`PROPOSED / ON HOLD — NOT AUTHORIZED`**):
-- [GOV-P1-5-FAST-STARTUP-SPEC.md](GOV-P1-5-FAST-STARTUP-SPEC.md) (`R6` frozen baseline) and all R6/R7 findings → [PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md](phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md).
-- `GOV-P1-0` resolution + `GOV-P1-4` + `P1` Exit Closure → [PHASE-P1-CLOSE-SPEC.md](phases/PHASE-P1-CLOSE-SPEC.md).
-- Deferred `P2-1`–`P2-4` backend/runtime/Resource Admission → [PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md](phases/PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md) (`ON HOLD` per `DEC-013`).
-- Deferred `P2-5`–`P2-7` Desktop Chat, Telegram & live calibration → [PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md](phases/PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md) (`ON HOLD` per `DEC-013`).
-- Future runtime `Orchestrator + Executor` under Governance Core control plane (`ADR-017`) → [PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md](phases/PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md).
+Under [Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md) and `DEC-020` (`ADR-019`), Major Phases use numeric-only identifiers (`Phase 1`–`Phase 4`). All backlog items above are mapped to consolidated numeric Major Phase Specifications under `docs/planning/phases/` (all **`PROPOSED / ON HOLD — NOT AUTHORIZED`**):
+- `GOV-P1-4` HTTPS custom MCP connectivity & `P1` Exit Closure → [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) (`WP-1.1`–`WP-1.4`).
+- [GOV-P1-5-FAST-STARTUP-SPEC.md](GOV-P1-5-FAST-STARTUP-SPEC.md) (`R6` frozen baseline) + R6/R7 findings, deferred `P2-1`–`P2-7` Assistant/Runtime/Channels/Calibration, & runtime `Orchestrator + Executor` (`ADR-017`) → [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md) (`WP-2.1`–`WP-2.4`; `ON HOLD` per `DEC-013`).
+- Superseded alphabetic specs (`PHASE-P1-CLOSE`, `PHASE-P1B`, `PHASE-P2A`, `PHASE-P2B`, `PHASE-P2C`) are archived under [docs/archive/superseded-phase-specs/](../archive/superseded-phase-specs/README.md).
