@@ -43,7 +43,7 @@
 - [Phase Plan](planning/PHASE-PLAN.md) — Current phase breakdown, entry/exit criteria, dependencies, and traceable nested-plan hierarchy.
 - [Future Implementation Backlog](planning/FUTURE-IMPLEMENTATION-BACKLOG.md) — Proposed backlog items, R6/R7 fast-startup reconciliations, unresolved decisions, and Phase consolidation plan (`PROPOSED — NOT AUTHORIZED`).
 - **Consolidated Major-Phase Specifications (`docs/planning/phases/` — All `PROPOSED / ON HOLD — NOT AUTHORIZED`):**
-  - [PHASE-P1-CLOSE-SPEC.md](planning/phases/PHASE-P1-CLOSE-SPEC.md) — `GOV-P1-0` resolution, `GOV-P1-4` external connectivity & `P1` Exit Closure.
+  - [PHASE-P1-CLOSE-SPEC.md](planning/phases/PHASE-P1-CLOSE-SPEC.md) — `GOV-P1-0` resolution, `GOV-P1-4` external connectivity & `P1` Exit Closure ([Execution Handoff](planning/phases/PHASE-P1-CLOSE-EXECUTION-HANDOFF.md)).
   - [PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md](planning/phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md) — Direct-Launch Fast Startup & Lazy Workspace (consolidates `R6` + R6/R7 findings).
   - [PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md](planning/phases/PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md) — Assistant Core, `Command Contract v1`, Runtime & Resource Admission (`ON HOLD`).
   - [PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md](planning/phases/PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md) — Desktop Chat UI, Telegram Long-Polling & Live Calibration (`ON HOLD`).
@@ -80,3 +80,4 @@
 - [GOV-PHASE-PLAN-RESTRUCTURE-01 Phase Completion Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-COMPLETION-REPORT.md) — Consolidated completion report with requirement-to-result traceability matrix (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
 - [GOV-PHASE-PLAN-RESTRUCTURE-01-R2 Evidence Completeness Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R2-COMPLETION-REPORT.md) — `R2` evidence completeness, protected-state limitation, and `P1-CLOSE`/`P1B` independence remediation (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
 - [GOV-PHASE-PLAN-RESTRUCTURE-01-R3 Final Remediation Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R3-COMPLETION-REPORT.md) — `R3` `DEC-015` ordering, reproducible verification script, and Tier 5 canonical path remediation (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
+- [GOV-PHASE-PLAN-RESTRUCTURE-01-R4 & P1-CLOSE Readiness Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R4-COMPLETION-REPORT.md) — `R4` committed-diff/UTF-8 script remediation and `PHASE-P1-CLOSE` execution handoff (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).

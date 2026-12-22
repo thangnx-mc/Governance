@@ -17,6 +17,7 @@
   - [Security and Permission Model](../../architecture/SECURITY-AND-PERMISSION-MODEL.md)
   - [MCP Access Policy](../../operations/MCP-ACCESS-POLICY.md)
   - [GOV-P1-0 Task Spec](../GOV-P1-0-TASK-SPEC.md)
+  - [PHASE-P1-CLOSE Execution Handoff](PHASE-P1-CLOSE-EXECUTION-HANDOFF.md)
   - [Development Workflow](../../operations/DEVELOPMENT-WORKFLOW.md)
 
 ---

@@ -1,11 +1,14 @@
 ﻿[CmdletBinding()]
 param(
+  [string]$BaselineSha = '69f9c7f5aa26a83c152e876e51e85c2e27c47fe3',
   [string]$OutputJsonPath = '',
   [switch]$IncludeExternalProtectedPaths,
   [string]$ExternalBrokerTestPath = 'C:\PROJECT\broker-test'
 )
 
 $ErrorActionPreference = 'Stop'
+$utf8Strict = [System.Text.UTF8Encoding]::new($false, $true)
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # Deterministic repository root resolution (works from any clean checkout)
 $repoRoot = $null
@@ -19,21 +22,92 @@ if (-not $repoRoot) {
   $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 }
 
+$executionMode = if ([string]::IsNullOrWhiteSpace($OutputJsonPath)) { 'READ_ONLY' } else { 'EVIDENCE_EXPORT_WRITE' }
+
 Push-Location $repoRoot
 try {
   $failures = New-Object System.Collections.Generic.List[string]
 
-  # 1. Active Markdown relative link validation
-  $docFiles = @(Get-ChildItem -Path 'docs' -Recurse -File -Filter '*.md' | Where-Object { $_.FullName -notmatch '\\archive\\' })
-  $repFiles = @(Get-ChildItem -Path 'reports' -File -Filter 'GOV-PHASE-PLAN-RESTRUCTURE-01-*.md')
+  # 0. Git commit-range & working-tree checks
+  $headSha = (git rev-parse HEAD).Trim()
+  $originSha = ''
+  try {
+    $o = (git rev-parse origin/main 2>$null)
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($o)) { $originSha = $o.Trim() }
+  } catch { }
+  $branchName = (git rev-parse --abbrev-ref HEAD).Trim()
+
+  $baselineValid = $false
+  $committedChangedFiles = @()
+  $committedImplChanges = @()
+  try {
+    $null = (git rev-parse --verify "$BaselineSha^{commit}" 2>$null)
+    if ($LASTEXITCODE -eq 0) {
+      $baselineValid = $true
+      $diffOut = @(git diff --name-only "$BaselineSha..HEAD")
+      $committedChangedFiles = @($diffOut | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim().Replace('\', '/') })
+      $committedImplChanges = @($committedChangedFiles | Where-Object { $_ -match '^implementation/' })
+    } else {
+      $failures.Add("Baseline SHA not found in repository: $BaselineSha")
+    }
+  } catch {
+    $failures.Add("Failed to inspect baseline SHA $BaselineSha")
+  }
+
+  if ($committedImplChanges.Count -gt 0) {
+    $failures.Add("Committed production source changes detected under implementation/ since ${BaselineSha}: $($committedImplChanges.Count)")
+  }
+
+  $statusLines = @(git status --short)
+  $workingTreeClean = ($statusLines.Count -eq 0)
+  $uncommittedImplChanges = @($statusLines | Where-Object { $_ -match '^\s*[AMDR?]+\s+implementation/' })
+  if ($uncommittedImplChanges.Count -gt 0) {
+    $failures.Add("Uncommitted production source changes detected under implementation/: $($uncommittedImplChanges.Count)")
+  }
+
+  # 1. Active Markdown relative link validation + strict UTF-8 & mojibake validation
+  $docFiles = @()
+  if (Test-Path 'docs') {
+    $docFiles = @(Get-ChildItem -Path 'docs' -Recurse -File -Filter '*.md' | Where-Object { $_.FullName -notmatch '\\archive\\' })
+  }
+  $repFiles = @()
+  if (Test-Path 'reports') {
+    $repFiles = @(Get-ChildItem -Path 'reports' -File -Filter 'GOV-PHASE-PLAN-RESTRUCTURE-01-*.md')
+  }
   $allFiles = @($docFiles) + @($repFiles) | Sort-Object FullName
   $checkedFilesRel = @($allFiles | ForEach-Object { $_.FullName.Substring($repoRoot.Length + 1).Replace('\', '/') })
+
+  $utf8Errors = New-Object System.Collections.Generic.List[string]
+  $mojibakeErrors = New-Object System.Collections.Generic.List[string]
+  $mojibakeRegex = '(\u00e2\u20ac\u201d|\u00e2\u2020\u2019|\u00c3\u2014|\u00c2[\u0080-\u00bf])'
+
+  $jsonCheckFiles = @()
+  if (Test-Path 'reports\evidence\gov-phase-plan-restructure-01') {
+    $jsonCheckFiles = @(Get-ChildItem -Path 'reports\evidence\gov-phase-plan-restructure-01' -File -Filter '*.json')
+  }
+  foreach ($jf in $jsonCheckFiles) {
+    $relJ = $jf.FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
+    try {
+      $jText = [System.IO.File]::ReadAllText($jf.FullName, $utf8Strict)
+      if ($jf.Name -eq 'r4-verification-evidence.json' -and $jText -match $mojibakeRegex) { $mojibakeErrors.Add($relJ) }
+    } catch {
+      $utf8Errors.Add($relJ)
+    }
+  }
 
   $totalLinks = 0
   $brokenLinks = New-Object System.Collections.Generic.List[string]
   foreach ($f in $allFiles) {
+    $rel = $f.FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
     $dir = $f.DirectoryName
-    $content = Get-Content $f.FullName -Raw
+    $content = $null
+    try {
+      $content = [System.IO.File]::ReadAllText($f.FullName, $utf8Strict)
+      if ($content -match $mojibakeRegex) { $mojibakeErrors.Add($rel) }
+    } catch {
+      $utf8Errors.Add($rel)
+      continue
+    }
     $matches = [regex]::Matches($content, '\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)')
     foreach ($m in $matches) {
       $target = $m.Groups[1].Value
@@ -41,14 +115,13 @@ try {
       $totalLinks++
       $resolved = Join-Path $dir $target
       if (-not (Test-Path $resolved)) {
-        $rel = $f.FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
         $brokenLinks.Add("$rel -> $target")
       }
     }
   }
-  if ($brokenLinks.Count -gt 0) {
-    $failures.Add("Broken relative Markdown links: $($brokenLinks.Count)")
-  }
+  if ($brokenLinks.Count -gt 0) { $failures.Add("Broken relative Markdown links: $($brokenLinks.Count)") }
+  if ($utf8Errors.Count -gt 0) { $failures.Add("Invalid UTF-8 files: $($utf8Errors.Count)") }
+  if ($mojibakeErrors.Count -gt 0) { $failures.Add("Mojibake detected in files: $($mojibakeErrors.Count)") }
 
   # 2. Five Phase specifications: existence, 9 mandatory sections, 5-column matrix, 1:1 REQ-* IDs & counts, NOT AUTHORIZED marker
   $expectedReqCounts = @{
@@ -58,7 +131,10 @@ try {
     'PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md' = 5
     'PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md' = 5
   }
-  $phaseSpecs = @(Get-ChildItem -Path 'docs\planning\phases' -File -Filter 'PHASE-*.md' | Sort-Object Name)
+  $phaseSpecs = @()
+  if (Test-Path 'docs\planning\phases') {
+    $phaseSpecs = @(Get-ChildItem -Path 'docs\planning\phases' -File -Filter 'PHASE-*-SPEC.md' | Sort-Object Name)
+  }
   if ($phaseSpecs.Count -ne $expectedReqCounts.Count) {
     $failures.Add("Expected $($expectedReqCounts.Count) Phase specs, found $($phaseSpecs.Count)")
   }
@@ -68,7 +144,7 @@ try {
   $allMatch1To1 = $true
   $allNotAuthorized = $true
   foreach ($p in $phaseSpecs) {
-    $raw = Get-Content $p.FullName -Raw
+    $raw = [System.IO.File]::ReadAllText($p.FullName, $utf8Strict)
     $sectionsOk = $true
     for ($i = 1; $i -le 9; $i++) {
       if ($raw -notmatch "(?m)^## $i\. ") { $sectionsOk = $false }
@@ -119,44 +195,57 @@ try {
     }
   }
 
-  # 3. Tier 5 canonical path check in DOCUMENTATION-GOVERNANCE.md
-  $docGovRaw = Get-Content 'docs\operations\DOCUMENTATION-GOVERNANCE.md' -Raw
-  $tier5Ok = ($docGovRaw -match [regex]::Escape('docs/planning/phases/PHASE-*.md'))
+  # 3. Tier 5 canonical path check
+  $docGovPath = 'docs\operations\DOCUMENTATION-GOVERNANCE.md'
+  $tier5Ok = $false
+  if (Test-Path $docGovPath) {
+    $docGovRaw = [System.IO.File]::ReadAllText((Resolve-Path $docGovPath).Path, $utf8Strict)
+    $tier5Ok = ($docGovRaw -match [regex]::Escape('docs/planning/phases/PHASE-*.md'))
+  }
   if (-not $tier5Ok) { $failures.Add('DOCUMENTATION-GOVERNANCE.md Tier 5 missing docs/planning/phases/PHASE-*.md') }
 
   # 4. DEC-015 ordering consistency check
-  $phasePlanRaw = Get-Content 'docs\planning\PHASE-PLAN.md' -Raw
-  $roadmapRaw = Get-Content 'docs\planning\ROADMAP.md' -Raw
-  $p1CloseRaw = Get-Content 'docs\planning\phases\PHASE-P1-CLOSE-SPEC.md' -Raw
-  $p1bRaw = Get-Content 'docs\planning\phases\PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md' -Raw
-  $dec15Ok = (
-    ($phasePlanRaw -match 'DEC-015' -and $phasePlanRaw -match 'PENDING EXPLICIT OWNER DECISION') -and
-    ($roadmapRaw -match 'DEC-015' -and $roadmapRaw -match 'PENDING EXPLICIT OWNER DECISION') -and
-    ($p1CloseRaw -match 'DEC-015' -and $p1CloseRaw -match 'PENDING EXPLICIT OWNER DECISION') -and
-    ($p1bRaw -match 'DEC-015' -and $p1bRaw -match 'PENDING EXPLICIT OWNER DECISION')
+  $dec15Paths = @(
+    'docs\planning\PHASE-PLAN.md',
+    'docs\planning\ROADMAP.md',
+    'docs\planning\phases\PHASE-P1-CLOSE-SPEC.md',
+    'docs\planning\phases\PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md'
   )
+  $dec15Ok = $true
+  foreach ($dp in $dec15Paths) {
+    if (-not (Test-Path $dp)) { $dec15Ok = $false; break }
+    $dRaw = [System.IO.File]::ReadAllText((Resolve-Path $dp).Path, $utf8Strict)
+    if (-not ($dRaw -match 'DEC-015' -and $dRaw -match 'PENDING EXPLICIT OWNER DECISION')) {
+      $dec15Ok = $false
+    }
+  }
   if (-not $dec15Ok) { $failures.Add('DEC-015 ordering / PENDING EXPLICIT OWNER DECISION check failed') }
 
   # 5. GOV-PROCESS-REFORM-01 (8cc2484) pending status check
-  $decLogRaw = Get-Content 'docs\decisions\DECISION-LOG.md' -Raw -Encoding UTF8
-  $reformPendingOk = ($decLogRaw -match '8cc2484005ff97ad827f9deba0c186d389258b99' -and $decLogRaw -match 'PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE')
+  $decLogPath = 'docs\decisions\DECISION-LOG.md'
+  $reformPendingOk = $false
+  if (Test-Path $decLogPath) {
+    $decLogRaw = [System.IO.File]::ReadAllText((Resolve-Path $decLogPath).Path, $utf8Strict)
+    $reformPendingOk = ($decLogRaw -match '8cc2484005ff97ad827f9deba0c186d389258b99' -and $decLogRaw -match 'PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE')
+  }
   if (-not $reformPendingOk) { $failures.Add('DECISION-LOG.md missing 8cc2484 pending status') }
 
-  # 6. Historical R0/R1/R2 preservation checks
-  $fastSpecRaw = Get-Content 'docs\planning\GOV-P1-5-FAST-STARTUP-SPEC.md' -Raw
-  $fastRepRaw = Get-Content 'reports\GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md' -Raw
-  $r0Intact = ($fastSpecRaw -match '2,198' -and $fastSpecRaw -match '1,228' -and $fastSpecRaw -match '1,201' -and $fastRepRaw -match '2,198' -and $fastRepRaw -match '1,228' -and $fastRepRaw -match '1,201')
+  # 6. Historical R0/R1/R2/R3 preservation checks
+  $fastSpecPath = 'docs\planning\GOV-P1-5-FAST-STARTUP-SPEC.md'
+  $fastRepPath = 'reports\GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md'
+  $r0Intact = $false
+  if ((Test-Path $fastSpecPath) -and (Test-Path $fastRepPath)) {
+    $fastSpecRaw = [System.IO.File]::ReadAllText((Resolve-Path $fastSpecPath).Path, $utf8Strict)
+    $fastRepRaw = [System.IO.File]::ReadAllText((Resolve-Path $fastRepPath).Path, $utf8Strict)
+    $r0Intact = ($fastSpecRaw -match '2,198' -and $fastSpecRaw -match '1,228' -and $fastSpecRaw -match '1,201' -and $fastRepRaw -match '2,198' -and $fastRepRaw -match '1,228' -and $fastRepRaw -match '1,201')
+  }
   $r1Exists = Test-Path 'reports\evidence\gov-phase-plan-restructure-01\r1-verification-evidence.json'
   $r2Exists = Test-Path 'reports\evidence\gov-phase-plan-restructure-01\r2-verification-evidence.json'
+  $r3Exists = Test-Path 'reports\evidence\gov-phase-plan-restructure-01\r3-verification-evidence.json'
   if (-not $r0Intact) { $failures.Add('R0 historical measurements missing') }
-  if (-not ($r1Exists -and $r2Exists)) { $failures.Add('R1 or R2 evidence artifact missing') }
+  if (-not ($r1Exists -and $r2Exists -and $r3Exists)) { $failures.Add('R1, R2, or R3 evidence artifact missing') }
 
-  # 7. Git scope check (zero implementation/ changes)
-  $statusLines = @(git status --short)
-  $implChanges = @($statusLines | Where-Object { $_ -match '^\s*[AMDR?]+\s+implementation/' })
-  if ($implChanges.Count -gt 0) { $failures.Add("Production source changes detected under implementation/: $($implChanges.Count)") }
-
-  # 8. Read-only protected-path metadata (optional external path)
+  # 7. Read-only protected-path metadata (optional external path)
   function Get-ReadOnlyDirMeta([string]$path) {
     if (-not (Test-Path $path)) { return [ordered]@{ path = $path; exists = $false } }
     $items = @(Get-ChildItem -Path $path -Recurse -File -ErrorAction SilentlyContinue)
@@ -167,25 +256,37 @@ try {
   $brokerTestMeta = if ($IncludeExternalProtectedPaths) { Get-ReadOnlyDirMeta $ExternalBrokerTestPath } else { [ordered]@{ skipped = $true; reason = 'Pass -IncludeExternalProtectedPaths to inspect external path' } }
 
   $scriptPathRel = 'reports/evidence/gov-phase-plan-restructure-01/verify-phase-plan-restructure.ps1'
-  $scriptSha256 = (Get-FileHash -Path $scriptPathRel -Algorithm SHA256).Hash.ToLowerInvariant()
-  $headSha = (git rev-parse HEAD).Trim()
-  $originSha = (git rev-parse origin/main).Trim()
-  $branchName = (git rev-parse --abbrev-ref HEAD).Trim()
+  $scriptSha256 = if (Test-Path $scriptPathRel) { (Get-FileHash -Path $scriptPathRel -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
 
   $exitCode = if ($failures.Count -eq 0) { 0 } else { 1 }
   $result = [ordered]@{
-    taskId = 'GOV-PHASE-PLAN-RESTRUCTURE-01-R3'
+    taskId = 'GOV-PHASE-PLAN-RESTRUCTURE-01-R4'
     executedAtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    executionMode = $executionMode
     scriptPath = $scriptPathRel
     scriptSha256 = $scriptSha256
     exitCode = $exitCode
-    automatedChecksScopeNote = 'Automated checks verify structural, textual, link, and Git-scope invariants only; semantic correctness and architectural adequacy remain manual independent Architect review responsibilities.'
+    automatedChecksScopeNote = 'Automated checks verify structural, textual, UTF-8 encoding, link, and Git commit-range/working-tree invariants only; semantic correctness and architectural adequacy remain manual independent Architect review responsibilities.'
     gitState = [ordered]@{
       branch = $branchName
-      head = $headSha
+      baselineSha = $BaselineSha
+      baselineValid = $baselineValid
+      headSha = $headSha
       originMain = $originSha
       headEqualsOriginMain = ($headSha -eq $originSha)
-      implementationChangesCount = $implChanges.Count
+      committedChangedFilesCount = $committedChangedFiles.Count
+      committedChangedFiles = $committedChangedFiles
+      committedImplChangesCount = $committedImplChanges.Count
+      uncommittedImplChangesCount = $uncommittedImplChanges.Count
+      workingTreeClean = $workingTreeClean
+    }
+    utf8Validation = [ordered]@{
+      checkedMarkdownAndJsonCount = ($allFiles.Count + $jsonCheckFiles.Count)
+      invalidUtf8Count = $utf8Errors.Count
+      invalidUtf8Files = @($utf8Errors)
+      mojibakeCount = $mojibakeErrors.Count
+      mojibakeFiles = @($mojibakeErrors)
+      passed = ($utf8Errors.Count -eq 0 -and $mojibakeErrors.Count -eq 0)
     }
     markdownLinks = [ordered]@{
       checkedFilesCount = $checkedFilesRel.Count
@@ -208,6 +309,7 @@ try {
       r0MeasurementsIntact = $r0Intact
       r1EvidencePresent = $r1Exists
       r2EvidencePresent = $r2Exists
+      r3EvidencePresent = $r3Exists
     }
     protectedStateReadOnlyMetadata = [ordered]@{
       limitation = 'Git cannot cryptographically prove non-modification of gitignored (implementation/broker/state/) or out-of-repository (C:\PROJECT\broker-test) directories.'
@@ -217,14 +319,19 @@ try {
     failures = @($failures)
   }
 
-  if (-not [string]::IsNullOrWhiteSpace($OutputJsonPath)) {
-    $result | ConvertTo-Json -Depth 6 | Set-Content -Path $OutputJsonPath -Encoding UTF8
+  if ($executionMode -eq 'EVIDENCE_EXPORT_WRITE') {
+    $outFull = if ([System.IO.Path]::IsPathRooted($OutputJsonPath)) { $OutputJsonPath } else { Join-Path $repoRoot $OutputJsonPath }
+    [System.IO.File]::WriteAllText($outFull, ($result | ConvertTo-Json -Depth 6), $utf8NoBom)
   }
 
+  Write-Output "EXECUTION_MODE=$executionMode"
   Write-Output "SCRIPT_SHA256=$scriptSha256"
+  Write-Output "BASELINE_SHA=$BaselineSha HEAD_SHA=$headSha"
+  Write-Output "COMMITTED_CHANGED_FILES=$($committedChangedFiles.Count) COMMITTED_IMPL_CHANGES=$($committedImplChanges.Count) UNCOMMITTED_IMPL_CHANGES=$($uncommittedImplChanges.Count) WORKING_TREE_CLEAN=$workingTreeClean"
+  Write-Output "UTF8_INVALID=$($utf8Errors.Count) MOJIBAKE=$($mojibakeErrors.Count)"
   Write-Output "CHECKED_FILES=$($checkedFilesRel.Count) TOTAL_LINKS=$totalLinks BROKEN_LINKS=$($brokenLinks.Count)"
   Write-Output "PHASE_SPECS=$($phaseSpecs.Count) INCOMPLETE_SPECS=$incompleteSpecs ALL_REQ_1TO1=$allMatch1To1 ALL_NOT_AUTH=$allNotAuthorized"
-  Write-Output "TIER5_OK=$tier5Ok DEC15_OK=$dec15Ok REFORM_PENDING_OK=$reformPendingOk R0_INTACT=$r0Intact R1_OK=$r1Exists R2_OK=$r2Exists IMPL_CHANGES=$($implChanges.Count)"
+  Write-Output "TIER5_OK=$tier5Ok DEC15_OK=$dec15Ok REFORM_PENDING_OK=$reformPendingOk R0_INTACT=$r0Intact R1_OK=$r1Exists R2_OK=$r2Exists R3_OK=$r3Exists"
   Write-Output "EXIT_CODE=$exitCode"
   if ($failures.Count -gt 0) {
     $failures | ForEach-Object { Write-Output "FAILURE: $_" }
