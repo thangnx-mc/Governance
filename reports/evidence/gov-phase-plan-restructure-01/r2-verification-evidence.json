@@ -1,0 +1,269 @@
+﻿{
+    "taskId":  "GOV-PHASE-PLAN-RESTRUCTURE-01-R2",
+    "baselineSha":  "9598f5f841517368b028657f75de3a15b7bbc674",
+    "verifiedAtUtc":  "2026-12-22T15:23:48Z",
+    "verificationCommands":  [
+                                 "Get-ChildItem -Path docs -Recurse -File -Filter *.md (excluding \\archive\\) + reports/GOV-PHASE-PLAN-RESTRUCTURE-01-*.md",
+                                 "Regex relative-link validation [^\\]]+\\(([^)#]+)(?:#[^)]+)?\\) -\u003e Test-Path (excluding http/https/mailto/file)",
+                                 "Phase spec check: ^## [1-9]\\. headings, 5-column matrix header, and 1:1 REQ-* IDs across sections 3, 6, 7, 9",
+                                 "Read-only protected-state metadata: Test-Path + Get-ChildItem -Recurse -File (count \u0026 max LastWriteTimeUtc) + git status --short scope filter",
+                                 "Git baseline/pre-commit check: git rev-parse HEAD, git rev-parse origin/main, git rev-parse --abbrev-ref HEAD"
+                             ],
+    "checkedMarkdownFilesCount":  35,
+    "checkedMarkdownFiles":  [
+                                 "docs/architecture/COMPONENT-BOUNDARIES.md",
+                                 "docs/architecture/DATA-AND-STORAGE-ARCHITECTURE.md",
+                                 "docs/architecture/MVP-CONTRACTS-AND-CONNECTIVITY.md",
+                                 "docs/architecture/SECURITY-AND-PERMISSION-MODEL.md",
+                                 "docs/architecture/TARGET-ARCHITECTURE.md",
+                                 "docs/decisions/ADR-INDEX.md",
+                                 "docs/decisions/DECISION-LOG.md",
+                                 "docs/operations/AGENT-EXECUTION-POLICY.md",
+                                 "docs/operations/DEVELOPMENT-WORKFLOW.md",
+                                 "docs/operations/DOCUMENTATION-GOVERNANCE.md",
+                                 "docs/operations/MCP-ACCESS-POLICY.md",
+                                 "docs/operations/OPERATING-RULES.md",
+                                 "docs/operations/PROJECT-LIFECYCLE.md",
+                                 "docs/operations/TASK-CONTRACT.md",
+                                 "docs/planning/FUTURE-IMPLEMENTATION-BACKLOG.md",
+                                 "docs/planning/GOV-P1-0-TASK-SPEC.md",
+                                 "docs/planning/GOV-P1-5-FAST-STARTUP-SPEC.md",
+                                 "docs/planning/PHASE-PLAN.md",
+                                 "docs/planning/phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md",
+                                 "docs/planning/phases/PHASE-P1-CLOSE-SPEC.md",
+                                 "docs/planning/phases/PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md",
+                                 "docs/planning/phases/PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md",
+                                 "docs/planning/phases/PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md",
+                                 "docs/planning/ROADMAP.md",
+                                 "docs/product/PRODUCT-CONSTITUTION.md",
+                                 "docs/product/PRODUCT-REQUIREMENTS.md",
+                                 "docs/product/USER-EXPERIENCE-PRINCIPLES.md",
+                                 "docs/README.md",
+                                 "docs/reset/COMPLETE-WORKSPACE-INVENTORY.md",
+                                 "docs/reset/LEGACY-ARCHITECTURE-MAP.md",
+                                 "docs/reset/PROJECT-INVENTORY.md",
+                                 "docs/reset/REPOSITORY-CLEANUP-PLAN.md",
+                                 "reports/GOV-PHASE-PLAN-RESTRUCTURE-01-COMPLETION-REPORT.md",
+                                 "reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R2-COMPLETION-REPORT.md",
+                                 "reports/GOV-PHASE-PLAN-RESTRUCTURE-01-STATE-AND-COVERAGE-REPORT.md"
+                             ],
+    "totalRelativeLinksChecked":  292,
+    "brokenLinksCount":  0,
+    "phaseSpecsChecked":  5,
+    "incompleteSpecs":  0,
+    "allReq1To1Match":  true,
+    "r0HistoricalMeasurementsIntact":  true,
+    "phaseSpecDetails":  [
+                             {
+                                 "file":  "docs/planning/phases/PHASE-P1B-DESKTOP-FAST-STARTUP-SPEC.md",
+                                 "statusLine":  "**`PROPOSED â€” NOT AUTHORIZED FOR IMPLEMENTATION`**",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqIdsSec3":  [
+                                                    "REQ-P1B-001",
+                                                    "REQ-P1B-002",
+                                                    "REQ-P1B-003",
+                                                    "REQ-P1B-004",
+                                                    "REQ-P1B-005",
+                                                    "REQ-P1B-006"
+                                                ],
+                                 "reqIdsSec6":  [
+                                                    "REQ-P1B-001",
+                                                    "REQ-P1B-002",
+                                                    "REQ-P1B-003",
+                                                    "REQ-P1B-004",
+                                                    "REQ-P1B-005",
+                                                    "REQ-P1B-006"
+                                                ],
+                                 "reqIdsSec7":  [
+                                                    "REQ-P1B-001",
+                                                    "REQ-P1B-002",
+                                                    "REQ-P1B-003",
+                                                    "REQ-P1B-004",
+                                                    "REQ-P1B-005",
+                                                    "REQ-P1B-006"
+                                                ],
+                                 "reqIdsSec9":  [
+                                                    "REQ-P1B-001",
+                                                    "REQ-P1B-002",
+                                                    "REQ-P1B-003",
+                                                    "REQ-P1B-004",
+                                                    "REQ-P1B-005",
+                                                    "REQ-P1B-006"
+                                                ],
+                                 "req1To1Match":  true
+                             },
+                             {
+                                 "file":  "docs/planning/phases/PHASE-P1-CLOSE-SPEC.md",
+                                 "statusLine":  "**`PROPOSED â€” NOT AUTHORIZED FOR IMPLEMENTATION`**",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqIdsSec3":  [
+                                                    "REQ-P1C-001",
+                                                    "REQ-P1C-002",
+                                                    "REQ-P1C-003",
+                                                    "REQ-P1C-004",
+                                                    "REQ-P1C-005",
+                                                    "REQ-P1C-006"
+                                                ],
+                                 "reqIdsSec6":  [
+                                                    "REQ-P1C-001",
+                                                    "REQ-P1C-002",
+                                                    "REQ-P1C-003",
+                                                    "REQ-P1C-004",
+                                                    "REQ-P1C-005",
+                                                    "REQ-P1C-006"
+                                                ],
+                                 "reqIdsSec7":  [
+                                                    "REQ-P1C-001",
+                                                    "REQ-P1C-002",
+                                                    "REQ-P1C-003",
+                                                    "REQ-P1C-004",
+                                                    "REQ-P1C-005",
+                                                    "REQ-P1C-006"
+                                                ],
+                                 "reqIdsSec9":  [
+                                                    "REQ-P1C-001",
+                                                    "REQ-P1C-002",
+                                                    "REQ-P1C-003",
+                                                    "REQ-P1C-004",
+                                                    "REQ-P1C-005",
+                                                    "REQ-P1C-006"
+                                                ],
+                                 "req1To1Match":  true
+                             },
+                             {
+                                 "file":  "docs/planning/phases/PHASE-P2A-ASSISTANT-CORE-RUNTIME-SPEC.md",
+                                 "statusLine":  "**`ON HOLD â€” PROPOSED / NOT AUTHORIZED FOR IMPLEMENTATION`** *(Per `DEC-013`, `P2` is temporarily deferred while `P1` completes)*",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqIdsSec3":  [
+                                                    "REQ-P2A-001",
+                                                    "REQ-P2A-002",
+                                                    "REQ-P2A-003",
+                                                    "REQ-P2A-004",
+                                                    "REQ-P2A-005",
+                                                    "REQ-P2A-006"
+                                                ],
+                                 "reqIdsSec6":  [
+                                                    "REQ-P2A-001",
+                                                    "REQ-P2A-002",
+                                                    "REQ-P2A-003",
+                                                    "REQ-P2A-004",
+                                                    "REQ-P2A-005",
+                                                    "REQ-P2A-006"
+                                                ],
+                                 "reqIdsSec7":  [
+                                                    "REQ-P2A-001",
+                                                    "REQ-P2A-002",
+                                                    "REQ-P2A-003",
+                                                    "REQ-P2A-004",
+                                                    "REQ-P2A-005",
+                                                    "REQ-P2A-006"
+                                                ],
+                                 "reqIdsSec9":  [
+                                                    "REQ-P2A-001",
+                                                    "REQ-P2A-002",
+                                                    "REQ-P2A-003",
+                                                    "REQ-P2A-004",
+                                                    "REQ-P2A-005",
+                                                    "REQ-P2A-006"
+                                                ],
+                                 "req1To1Match":  true
+                             },
+                             {
+                                 "file":  "docs/planning/phases/PHASE-P2B-CHANNELS-CALIBRATION-SPEC.md",
+                                 "statusLine":  "**`ON HOLD â€” PROPOSED / NOT AUTHORIZED FOR IMPLEMENTATION`** *(Per `DEC-013`)*",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqIdsSec3":  [
+                                                    "REQ-P2B-001",
+                                                    "REQ-P2B-002",
+                                                    "REQ-P2B-003",
+                                                    "REQ-P2B-004",
+                                                    "REQ-P2B-005"
+                                                ],
+                                 "reqIdsSec6":  [
+                                                    "REQ-P2B-001",
+                                                    "REQ-P2B-002",
+                                                    "REQ-P2B-003",
+                                                    "REQ-P2B-004",
+                                                    "REQ-P2B-005"
+                                                ],
+                                 "reqIdsSec7":  [
+                                                    "REQ-P2B-001",
+                                                    "REQ-P2B-002",
+                                                    "REQ-P2B-003",
+                                                    "REQ-P2B-004",
+                                                    "REQ-P2B-005"
+                                                ],
+                                 "reqIdsSec9":  [
+                                                    "REQ-P2B-001",
+                                                    "REQ-P2B-002",
+                                                    "REQ-P2B-003",
+                                                    "REQ-P2B-004",
+                                                    "REQ-P2B-005"
+                                                ],
+                                 "req1To1Match":  true
+                             },
+                             {
+                                 "file":  "docs/planning/phases/PHASE-P2C-RUNTIME-ORCHESTRATOR-EXECUTOR-SPEC.md",
+                                 "statusLine":  "**`PROPOSED â€” NOT AUTHORIZED FOR IMPLEMENTATION`**",
+                                 "sections1To9Complete":  true,
+                                 "hasTraceabilityMatrix":  true,
+                                 "reqIdsSec3":  [
+                                                    "REQ-P2C-001",
+                                                    "REQ-P2C-002",
+                                                    "REQ-P2C-003",
+                                                    "REQ-P2C-004",
+                                                    "REQ-P2C-005"
+                                                ],
+                                 "reqIdsSec6":  [
+                                                    "REQ-P2C-001",
+                                                    "REQ-P2C-002",
+                                                    "REQ-P2C-003",
+                                                    "REQ-P2C-004",
+                                                    "REQ-P2C-005"
+                                                ],
+                                 "reqIdsSec7":  [
+                                                    "REQ-P2C-001",
+                                                    "REQ-P2C-002",
+                                                    "REQ-P2C-003",
+                                                    "REQ-P2C-004",
+                                                    "REQ-P2C-005"
+                                                ],
+                                 "reqIdsSec9":  [
+                                                    "REQ-P2C-001",
+                                                    "REQ-P2C-002",
+                                                    "REQ-P2C-003",
+                                                    "REQ-P2C-004",
+                                                    "REQ-P2C-005"
+                                                ],
+                                 "req1To1Match":  true
+                             }
+                         ],
+    "protectedStateInspection":  {
+                                     "method":  "Read-only Test-Path + Get-ChildItem -Recurse -File metadata + git status --short tracked-scope check; zero write/copy/clean commands executed",
+                                     "limitation":  "implementation/broker/state/ is gitignored (used by live Broker PID 33704) and C:\\PROJECT\\broker-test lies outside the Git repository; Git status cannot cryptographically prove non-modification of untracked/ignored files",
+                                     "brokerState":  {
+                                                         "path":  "C:\\PROJECT\\Governance\\implementation\\broker\\state",
+                                                         "exists":  true,
+                                                         "fileCount":  3,
+                                                         "latestLastWriteTimeUtc":  "2026-12-09T17:34:23Z"
+                                                     },
+                                     "brokerTest":  {
+                                                        "path":  "C:\\PROJECT\\broker-test",
+                                                        "exists":  true,
+                                                        "fileCount":  8,
+                                                        "latestLastWriteTimeUtc":  "2026-12-04T18:08:09Z"
+                                                    }
+                                 },
+    "preCommitGitState":  {
+                              "branch":  "main",
+                              "baselineHead":  "9598f5f841517368b028657f75de3a15b7bbc674",
+                              "originMain":  "9598f5f841517368b028657f75de3a15b7bbc674",
+                              "headEqualsOriginMainAtBaseline":  true,
+                              "nonDocChangesCount":  0,
+                              "note":  "Post-push HEAD == origin/main and clean tracked working tree are verified immediately after git push (a committed file cannot record its own commit SHA)."
+                          }
+}
