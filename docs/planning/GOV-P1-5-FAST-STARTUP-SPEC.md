@@ -4,8 +4,12 @@
 **Revision:** `R6` (`2026-12-21`, baseline `aa3d307485e6657a513f5cbbb44dbd7a3d71b4bd`)  
 **Phase:** `P1 — MVP Architecture & Vertical Slice` (Post-Acceptance Enhancement Proposal)  
 **Status:** **`PROPOSED — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER AUTHORIZATION`** *(Do NOT implement until authorized)*  
-**Authority:** `DEC-018`, `ADR-007`, `ADR-015`, `NFR-04`  
-**Reconciliation Report:** [GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md](../../reports/GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md)
+**Authority:** `DEC-018`, `DEC-019`, `ADR-007`, `ADR-015`, `ADR-016`  
+**Reconciliation Report:** [GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md](../../reports/GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md)  
+**Backlog Consolidation:** [Future Implementation Backlog](FUTURE-IMPLEMENTATION-BACKLOG.md)
+
+> [!NOTE]
+> **R6/R7 Process Reconciliation (`GOV-PROCESS-REFORM-01`):** This specification is **frozen at `R6`** (`a4bedfe`) and will **not** be continued as a separate `R7` documentation-only task. Remaining R6/R7 considerations (distinguishing `PROCESS_EXITED_BEFORE_READY`/`WINDOW_NOT_SHOWN` vs. external `OBSERVATION_TIMEOUT`, ensuring module unavailability is never treated as proof of full app launch failure, and pending timeout/threshold decisions) are consolidated in [Future Implementation Backlog](FUTURE-IMPLEMENTATION-BACKLOG.md) for folding into a future major-Phase specification upon Owner authorization.
 
 ---
 

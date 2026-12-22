@@ -3,13 +3,13 @@
 **Owner:** Project Owner  
 **Purpose:** Standard contract required for every authorized Governance task before execution.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-19`
+**Last Updated:** `2026-12-22`
 
 ---
 
-Every task issued for execution must explicitly specify:
+Under [Development Workflow](DEVELOPMENT-WORKFLOW.md) (`DEC-019`), **major Phase specifications** are the Owner-approved and independently reviewed unit; within an approved Phase, Orchestrator and Executor autonomously manage internal task contracts using these mandatory fields:
 
-1. **Task ID & Title** (e.g., `GOV-RESET-P0`).
+1. **Task / Phase ID & Title** (e.g., `GOV-PROCESS-REFORM-01`).
 2. **Project & Phase** (referencing [Phase Plan](../planning/PHASE-PLAN.md)).
 3. **Baseline** (`HEAD` / `origin/main` commit SHA).
 4. **Approved Scope & Explicit Non-Goals** (no silent scope expansion).

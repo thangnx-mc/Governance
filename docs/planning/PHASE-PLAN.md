@@ -3,7 +3,10 @@
 **Owner:** Project Owner  
 **Purpose:** Authoritative phase breakdown, ordered MVP and proposed `P2` tasks, dependencies, verification status, and traceable hierarchy of nested research/prototype plans aligned with [Roadmap](ROADMAP.md).  
 **Status:** `AUTHORITATIVE — P1 ACTIVE (GOV-P1-0 EXECUTED: UNKNOWN — PENDING REVIEW & OWNER ACCEPTANCE) / P2 ON HOLD`  
-**Last Updated:** `2026-12-20`
+**Last Updated:** `2026-12-22`
+
+> [!NOTE]
+> **Operating Model (`DEC-019`, `ADR-016`):** Major Phases are the primary unit of Owner approval and independent Architect review ([Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md)). Existing task-level proposals (including `GOV-P1-5-FAST-STARTUP` and `P2-1`–`P2-7`) are tracked in [Future Implementation Backlog](FUTURE-IMPLEMENTATION-BACKLOG.md) and will be consolidated into full Phase specifications when authorized. Documenting items in the backlog or Phase Plan does **not** authorize implementation.
 
 ---
 

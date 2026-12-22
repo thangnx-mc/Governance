@@ -3,15 +3,15 @@
 **Owner:** Project Owner  
 **Purpose:** Authoritative documentation index and source-of-truth rules for the Governance Personal AI Operations Platform.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-20`
+**Last Updated:** `2026-12-22`
 
 ---
 
 ## Source-of-Truth Rules
 
-1. **Single Source of Truth:** Each topic has one authoritative document below. Do not duplicate requirements, architecture, or roadmaps across multiple files.
-2. **Git Exchange Channel:** Until `GOV-P1-4` (ChatGPT Web MCP connectivity) and official app readiness are verified, **Git** is the official documentation and review exchange channel between Owner, ChatGPT Architect/Planner/Reviewer, and Antigravity Desktop Agent. Chat messages are not authoritative project state.
-3. **Update In Place:** Living documents are updated in place when Owner decisions change. Historical pre-reset docs live under [docs/archive/legacy-v1/](archive/legacy-v1/README.md) and are **not authoritative**.
+1. **Single Source of Truth (7-Tier Hierarchy):** Each topic has one authoritative document per [Documentation Governance](operations/DOCUMENTATION-GOVERNANCE.md). Do not duplicate requirements, architecture, or roadmaps across multiple files.
+2. **Phase-Based Workflow & Git Exchange Channel:** Development follows [Development Workflow](operations/DEVELOPMENT-WORKFLOW.md) (`DEC-019`, `ADR-016`) with Phase-end-only remote Git pushes. Until `GOV-P1-4` (ChatGPT Web MCP connectivity) and official app readiness are verified, **Git** is the official documentation and review exchange channel. Chat messages are not authoritative project state.
+3. **Update In Place & Preserve History:** Living documents (Tiers 1–6) are updated in place when Owner decisions change. Historical reports (Tier 7) and pre-reset docs under [docs/archive/legacy-v1/](archive/legacy-v1/README.md) are preserved as immutable historical records.
 
 ---
 
@@ -30,19 +30,22 @@
 - [Security and Permission Model](architecture/SECURITY-AND-PERMISSION-MODEL.md) — Loopback isolation, DPAPI, policy-gated automation, and least privilege.
 
 ### Operations
-- [Operating Rules](operations/OPERATING-RULES.md) — Binding rules for Owner, Architect/Reviewer, and Executor.
-- [Agent Execution Policy](operations/AGENT-EXECUTION-POLICY.md) — Binding Antigravity Desktop Agent executor rule and role separation.
+- [Development Workflow](operations/DEVELOPMENT-WORKFLOW.md) — Phase-Based Autonomous Execution, Orchestrator + Executor model, escalation, and Phase-end-only Git push policy (`DEC-019`, `ADR-016`).
+- [Documentation Governance](operations/DOCUMENTATION-GOVERNANCE.md) — 7-tier canonical documentation hierarchy, quality standards, status labels, and archival/supersession rules (`DEC-019`, `ADR-016`).
+- [Operating Rules](operations/OPERATING-RULES.md) — Binding rules for Owner, Architect/Reviewer, and Orchestrator/Executor.
+- [Agent Execution Policy](operations/AGENT-EXECUTION-POLICY.md) — Binding Antigravity Desktop Agent rule and separation of dev-time workflow vs. runtime multi-agent model.
 - [MCP Access Policy](operations/MCP-ACCESS-POLICY.md) — Current Git-only boundary and target ChatGPT Web MCP Gateway permissions.
-- [Task Contract](operations/TASK-CONTRACT.md) — Mandatory fields, scope discipline, and acceptance criteria for every task.
-- [Project Lifecycle](operations/PROJECT-LIFECYCLE.md) — Kanban task flow, Scrum-style phases, and Owner change impact analysis.
+- [Task Contract](operations/TASK-CONTRACT.md) — Mandatory fields, scope discipline, and acceptance criteria for Phases and internal tasks.
+- [Project Lifecycle](operations/PROJECT-LIFECYCLE.md) — 8-step major-Phase lifecycle, internal Kanban flow, and Owner change impact analysis.
 
 ### Planning & Decisions
 - [Roadmap](planning/ROADMAP.md) — Long-term strategic phases from Reset (`P0`) to Personal AI Operations Platform.
 - [Phase Plan](planning/PHASE-PLAN.md) — Current phase breakdown, entry/exit criteria, dependencies, and traceable nested-plan hierarchy.
+- [Future Implementation Backlog](planning/FUTURE-IMPLEMENTATION-BACKLOG.md) — Proposed backlog items, R6/R7 fast-startup reconciliations, unresolved decisions, and Phase consolidation plan (`PROPOSED — NOT AUTHORIZED`).
 - [GOV-P1-0 Feasibility Task Specification](planning/GOV-P1-0-TASK-SPEC.md) — Bounded pre-implementation ChatGPT/Platform Org feasibility gate specification (`R3 OWNER APPROVED — EXECUTION AUTHORIZED`, `DEC-017`; feasibility check only, does not authorize `GOV-P1-4`).
-- [GOV-P1-5 Fast Startup Specification](planning/GOV-P1-5-FAST-STARTUP-SPEC.md) — Bounded Direct Launch & Fast Workspace implementation & benchmark specification (`PROPOSED — PENDING REVIEW & OWNER AUTHORIZATION`, `DEC-018`).
-- [ADR Index](decisions/ADR-INDEX.md) — Index of binding Architecture Decision Records (`ADR-001`–`ADR-015`).
-- [Decision Log](decisions/DECISION-LOG.md) — Chronological Owner-approved decisions (`DEC-001`–`DEC-018`), pending items, and unapproved Architect recommendations.
+- [GOV-P1-5 Fast Startup Specification](planning/GOV-P1-5-FAST-STARTUP-SPEC.md) — Bounded Direct Launch & Fast Workspace implementation & benchmark specification (`R6` frozen baseline; R6/R7 findings consolidated in `FUTURE-IMPLEMENTATION-BACKLOG.md`, `DEC-018`/`DEC-019`).
+- [ADR Index](decisions/ADR-INDEX.md) — Index of binding Architecture Decision Records (`ADR-001`–`ADR-017`).
+- [Decision Log](decisions/DECISION-LOG.md) — Chronological Owner-approved decisions (`DEC-001`–`DEC-019`), pending items, and unapproved Architect recommendations.
 
 ### Reset & Legacy Reference (`GOV-RESET-P0` / `GOV-RESET-P0-C1`)
 - [Complete Workspace Inventory](reset/COMPLETE-WORKSPACE-INVENTORY.md) & [WORKSPACE-INVENTORY.json](reset/WORKSPACE-INVENTORY.json) — Full file/folder classification manifest (`C:\PROJECT\Governance`, `broker-test`, `%LOCALAPPDATA%\Governance`).
@@ -65,3 +68,5 @@
 - [GOV-DOC-SYNC-01 Reconciliation Report](../reports/GOV-DOC-SYNC-01-RECONCILIATION-REPORT.md) — Comprehensive documentation audit and plan synchronization report (`OWNER APPROVED`, `6ed33a2`, `DEC-012`).
 - [GOV-STATUS-SYNC-03 Reconciliation Report](../reports/GOV-STATUS-SYNC-03-RECONCILIATION-REPORT.md) — Canonical documentation synchronization recording `GOV-P1-5` Owner acceptance (`DEC-016`) and preparing `GOV-P1-0` (`PENDING REVIEW & OWNER APPROVAL`).
 - [Direct Launch & Fast Workspace Reconciliation](../reports/GOV-DIRECT-LAUNCH-FAST-WORKSPACE-RECONCILIATION.md) — Impact analysis, exact target source files, startup benchmark methodology & baseline measurements (`DEC-018`, `ADR-015`).
+- [GOV-PROCESS-REFORM-01 Documentation Inventory & Reconciliation Report](../reports/GOV-PROCESS-REFORM-01-DOC-INVENTORY-REPORT.md) — Full documentation inventory, conflict/gap audit, and disposition table (`DEC-019`).
+- [GOV-PROCESS-REFORM-01 Phase Completion Report](../reports/GOV-PROCESS-REFORM-01-COMPLETION-REPORT.md) — Consolidated completion report for Phase-Based Autonomous Execution & Documentation Standardization (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).

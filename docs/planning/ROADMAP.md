@@ -3,7 +3,10 @@
 **Owner:** Project Owner  
 **Purpose:** Single authoritative strategic roadmap for Governance, prioritizing the MVP vertical slice (`P1`) and subsequent Local Personal Assistant & platform evolution (`P2`–`P4`).  
 **Status:** `AUTHORITATIVE — P1 ACTIVE (GOV-P1-0 EXECUTED: UNKNOWN — PENDING REVIEW & OWNER ACCEPTANCE) / P2 ON HOLD`  
-**Last Updated:** `2026-12-20`
+**Last Updated:** `2026-12-22`
+
+> [!NOTE]
+> **Operating Model (`DEC-019`, `ADR-016`):** Governance executes under **Phase-Based Autonomous Execution** ([Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md)): major Phases are the primary unit of Owner approval and independent review, with Orchestrator + Executor managing internal tasks and pushing consolidated Phase results to `origin/main` only at Phase completion. Proposed backlog items live in [Future Implementation Backlog](FUTURE-IMPLEMENTATION-BACKLOG.md) and are not authorized until explicitly approved.
 
 ---
 

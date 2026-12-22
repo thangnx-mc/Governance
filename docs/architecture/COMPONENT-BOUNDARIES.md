@@ -3,15 +3,16 @@
 **Owner:** Project Owner  
 **Purpose:** Enforce strict responsibility boundaries across platform components and between frozen v1 and future v2 modules.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-19`
+**Last Updated:** `2026-12-22`
 
 ---
 
 | Component | Owns | Must Never Own |
 |---|---|---|
 | **Native Desktop UI (`implementation/v2/desktop/`)** | Presentation, 7-module workspace, explicit Owner approvals/rejections via local stdio Core Bridge | Direct filesystem/process orchestration, secret storage, or provider API keys in UI state |
-| **Governance Core / Orchestrator** | Task state machine, policy enforcement, role routing, audit log, usage tracking | Browser rendering, external web scraping, or unapproved command execution |
-| **Agent Adapters** | Launching/monitoring external CLI or Desktop agents (including Antigravity Desktop) and isolated background-only CUA UIA/capture test proxy (`implementation/v2/cua-prototype/`) | Overriding Owner policy, approving/rejecting Owner tasks via GUI automation, or modifying canonical docs outside approved task scope |
+| **Governance Core (Authoritative Control Plane)** | Task state machine, policy enforcement, authorization, Owner approvals, execution policy, evidence, audit log, usage tracking | Browser rendering, external web scraping, or unapproved command execution |
+| **Runtime Orchestrator & Executor Roles (`P2+`, `ADR-017` — Proposed)** | Decomposing approved work, delegating, verifying, and executing bounded tasks under Core contracts (replaceable implementations) | Independently granting permissions, bypassing Governance Core, or self-approving Owner-gated tasks |
+| **Agent Adapters (Dev-Time & Runtime)** | Development-time Antigravity Desktop Agent (`ADR-002`) + isolated background-only CUA proxy (`implementation/v2/cua-prototype/`); future replaceable runtime model/CLI adapters | Overriding Owner policy, approving/rejecting Owner tasks via GUI automation, or modifying canonical docs outside approved scope |
 | **MCP Gateway (`implementation/v2/mcp/`)** | Stdio MCP (`GOV-P1-3`) & future conditional `/mcp` fallback: 8 read-only tools + write-only `submit_task_inbox` | Arbitrary file writes, file deletion, command execution, or canonical doc mutation |
 | **Local Evidence Collector** | Collecting bounded process/health/log/runtime/test observations with `PRESENT`/`ABSENT`/`UNKNOWN`/`STALE`/`ERROR` provenance | Fabricating evidence, inferring success from missing data, or mutating services |
 | **Outbound HTTPS Tunnel** | Proxying ChatGPT Web traffic (`openai/tunnel-client` stdio primary; Cloudflare/Tailscale + OAuth 2.1 fallback) when Owner enables it | Opening router ports, storing credentials, or bypassing Owner approval |

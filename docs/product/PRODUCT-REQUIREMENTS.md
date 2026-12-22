@@ -3,7 +3,7 @@
 **Owner:** Project Owner  
 **Purpose:** Canonical functional and non-functional requirements split cleanly between `P1` MVP Scope and Post-MVP Scope.  
 **Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-20`
+**Last Updated:** `2026-12-22`
 
 ---
 
@@ -13,11 +13,11 @@
 - **MVP-03 Docs, Kanban & Activity:** Basic document navigation, project context view, task list / simple Kanban status view, execution status, and recent activity.
 - **MVP-04 Minimal MCP Gateway:** Primary stdio MCP (`mcp-stdio-server`) spawned by `openai/tunnel-client` (`run --mcp.command`), with Streamable HTTP `/mcp` + OAuth 2.1 + PKCE as conditional fallback only; exposes 8 read-only tools (registry, docs, approved source, tasks, reports, local evidence) and 1 write-only `submit_task_inbox` tool with strict schema validation.
 - **MVP-05 Local Evidence Layer:** Explicit provenance-tracked collection distinguishing `PRESENT`, `ABSENT`, `UNKNOWN`, `STALE`, and `ERROR`.
-- **MVP-06 Binding Executor:** Antigravity Desktop Agent remains the sole Executor.
+- **MVP-06 Binding Executor:** Antigravity Desktop Agent remains the sole authorized development Executor, operating under the Phase-Based Orchestrator + Executor workflow ([Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md)).
 
 ## 2. Post-MVP Scope (`P2`–`P4` — Proposed / Not Yet Authorized)
 - **Proposed `P2` Local Personal Assistant (`PENDING OWNER APPROVAL`):** Built-in Governance Desktop Chat UI and optional Telegram long-polling channel backed by a shared canonical Conversation Store, on-demand local LLM runtime (`0 MB` active model/runtime allocation when disabled), Resource Admission Controller, and strict `Command Contract v1` against Governance Core (reusing `GOV-P2-3` Phase A telemetry/supervision).
-- Multi-provider AI conversations and configurable multi-agent role orchestration (`Orchestrator`, `Planner`, `Researcher`, `Executor`, `Reviewer`, `Tester`, `Auditor`) (`P2` broader vision).
+- **Multi-Provider & Runtime `Orchestrator + Executor` Architecture (`ADR-017`):** Multi-provider AI conversations and configurable multi-agent role orchestration (`Orchestrator` + `Executor`, alongside `Planner`, `Researcher`, `Reviewer`, `Tester`, `Auditor`) under Governance Core as the sole authoritative control plane (Core owns task lifecycle, authorization, approvals, execution policy, evidence, and audit; `Orchestrator` and `Executor` cannot independently grant permissions or bypass Core; model/provider/agent implementations remain replaceable).
 - Token, context, quota, and cost monitoring dashboards (`P3`, not authorized).
 - Policy-based scheduler automation and optional wakeup-only Browser Extension (`P4`, not authorized).
 
@@ -25,4 +25,4 @@
 - **NFR-01 Single Canonical Root:** Governance source, docs, tasks, and managed records live under `C:\PROJECT\Governance`.
 - **NFR-02 Secret Hygiene:** Zero plaintext secrets, DPAPI blobs, runtime locks, or caches committed to Git.
 - **NFR-03 Transition Safety:** Frozen legacy v1 (`implementation/`) and `%LOCALAPPDATA%\Governance` production runtime remain untouched until replaced by an accepted release.
-- **NFR-04 Startup Performance & Module Isolation:** Main window appearance MUST NOT wait for AI model loading/inference runtime, MCP Gateway connection, Telegram connection, resource telemetry/hardware scanning, external network calls, or project-wide indexing/full document scanning. Use asynchronous I/O, lazy module initialization, and background work; measure cold-start and warm-start time-to-first-usable-Workspace separately from per-module time-to-ready on the Owner's machine; and ensure any unavailable module shows its status without blocking unrelated Workspace functions.
+- **NFR-04 Startup Performance & Module Isolation:** Main window appearance MUST NOT wait for AI model loading/inference runtime, MCP Gateway connection, Telegram connection, resource telemetry/hardware scanning, external network calls, or project-wide indexing/full document scanning. Use asynchronous I/O, lazy module initialization, and background work; distinguish process/window launch, first usable Workspace readiness, Dashboard data readiness, individual module readiness, module RPC failure/timeout, and process exit vs. observation timeout; and ensure any unavailable module surfaces its status without blocking unrelated Workspace functions or being treated as proof that the entire application failed to launch.

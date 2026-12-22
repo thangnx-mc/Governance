@@ -2,8 +2,8 @@
 
 **Owner:** Project Owner  
 **Purpose:** Authoritative technical contracts for the `GOV-P1` MVP vertical slice (Project Registry, Task Inbox, Minimal MCP Gateway, Local Evidence, ChatGPT Web connectivity, authentication, and threat model).  
-**Status:** `AUTHORITATIVE — GOV-P1-R6 OWNER APPROVED (0e8f6f5); P1-1..3 & P1-5 OWNER ACCEPTED; P1-0/P1-4 PENDING`  
-**Last Updated:** `2026-12-20`
+**Status:** `AUTHORITATIVE — GOV-P1-R6 OWNER APPROVED (0e8f6f5); P1-1..3 & P1-5 OWNER ACCEPTED; P1-0 EXECUTED (UNKNOWN — PENDING REVIEW & OWNER ACCEPTANCE); P1-4 PENDING`  
+**Last Updated:** `2026-12-22`
 
 ---
 
