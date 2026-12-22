@@ -43,7 +43,7 @@
 - [Phase Plan](planning/PHASE-PLAN.md) — Current phase breakdown, entry/exit criteria, dependencies, and traceable nested-plan hierarchy.
 - [Future Implementation Backlog](planning/FUTURE-IMPLEMENTATION-BACKLOG.md) — Proposed backlog items, R6/R7 fast-startup reconciliations, unresolved decisions, and Phase consolidation plan (`PROPOSED — NOT AUTHORIZED`).
 - **Consolidated Numeric Major Phase Specifications (`docs/planning/phases/` — `ADR-019`, `DEC-020`):**
-  - [PHASE-1-SPEC.md](planning/phases/PHASE-1-SPEC.md) — `Phase 1: Core & Desktop MVP Completion` (consolidates `GOV-P1-4` HTTPS custom MCP & `P1` Exit; `PROPOSED — NOT AUTHORIZED`).
+  - [PHASE-1-SPEC.md](planning/phases/PHASE-1-SPEC.md) — `Phase 1: Core & Desktop MVP Completion` (audit-remediated implementation-ready specification consolidating `GOV-P1-4` HTTPS custom MCP & `P1` Exit; `PROPOSED — NOT AUTHORIZED`).
   - [PHASE-2-SPEC.md](planning/phases/PHASE-2-SPEC.md) — `Phase 2: Desktop Hardening & Assistant Runtime` (consolidates `GOV-P1-5-FAST-STARTUP`, `GOV-P2-1`–`GOV-P2-7`, & `ADR-017` runtime `Orchestrator + Executor`; `ON HOLD — NOT AUTHORIZED` per `DEC-013`).
   - [Superseded Alphabetic Phase Specs Archive](archive/superseded-phase-specs/README.md) — Archived historical `PHASE-P1-CLOSE`/`P1B`/`P2A`/`P2B`/`P2C` specs (`SUPERSEDED`).
 - [GOV-P1-0 Feasibility Task Specification](planning/GOV-P1-0-TASK-SPEC.md) — Custom MCP & host feasibility assessment (`R5`: closed & `FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`).
@@ -81,4 +81,5 @@
 - [GOV-PHASE-PLAN-RESTRUCTURE-01-R4 & P1-CLOSE Readiness Report](../reports/GOV-PHASE-PLAN-RESTRUCTURE-01-R4-COMPLETION-REPORT.md) — `R4` committed-diff/UTF-8 script remediation (`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
 - [GOV-PHASE-PLAN-REBASELINE-01 Completion Report](../reports/GOV-PHASE-PLAN-REBASELINE-01-COMPLETION-REPORT.md) — Numeric-only Major Phase consolidation (`Phase 1`–`Phase 4`), `DEC-020` `GOV-P1-0` acceptance, and `ADR-018`/`ADR-019` reconciliation (`58274c3`).
 - [GOV-PHASE-PLAN-REBASELINE-01-R1 Remediation Report](../reports/GOV-PHASE-PLAN-REBASELINE-01-R1-COMPLETION-REPORT.md) — Independent Architect review remediation (`HIGH-01`–`MEDIUM-04`) across `PHASE-PLAN.md`, `MVP-CONTRACTS-AND-CONNECTIVITY.md`, `GOV-P1-0` docs, and active `docs/` (`acffbe2`).
-- [GOV-PHASE-PLAN-REBASELINE-01-R2 Completion Report](../reports/GOV-PHASE-PLAN-REBASELINE-01-R2-COMPLETION-REPORT.md) — Final `GOV-P1-0-TASK-SPEC.md` (`R5`) closure & historical procedure separation (`P1-0 SPECIFICATION RECONCILIATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`).
+- [GOV-PHASE-PLAN-REBASELINE-01-R2 Completion Report](../reports/GOV-PHASE-PLAN-REBASELINE-01-R2-COMPLETION-REPORT.md) — Final `GOV-P1-0-TASK-SPEC.md` (`R5`) closure & historical procedure separation (`7659837`).
+- [GOV-PHASE-1-FINAL-SPECIFICATION-AUDIT-REPORT.md](../reports/GOV-PHASE-1-FINAL-SPECIFICATION-AUDIT-REPORT.md) — Comprehensive Phase 1 specification audit & remediation (`SPECIFICATION AUDIT COMPLETE — READY FOR OWNER AUTHORIZATION`; does not authorize implementation).
