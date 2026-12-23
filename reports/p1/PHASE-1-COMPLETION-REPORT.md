@@ -157,7 +157,7 @@ All automated suites ran sequentially from `C:\PROJECT\Governance` after the fin
 ## 9. Final Acceptance Checklist (`DEC-022` 7-State Model)
 
 - [x] **`IMPLEMENTATION COMPLETE`** — `mcp-cloud/`, `local-agent-client.js`, service lifecycle integration, and `FINDING-P1-RETRY-AFTER-01` remediation implemented.
-- [x] **`AUTOMATED VERIFICATION PASSED`** — `123/123` across 12 sequential Node suites + `11/11` `.NET 10` xUnit Release + `wrangler deploy --dry-run` (`103.53 KiB`, `0` errors) + `0` secret hits ([GOV-P1-QUOTA-PERSISTENCE-RECOVERY-REENTRANCY-01](GOV-P1-QUOTA-PERSISTENCE-RECOVERY-REENTRANCY-01.md)).
+- [x] **`AUTOMATED VERIFICATION PASSED`** — `123/123` across 12 sequential Node suites + `11/11` `.NET 10` xUnit Release + `wrangler deploy --dry-run` (`103.53 KiB`, `0` errors) + `0` secret hits ([GOV-P1-QUOTA-PERSISTENCE-RECOVERY-REENTRANCY-01](GOV-P1-QUOTA-PERSISTENCE-RECOVERY-REENTRANCY-01.md), [GOV-PHASE-1-CLOUD-MCP-LIVE-DEPLOYMENT-AND-RUNTIME-ACCEPTANCE-01](GOV-PHASE-1-CLOUD-MCP-LIVE-DEPLOYMENT-AND-RUNTIME-ACCEPTANCE-01.md)).
 - [x] **`INDEPENDENT REVIEW PASSED`** — Independent Reviewer `PASS` on `5627515` + `GOV-PHASE-1-END-TO-END-COMPLETION-01` (code & automated evidence).
 - [ ] **`DEPLOYMENT VERIFIED`** — **`BLOCKED ON OWNER`** (`GATE-P1-A`: requires Owner `wrangler login`, D1 DB creation, `wrangler secret put`, `wrangler deploy`).
 - [ ] **`RUNTIME VERIFIED`** — **`BLOCKED ON OWNER`** (`GATE-P1-B`–`GATE-P1-F`: requires live AI Web / ChatGPT Web 9-tool verification, offline/recovery verification, and 24–72h Free-tier soak).
