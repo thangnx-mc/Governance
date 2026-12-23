@@ -1,0 +1,100 @@
+{
+  "verifiedAtUtc": "2026-12-23T11:19:53.575Z",
+  "results": [
+    {
+      "toolName": "list_projects",
+      "arguments": {},
+      "targetStore": "e2e-session (read-only)",
+      "ok": true,
+      "code": null,
+      "jsonBytes": 276
+    },
+    {
+      "toolName": "get_project_context",
+      "arguments": {
+        "projectId": "gov-core"
+      },
+      "targetStore": "e2e-session (read-only)",
+      "ok": true,
+      "code": null,
+      "jsonBytes": 36071
+    },
+    {
+      "toolName": "list_project_docs",
+      "arguments": {
+        "projectId": "gov-core",
+        "limit": 20
+      },
+      "targetStore": "e2e-session (read-only)",
+      "ok": true,
+      "code": null,
+      "jsonBytes": 2069
+    },
+    {
+      "toolName": "read_project_file",
+      "arguments": {
+        "projectId": "gov-core",
+        "relativePath": "docs/README.md"
+      },
+      "targetStore": "e2e-session (read-only)",
+      "ok": true,
+      "code": null,
+      "jsonBytes": 13810
+    },
+    {
+      "toolName": "list_tasks",
+      "arguments": {
+        "projectId": "gov-core",
+        "limit": 20
+      },
+      "targetStore": "e2e-session (read-only)",
+      "ok": true,
+      "code": null,
+      "jsonBytes": 1180
+    },
+    {
+      "toolName": "get_task_detail",
+      "arguments": {
+        "projectId": "gov-core",
+        "taskId": "GOV-E2E-2"
+      },
+      "targetStore": "e2e-session (read-only)",
+      "ok": true,
+      "code": null,
+      "jsonBytes": 1098
+    },
+    {
+      "toolName": "list_reports",
+      "arguments": {
+        "projectId": "gov-core",
+        "limit": 20
+      },
+      "targetStore": "e2e-session (read-only)",
+      "ok": true,
+      "code": null,
+      "jsonBytes": 2103
+    },
+    {
+      "toolName": "get_local_evidence",
+      "arguments": {
+        "includeRuntimeState": true,
+        "limit": 10
+      },
+      "targetStore": "e2e-session (read-only)",
+      "ok": true,
+      "code": null,
+      "jsonBytes": 899
+    },
+    {
+      "toolName": "submit_task_inbox",
+      "arguments": {
+        "taskId": "GOV-BACKEND-1",
+        "projectId": "gov-core"
+      },
+      "targetStore": "controlled-workspace temp (cleaned)",
+      "ok": true,
+      "status": "INBOX_PENDING_OWNER_APPROVAL",
+      "jsonBytes": 589
+    }
+  ]
+}

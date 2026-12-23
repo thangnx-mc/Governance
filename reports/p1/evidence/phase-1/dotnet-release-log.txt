@@ -2,14 +2,14 @@
   Determining projects to restore...
   All projects are up-to-date for restore.
   Governance.V2.CoreClient -> C:\PROJECT\Governance\implementation\v2\desktop\src\Governance.V2.CoreClient\bin\Release\net10.0\Governance.V2.CoreClient.dll
-  Governance.V2.Desktop -> C:\PROJECT\Governance\implementation\v2\desktop\src\Governance.V2.Desktop\bin\Release\net10.0-windows\GovernanceV2Desktop.dll
   Governance.V2.Desktop.Tests -> C:\PROJECT\Governance\implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\bin\Release\net10.0\Governance.V2.Desktop.Tests.dll
+  Governance.V2.Desktop -> C:\PROJECT\Governance\implementation\v2\desktop\src\Governance.V2.Desktop\bin\Release\net10.0-windows\GovernanceV2Desktop.dll
 
 Build succeeded.
     0 Warning(s)
     0 Error(s)
 
-Time Elapsed 00:00:09.57
+Time Elapsed 00:00:10.26
 === RUN: dotnet test -c Release --no-build ===
 Test run for C:\PROJECT\Governance\implementation\v2\desktop\tests\Governance.V2.Desktop.Tests\bin\Release\net10.0\Governance.V2.Desktop.Tests.dll (.NETCoreApp,Version=v10.0)
 A total of 1 test files matched the specified pattern.

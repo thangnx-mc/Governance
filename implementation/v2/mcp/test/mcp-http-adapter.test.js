@@ -1441,3 +1441,147 @@ test('Test 14: Origin guard Fetch Metadata matrix (Sec-Fetch-Site, Sec-Fetch-Des
   assert.equal(undiciOk.status, 200);
   assert.equal(undiciOk.json.result.tools.length, 9);
 });
+
+test('Test 15: All 9 tools over HTTP + SDK-aligned initialize header negotiation, Allow: POST, DELETE, WWW-Authenticate 403, and X-Correlation-Id', async (t) => {
+  const { projDir, core } = makeCore(t);
+  fs.mkdirSync(path.join(projDir, 'docs', 'planning'), { recursive: true });
+  fs.writeFileSync(path.join(projDir, 'docs', 'README.md'), '# Test 15 Docs\n', 'utf8');
+  fs.writeFileSync(path.join(projDir, 'docs', 'planning', 'PHASE-PLAN.md'), '# Phase Plan\n', 'utf8');
+  fs.writeFileSync(path.join(projDir, 'reports', 'summary.md'), '# Report Summary\n', 'utf8');
+
+  const srv = createMcpHttpServer(core, { host: '127.0.0.1', port: 0, oauthOptions: createMockSecurityOps() });
+  const info = await srv.start();
+  t.after(() => srv.stop());
+  const baseUrl = `http://127.0.0.1:${info.port}`;
+
+  const { tokens: roTokens } = await issueBearerViaHttp(baseUrl, { scope: 'mcp:read' });
+  const { tokens: rwTokens } = await issueBearerViaHttp(baseUrl, { scope: 'mcp:read mcp:inbox:write' });
+
+  // 1. initialize with newer MCP-Protocol-Version header negotiates cleanly via params.protocolVersion
+  const initWithHeader = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${rwTokens.access_token}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': '2026-07-28',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
+  });
+  assert.equal(initWithHeader.status, 200);
+  assert.equal(initWithHeader.json.result.protocolVersion, '2025-11-25');
+  assert.ok(initWithHeader.headers['x-correlation-id']);
+  const sid = initWithHeader.headers['mcp-session-id'];
+  assert.ok(sid);
+
+  // Non-initialize with unsupported MCP-Protocol-Version header still fails closed 400 -32602
+  const badFollowupVer = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${rwTokens.access_token}`,
+      'Content-Type': 'application/json',
+      'Mcp-Session-Id': sid,
+      'MCP-Protocol-Version': '2026-07-28',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+  });
+  assert.equal(badFollowupVer.status, 400);
+  assert.equal(badFollowupVer.json.error.code, -32602);
+
+  // 2. GET /mcp returns 405 with Allow: POST, DELETE
+  const getMcp = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${rwTokens.access_token}` },
+  });
+  assert.equal(getMcp.status, 405);
+  assert.equal(getMcp.headers.allow, 'POST, DELETE');
+
+  // 3. 403 INSUFFICIENT_SCOPE includes WWW-Authenticate header
+  const deniedWrite = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${roTokens.access_token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'submit_task_inbox',
+        arguments: {
+          taskId: 'GOV-HTTP15-DENY',
+          projectId: 'gov-test',
+          phase: 'Phase 1',
+          title: 'Denied write test',
+          scope: 's',
+          nonGoals: ['n'],
+          dependencies: [],
+          deliverables: ['d'],
+          acceptanceCriteria: ['a'],
+        },
+      },
+    }),
+  });
+  assert.equal(deniedWrite.status, 403);
+  assert.match(String(deniedWrite.headers['www-authenticate'] || ''), /error="insufficient_scope"/);
+
+  // 4. All 9 tools over HTTP
+  const authHeaders = {
+    Authorization: `Bearer ${rwTokens.access_token}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    'Mcp-Session-Id': sid,
+  };
+
+  const submitRes = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: {
+        name: 'submit_task_inbox',
+        arguments: {
+          taskId: 'GOV-HTTP15-1',
+          projectId: 'gov-test',
+          phase: 'Phase 1',
+          title: 'Verify all 9 tools over HTTP',
+          scope: 'Verify write path in isolated test store.',
+          nonGoals: ['No approval'],
+          dependencies: [],
+          deliverables: ['Inbox record'],
+          acceptanceCriteria: ['INBOX_PENDING_OWNER_APPROVAL'],
+        },
+      },
+    }),
+  });
+  assert.equal(submitRes.status, 200);
+  assert.ok(submitRes.headers['x-correlation-id']);
+  const submitPayload = JSON.parse(submitRes.json.result.content[0].text);
+  assert.equal(submitPayload.ok, true);
+  assert.equal(submitPayload.submission.status, 'INBOX_PENDING_OWNER_APPROVAL');
+
+  const readCalls = [
+    ['list_projects', {}],
+    ['get_project_context', { projectId: 'gov-test' }],
+    ['list_project_docs', { projectId: 'gov-test', limit: 20 }],
+    ['read_project_file', { projectId: 'gov-test', relativePath: 'docs/README.md' }],
+    ['list_tasks', { projectId: 'gov-test', limit: 20 }],
+    ['get_task_detail', { projectId: 'gov-test', taskId: 'GOV-HTTP15-1' }],
+    ['list_reports', { projectId: 'gov-test', limit: 20 }],
+    ['get_local_evidence', { includeRuntimeState: true, limit: 10 }],
+  ];
+  for (let i = 0; i < readCalls.length; i++) {
+    const [name, args] = readCalls[i];
+    const r = await httpRequest(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 20 + i, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    assert.equal(r.status, 200, `Expected HTTP 200 for ${name}`);
+    assert.ok(r.headers['x-correlation-id'], `Expected X-Correlation-Id for ${name}`);
+    assert.equal(r.json.result.isError, false, `Expected isError=false for ${name}`);
+    const parsed = JSON.parse(r.json.result.content[0].text);
+    assert.equal(parsed.ok, true, `Expected ok=true for ${name}`);
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed, 'content'), false, `Unexpected content key for ${name}`);
+  }
+});

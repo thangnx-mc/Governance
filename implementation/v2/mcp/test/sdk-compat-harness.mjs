@@ -42,9 +42,11 @@ const tmpDir = tracker.makeTmpDir('sdk-compat-');
 
 try {
   const projDir = path.join(tmpDir, 'proj');
-  fs.mkdirSync(path.join(projDir, 'docs'), { recursive: true });
+  fs.mkdirSync(path.join(projDir, 'docs', 'planning'), { recursive: true });
   fs.mkdirSync(path.join(projDir, 'reports'), { recursive: true });
   fs.writeFileSync(path.join(projDir, 'docs', 'README.md'), '# SDK Compat Docs\n', 'utf8');
+  fs.writeFileSync(path.join(projDir, 'docs', 'planning', 'PHASE-PLAN.md'), '# SDK Compat Phase Plan\n', 'utf8');
+  fs.writeFileSync(path.join(projDir, 'reports', 'sdk-report.md'), '# SDK Compat Report\n', 'utf8');
 
   const dataDir = path.join(tmpDir, 'v2-data');
   const core = createGovernanceCore({
@@ -137,10 +139,35 @@ try {
       assert.ok(tool.name && tool.description && tool.inputSchema && tool.inputSchema.type === 'object');
     }
 
+    const sdkEvidence = [];
+    const recordSdk = (name, args, res, parsed) => {
+      sdkEvidence.push({
+        toolName: name,
+        arguments: args,
+        isError: Boolean(res && res.isError),
+        ok: Boolean(parsed && parsed.ok),
+        jsonBytes: Buffer.byteLength(res.content[0].text, 'utf8'),
+        hasContentKeyCollision: Object.prototype.hasOwnProperty.call(parsed || {}, 'content'),
+      });
+    };
+
     const projRes = await client.callTool({ name: 'list_projects', arguments: {} });
     const projJson = JSON.parse(projRes.content[0].text);
     assert.equal(projJson.ok, true);
     assert.equal(projJson.projects[0].projectId, 'gov-core');
+    recordSdk('list_projects', {}, projRes, projJson);
+
+    const ctxRes = await client.callTool({ name: 'get_project_context', arguments: { projectId: 'gov-core' } });
+    const ctxJson = JSON.parse(ctxRes.content[0].text);
+    assert.equal(ctxJson.ok, true);
+    assert.match(ctxJson.docsReadme.fileText, /SDK Compat Docs/);
+    recordSdk('get_project_context', { projectId: 'gov-core' }, ctxRes, ctxJson);
+
+    const docsRes = await client.callTool({ name: 'list_project_docs', arguments: { projectId: 'gov-core', limit: 20 } });
+    const docsJson = JSON.parse(docsRes.content[0].text);
+    assert.equal(docsJson.ok, true);
+    assert.ok(docsJson.count >= 2);
+    recordSdk('list_project_docs', { projectId: 'gov-core', limit: 20 }, docsRes, docsJson);
 
     const readRes = await client.callTool({ name: 'read_project_file', arguments: { projectId: 'gov-core', relativePath: 'docs/README.md' } });
     const readJson = JSON.parse(readRes.content[0].text);
@@ -148,26 +175,52 @@ try {
     assert.equal(typeof readJson.fileText, 'string');
     assert.match(readJson.fileText, /SDK Compat Docs/);
     assert.equal(Object.prototype.hasOwnProperty.call(readJson, 'content'), false);
+    recordSdk('read_project_file', { projectId: 'gov-core', relativePath: 'docs/README.md' }, readRes, readJson);
 
-    const submitRes = await client.callTool({
-      name: 'submit_task_inbox',
-      arguments: {
-        taskId: 'GOV-SDK-1',
-        projectId: 'gov-core',
-        phase: 'Phase 1',
-        title: 'SDK Compatibility Verification',
-        scope: 'Verify submit_task_inbox via official @modelcontextprotocol/sdk.',
-        nonGoals: ['No Phase 2'],
-        dependencies: [],
-        deliverables: ['Inbox item'],
-        acceptanceCriteria: ['Pending Owner approval'],
-      },
-    });
+    const submitArgs = {
+      taskId: 'GOV-SDK-1',
+      projectId: 'gov-core',
+      phase: 'Phase 1',
+      title: 'SDK Compatibility Verification',
+      scope: 'Verify submit_task_inbox via official @modelcontextprotocol/sdk.',
+      nonGoals: ['No Phase 2'],
+      dependencies: [],
+      deliverables: ['Inbox item'],
+      acceptanceCriteria: ['Pending Owner approval'],
+    };
+    const submitRes = await client.callTool({ name: 'submit_task_inbox', arguments: submitArgs });
     const submitJson = JSON.parse(submitRes.content[0].text);
     assert.equal(submitJson.ok, true);
     assert.equal(submitJson.submission.status, 'INBOX_PENDING_OWNER_APPROVAL');
     assert.equal(submitJson.submission.submissionSource, 'chatgpt-web-oauth');
     assert.equal(submitJson.submission.submittedBy, 'owner-oauth-approved');
+    recordSdk('submit_task_inbox', { taskId: 'GOV-SDK-1', projectId: 'gov-core' }, submitRes, submitJson);
+
+    const tasksRes = await client.callTool({ name: 'list_tasks', arguments: { projectId: 'gov-core', limit: 20 } });
+    const tasksJson = JSON.parse(tasksRes.content[0].text);
+    assert.equal(tasksJson.ok, true);
+    assert.ok(tasksJson.inbox.some((i) => i.taskId === 'GOV-SDK-1'));
+    recordSdk('list_tasks', { projectId: 'gov-core', limit: 20 }, tasksRes, tasksJson);
+
+    const detailRes = await client.callTool({ name: 'get_task_detail', arguments: { projectId: 'gov-core', taskId: 'GOV-SDK-1' } });
+    const detailJson = JSON.parse(detailRes.content[0].text);
+    assert.equal(detailJson.ok, true);
+    assert.equal(detailJson.inboxSubmission.status, 'INBOX_PENDING_OWNER_APPROVAL');
+    recordSdk('get_task_detail', { projectId: 'gov-core', taskId: 'GOV-SDK-1' }, detailRes, detailJson);
+
+    const reportsRes = await client.callTool({ name: 'list_reports', arguments: { projectId: 'gov-core', limit: 20 } });
+    const reportsJson = JSON.parse(reportsRes.content[0].text);
+    assert.equal(reportsJson.ok, true);
+    assert.ok(reportsJson.count >= 1);
+    recordSdk('list_reports', { projectId: 'gov-core', limit: 20 }, reportsRes, reportsJson);
+
+    const evidRes = await client.callTool({ name: 'get_local_evidence', arguments: { includeRuntimeState: true, limit: 10 } });
+    const evidJson = JSON.parse(evidRes.content[0].text);
+    assert.equal(evidJson.ok, true);
+    recordSdk('get_local_evidence', { includeRuntimeState: true, limit: 10 }, evidRes, evidJson);
+
+    const evidenceOutPath = path.resolve(import.meta.dirname, '../../../../reports/p1/evidence/phase-1/all-9-tools-sdk-evidence.json');
+    fs.writeFileSync(evidenceOutPath, `${JSON.stringify({ verifiedAtUtc: new Date().toISOString(), sdkVersion: '1.25.2', results: sdkEvidence }, null, 2)}\n`, 'utf8');
     await transport.close();
 
     // 2. Rejected auth cases via SDK transport: invalid token & wrong audience

@@ -195,14 +195,17 @@ function createMcpHttpServer(core, options = {}) {
   }
 
   async function handleMcpPost(req, res) {
+    const correlationId = crypto.randomUUID();
     const reqContentType = String((req.headers && req.headers['content-type']) || '');
     const reqAccept = String((req.headers && req.headers.accept) || '');
     const reqSessionId = req.headers && req.headers['mcp-session-id'];
     const issuer = getIssuerBase(req);
     const expectedAudience = `${issuer}/mcp`;
+    const corrHeaders = { 'X-Correlation-Id': correlationId };
 
     const logMcpTrace = (details) => {
       emitAuditEvent('mcp_http_request', {
+        correlationId,
         httpMethod: req.method,
         contentType: reqContentType || null,
         accept: reqAccept || null,
@@ -230,16 +233,18 @@ function createMcpHttpServer(core, options = {}) {
       if (originCheck.statusCode === 401) {
         logMcpTrace({ statusCode: 401, errorCode: tokenResult.code || 'UNAUTHORIZED' });
         return sendJson(res, 401, { ok: false, code: tokenResult.code || 'UNAUTHORIZED', message: tokenResult.message || originCheck.message }, {
+          ...corrHeaders,
           'WWW-Authenticate': `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
         });
       }
       logMcpTrace({ statusCode: originCheck.statusCode, errorCode: originCheck.code });
-      return sendJson(res, originCheck.statusCode, { ok: false, code: originCheck.code, message: originCheck.message });
+      return sendJson(res, originCheck.statusCode, { ok: false, code: originCheck.code, message: originCheck.message }, corrHeaders);
     }
 
     if (!isAuthenticated) {
       logMcpTrace({ statusCode: 401, errorCode: tokenResult.code });
       return sendJson(res, 401, { ok: false, code: tokenResult.code, message: tokenResult.message }, {
+        ...corrHeaders,
         'WWW-Authenticate': `Bearer error="invalid_token", resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
       });
     }
@@ -247,29 +252,13 @@ function createMcpHttpServer(core, options = {}) {
     // 3. Validate Content-Type & Accept headers per Streamable HTTP
     if (!reqContentType.toLowerCase().includes('application/json')) {
       logMcpTrace({ statusCode: 415, errorCode: 'UNSUPPORTED_MEDIA_TYPE' });
-      return sendJson(res, 415, { ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must include application/json.' });
+      return sendJson(res, 415, { ok: false, code: 'UNSUPPORTED_MEDIA_TYPE', message: 'Content-Type must include application/json.' }, corrHeaders);
     }
     if (reqAccept.trim()) {
       const lowerAccept = reqAccept.toLowerCase();
       if (!lowerAccept.includes('application/json') && !lowerAccept.includes('text/event-stream') && !lowerAccept.includes('*/*')) {
         logMcpTrace({ statusCode: 406, errorCode: 'NOT_ACCEPTABLE' });
-        return sendJson(res, 406, { ok: false, code: 'NOT_ACCEPTABLE', message: 'Accept header must include application/json, text/event-stream, or */*.' });
-      }
-    }
-
-    // 4. Validate MCP-Protocol-Version header if provided (reject 2024-11-05)
-    const headerVersion = req.headers['mcp-protocol-version'];
-    if (typeof headerVersion === 'string' && headerVersion.trim()) {
-      if (!STREAMABLE_HTTP_PROTOCOL_VERSIONS.includes(headerVersion.trim())) {
-        logMcpTrace({ statusCode: 400, requestedProtocolVersion: headerVersion.trim(), errorCode: -32602 });
-        return sendJson(res, 400, {
-          jsonrpc: '2.0',
-          id: null,
-          error: {
-            code: -32602,
-            message: `Unsupported Streamable HTTP MCP-Protocol-Version '${headerVersion.trim()}'. Supported: ${STREAMABLE_HTTP_PROTOCOL_VERSIONS.join(', ')}.`,
-          },
-        });
+        return sendJson(res, 406, { ok: false, code: 'NOT_ACCEPTABLE', message: 'Accept header must include application/json, text/event-stream, or */*.' }, corrHeaders);
       }
     }
 
@@ -282,7 +271,7 @@ function createMcpHttpServer(core, options = {}) {
         jsonrpc: '2.0',
         id: null,
         error: { code: -32600, message: err.message },
-      });
+      }, corrHeaders);
     }
 
     let msg;
@@ -290,7 +279,7 @@ function createMcpHttpServer(core, options = {}) {
       msg = JSON.parse(rawBody);
     } catch {
       logMcpTrace({ statusCode: 400, errorCode: -32700 });
-      return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, corrHeaders);
     }
 
     if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
@@ -299,10 +288,26 @@ function createMcpHttpServer(core, options = {}) {
         jsonrpc: '2.0',
         id: msg && !Array.isArray(msg) && msg.id !== undefined ? msg.id : null,
         error: { code: -32600, message: 'Invalid Request' },
-      });
+      }, corrHeaders);
     }
 
     const { id, method, params } = msg;
+
+    // 4. Validate MCP-Protocol-Version header on non-initialize requests (matches official SDK WebStandardStreamableHTTPServerTransport)
+    const headerVersion = req.headers['mcp-protocol-version'];
+    if (method !== 'initialize' && typeof headerVersion === 'string' && headerVersion.trim()) {
+      if (!STREAMABLE_HTTP_PROTOCOL_VERSIONS.includes(headerVersion.trim())) {
+        logMcpTrace({ rpcMethod: method, statusCode: 400, requestedProtocolVersion: headerVersion.trim(), errorCode: -32602 });
+        return sendJson(res, 400, {
+          jsonrpc: '2.0',
+          id: id !== undefined ? id : null,
+          error: {
+            code: -32602,
+            message: `Unsupported Streamable HTTP MCP-Protocol-Version '${headerVersion.trim()}'. Supported: ${STREAMABLE_HTTP_PROTOCOL_VERSIONS.join(', ')}.`,
+          },
+        }, corrHeaders);
+      }
+    }
 
     // 5. Validate Mcp-Session-Id for non-initialize requests when provided
     let activeSession = null;
@@ -356,6 +361,7 @@ function createMcpHttpServer(core, options = {}) {
         },
       };
       const respCt = sendMcpResponse(req, res, 200, resp, {
+        ...corrHeaders,
         'Mcp-Session-Id': newSessionId,
         'MCP-Protocol-Version': negotiatedVersion,
       });
@@ -370,8 +376,8 @@ function createMcpHttpServer(core, options = {}) {
     }
 
     const sessionHeaders = activeSession
-      ? { 'Mcp-Session-Id': activeSession.sessionId, 'MCP-Protocol-Version': activeSession.protocolVersion }
-      : { 'MCP-Protocol-Version': (typeof headerVersion === 'string' && headerVersion.trim()) || LATEST_STREAMABLE_HTTP_VERSION };
+      ? { ...corrHeaders, 'Mcp-Session-Id': activeSession.sessionId, 'MCP-Protocol-Version': activeSession.protocolVersion }
+      : { ...corrHeaders, 'MCP-Protocol-Version': (typeof headerVersion === 'string' && headerVersion.trim()) || LATEST_STREAMABLE_HTTP_VERSION };
 
     // 7. Scope enforcement on tools/call (read-only vs write-only submit_task_inbox)
     if (method === 'tools/call') {
@@ -402,7 +408,10 @@ function createMcpHttpServer(core, options = {}) {
             code: -32003,
             message: `INSUFFICIENT_SCOPE: Tool '${toolName}' requires scope '${requiredScope}'.`,
           },
-        }, sessionHeaders);
+        }, {
+          ...sessionHeaders,
+          'WWW-Authenticate': `Bearer error="insufficient_scope", scope="${requiredScope}", resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
+        });
       }
 
       const payload = await gateway.callToolWithTimeout(toolName, params ? params.arguments : undefined, {
@@ -673,7 +682,7 @@ function createMcpHttpServer(core, options = {}) {
           const originCheck = validateOriginAndHost(req, { expectedPort: boundPort, publicOrigin, publicHost, trustedOrigins, isAuthenticated: tokenResult.ok === true });
           if (!originCheck.ok) return sendJson(res, originCheck.statusCode, { ok: false, code: originCheck.code, message: originCheck.message });
           if (!tokenResult.ok) return sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', message: 'Bearer token required.' });
-          return sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Use POST /mcp for Streamable HTTP JSON-RPC requests.' }, { Allow: 'POST' });
+          return sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', message: 'Use POST /mcp for Streamable HTTP JSON-RPC requests.' }, { Allow: 'POST, DELETE' });
         }
         if (req.method === 'DELETE') {
           const tokenStr = extractBearerToken(req);

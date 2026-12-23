@@ -1,0 +1,101 @@
+{
+  "verifiedAtUtc": "2026-12-23T11:21:38.194Z",
+  "sdkVersion": "1.25.2",
+  "results": [
+    {
+      "toolName": "list_projects",
+      "arguments": {},
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 264,
+      "hasContentKeyCollision": false
+    },
+    {
+      "toolName": "get_project_context",
+      "arguments": {
+        "projectId": "gov-core"
+      },
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 627,
+      "hasContentKeyCollision": false
+    },
+    {
+      "toolName": "list_project_docs",
+      "arguments": {
+        "projectId": "gov-core",
+        "limit": 20
+      },
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 396,
+      "hasContentKeyCollision": false
+    },
+    {
+      "toolName": "read_project_file",
+      "arguments": {
+        "projectId": "gov-core",
+        "relativePath": "docs/README.md"
+      },
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 153,
+      "hasContentKeyCollision": false
+    },
+    {
+      "toolName": "submit_task_inbox",
+      "arguments": {
+        "taskId": "GOV-SDK-1",
+        "projectId": "gov-core"
+      },
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 603,
+      "hasContentKeyCollision": false
+    },
+    {
+      "toolName": "list_tasks",
+      "arguments": {
+        "projectId": "gov-core",
+        "limit": 20
+      },
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 710,
+      "hasContentKeyCollision": false
+    },
+    {
+      "toolName": "get_task_detail",
+      "arguments": {
+        "projectId": "gov-core",
+        "taskId": "GOV-SDK-1"
+      },
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 628,
+      "hasContentKeyCollision": false
+    },
+    {
+      "toolName": "list_reports",
+      "arguments": {
+        "projectId": "gov-core",
+        "limit": 20
+      },
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 285,
+      "hasContentKeyCollision": false
+    },
+    {
+      "toolName": "get_local_evidence",
+      "arguments": {
+        "includeRuntimeState": true,
+        "limit": 10
+      },
+      "isError": false,
+      "ok": true,
+      "jsonBytes": 895,
+      "hasContentKeyCollision": false
+    }
+  ]
+}
