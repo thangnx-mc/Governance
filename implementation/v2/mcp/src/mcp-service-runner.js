@@ -208,6 +208,7 @@ function createMcpServiceRunner(options = {}) {
           quotaRetryAtUtc: agentStatus ? agentStatus.quotaRetryAtUtc : null,
           quotaPersistenceHealthy: agentStatus ? agentStatus.quotaPersistenceHealthy : false,
           quotaCooldownDurable: agentStatus ? agentStatus.quotaCooldownDurable : false,
+          quotaPersistenceRecovery: agentStatus ? agentStatus.quotaPersistenceRecovery : null,
           error: (agentStatus && agentStatus.lastError) || localAgentStartupError || null,
         }
       : { enabled: false, state: 'DISABLED' };

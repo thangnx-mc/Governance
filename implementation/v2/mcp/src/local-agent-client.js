@@ -37,6 +37,8 @@ const DEFAULT_ERROR_MAX_BACKOFF_MS = 300_000;
 const DEFAULT_QUOTA_FALLBACK_MS = 300_000; // 5 minutes when Retry-After missing/malformed/<=0
 const DEFAULT_MAX_RETRY_AFTER_MS = 86_400_000; // 24 hours safe ceiling
 const DEFAULT_QUOTA_STATE_FILE_NAME = 'local-agent-quota-state.json';
+const DEFAULT_PERSISTENCE_RECOVERY_BASE_MS = 5_000;
+const DEFAULT_PERSISTENCE_RECOVERY_MAX_MS = 300_000;
 
 function parseRetryAfterMs(
   rawHeader,
@@ -235,6 +237,14 @@ function createLocalAgentClient(core, options = {}) {
   const errorMaxBackoffMs = Number.isInteger(options.errorMaxBackoffMs)
     ? options.errorMaxBackoffMs
     : DEFAULT_ERROR_MAX_BACKOFF_MS;
+  const persistenceRecoveryBaseMs = Number.isInteger(options.persistenceRecoveryBaseMs) && options.persistenceRecoveryBaseMs > 0
+    ? options.persistenceRecoveryBaseMs
+    : DEFAULT_PERSISTENCE_RECOVERY_BASE_MS;
+  const persistenceRecoveryMaxMs = Number.isInteger(options.persistenceRecoveryMaxMs) && options.persistenceRecoveryMaxMs > 0
+    ? options.persistenceRecoveryMaxMs
+    : DEFAULT_PERSISTENCE_RECOVERY_MAX_MS;
+  const setTimeoutFn = typeof options.setTimeoutFn === 'function' ? options.setTimeoutFn : setTimeout;
+  const clearTimeoutFn = typeof options.clearTimeoutFn === 'function' ? options.clearTimeoutFn : clearTimeout;
 
   const onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
   const gateway = createMcpGateway(core, { toolTimeoutMs: options.toolTimeoutMs || 15000 });
@@ -256,8 +266,16 @@ function createLocalAgentClient(core, options = {}) {
     unlinkSync: (options.quotaStorageOps && options.quotaStorageOps.unlinkSync) || fs.unlinkSync,
   };
   let running = false;
+  let stopped = true;
   let timer = null;
+  let recoveryTimer = null;
   let inFlightRunPromise = null;
+  let inFlightRecoveryPromise = null;
+  let recoveryActive = false;
+  let recoveryAttemptCount = 0;
+  let nextRecoveryRetryAtUtc = null;
+  let nextRecoveryDelayMs = null;
+  let initialBootstrapCompleted = false;
   let state = 'STOPPED'; // STOPPED | STARTING | ONLINE | DEGRADED | QUOTA_DEGRADED | QUOTA_PERSISTENCE_DEGRADED | START_FAILED
   let lastError = null;
   let lastHeartbeatMs = 0;
@@ -291,6 +309,7 @@ function createLocalAgentClient(core, options = {}) {
     inboxSyncRequests: 0,
     inboxAckRequests: 0,
     quotaExhaustedCount: 0,
+    storageReadinessAttempts: 0,
   };
 
   function getStatus() {
@@ -299,7 +318,7 @@ function createLocalAgentClient(core, options = {}) {
       cloudOrigin,
       running,
       state,
-      online: running && state === 'ONLINE',
+      online: running && state === 'ONLINE' && quotaPersistenceHealthy && !(quotaBlockedUntilMs > 0 && nowMsFn() < quotaBlockedUntilMs),
       consecutiveFailures,
       consecutiveIdlePolls,
       nextPollDelayMs,
@@ -311,6 +330,12 @@ function createLocalAgentClient(core, options = {}) {
       quotaRetryAtUtc,
       quotaPersistenceHealthy,
       quotaCooldownDurable,
+      quotaPersistenceRecovery: {
+        active: recoveryActive,
+        attemptCount: recoveryAttemptCount,
+        nextRetryAtUtc: nextRecoveryRetryAtUtc,
+        nextDelayMs: nextRecoveryDelayMs,
+      },
       counters: { ...counters },
     };
   }
@@ -329,19 +354,58 @@ function createLocalAgentClient(core, options = {}) {
     return `${prefix} (${code}) for ${path.basename(quotaStateFilePath)}.`;
   }
 
+  function clearNormalTimer() {
+    if (timer) {
+      clearTimeoutFn(timer);
+      timer = null;
+    }
+  }
+
+  function clearRecoveryTimer() {
+    if (recoveryTimer) {
+      clearTimeoutFn(recoveryTimer);
+      recoveryTimer = null;
+    }
+    recoveryActive = false;
+    nextRecoveryRetryAtUtc = null;
+    nextRecoveryDelayMs = null;
+  }
+
+  function schedulePersistenceRecovery() {
+    if (stopped || recoveryTimer || inFlightRecoveryPromise) return;
+    clearNormalTimer();
+    const delay = computeBackoffMs(recoveryAttemptCount + 1, {
+      baseMs: persistenceRecoveryBaseMs,
+      maxMs: persistenceRecoveryMaxMs,
+      randomFn,
+    });
+    recoveryActive = true;
+    nextRecoveryDelayMs = delay;
+    nextRecoveryRetryAtUtc = new Date(nowMsFn() + delay).toISOString();
+    if (onStateChange) {
+      try { onStateChange(getStatus()); } catch {}
+    }
+    recoveryTimer = setTimeoutFn(() => {
+      recoveryTimer = null;
+      return attemptPersistenceRecovery().catch(() => {});
+    }, delay);
+    if (recoveryTimer && typeof recoveryTimer.unref === 'function') recoveryTimer.unref();
+  }
+
   function enterPersistenceDegraded(err) {
     running = false;
     quotaPersistenceHealthy = false;
     quotaCooldownDurable = false;
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
+    clearNormalTimer();
     const msg = err && err.message ? err.message : 'Quota state persistence unavailable.';
     transitionState('QUOTA_PERSISTENCE_DEGRADED', msg);
+    if (!stopped) {
+      schedulePersistenceRecovery();
+    }
   }
 
   function verifyQuotaStorageReady() {
+    counters.storageReadinessAttempts += 1;
     const probePath = `${quotaStateFilePath}.probe.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
     try {
       quotaStorageOps.writeJsonAtomic(probePath, {
@@ -823,7 +887,7 @@ function createLocalAgentClient(core, options = {}) {
   }
 
   async function runOnce() {
-    if (inFlightRunPromise) {
+    if (inFlightRunPromise || inFlightRecoveryPromise) {
       return { ok: true, skippedConcurrent: true, nextPollDelayMs };
     }
     inFlightRunPromise = executeRunOnce().finally(() => {
@@ -833,17 +897,20 @@ function createLocalAgentClient(core, options = {}) {
   }
 
   function scheduleNext(delayMs) {
-    if (!running) return;
+    if (!running || stopped || !quotaPersistenceHealthy || recoveryActive) return;
+    clearNormalTimer();
     nextPollDelayMs = delayMs;
-    timer = setTimeout(async () => {
-      if (!running) return;
+    timer = setTimeoutFn(async () => {
+      timer = null;
+      if (!running || stopped || !quotaPersistenceHealthy || recoveryActive) return;
       try {
         const res = await runOnce();
+        if (!running || stopped || !quotaPersistenceHealthy || recoveryActive) return;
         scheduleNext(res.nextPollDelayMs || activePollIntervalMs);
       } catch (err) {
         consecutiveFailures += 1;
         if (err && err.statusCode === 429) {
-          if (!quotaPersistenceHealthy || state === 'QUOTA_PERSISTENCE_DEGRADED') {
+          if (!quotaPersistenceHealthy || state === 'QUOTA_PERSISTENCE_DEGRADED' || stopped) {
             return;
           }
           const now = nowMsFn();
@@ -852,14 +919,17 @@ function createLocalAgentClient(core, options = {}) {
             return;
           }
           const res = applyQuotaCooldown(err.retryAfterMs, err.message);
-          if (res.persisted) {
+          if (res.persisted && !stopped) {
             scheduleNext(res.delayMs);
           }
           return;
         }
         if (isPermanentStartupError(err)) {
+          stopped = true;
+          running = false;
+          clearNormalTimer();
+          clearRecoveryTimer();
           transitionState('START_FAILED', err.message);
-          stop();
           return;
         }
         transitionState('DEGRADED', err && err.message ? err.message : 'Network or cloud error');
@@ -870,11 +940,152 @@ function createLocalAgentClient(core, options = {}) {
         }));
       }
     }, delayMs);
-    if (typeof timer.unref === 'function') timer.unref();
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  }
+
+  async function runBootstrapSequence() {
+    transitionState('STARTING', null);
+    try {
+      await sendHeartbeat();
+      await syncPermittedMetadata({ force: true, fullSync: true });
+      await syncCloudInbox();
+      initialBootstrapCompleted = true;
+      if (stopped) return getStatus();
+      transitionState('ONLINE', null);
+      scheduleNext(activePollIntervalMs);
+      return getStatus();
+    } catch (err) {
+      if (isPermanentStartupError(err)) {
+        stopped = true;
+        running = false;
+        clearNormalTimer();
+        clearRecoveryTimer();
+        transitionState('START_FAILED', err && err.message ? err.message : 'Local Agent startup failed.');
+        throw err;
+      }
+      consecutiveFailures += 1;
+      if (err && err.statusCode === 429) {
+        const res = applyQuotaCooldown(err.retryAfterMs, err.message);
+        if (res.persisted && !stopped) {
+          scheduleNext(res.delayMs);
+        }
+      } else if (!stopped) {
+        transitionState('DEGRADED', err && err.message ? err.message : 'Transient startup failure');
+        scheduleNext(computeBackoffMs(consecutiveFailures, {
+          baseMs: errorBaseBackoffMs,
+          maxMs: errorMaxBackoffMs,
+          randomFn,
+        }));
+      }
+      return getStatus();
+    }
+  }
+
+  async function attemptPersistenceRecovery() {
+    if (stopped) {
+      clearRecoveryTimer();
+      return { ok: false, stopped: true };
+    }
+    if (inFlightRecoveryPromise) {
+      return { ok: true, skippedConcurrentRecovery: true };
+    }
+    if (inFlightRunPromise) {
+      schedulePersistenceRecovery();
+      return { ok: true, deferredForInFlightRun: true };
+    }
+
+    inFlightRecoveryPromise = (async () => {
+      recoveryAttemptCount += 1;
+      const now = nowMsFn();
+      let persisted;
+      try {
+        verifyQuotaStorageReady();
+        persisted = loadPersistedQuotaState(now);
+        const activeUntilMs = Math.max(
+          quotaBlockedUntilMs > now ? quotaBlockedUntilMs : 0,
+          persisted.active ? persisted.quotaBlockedUntilMs : 0
+        );
+        if (activeUntilMs > now) {
+          const clampedUntil = Math.min(activeUntilMs, now + maxRetryAfterMs);
+          quotaBlockedUntilMs = clampedUntil;
+          quotaRetryAtUtc = new Date(clampedUntil).toISOString();
+          if (!persisted.active || persisted.quotaBlockedUntilMs < clampedUntil) {
+            persistQuotaState(quotaBlockedUntilMs, quotaRetryAtUtc);
+          }
+          clearRecoveryTimer();
+          recoveryAttemptCount = 0;
+          if (stopped) return { ok: false, stopped: true };
+          running = true;
+          transitionState('QUOTA_DEGRADED', 'Quota storage recovered; active cooldown enforced.');
+          scheduleNext(clampedUntil - now);
+          return { ok: true, recovered: true, state: 'QUOTA_DEGRADED' };
+        }
+      } catch (storageErr) {
+        inFlightRecoveryPromise = null;
+        enterPersistenceDegraded(storageErr);
+        return { ok: false, recovered: false, error: lastError };
+      }
+
+      quotaBlockedUntilMs = 0;
+      quotaRetryAtUtc = null;
+      quotaCooldownDurable = false;
+      clearRecoveryTimer();
+      recoveryAttemptCount = 0;
+      if (stopped) return { ok: false, stopped: true };
+
+      running = true;
+      if (!initialBootstrapCompleted) {
+        try {
+          await runBootstrapSequence();
+          return { ok: true, recovered: true, state };
+        } catch (err) {
+          return { ok: false, recovered: false, error: err && err.message ? err.message : 'Startup recovery failed.' };
+        }
+      }
+
+      try {
+        const res = await executeRunOnce();
+        if (!stopped && running && quotaPersistenceHealthy && !recoveryActive) {
+          scheduleNext(res.nextPollDelayMs || activePollIntervalMs);
+        }
+        return { ok: true, recovered: true, state, runResult: res };
+      } catch (err) {
+        consecutiveFailures += 1;
+        if (err && err.statusCode === 429) {
+          if (quotaPersistenceHealthy && state !== 'QUOTA_PERSISTENCE_DEGRADED' && !stopped) {
+            const nowAfter = nowMsFn();
+            if (quotaBlockedUntilMs > nowAfter) {
+              scheduleNext(quotaBlockedUntilMs - nowAfter);
+            }
+          }
+        } else if (isPermanentStartupError(err)) {
+          stopped = true;
+          running = false;
+          clearNormalTimer();
+          clearRecoveryTimer();
+          transitionState('START_FAILED', err.message);
+        } else if (!stopped) {
+          transitionState('DEGRADED', err && err.message ? err.message : 'Network or cloud error');
+          scheduleNext(computeBackoffMs(consecutiveFailures, {
+            baseMs: errorBaseBackoffMs,
+            maxMs: errorMaxBackoffMs,
+            randomFn,
+          }));
+        }
+        return { ok: false, recovered: false, error: err && err.message ? err.message : 'Recovery run failed.' };
+      }
+    })().finally(() => {
+      inFlightRecoveryPromise = null;
+    });
+
+    return inFlightRecoveryPromise;
   }
 
   async function start() {
     if (running) return getStatus();
+    stopped = false;
+    clearRecoveryTimer();
+    recoveryAttemptCount = 0;
     running = true;
     consecutiveFailures = 0;
     consecutiveIdlePolls = 0;
@@ -910,44 +1121,15 @@ function createLocalAgentClient(core, options = {}) {
     quotaBlockedUntilMs = 0;
     quotaRetryAtUtc = null;
     quotaCooldownDurable = false;
-    transitionState('STARTING', null);
-    try {
-      await sendHeartbeat();
-      await syncPermittedMetadata({ force: true, fullSync: true });
-      await syncCloudInbox();
-      transitionState('ONLINE', null);
-      scheduleNext(activePollIntervalMs);
-      return getStatus();
-    } catch (err) {
-      if (isPermanentStartupError(err)) {
-        running = false;
-        transitionState('START_FAILED', err && err.message ? err.message : 'Local Agent startup failed.');
-        throw err;
-      }
-      consecutiveFailures += 1;
-      if (err && err.statusCode === 429) {
-        const res = applyQuotaCooldown(err.retryAfterMs, err.message);
-        if (res.persisted) {
-          scheduleNext(res.delayMs);
-        }
-      } else {
-        transitionState('DEGRADED', err && err.message ? err.message : 'Transient startup failure');
-        scheduleNext(computeBackoffMs(consecutiveFailures, {
-          baseMs: errorBaseBackoffMs,
-          maxMs: errorMaxBackoffMs,
-          randomFn,
-        }));
-      }
-      return getStatus();
-    }
+    return runBootstrapSequence();
   }
 
   function stop() {
+    stopped = true;
     running = false;
-    if (timer) {
-      clearTimeout(timer);
-      timer = null;
-    }
+    clearNormalTimer();
+    clearRecoveryTimer();
+    recoveryAttemptCount = 0;
     if (state !== 'START_FAILED') {
       transitionState('STOPPED', null);
     }
@@ -986,6 +1168,8 @@ module.exports = {
   DEFAULT_QUOTA_FALLBACK_MS,
   DEFAULT_MAX_RETRY_AFTER_MS,
   DEFAULT_QUOTA_STATE_FILE_NAME,
+  DEFAULT_PERSISTENCE_RECOVERY_BASE_MS,
+  DEFAULT_PERSISTENCE_RECOVERY_MAX_MS,
   parseRetryAfterMs,
   validateCloudBaseUrl,
   saveDpapiAgentToken,
