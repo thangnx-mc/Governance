@@ -1,0 +1,27 @@
+# Governance V2 Cloud MCP Server (Cloudflare Workers Free + D1 Free)
+# STRICT FREE-TIER ONLY ($0/month) — Do NOT enable Workers Paid, Durable Objects, or paid add-ons.
+
+name = "governance-mcp-cloud"
+main = "src/worker.js"
+compatibility_date = "2025-03-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "governance-mcp-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[vars]
+PUBLIC_ORIGIN = "https://governance-mcp-cloud.REPLACE_WITH_SUBDOMAIN.workers.dev"
+TRUSTED_ORIGINS = "https://chatgpt.com,https://chat.openai.com"
+LOCAL_AGENT_HEARTBEAT_TTL_MS = "45000"
+LOCAL_REQUEST_TTL_MS = "30000"
+LOCAL_WAIT_TIMEOUT_MS = "10000"
+MAX_DAILY_REQUESTS_GUARD = "80000"
+MAX_DAILY_WRITES_GUARD = "80000"
+
+# Required secrets (provision ONLY via `wrangler secret put <NAME>` — never commit secrets):
+# - OAUTH_SIGNING_SECRET        (base64 32-byte random secret for HS256 access tokens)
+# - LOCAL_AGENT_TOKEN_HASH      (hex SHA-256 of the Windows Local Agent bearer token)
+# - OWNER_CONSENT_PASSCODE_HASH (optional hex SHA-256 of Owner OAuth consent passcode)

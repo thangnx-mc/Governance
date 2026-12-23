@@ -1,0 +1,271 @@
+// Cloud-side Coordinator for the Outbound-Only Windows Local Agent.
+// Strictly read-only local operations; never authorizes approvals or dispatch.
+
+import { sha256Hex, timingSafeEqualStr } from './crypto-web.js';
+
+export const ALLOWED_LOCAL_TOOLS = Object.freeze([
+  'read_project_file',
+  'list_project_docs',
+  'list_reports',
+  'get_local_evidence',
+  'get_project_context',
+]);
+
+const FORBIDDEN_METADATA_KEYS = new Set([
+  'rootPath',
+  'allowedReadRoots',
+  'docsRoot',
+  'reportsRoot',
+  'dpapi',
+  'ciphertext',
+  'token',
+  'secret',
+  'password',
+]);
+
+export async function authenticateLocalAgent(request, env) {
+  const expectedHash = typeof env.LOCAL_AGENT_TOKEN_HASH === 'string' ? env.LOCAL_AGENT_TOKEN_HASH.trim().toLowerCase() : '';
+  if (!expectedHash) {
+    return { ok: false, statusCode: 503, code: 'LOCAL_AGENT_AUTH_NOT_CONFIGURED', message: 'LOCAL_AGENT_TOKEN_HASH is not configured.' };
+  }
+  const auth = request.headers.get('authorization') || '';
+  const m = auth.match(/^Bearer\s+(.+)$/i);
+  if (!m) {
+    return { ok: false, statusCode: 401, code: 'UNAUTHORIZED_AGENT', message: 'Missing Local Agent bearer token.' };
+  }
+  const providedHash = (await sha256Hex(m[1].trim())).toLowerCase();
+  if (!timingSafeEqualStr(providedHash, expectedHash)) {
+    return { ok: false, statusCode: 401, code: 'UNAUTHORIZED_AGENT', message: 'Invalid Local Agent bearer token.' };
+  }
+  const agentId = (request.headers.get('x-governance-agent-id') || 'win-local-agent-1').trim().slice(0, 64);
+  return { ok: true, agentId };
+}
+
+export async function isLocalAgentOnline(db, nowMs, ttlMs = 45000) {
+  const row = await db
+    .prepare('SELECT agent_id, agent_version, capabilities_json, last_seen_ms, updated_at_utc FROM local_agent_heartbeats ORDER BY last_seen_ms DESC LIMIT 1')
+    .first();
+  if (!row) {
+    return { online: false, status: 'LOCAL_AGENT_OFFLINE', agentId: null, lastSeenAtUtc: null };
+  }
+  const online = nowMs - Number(row.last_seen_ms) <= ttlMs;
+  return {
+    online,
+    status: online ? 'LOCAL_AGENT_ONLINE' : 'LOCAL_AGENT_OFFLINE',
+    agentId: row.agent_id,
+    agentVersion: row.agent_version,
+    lastSeenAtUtc: row.updated_at_utc,
+  };
+}
+
+export async function recordAgentHeartbeat(db, { agentId, agentVersion = '1.0.0', capabilities = ALLOWED_LOCAL_TOOLS, nowMs = Date.now() }) {
+  const updatedAtUtc = new Date(nowMs).toISOString();
+  await db
+    .prepare(
+      `INSERT INTO local_agent_heartbeats (agent_id, agent_version, capabilities_json, last_seen_ms, updated_at_utc)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(agent_id) DO UPDATE SET
+         agent_version = excluded.agent_version,
+         capabilities_json = excluded.capabilities_json,
+         last_seen_ms = excluded.last_seen_ms,
+         updated_at_utc = excluded.updated_at_utc`
+    )
+    .bind(agentId, String(agentVersion).slice(0, 32), JSON.stringify(capabilities), nowMs, updatedAtUtc)
+    .run();
+  return { ok: true, agentId, status: 'LOCAL_AGENT_ONLINE', updatedAtUtc };
+}
+
+export async function enqueueLocalRequest(
+  db,
+  { toolName, args = {}, requestedBy = 'owner-oauth-approved', idempotencyKey = null, ttlMs = 30000, maxAttempts = 2, nowMs = Date.now() }
+) {
+  if (!ALLOWED_LOCAL_TOOLS.includes(toolName)) {
+    return { ok: false, code: 'UNAUTHORIZED_LOCAL_TOOL', message: `Tool '${toolName}' cannot be dispatched to Local Agent.` };
+  }
+
+  if (idempotencyKey) {
+    const existing = await db.prepare('SELECT * FROM local_requests WHERE idempotency_key = ?').bind(idempotencyKey).first();
+    if (existing) {
+      return { ok: true, deduplicated: true, request: existing };
+    }
+  }
+
+  const requestId = `lreq_${crypto.randomUUID()}`;
+  const expiresAtMs = nowMs + ttlMs;
+  await db
+    .prepare(
+      `INSERT INTO local_requests
+       (request_id, idempotency_key, tool_name, args_json, requested_by, status, attempt_count, max_attempts, expires_at_ms, created_at_ms, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?)`
+    )
+    .bind(requestId, idempotencyKey, toolName, JSON.stringify(args || {}), requestedBy, maxAttempts, expiresAtMs, nowMs, nowMs)
+    .run();
+
+  const created = await db.prepare('SELECT * FROM local_requests WHERE request_id = ?').bind(requestId).first();
+  return { ok: true, deduplicated: false, request: created };
+}
+
+export async function claimNextLocalRequest(db, { agentId, nowMs = Date.now(), claimLeaseMs = 20000 }) {
+  // 1. Expire timed-out pending or abandoned claimed requests
+  await db
+    .prepare("UPDATE local_requests SET status = 'EXPIRED', error_code = 'TASK_EXPIRED', error_message = 'Local request TTL exceeded.', updated_at_ms = ? WHERE status IN ('PENDING', 'CLAIMED') AND expires_at_ms <= ?")
+    .bind(nowMs, nowMs)
+    .run();
+
+  // Requeue claimed requests whose lease expired before completion (if attempts remain)
+  await db
+    .prepare("UPDATE local_requests SET status = 'PENDING', claimed_by = NULL, claimed_at_ms = NULL, updated_at_ms = ? WHERE status = 'CLAIMED' AND claimed_at_ms <= ? AND attempt_count < max_attempts AND expires_at_ms > ?")
+    .bind(nowMs, nowMs - claimLeaseMs, nowMs)
+    .run();
+
+  // 2. Find candidates and claim atomically (only 1 winner under concurrent claims)
+  const candidates = await db
+    .prepare("SELECT request_id FROM local_requests WHERE status = 'PENDING' AND expires_at_ms > ? AND attempt_count < max_attempts ORDER BY created_at_ms ASC LIMIT 5")
+    .bind(nowMs)
+    .all();
+
+  for (const row of candidates.results || []) {
+    const upd = await db
+      .prepare(
+        `UPDATE local_requests
+         SET status = 'CLAIMED', claimed_by = ?, claimed_at_ms = ?, attempt_count = attempt_count + 1, updated_at_ms = ?
+         WHERE request_id = ? AND status = 'PENDING' AND expires_at_ms > ? AND attempt_count < max_attempts`
+      )
+      .bind(agentId, nowMs, nowMs, row.request_id, nowMs)
+      .run();
+
+    if (upd.meta && upd.meta.changes === 1) {
+      const claimed = await db.prepare('SELECT * FROM local_requests WHERE request_id = ?').bind(row.request_id).first();
+      return {
+        ok: true,
+        claimed: {
+          requestId: claimed.request_id,
+          toolName: claimed.tool_name,
+          args: JSON.parse(claimed.args_json),
+          requestedBy: claimed.requested_by,
+          attemptCount: claimed.attempt_count,
+          expiresAtMs: claimed.expires_at_ms,
+        },
+      };
+    }
+  }
+
+  return { ok: true, claimed: null };
+}
+
+export async function submitLocalRequestResult(db, { requestId, agentId, ok, result = null, errorCode = null, errorMessage = null, nowMs = Date.now() }) {
+  const existing = await db.prepare('SELECT * FROM local_requests WHERE request_id = ?').bind(requestId).first();
+  if (!existing) {
+    return { ok: false, statusCode: 404, code: 'REQUEST_NOT_FOUND', message: 'Local request not found.' };
+  }
+  if (existing.status === 'COMPLETED' || existing.status === 'FAILED') {
+    if (existing.claimed_by === agentId) {
+      return { ok: true, idempotent: true, status: existing.status };
+    }
+    return { ok: false, statusCode: 409, code: 'ALREADY_FINALIZED', message: 'Request already finalized by another claim.' };
+  }
+  if (existing.status === 'EXPIRED' || nowMs > existing.expires_at_ms) {
+    await db
+      .prepare("UPDATE local_requests SET status = 'EXPIRED', error_code = 'TASK_EXPIRED', updated_at_ms = ? WHERE request_id = ?")
+      .bind(nowMs, requestId)
+      .run();
+    return { ok: false, statusCode: 410, code: 'TASK_EXPIRED', message: 'Local request has expired.' };
+  }
+  if (existing.status !== 'CLAIMED' || existing.claimed_by !== agentId) {
+    return { ok: false, statusCode: 403, code: 'CLAIM_OWNERSHIP_MISMATCH', message: 'Request is not claimed by this agent.' };
+  }
+
+  const nextStatus = ok ? 'COMPLETED' : 'FAILED';
+  const resultJson = ok ? JSON.stringify(result) : null;
+  await db
+    .prepare(
+      `UPDATE local_requests
+       SET status = ?, result_json = ?, error_code = ?, error_message = ?, updated_at_ms = ?
+       WHERE request_id = ? AND status = 'CLAIMED' AND claimed_by = ?`
+    )
+    .bind(nextStatus, resultJson, ok ? null : String(errorCode || 'LOCAL_EXECUTION_ERROR'), ok ? null : String(errorMessage || ''), nowMs, requestId, agentId)
+    .run();
+
+  return { ok: true, idempotent: false, status: nextStatus };
+}
+
+export async function getLocalRequestStatus(db, requestId) {
+  const row = await db.prepare('SELECT * FROM local_requests WHERE request_id = ?').bind(requestId).first();
+  if (!row) return null;
+  return {
+    requestId: row.request_id,
+    status: row.status,
+    result: row.result_json ? JSON.parse(row.result_json) : null,
+    errorCode: row.error_code,
+    errorMessage: row.error_message,
+  };
+}
+
+export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now()) {
+  const updatedAtUtc = new Date(nowMs).toISOString();
+  const projects = Array.isArray(body.projects) ? body.projects : [];
+  const tasks = Array.isArray(body.tasks) ? body.tasks : [];
+
+  for (const p of projects) {
+    if (!p || typeof p.projectId !== 'string' || !p.projectId.trim()) continue;
+    for (const k of Object.keys(p)) {
+      if (FORBIDDEN_METADATA_KEYS.has(k)) {
+        return { ok: false, statusCode: 400, code: 'FORBIDDEN_PRIVATE_FIELD', message: `Field '${k}' is prohibited in cloud metadata.` };
+      }
+    }
+    await db
+      .prepare(
+        `INSERT INTO projects_metadata (project_id, name, status, active_phase, description, updated_at_utc)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET
+           name = excluded.name,
+           status = excluded.status,
+           active_phase = excluded.active_phase,
+           description = excluded.description,
+           updated_at_utc = excluded.updated_at_utc`
+      )
+      .bind(
+        p.projectId.trim(),
+        String(p.name || p.projectId).slice(0, 120),
+        p.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE',
+        p.activePhase ? String(p.activePhase).slice(0, 40) : null,
+        p.description ? String(p.description).slice(0, 1000) : null,
+        updatedAtUtc
+      )
+      .run();
+  }
+
+  for (const t of tasks) {
+    if (!t || typeof t.projectId !== 'string' || typeof t.taskId !== 'string') continue;
+    await db
+      .prepare(
+        `INSERT INTO tasks_metadata
+         (project_id, task_id, phase, title, status, scope, dependencies_json, deliverables_json, acceptance_criteria_json, updated_at_utc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, task_id) DO UPDATE SET
+           phase = excluded.phase,
+           title = excluded.title,
+           status = excluded.status,
+           scope = excluded.scope,
+           dependencies_json = excluded.dependencies_json,
+           deliverables_json = excluded.deliverables_json,
+           acceptance_criteria_json = excluded.acceptance_criteria_json,
+           updated_at_utc = excluded.updated_at_utc`
+      )
+      .bind(
+        t.projectId.trim(),
+        t.taskId.trim(),
+        t.phase ? String(t.phase).slice(0, 40) : null,
+        String(t.title || '').slice(0, 140),
+        String(t.status || 'UNKNOWN').slice(0, 64),
+        t.scope ? String(t.scope).slice(0, 4000) : null,
+        JSON.stringify(Array.isArray(t.dependencies) ? t.dependencies : []),
+        JSON.stringify(Array.isArray(t.deliverables) ? t.deliverables : []),
+        JSON.stringify(Array.isArray(t.acceptanceCriteria) ? t.acceptanceCriteria : []),
+        updatedAtUtc
+      )
+      .run();
+  }
+
+  return { ok: true, syncedProjects: projects.length, syncedTasks: tasks.length, updatedAtUtc };
+}
