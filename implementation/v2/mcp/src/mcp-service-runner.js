@@ -10,6 +10,7 @@ const { createMcpHttpServer } = require('./mcp-http-server');
 const { createHttpsTunnelSupervisor } = require('./https-tunnel-supervisor');
 const { writeMcpHealth } = require('./mcp-health');
 const { createMcpWatchdog } = require('./mcp-watchdog');
+const { createLocalAgentClient } = require('./local-agent-client');
 const { defaultProtectDpapi, defaultUnprotectDpapi } = require('./oauth-store');
 
 const DEFAULT_SERVICE_PORT = 58110;
@@ -163,6 +164,8 @@ function createMcpServiceRunner(options = {}) {
   let server = null;
   let supervisor = null;
   let watchdog = null;
+  let localAgent = null;
+  let localAgentStartupError = null;
   let stopWatchTimer = null;
   let started = false;
   let stopping = false;
@@ -191,6 +194,21 @@ function createMcpServiceRunner(options = {}) {
     const tState = tunnelState || (supervisor ? supervisor.getStatus().state : (tunnelMode === 'none' ? 'LOCAL_ONLY' : 'NOT_CONFIGURED'));
     const cHealth = connectionHealth || (localMcpHealthy ? 'HEALTHY' : 'UNKNOWN');
     const tunnelConnected = tunnelMode === 'none' ? false : (tState === 'CONNECTED' && cHealth === 'HEALTHY');
+    const agentStatus = localAgent ? localAgent.getStatus() : null;
+    const localAgentOnline = Boolean(agentStatus && agentStatus.online === true);
+    const localAgentSummary = options.cloudBaseUrl
+      ? {
+          enabled: true,
+          state: agentStatus ? agentStatus.state : (localAgentStartupError ? 'START_FAILED' : 'STOPPED'),
+          agentId: agentStatus ? agentStatus.agentId : (options.cloudAgentId || null),
+          cloudOrigin: agentStatus ? agentStatus.cloudOrigin : options.cloudBaseUrl,
+          lastHeartbeatUtc: agentStatus ? agentStatus.lastHeartbeatUtc : null,
+          lastMetadataSyncUtc: agentStatus ? agentStatus.lastMetadataSyncUtc : null,
+          lastInboxSyncUtc: agentStatus ? agentStatus.lastInboxSyncUtc : null,
+          error: (agentStatus && agentStatus.lastError) || localAgentStartupError || null,
+        }
+      : { enabled: false, state: 'DISABLED' };
+
     return writeMcpHealth(dataDir, {
       tunnelState: tState,
       connectionHealth: cHealth,
@@ -216,8 +234,10 @@ function createMcpServiceRunner(options = {}) {
         LOCAL_MCP_HEALTHY: localMcpHealthy,
         TUNNEL_CONNECTED: tunnelConnected,
         PUBLIC_ENDPOINT_HEALTHY: publicEndpointHealthy,
+        LOCAL_AGENT_ONLINE: localAgentOnline,
         CHATGPT_WEB_VERIFIED: chatGptWebVerified,
       },
+      localAgent: localAgentSummary,
       error,
     });
   }
@@ -356,6 +376,40 @@ function createMcpServiceRunner(options = {}) {
       });
       await watchdog.probeOnce();
       watchdog.start();
+
+      // Start outbound-only Windows Local Agent only after Core and local service are initialized
+      if (options.cloudBaseUrl) {
+        localAgentStartupError = null;
+        const agentOpts = {
+          cloudBaseUrl: options.cloudBaseUrl,
+          agentId: options.cloudAgentId,
+          tokenFilePath: options.cloudTokenFilePath,
+          tokenProvider: options.cloudTokenProvider,
+          fetchFn: options.cloudFetchFn,
+          nowMsFn: options.nowMsFn,
+          allowInsecureLoopbackForTest: options.allowInsecureLoopbackForTest === true,
+          dpapiOps: options.securityOps && options.securityOps.dpapiOps,
+          aclOps: options.securityOps && options.securityOps.aclOps,
+          ...(options.cloudAgentOptions || {}),
+          onStateChange: (agentSt) => {
+            appendServiceEvent('local_agent_state', { state: agentSt.state, online: agentSt.online, error: agentSt.lastError });
+            if (!stopping) syncHealth();
+          },
+        };
+        try {
+          localAgent = createLocalAgentClient(core, agentOpts);
+          await localAgent.start();
+          syncHealth();
+        } catch (agentErr) {
+          localAgentStartupError = agentErr && agentErr.message ? agentErr.message : 'Local Agent startup failed.';
+          appendServiceEvent('local_agent_start_failed', { code: agentErr && agentErr.code, error: localAgentStartupError });
+          syncHealth();
+          if (options.requireLocalAgent === true) {
+            throw agentErr;
+          }
+        }
+      }
+
       const stopFilePath = path.join(dataDir, SERVICE_STOP_FILE_NAME);
       try { if (fs.existsSync(stopFilePath)) fs.unlinkSync(stopFilePath); } catch {}
       stopWatchTimer = setInterval(() => {
@@ -382,6 +436,9 @@ function createMcpServiceRunner(options = {}) {
       if (stopWatchTimer) {
         clearInterval(stopWatchTimer);
         stopWatchTimer = null;
+      }
+      if (localAgent) {
+        localAgent.stop();
       }
       if (watchdog) watchdog.stop();
       if (supervisor) await supervisor.stop();
@@ -413,6 +470,8 @@ function createMcpServiceRunner(options = {}) {
       publicEndpointHealthy,
       chatGptWebVerified,
       tunnel: supervisor ? supervisor.getStatus() : null,
+      localAgent: localAgent ? localAgent.getStatus() : null,
+      localAgentStartupError,
     };
   }
 
@@ -421,6 +480,7 @@ function createMcpServiceRunner(options = {}) {
     stop,
     getStatus,
     probeOnce: () => (watchdog ? watchdog.probeOnce() : null),
+    syncLocalAgentNow: () => (localAgent ? localAgent.runOnce() : null),
   };
 }
 
@@ -434,6 +494,9 @@ function parseCliArgs(argv) {
     else if (a === '--public-origin' && argv[i + 1]) out.publicOrigin = argv[++i];
     else if (a === '--cloudflared-exe' && argv[i + 1]) out.cloudflaredExe = argv[++i];
     else if (a === '--start-reason' && argv[i + 1]) out.startReason = argv[++i];
+    else if (a === '--cloud-base-url' && argv[i + 1]) out.cloudBaseUrl = argv[++i];
+    else if (a === '--cloud-token-file' && argv[i + 1]) out.cloudTokenFilePath = argv[++i];
+    else if (a === '--cloud-agent-id' && argv[i + 1]) out.cloudAgentId = argv[++i];
   }
   return out;
 }

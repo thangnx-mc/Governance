@@ -6,6 +6,7 @@ import { validateOriginAndHost } from './origin-guard-web.js';
 import { createOAuthD1Store, OAuthD1Error } from './oauth-d1.js';
 import { createCloudInbox } from './cloud-inbox.js';
 import {
+  ackInboxItemSynced,
   authenticateLocalAgent,
   claimNextLocalRequest,
   enqueueLocalRequest,
@@ -880,7 +881,7 @@ export function createCloudWorker(options = {}) {
       // Public health & status (read-only, no secrets exposed)
       if (method === 'GET' && pathname === '/health') {
         const dbProbe = await db.prepare('SELECT 1 AS ok').first();
-        const agent = await isLocalAgentOnline(db, nowMsFn(), Number(env.LOCAL_AGENT_HEARTBEAT_TTL_MS || 45000));
+        const agent = await isLocalAgentOnline(db, nowMsFn(), Number(env.LOCAL_AGENT_HEARTBEAT_TTL_MS || 150000));
         return jsonResponse({
           ok: Boolean(dbProbe && dbProbe.ok === 1),
           service: SERVER_NAME,
@@ -895,7 +896,7 @@ export function createCloudWorker(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/status') {
-        const agent = await isLocalAgentOnline(db, nowMsFn(), Number(env.LOCAL_AGENT_HEARTBEAT_TTL_MS || 45000));
+        const agent = await isLocalAgentOnline(db, nowMsFn(), Number(env.LOCAL_AGENT_HEARTBEAT_TTL_MS || 150000));
         const pendingRow = await db.prepare("SELECT COUNT(*) AS cnt FROM task_inbox WHERE status = 'INBOX_PENDING_OWNER_APPROVAL'").first();
         const dayUtc = new Date(nowMsFn()).toISOString().slice(0, 10);
         const quotaRow = await db.prepare('SELECT request_count, write_count FROM daily_quota_counters WHERE day_utc = ?').bind(dayUtc).first();
@@ -920,6 +921,15 @@ export function createCloudWorker(options = {}) {
         const auth = await authenticateLocalAgent(request, env);
         if (!auth.ok) {
           return jsonResponse({ ok: false, code: auth.code, message: auth.message }, auth.statusCode);
+        }
+        const isAgentWrite = method === 'POST' && pathname !== '/agent/requests/claim';
+        const quota = await checkAndIncrementQuota(db, env, { isWrite: isAgentWrite });
+        if (!quota.ok) {
+          return jsonResponse(
+            { ok: false, code: 'QUOTA_EXHAUSTED', message: 'Daily Cloudflare Free-tier safety quota guard reached.' },
+            429,
+            { 'Retry-After': '3600' }
+          );
         }
         if (method === 'POST' && pathname === '/agent/heartbeat') {
           const body = await request.json().catch(() => ({}));
@@ -955,11 +965,18 @@ export function createCloudWorker(options = {}) {
           return jsonResponse(res, res.statusCode || (res.ok ? 200 : 400));
         }
         if (method === 'GET' && pathname === '/agent/inbox') {
-          const rows = await db
-            .prepare("SELECT * FROM task_inbox WHERE status = 'INBOX_PENDING_OWNER_APPROVAL' ORDER BY submitted_at_utc DESC LIMIT 50")
-            .all();
+          const onlyUnsynced = reqUrl.searchParams.get('onlyUnsynced') === '1';
+          const sql = onlyUnsynced
+            ? "SELECT * FROM task_inbox WHERE status = 'INBOX_PENDING_OWNER_APPROVAL' AND local_sync_status = 'PENDING_LOCAL_PULL' ORDER BY submitted_at_utc DESC LIMIT 50"
+            : "SELECT * FROM task_inbox WHERE status = 'INBOX_PENDING_OWNER_APPROVAL' ORDER BY submitted_at_utc DESC LIMIT 50";
+          const rows = await db.prepare(sql).all();
           const inbox = createCloudInbox(db, { nowMsFn });
           return jsonResponse({ ok: true, items: (rows.results || []).map((r) => inbox.formatRow(r)) });
+        }
+        if (method === 'POST' && pathname === '/agent/inbox/ack') {
+          const body = await request.json().catch(() => ({}));
+          const res = await ackInboxItemSynced(db, body);
+          return jsonResponse(res, res.statusCode || (res.ok ? 200 : 400));
         }
         return jsonResponse({ ok: false, code: 'NOT_FOUND', message: 'Unknown agent endpoint.' }, 404);
       }

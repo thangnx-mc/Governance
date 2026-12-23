@@ -106,6 +106,14 @@ export async function enqueueLocalRequest(
 }
 
 export async function claimNextLocalRequest(db, { agentId, nowMs = Date.now(), claimLeaseMs = 20000 }) {
+  // Piggyback heartbeat refresh on active claim poll to avoid redundant heartbeat requests
+  await recordAgentHeartbeat(db, { agentId, nowMs });
+
+  const pendingInboxRow = await db
+    .prepare("SELECT COUNT(*) AS cnt FROM task_inbox WHERE status = 'INBOX_PENDING_OWNER_APPROVAL' AND local_sync_status = 'PENDING_LOCAL_PULL'")
+    .first();
+  const hasPendingInbox = Boolean(pendingInboxRow && Number(pendingInboxRow.cnt) > 0);
+
   // 1. Expire timed-out pending or abandoned claimed requests
   await db
     .prepare("UPDATE local_requests SET status = 'EXPIRED', error_code = 'TASK_EXPIRED', error_message = 'Local request TTL exceeded.', updated_at_ms = ? WHERE status IN ('PENDING', 'CLAIMED') AND expires_at_ms <= ?")
@@ -138,6 +146,7 @@ export async function claimNextLocalRequest(db, { agentId, nowMs = Date.now(), c
       const claimed = await db.prepare('SELECT * FROM local_requests WHERE request_id = ?').bind(row.request_id).first();
       return {
         ok: true,
+        hasPendingInbox,
         claimed: {
           requestId: claimed.request_id,
           toolName: claimed.tool_name,
@@ -150,7 +159,7 @@ export async function claimNextLocalRequest(db, { agentId, nowMs = Date.now(), c
     }
   }
 
-  return { ok: true, claimed: null };
+  return { ok: true, hasPendingInbox, claimed: null };
 }
 
 export async function submitLocalRequestResult(db, { requestId, agentId, ok, result = null, errorCode = null, errorMessage = null, nowMs = Date.now() }) {
@@ -267,5 +276,63 @@ export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now()) {
       .run();
   }
 
-  return { ok: true, syncedProjects: projects.length, syncedTasks: tasks.length, updatedAtUtc };
+  let prunedProjects = 0;
+  let prunedTasks = 0;
+  if (body.fullSync === true) {
+    const activeProjectIds = new Set(
+      projects.filter((p) => p && typeof p.projectId === 'string' && p.projectId.trim()).map((p) => p.projectId.trim())
+    );
+    const existingProjects = await db.prepare('SELECT project_id FROM projects_metadata').all();
+    for (const row of existingProjects.results || []) {
+      if (!activeProjectIds.has(row.project_id)) {
+        await db.prepare('DELETE FROM projects_metadata WHERE project_id = ?').bind(row.project_id).run();
+        prunedProjects += 1;
+      }
+    }
+
+    const activeTaskKeys = new Set(
+      tasks
+        .filter((t) => t && typeof t.projectId === 'string' && typeof t.taskId === 'string')
+        .map((t) => `${t.projectId.trim()}::${t.taskId.trim()}`)
+    );
+    const existingTasks = await db.prepare('SELECT project_id, task_id FROM tasks_metadata').all();
+    for (const row of existingTasks.results || []) {
+      if (!activeTaskKeys.has(`${row.project_id}::${row.task_id}`)) {
+        await db
+          .prepare('DELETE FROM tasks_metadata WHERE project_id = ? AND task_id = ?')
+          .bind(row.project_id, row.task_id)
+          .run();
+        prunedTasks += 1;
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    syncedProjects: projects.length,
+    syncedTasks: tasks.length,
+    prunedProjects,
+    prunedTasks,
+    updatedAtUtc,
+  };
+}
+
+export async function ackInboxItemSynced(db, { projectId, taskId } = {}) {
+  if (typeof projectId !== 'string' || !projectId.trim() || typeof taskId !== 'string' || !taskId.trim()) {
+    return { ok: false, statusCode: 400, code: 'INVALID_INPUT', message: 'projectId and taskId are required.' };
+  }
+  const upd = await db
+    .prepare(
+      `UPDATE task_inbox
+       SET local_sync_status = 'SYNCED_TO_LOCAL_INBOX'
+       WHERE project_id = ? AND task_id = ? AND status = 'INBOX_PENDING_OWNER_APPROVAL'`
+    )
+    .bind(projectId.trim(), taskId.trim())
+    .run();
+  return {
+    ok: true,
+    projectId: projectId.trim(),
+    taskId: taskId.trim(),
+    updated: Boolean(upd.meta && upd.meta.changes === 1),
+  };
 }

@@ -21,6 +21,7 @@ function normalizeDimensions(state = {}) {
       ? dims.TUNNEL_CONNECTED
       : (tunnelState === 'CONNECTED' && connectionHealth === 'HEALTHY'),
     PUBLIC_ENDPOINT_HEALTHY: typeof dims.PUBLIC_ENDPOINT_HEALTHY === 'boolean' ? dims.PUBLIC_ENDPOINT_HEALTHY : false,
+    LOCAL_AGENT_ONLINE: typeof dims.LOCAL_AGENT_ONLINE === 'boolean' ? dims.LOCAL_AGENT_ONLINE : false,
     // CHATGPT_WEB_VERIFIED must ONLY reflect explicit ChatGPT Web connector verification, never HTTP probes.
     CHATGPT_WEB_VERIFIED: state.chatGptWebVerified === true && dims.CHATGPT_WEB_VERIFIED !== false,
   };
@@ -60,6 +61,7 @@ function writeMcpHealth(dataDir, state = {}) {
     lastChatGptVerifiedUtc: typeof state.lastChatGptVerifiedUtc === 'string' ? state.lastChatGptVerifiedUtc : null,
     errorClass: typeof state.errorClass === 'string' ? state.errorClass : null,
     dimensions,
+    ...(state.localAgent && typeof state.localAgent === 'object' ? { localAgent: state.localAgent } : {}),
     updatedAtUtc: nowIso,
     error: state.error ? String(state.error) : null,
   };

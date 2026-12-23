@@ -1,9 +1,10 @@
 'use strict';
 
-// Governance V2 Outbound-Only Windows Local Agent (GOV-MCP-FREE-CLOUD-MIGRATION-01)
+// Governance V2 Outbound-Only Windows Local Agent (GOV-MCP-FREE-CLOUD-MIGRATION-01 + REMEDIATION-02)
 // Initiates outbound HTTPS requests to the Cloudflare Workers Remote MCP server.
 // Zero inbound listening ports. Never approves or dispatches tasks.
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -25,10 +26,31 @@ const ALLOWED_LOCAL_TOOLS = Object.freeze([
 ]);
 
 const MAX_COMPLETED_CACHE = 500;
+const DEFAULT_ACTIVE_POLL_MS = 3_000;
+const DEFAULT_MAX_IDLE_POLL_MS = 30_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
+const DEFAULT_METADATA_SYNC_INTERVAL_MS = 300_000; // 5 minutes
+const DEFAULT_METADATA_FORCE_REFRESH_MS = 3_600_000; // 1 hour
+const DEFAULT_INBOX_SYNC_INTERVAL_MS = 300_000; // 5 minutes (plus immediate on hasPendingInbox)
+const DEFAULT_ERROR_BASE_BACKOFF_MS = 5_000;
+const DEFAULT_ERROR_MAX_BACKOFF_MS = 300_000;
+
+const PERMANENT_STARTUP_ERROR_CODES = new Set([
+  'INVALID_CLOUD_URL',
+  'INSECURE_CLOUD_URL',
+  'AGENT_TOKEN_MISSING',
+  'AGENT_TOKEN_ACL_ERROR',
+  'AGENT_TOKEN_CORRUPT',
+  'AGENT_TOKEN_DECRYPT_FAILED',
+  'UNAUTHORIZED_AGENT',
+  'LOCAL_AGENT_AUTH_NOT_CONFIGURED',
+]);
 
 function validateCloudBaseUrl(rawUrl, { allowInsecureLoopbackForTest = false } = {}) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
-    throw new Error('INVALID_CLOUD_URL: cloudBaseUrl is required.');
+    const err = new Error('INVALID_CLOUD_URL: cloudBaseUrl is required.');
+    err.code = 'INVALID_CLOUD_URL';
+    throw err;
   }
   const u = new URL(rawUrl.trim());
   const isLoopback = u.hostname === '127.0.0.1' || u.hostname === 'localhost';
@@ -38,7 +60,9 @@ function validateCloudBaseUrl(rawUrl, { allowInsecureLoopbackForTest = false } =
   if (allowInsecureLoopbackForTest && u.protocol === 'http:' && isLoopback) {
     return u.origin;
   }
-  throw new Error(`INSECURE_CLOUD_URL: cloudBaseUrl must use https:// (got ${u.protocol}).`);
+  const err = new Error(`INSECURE_CLOUD_URL: cloudBaseUrl must use https:// (got ${u.protocol}).`);
+  err.code = 'INSECURE_CLOUD_URL';
+  throw err;
 }
 
 function saveDpapiAgentToken(tokenFilePath, plainToken, { dpapiOps = null, aclOps = null } = {}) {
@@ -59,14 +83,18 @@ function saveDpapiAgentToken(tokenFilePath, plainToken, { dpapiOps = null, aclOp
   });
   const aclCheck = applyAcl(tokenFilePath, ownerSid);
   if (!aclCheck || aclCheck.ok !== true) {
-    throw new Error(`AGENT_TOKEN_ACL_ERROR: ${(aclCheck && aclCheck.reason) || 'ACL check failed.'}`);
+    const err = new Error(`AGENT_TOKEN_ACL_ERROR: ${(aclCheck && aclCheck.reason) || 'ACL check failed.'}`);
+    err.code = 'AGENT_TOKEN_ACL_ERROR';
+    throw err;
   }
   return { ok: true, tokenFilePath };
 }
 
 function loadDpapiAgentToken(tokenFilePath, { dpapiOps = null, aclOps = null } = {}) {
   if (!fs.existsSync(tokenFilePath)) {
-    throw new Error(`AGENT_TOKEN_MISSING: ${tokenFilePath} does not exist.`);
+    const err = new Error(`AGENT_TOKEN_MISSING: ${tokenFilePath} does not exist.`);
+    err.code = 'AGENT_TOKEN_MISSING';
+    throw err;
   }
   const unprotect = (dpapiOps && dpapiOps.unprotect) || defaultUnprotectDpapi;
   const getPrincipal = (aclOps && aclOps.getPrincipal) || getDefaultWindowsPrincipal;
@@ -75,24 +103,56 @@ function loadDpapiAgentToken(tokenFilePath, { dpapiOps = null, aclOps = null } =
   const ownerSid = getPrincipal().sid;
   const aclCheck = verifyAcl(tokenFilePath, ownerSid);
   if (!aclCheck || aclCheck.ok !== true) {
-    throw new Error(`AGENT_TOKEN_ACL_ERROR: ${(aclCheck && aclCheck.reason) || 'ACL verification failed.'}`);
+    const err = new Error(`AGENT_TOKEN_ACL_ERROR: ${(aclCheck && aclCheck.reason) || 'ACL verification failed.'}`);
+    err.code = 'AGENT_TOKEN_ACL_ERROR';
+    throw err;
   }
-  const envelope = JSON.parse(fs.readFileSync(tokenFilePath, 'utf8'));
+  let envelope;
+  try {
+    envelope = JSON.parse(fs.readFileSync(tokenFilePath, 'utf8'));
+  } catch {
+    const err = new Error('AGENT_TOKEN_CORRUPT: Malformed DPAPI token envelope.');
+    err.code = 'AGENT_TOKEN_CORRUPT';
+    throw err;
+  }
   if (!envelope || typeof envelope.ciphertext !== 'string' || !envelope.ciphertext) {
-    throw new Error('AGENT_TOKEN_CORRUPT: Missing DPAPI ciphertext.');
+    const err = new Error('AGENT_TOKEN_CORRUPT: Missing DPAPI ciphertext.');
+    err.code = 'AGENT_TOKEN_CORRUPT';
+    throw err;
   }
   const token = unprotect(envelope.ciphertext);
   if (!token || typeof token !== 'string' || !token.trim()) {
-    throw new Error('AGENT_TOKEN_DECRYPT_FAILED: Empty token.');
+    const err = new Error('AGENT_TOKEN_DECRYPT_FAILED: Empty token.');
+    err.code = 'AGENT_TOKEN_DECRYPT_FAILED';
+    throw err;
   }
   return token.trim();
 }
 
-function computeBackoffMs(consecutiveFailures, { baseMs = 1000, maxMs = 30000, randomFn = Math.random } = {}) {
+function computeBackoffMs(
+  consecutiveFailures,
+  { baseMs = DEFAULT_ERROR_BASE_BACKOFF_MS, maxMs = DEFAULT_ERROR_MAX_BACKOFF_MS, randomFn = Math.random } = {}
+) {
   if (consecutiveFailures <= 0) return 0;
   const exp = Math.min(maxMs, baseMs * (2 ** Math.min(consecutiveFailures - 1, 6)));
   const jitter = Math.floor(exp * 0.2 * randomFn());
   return Math.min(maxMs, exp + jitter);
+}
+
+function computeAdaptivePollIntervalMs(
+  consecutiveIdlePolls,
+  { activeMs = DEFAULT_ACTIVE_POLL_MS, maxIdleMs = DEFAULT_MAX_IDLE_POLL_MS } = {}
+) {
+  if (consecutiveIdlePolls <= 0) return activeMs;
+  const exp = activeMs * (2 ** Math.min(consecutiveIdlePolls, 4));
+  return Math.min(maxIdleMs, exp);
+}
+
+function isPermanentStartupError(err) {
+  if (!err) return false;
+  if (err.code && PERMANENT_STARTUP_ERROR_CODES.has(err.code)) return true;
+  if (err.statusCode === 401 || err.statusCode === 403 || err.statusCode === 503) return true;
+  return false;
 }
 
 function createLocalAgentClient(core, options = {}) {
@@ -109,8 +169,35 @@ function createLocalAgentClient(core, options = {}) {
   const agentVersion = String(options.agentVersion || '1.0.0');
   const fetchFn = typeof options.fetchFn === 'function' ? options.fetchFn : globalThis.fetch;
   const nowMsFn = typeof options.nowMsFn === 'function' ? options.nowMsFn : () => Date.now();
-  const pollIntervalMs = Number.isInteger(options.pollIntervalMs) ? options.pollIntervalMs : 2000;
-  const heartbeatIntervalMs = Number.isInteger(options.heartbeatIntervalMs) ? options.heartbeatIntervalMs : 15000;
+  const randomFn = typeof options.randomFn === 'function' ? options.randomFn : Math.random;
+
+  // Backward-compatible pollIntervalMs override if provided by legacy callers/tests
+  const activePollIntervalMs = Number.isInteger(options.activePollIntervalMs)
+    ? options.activePollIntervalMs
+    : (Number.isInteger(options.pollIntervalMs) ? options.pollIntervalMs : DEFAULT_ACTIVE_POLL_MS);
+  const maxIdlePollIntervalMs = Number.isInteger(options.maxIdlePollIntervalMs)
+    ? options.maxIdlePollIntervalMs
+    : Math.max(activePollIntervalMs, DEFAULT_MAX_IDLE_POLL_MS);
+  const heartbeatIntervalMs = Number.isInteger(options.heartbeatIntervalMs)
+    ? options.heartbeatIntervalMs
+    : DEFAULT_HEARTBEAT_INTERVAL_MS;
+  const metadataSyncIntervalMs = Number.isInteger(options.metadataSyncIntervalMs)
+    ? options.metadataSyncIntervalMs
+    : DEFAULT_METADATA_SYNC_INTERVAL_MS;
+  const metadataForceRefreshMs = Number.isInteger(options.metadataForceRefreshMs)
+    ? options.metadataForceRefreshMs
+    : DEFAULT_METADATA_FORCE_REFRESH_MS;
+  const inboxSyncIntervalMs = Number.isInteger(options.inboxSyncIntervalMs)
+    ? options.inboxSyncIntervalMs
+    : DEFAULT_INBOX_SYNC_INTERVAL_MS;
+  const errorBaseBackoffMs = Number.isInteger(options.errorBaseBackoffMs)
+    ? options.errorBaseBackoffMs
+    : DEFAULT_ERROR_BASE_BACKOFF_MS;
+  const errorMaxBackoffMs = Number.isInteger(options.errorMaxBackoffMs)
+    ? options.errorMaxBackoffMs
+    : DEFAULT_ERROR_MAX_BACKOFF_MS;
+
+  const onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
   const gateway = createMcpGateway(core, { toolTimeoutMs: options.toolTimeoutMs || 15000 });
 
   const tokenProvider = typeof options.tokenProvider === 'function'
@@ -123,8 +210,57 @@ function createLocalAgentClient(core, options = {}) {
   const completedCache = new Map();
   let running = false;
   let timer = null;
+  let state = 'STOPPED'; // STOPPED | STARTING | ONLINE | DEGRADED | QUOTA_DEGRADED | START_FAILED
+  let lastError = null;
   let lastHeartbeatMs = 0;
+  let lastHeartbeatUtc = null;
+  let lastMetadataCheckMs = 0;
+  let lastMetadataUploadMs = 0;
+  let lastMetadataSyncUtc = null;
+  let lastMetadataHash = null;
+  let lastInboxSyncMs = 0;
+  let lastInboxSyncUtc = null;
   let consecutiveFailures = 0;
+  let consecutiveIdlePolls = 0;
+  let nextPollDelayMs = activePollIntervalMs;
+
+  const counters = {
+    totalRequests: 0,
+    heartbeatRequests: 0,
+    claimRequests: 0,
+    resultRequests: 0,
+    metadataSyncRequests: 0,
+    inboxSyncRequests: 0,
+    inboxAckRequests: 0,
+    quotaExhaustedCount: 0,
+  };
+
+  function getStatus() {
+    return {
+      agentId,
+      cloudOrigin,
+      running,
+      state,
+      online: running && state === 'ONLINE',
+      consecutiveFailures,
+      consecutiveIdlePolls,
+      nextPollDelayMs,
+      lastError,
+      lastHeartbeatUtc,
+      lastMetadataSyncUtc,
+      lastInboxSyncUtc,
+      counters: { ...counters },
+    };
+  }
+
+  function transitionState(nextState, errMsg = null) {
+    const changed = state !== nextState || lastError !== errMsg;
+    state = nextState;
+    lastError = errMsg;
+    if (changed && onStateChange) {
+      try { onStateChange(getStatus()); } catch {}
+    }
+  }
 
   function rememberCompleted(requestId, outcome) {
     if (completedCache.size >= MAX_COMPLETED_CACHE) {
@@ -134,8 +270,19 @@ function createLocalAgentClient(core, options = {}) {
     completedCache.set(requestId, outcome);
   }
 
+  function trackEndpointCounter(pathname) {
+    counters.totalRequests += 1;
+    if (pathname === '/agent/heartbeat') counters.heartbeatRequests += 1;
+    else if (pathname === '/agent/requests/claim') counters.claimRequests += 1;
+    else if (pathname.endsWith('/result')) counters.resultRequests += 1;
+    else if (pathname === '/agent/sync-metadata') counters.metadataSyncRequests += 1;
+    else if (pathname === '/agent/inbox') counters.inboxSyncRequests += 1;
+    else if (pathname === '/agent/inbox/ack') counters.inboxAckRequests += 1;
+  }
+
   async function postCloudJson(pathname, body = {}, method = 'POST') {
     const token = await tokenProvider();
+    trackEndpointCounter(pathname);
     const res = await fetchFn(`${cloudOrigin}${pathname}`, {
       method,
       headers: {
@@ -156,19 +303,29 @@ function createLocalAgentClient(core, options = {}) {
       const err = new Error(parsed.message || `Cloud HTTP ${res.status}`);
       err.statusCode = res.status;
       err.code = parsed.code || 'CLOUD_HTTP_ERROR';
+      if (res.status === 429) {
+        counters.quotaExhaustedCount += 1;
+        const retryAfterSec = Number(res.headers && res.headers.get ? res.headers.get('retry-after') : 0);
+        if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+          err.retryAfterMs = retryAfterSec * 1000;
+        }
+      }
       throw err;
     }
     return parsed;
   }
 
   async function sendHeartbeat() {
-    return postCloudJson('/agent/heartbeat', {
+    const res = await postCloudJson('/agent/heartbeat', {
       agentVersion,
       capabilities: [...ALLOWED_LOCAL_TOOLS],
     });
+    lastHeartbeatMs = nowMsFn();
+    lastHeartbeatUtc = new Date(lastHeartbeatMs).toISOString();
+    return res;
   }
 
-  async function syncPermittedMetadata() {
+  function buildSanitizedMetadataSnapshot() {
     const projects = core.registry.listProjects().map((p) => ({
       projectId: p.projectId,
       name: p.name,
@@ -188,24 +345,89 @@ function createLocalAgentClient(core, options = {}) {
       deliverables: Array.isArray(t.deliverables) ? t.deliverables : [],
       acceptanceCriteria: Array.isArray(t.acceptanceCriteria) ? t.acceptanceCriteria : [],
     }));
-    return postCloudJson('/agent/sync-metadata', { projects, tasks });
+    const hash = crypto.createHash('sha256').update(JSON.stringify({ projects, tasks }), 'utf8').digest('hex');
+    return { projects, tasks, hash };
   }
 
-  async function pollCloudInbox() {
-    return postCloudJson('/agent/inbox', {}, 'GET');
+  async function syncPermittedMetadata({ force = false, fullSync = true } = {}) {
+    const now = nowMsFn();
+    lastMetadataCheckMs = now;
+    const snap = buildSanitizedMetadataSnapshot();
+    const forceDue = now - lastMetadataUploadMs >= metadataForceRefreshMs;
+    if (!force && lastMetadataHash === snap.hash && !forceDue) {
+      return { ok: true, skippedUnchanged: true, syncedProjects: snap.projects.length, syncedTasks: snap.tasks.length };
+    }
+    const res = await postCloudJson('/agent/sync-metadata', {
+      projects: snap.projects,
+      tasks: snap.tasks,
+      fullSync,
+    });
+    lastMetadataHash = snap.hash;
+    lastMetadataUploadMs = now;
+    lastMetadataSyncUtc = new Date(now).toISOString();
+    return res;
+  }
+
+  async function pollCloudInbox({ onlyUnsynced = true } = {}) {
+    const suffix = onlyUnsynced ? '?onlyUnsynced=1' : '';
+    return postCloudJson(`/agent/inbox${suffix}`, {}, 'GET');
+  }
+
+  async function syncCloudInbox() {
+    const now = nowMsFn();
+    lastInboxSyncMs = now;
+    const resp = await pollCloudInbox({ onlyUnsynced: true });
+    const items = Array.isArray(resp.items) ? resp.items : [];
+    let imported = 0;
+    let idempotentSkipped = 0;
+    let rejected = 0;
+
+    for (const item of items) {
+      if (!item || item.status !== 'INBOX_PENDING_OWNER_APPROVAL') {
+        rejected += 1;
+        continue;
+      }
+      // Strictly construct caller-allowed payload; never pass approval or server-owned fields as caller input
+      const callerPayload = {
+        taskId: item.taskId,
+        projectId: item.projectId,
+        phase: item.phase,
+        title: item.title,
+        scope: item.scope,
+        nonGoals: item.nonGoals,
+        dependencies: item.dependencies,
+        deliverables: item.deliverables,
+        acceptanceCriteria: item.acceptanceCriteria,
+      };
+      const localRes = core.inbox.submitTask(callerPayload, {
+        submissionSource: item.submissionSource || 'chatgpt-web-oauth',
+        verifiedActor: item.submittedBy || 'owner-oauth-approved',
+      });
+      if (localRes && localRes.ok === true && localRes.submission && localRes.submission.status === 'INBOX_PENDING_OWNER_APPROVAL') {
+        if (localRes.idempotent) idempotentSkipped += 1;
+        else imported += 1;
+        await postCloudJson('/agent/inbox/ack', {
+          projectId: item.projectId,
+          taskId: item.taskId,
+        });
+      } else {
+        rejected += 1;
+      }
+    }
+
+    lastInboxSyncUtc = new Date(now).toISOString();
+    return { ok: true, fetched: items.length, imported, idempotentSkipped, rejected };
   }
 
   async function executeClaimedRequest(claimed) {
     const { requestId, toolName, args, expiresAtMs } = claimed;
 
-    // 1. Duplicate delivery guard
     if (completedCache.has(requestId)) {
       const cached = completedCache.get(requestId);
       await postCloudJson(`/agent/requests/${encodeURIComponent(requestId)}/result`, cached);
       return { deduplicated: true, ...cached };
     }
 
-    // 2. Expiry guard
     if (typeof expiresAtMs === 'number' && nowMsFn() >= expiresAtMs) {
       const expiredOutcome = {
         ok: false,
@@ -217,7 +439,6 @@ function createLocalAgentClient(core, options = {}) {
       return expiredOutcome;
     }
 
-    // 3. Strict read-only allowlist guard (never allow submit_task_inbox, approval, or dispatch)
     if (!ALLOWED_LOCAL_TOOLS.includes(toolName)) {
       const unauthorizedOutcome = {
         ok: false,
@@ -229,7 +450,6 @@ function createLocalAgentClient(core, options = {}) {
       return unauthorizedOutcome;
     }
 
-    // 4. Execute through Governance Core MCP Gateway (path jail + 128 KB cap + secret redaction)
     const result = await gateway.callToolWithTimeout(toolName, args || {});
     const outcome = { ok: true, result };
     await postCloudJson(`/agent/requests/${encodeURIComponent(requestId)}/result`, outcome);
@@ -239,46 +459,111 @@ function createLocalAgentClient(core, options = {}) {
 
   async function runOnce() {
     const now = nowMsFn();
-    if (now - lastHeartbeatMs >= heartbeatIntervalMs) {
-      await sendHeartbeat();
-      lastHeartbeatMs = now;
+
+    // 1. Periodic metadata sync (fingerprint-skipped if unchanged)
+    if (now - lastMetadataCheckMs >= metadataSyncIntervalMs) {
+      await syncPermittedMetadata({ force: false, fullSync: true });
     }
+
+    // 2. Poll/claim next local request (also piggybacks heartbeat on the Worker)
     const claimResp = await postCloudJson('/agent/requests/claim', {});
-    if (!claimResp || !claimResp.claimed) {
-      consecutiveFailures = 0;
-      return { ok: true, processed: false };
+    lastHeartbeatMs = nowMsFn();
+    lastHeartbeatUtc = new Date(lastHeartbeatMs).toISOString();
+
+    // 3. Sync cloud inbox if Worker signaled pending items or fallback interval elapsed
+    if ((claimResp && claimResp.hasPendingInbox === true) || now - lastInboxSyncMs >= inboxSyncIntervalMs) {
+      await syncCloudInbox();
     }
-    const outcome = await executeClaimedRequest(claimResp.claimed);
+
+    // 4. Fallback explicit heartbeat only if interval elapsed without claim refresh
+    if (nowMsFn() - lastHeartbeatMs >= heartbeatIntervalMs) {
+      await sendHeartbeat();
+    }
+
     consecutiveFailures = 0;
-    return { ok: true, processed: true, requestId: claimResp.claimed.requestId, outcome };
+    if (!claimResp || !claimResp.claimed) {
+      consecutiveIdlePolls += 1;
+      nextPollDelayMs = computeAdaptivePollIntervalMs(consecutiveIdlePolls, {
+        activeMs: activePollIntervalMs,
+        maxIdleMs: maxIdlePollIntervalMs,
+      });
+      transitionState('ONLINE', null);
+      return { ok: true, processed: false, nextPollDelayMs };
+    }
+
+    consecutiveIdlePolls = 0;
+    nextPollDelayMs = activePollIntervalMs;
+    const outcome = await executeClaimedRequest(claimResp.claimed);
+    transitionState('ONLINE', null);
+    return { ok: true, processed: true, requestId: claimResp.claimed.requestId, outcome, nextPollDelayMs };
   }
 
   function scheduleNext(delayMs) {
     if (!running) return;
+    nextPollDelayMs = delayMs;
     timer = setTimeout(async () => {
       if (!running) return;
       try {
-        await runOnce();
-        scheduleNext(pollIntervalMs);
-      } catch {
+        const res = await runOnce();
+        scheduleNext(res.nextPollDelayMs || activePollIntervalMs);
+      } catch (err) {
         consecutiveFailures += 1;
-        scheduleNext(computeBackoffMs(consecutiveFailures, { baseMs: Math.min(pollIntervalMs, 1000) }));
+        if (err && err.statusCode === 429) {
+          const delay = Math.min(errorMaxBackoffMs, err.retryAfterMs || errorMaxBackoffMs);
+          transitionState('QUOTA_DEGRADED', err.message);
+          scheduleNext(delay);
+          return;
+        }
+        if (isPermanentStartupError(err)) {
+          transitionState('START_FAILED', err.message);
+          stop();
+          return;
+        }
+        transitionState('DEGRADED', err && err.message ? err.message : 'Network or cloud error');
+        scheduleNext(computeBackoffMs(consecutiveFailures, {
+          baseMs: errorBaseBackoffMs,
+          maxMs: errorMaxBackoffMs,
+          randomFn,
+        }));
       }
     }, delayMs);
     if (typeof timer.unref === 'function') timer.unref();
   }
 
   async function start() {
-    if (running) return;
+    if (running) return getStatus();
     running = true;
     consecutiveFailures = 0;
+    consecutiveIdlePolls = 0;
+    transitionState('STARTING', null);
     try {
       await sendHeartbeat();
-      lastHeartbeatMs = nowMsFn();
-    } catch {
+      await syncPermittedMetadata({ force: true, fullSync: true });
+      await syncCloudInbox();
+      transitionState('ONLINE', null);
+      scheduleNext(activePollIntervalMs);
+      return getStatus();
+    } catch (err) {
+      if (isPermanentStartupError(err)) {
+        running = false;
+        transitionState('START_FAILED', err && err.message ? err.message : 'Local Agent startup failed.');
+        throw err;
+      }
       consecutiveFailures += 1;
+      if (err && err.statusCode === 429) {
+        const delay = Math.min(errorMaxBackoffMs, err.retryAfterMs || errorMaxBackoffMs);
+        transitionState('QUOTA_DEGRADED', err.message);
+        scheduleNext(delay);
+      } else {
+        transitionState('DEGRADED', err && err.message ? err.message : 'Transient startup failure');
+        scheduleNext(computeBackoffMs(consecutiveFailures, {
+          baseMs: errorBaseBackoffMs,
+          maxMs: errorMaxBackoffMs,
+          randomFn,
+        }));
+      }
+      return getStatus();
     }
-    scheduleNext(consecutiveFailures > 0 ? computeBackoffMs(consecutiveFailures) : pollIntervalMs);
   }
 
   function stop() {
@@ -286,6 +571,9 @@ function createLocalAgentClient(core, options = {}) {
     if (timer) {
       clearTimeout(timer);
       timer = null;
+    }
+    if (state !== 'START_FAILED') {
+      transitionState('STOPPED', null);
     }
   }
 
@@ -295,10 +583,12 @@ function createLocalAgentClient(core, options = {}) {
     sendHeartbeat,
     syncPermittedMetadata,
     pollCloudInbox,
+    syncCloudInbox,
     executeClaimedRequest,
     runOnce,
     start,
     stop,
+    getStatus,
     get consecutiveFailures() {
       return consecutiveFailures;
     },
@@ -310,9 +600,18 @@ function createLocalAgentClient(core, options = {}) {
 
 module.exports = {
   ALLOWED_LOCAL_TOOLS,
+  DEFAULT_ACTIVE_POLL_MS,
+  DEFAULT_MAX_IDLE_POLL_MS,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_METADATA_SYNC_INTERVAL_MS,
+  DEFAULT_INBOX_SYNC_INTERVAL_MS,
+  DEFAULT_ERROR_BASE_BACKOFF_MS,
+  DEFAULT_ERROR_MAX_BACKOFF_MS,
   validateCloudBaseUrl,
   saveDpapiAgentToken,
   loadDpapiAgentToken,
   computeBackoffMs,
+  computeAdaptivePollIntervalMs,
+  isPermanentStartupError,
   createLocalAgentClient,
 };
