@@ -563,7 +563,15 @@ function createMcpHttpServer(core, options = {}) {
         const contentType = String(req.headers['content-type'] || '');
         const params = contentType.includes('application/json') ? JSON.parse(raw || '{}') : Object.fromEntries(new URLSearchParams(raw));
         const cookies = parseCookies(req.headers.cookie);
-        if (cookies.gov_oauth_sid && cookies.gov_oauth_sid !== params.csrf) {
+        const cookieSid = typeof cookies.gov_oauth_sid === 'string' ? cookies.gov_oauth_sid : '';
+        const formCsrf = typeof params.csrf === 'string' ? params.csrf : '';
+        if (!cookieSid) {
+          emitAuditEvent('oauth_session_invalid', { reason: 'cookie_missing' });
+          return sendJson(res, 400, { error: 'invalid_request', error_description: 'Missing or invalid authorization session cookie.' });
+        }
+        const cookieBuf = Buffer.from(cookieSid, 'utf8');
+        const csrfBuf = Buffer.from(formCsrf, 'utf8');
+        if (!formCsrf || cookieBuf.length !== csrfBuf.length || !crypto.timingSafeEqual(cookieBuf, csrfBuf)) {
           emitAuditEvent('oauth_session_invalid', { reason: 'cookie_mismatch' });
           return sendJson(res, 400, { error: 'invalid_request', error_description: 'Invalid or expired authorization session.' });
         }

@@ -94,9 +94,17 @@ try {
     const getAuth = await httpReq(`${baseUrl}/oauth/authorize?client_id=${encodeURIComponent(reg.json.client_id)}&redirect_uri=${encodeURIComponent('https://chatgpt.com/connector/oauth/sdk')}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&scope=${encodeURIComponent(scope)}&state=s1&resource=${encodeURIComponent(resource)}`);
     assert.equal(getAuth.status, 200);
     const csrf = getAuth.text.match(/name="csrf" value="([a-f0-9]+)"/)[1];
+    const setCookieHeader = Array.isArray(getAuth.headers['set-cookie'])
+      ? getAuth.headers['set-cookie'].join('; ')
+      : String(getAuth.headers['set-cookie'] || '');
+    const sidMatch = setCookieHeader.match(/gov_oauth_sid=([a-f0-9]+)/);
+    assert.ok(sidMatch, 'gov_oauth_sid cookie must be set on GET /oauth/authorize');
     const postAuth = await httpReq(`${baseUrl}/oauth/authorize`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: `gov_oauth_sid=${sidMatch[1]}`,
+      },
       body: `csrf=${csrf}&client_id=${encodeURIComponent(reg.json.client_id)}&redirect_uri=${encodeURIComponent('https://chatgpt.com/connector/oauth/sdk')}&state=s1&decision=approve`,
     });
     assert.equal(postAuth.status, 302);

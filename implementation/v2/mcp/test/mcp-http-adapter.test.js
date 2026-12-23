@@ -116,10 +116,18 @@ async function issueBearerViaHttp(baseUrl, { scope = 'mcp:read mcp:inbox:write' 
   assert.equal(authPage.status, 200);
   const csrfMatch = authPage.text.match(/name="csrf" value="([a-f0-9]+)"/);
   assert.ok(csrfMatch, 'CSRF token must be rendered on Owner approval page');
+  const setCookie = Array.isArray(authPage.headers['set-cookie'])
+    ? authPage.headers['set-cookie'].join('; ')
+    : String(authPage.headers['set-cookie'] || '');
+  const sidMatch = setCookie.match(/gov_oauth_sid=([a-f0-9]+)/);
+  assert.ok(sidMatch, 'gov_oauth_sid cookie must be set on GET /oauth/authorize');
 
   const approve = await httpRequest(`${baseUrl}/oauth/authorize`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Cookie: `gov_oauth_sid=${sidMatch[1]}`,
+    },
     body: `csrf=${csrfMatch[1]}&decision=approve`,
   });
   assert.equal(approve.status, 302);
@@ -645,6 +653,7 @@ test('REQ-P1-002 (OAuth Top-Level Navigation & Strict Origin Regression): all 8 
     headers: {
       Host: 'tunnel-regression.trycloudflare.com',
       Origin: 'https://tunnel-regression.trycloudflare.com',
+      Cookie: `gov_oauth_sid=${csrfMatch[1]}`,
       'Content-Type': 'application/x-www-form-urlencoded',
     },
     body: `csrf=${csrfMatch[1]}&decision=approve`,
@@ -812,7 +821,7 @@ test('REQ-P1-002 (OAuth Authorization Session Integrity & CSP Redirect Regressio
   // 4. Mismatched state -> 400 invalid_request
   const badState = await httpRequest(`${base1}/oauth/authorize`, {
     method: 'POST',
-    headers: { Host: 'session-regression.trycloudflare.com', Origin: 'https://session-regression.trycloudflare.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: { Host: 'session-regression.trycloudflare.com', Origin: 'https://session-regression.trycloudflare.com', Cookie: `gov_oauth_sid=${csrfA}`, 'Content-Type': 'application/x-www-form-urlencoded' },
     body: `csrf=${csrfA}&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=wrong-state&decision=approve`,
   });
   assert.equal(badState.status, 400);
@@ -821,7 +830,7 @@ test('REQ-P1-002 (OAuth Authorization Session Integrity & CSP Redirect Regressio
   // 5. Mismatched client_id -> 400 invalid_request
   const badClient = await httpRequest(`${base1}/oauth/authorize`, {
     method: 'POST',
-    headers: { Host: 'session-regression.trycloudflare.com', Origin: 'https://session-regression.trycloudflare.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: { Host: 'session-regression.trycloudflare.com', Origin: 'https://session-regression.trycloudflare.com', Cookie: `gov_oauth_sid=${csrfA}`, 'Content-Type': 'application/x-www-form-urlencoded' },
     body: `csrf=${csrfA}&client_id=wrong_client&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(stateA)}&decision=approve`,
   });
   assert.equal(badClient.status, 400);
@@ -830,7 +839,7 @@ test('REQ-P1-002 (OAuth Authorization Session Integrity & CSP Redirect Regressio
   // 6. Mismatched redirect_uri -> 400 invalid_request
   const badRedir = await httpRequest(`${base1}/oauth/authorize`, {
     method: 'POST',
-    headers: { Host: 'session-regression.trycloudflare.com', Origin: 'https://session-regression.trycloudflare.com', 'Content-Type': 'application/x-www-form-urlencoded' },
+    headers: { Host: 'session-regression.trycloudflare.com', Origin: 'https://session-regression.trycloudflare.com', Cookie: `gov_oauth_sid=${csrfA}`, 'Content-Type': 'application/x-www-form-urlencoded' },
     body: `csrf=${csrfA}&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent('https://evil.example/cb')}&state=${encodeURIComponent(stateA)}&decision=approve`,
   });
   assert.equal(badRedir.status, 400);
@@ -1271,4 +1280,164 @@ test('Test 12: Tunnel supervisor passes tunnelToken via TUNNEL_TOKEN env only (n
   assert.equal(spawns.length, 2);
   assert.deepEqual(spawns[1].args, ['tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:54322']);
   await sup.stop();
+});
+
+test('Test 13: POST /oauth/authorize enforces mandatory gov_oauth_sid cookie equality and preserves session checks', async (t) => {
+  const { core } = makeCore(t);
+  let nowMs = 1_700_000_000_000;
+  const srv = createMcpHttpServer(core, {
+    host: '127.0.0.1',
+    port: 0,
+    nowMsFn: () => nowMs,
+    publicOrigin: 'https://cookie-guard.trycloudflare.com',
+    oauthOptions: { ...createMockSecurityOps(), nowMsFn: () => nowMs },
+  });
+  const info = await srv.start();
+  t.after(() => srv.stop());
+  const baseUrl = `http://127.0.0.1:${info.port}`;
+
+  const reg = await httpRequest(`${baseUrl}/oauth/register`, {
+    method: 'POST',
+    headers: { Host: 'cookie-guard.trycloudflare.com', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: 'Cookie Enforcement Client',
+      redirect_uris: ['https://chatgpt.com/connector/oauth/cb'],
+    }),
+  });
+  assert.equal(reg.status, 201);
+  const clientId = reg.json.client_id;
+  const redirectUri = 'https://chatgpt.com/connector/oauth/cb';
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const challenge = computeS256Challenge(verifier);
+
+  const openAuth = async (state) => {
+    const res = await httpRequest(
+      `${baseUrl}/oauth/authorize?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&scope=${encodeURIComponent('mcp:read')}&state=${encodeURIComponent(state)}`,
+      { method: 'GET', headers: { Host: 'cookie-guard.trycloudflare.com', 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' } }
+    );
+    assert.equal(res.status, 200);
+    const csrf = res.text.match(/name="csrf" value="([a-f0-9]+)"/)[1];
+    return csrf;
+  };
+
+  const csrf1 = await openAuth('st-cookie-1');
+  const postHeaders = {
+    Host: 'cookie-guard.trycloudflare.com',
+    Origin: 'https://cookie-guard.trycloudflare.com',
+    'Content-Type': 'application/x-www-form-urlencoded',
+  };
+  const body1 = `csrf=${csrf1}&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=st-cookie-1&decision=approve`;
+
+  // 1. Missing gov_oauth_sid cookie -> 400 invalid_request (session remains unconsumed)
+  const missingCookie = await httpRequest(`${baseUrl}/oauth/authorize`, {
+    method: 'POST',
+    headers: postHeaders,
+    body: body1,
+  });
+  assert.equal(missingCookie.status, 400);
+  assert.equal(missingCookie.json.error, 'invalid_request');
+
+  // 2. Mismatched gov_oauth_sid cookie -> 400 invalid_request (session remains unconsumed)
+  const mismatchCookie = await httpRequest(`${baseUrl}/oauth/authorize`, {
+    method: 'POST',
+    headers: { ...postHeaders, Cookie: 'gov_oauth_sid=0000000000000000' },
+    body: body1,
+  });
+  assert.equal(mismatchCookie.status, 400);
+  assert.equal(mismatchCookie.json.error, 'invalid_request');
+
+  // 3. Legitimate browser OAuth consent with matching cookie -> 302 code
+  const validConsent = await httpRequest(`${baseUrl}/oauth/authorize`, {
+    method: 'POST',
+    headers: { ...postHeaders, Cookie: `gov_oauth_sid=${csrf1}` },
+    body: body1,
+  });
+  assert.equal(validConsent.status, 302);
+  assert.ok(new URL(validConsent.headers.location).searchParams.get('code'));
+
+  // 4. Reused session with matching cookie -> 400 invalid_request
+  const reusedConsent = await httpRequest(`${baseUrl}/oauth/authorize`, {
+    method: 'POST',
+    headers: { ...postHeaders, Cookie: `gov_oauth_sid=${csrf1}` },
+    body: body1,
+  });
+  assert.equal(reusedConsent.status, 400);
+  assert.equal(reusedConsent.json.error, 'invalid_request');
+
+  // 5. Expired session with matching cookie -> 400 invalid_request
+  const csrf2 = await openAuth('st-cookie-2');
+  nowMs += 6 * 60 * 1000;
+  const expiredConsent = await httpRequest(`${baseUrl}/oauth/authorize`, {
+    method: 'POST',
+    headers: { ...postHeaders, Cookie: `gov_oauth_sid=${csrf2}` },
+    body: `csrf=${csrf2}&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&state=st-cookie-2&decision=approve`,
+  });
+  assert.equal(expiredConsent.status, 400);
+  assert.equal(expiredConsent.json.error, 'invalid_request');
+});
+
+test('Test 14: Origin guard Fetch Metadata matrix (Sec-Fetch-Site, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-User)', async (t) => {
+  const { core } = makeCore(t);
+  const srv = createMcpHttpServer(core, { host: '127.0.0.1', port: 0, oauthOptions: createMockSecurityOps() });
+  const info = await srv.start();
+  t.after(() => srv.stop());
+  const baseUrl = `http://127.0.0.1:${info.port}`;
+  const { tokens } = await issueBearerViaHttp(baseUrl, { scope: 'mcp:read' });
+  const toolsBody = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+
+  const rejectedAuthCases = [
+    { name: 'Sec-Fetch-Site: same-origin', extra: { 'Sec-Fetch-Site': 'same-origin' } },
+    { name: 'Sec-Fetch-Dest: empty', extra: { 'Sec-Fetch-Dest': 'empty' } },
+    { name: 'Sec-Fetch-User: ?1', extra: { 'Sec-Fetch-User': '?1' } },
+    { name: 'Sec-Fetch-Mode: no-cors', extra: { 'Sec-Fetch-Mode': 'no-cors' } },
+    { name: 'Sec-Fetch-Mode: same-origin', extra: { 'Sec-Fetch-Mode': 'same-origin' } },
+    { name: 'Sec-Fetch-Mode: navigate', extra: { 'Sec-Fetch-Mode': 'navigate' } },
+    { name: 'Sec-Fetch-Mode: cors + Sec-Fetch-Site: cross-site', extra: { 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Site': 'cross-site' } },
+    { name: 'Sec-Fetch-Mode: cors + Sec-Fetch-Dest: empty', extra: { 'Sec-Fetch-Mode': 'cors', 'Sec-Fetch-Dest': 'empty' } },
+  ];
+
+  for (const tc of rejectedAuthCases) {
+    const res = await httpRequest(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokens.access_token}`,
+        'Content-Type': 'application/json',
+        ...tc.extra,
+      },
+      body: toolsBody,
+    });
+    assert.equal(res.status, 403, `Expected 403 for ${tc.name}`);
+    assert.equal(res.json.code, 'FORBIDDEN_ORIGIN', `Expected FORBIDDEN_ORIGIN for ${tc.name}`);
+  }
+
+  // Unauthenticated Sec-Fetch-Mode: cors missing Origin -> 403 FORBIDDEN_ORIGIN
+  const unauthCors = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Mode': 'cors' },
+    body: toolsBody,
+  });
+  assert.equal(unauthCors.status, 403);
+  assert.equal(unauthCors.json.code, 'FORBIDDEN_ORIGIN');
+
+  // Unauthenticated without Sec-Fetch-* and missing Origin -> 401 UNAUTHORIZED
+  const unauthPlain = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: toolsBody,
+  });
+  assert.equal(unauthPlain.status, 401);
+  assert.equal(unauthPlain.json.code, 'UNAUTHORIZED');
+
+  // Authenticated Node Undici / MCP SDK signature: ONLY Sec-Fetch-Mode: cors + valid Host + Bearer -> 200 OK
+  const undiciOk = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tokens.access_token}`,
+      'Content-Type': 'application/json',
+      'Sec-Fetch-Mode': 'cors',
+    },
+    body: toolsBody,
+  });
+  assert.equal(undiciOk.status, 200);
+  assert.equal(undiciOk.json.result.tools.length, 9);
 });
