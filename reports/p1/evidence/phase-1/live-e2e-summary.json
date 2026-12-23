@@ -1,0 +1,93 @@
+{
+  "capturedAtUtc": "2026-12-23T09:51:30Z",
+  "isolatedDataDir": "%LOCALAPPDATA%\\Governance\\v2\\test-workspace\\gov-p1-5\\e2e-session",
+  "tunnelShutdownConfirmed": {
+    "cloudflaredRunningCount": 0,
+    "e2eDaemonStopped": true
+  },
+  "oauthStateSecurity": {
+    "dpapiStateFile": "mcp-oauth-state.dpapi.json",
+    "exists": true,
+    "aclProtected": true,
+    "aclPrincipals": [
+      "NT AUTHORITY\\SYSTEM (Allow FullControl, Inherited=False)",
+      "LEGION15IAH7\\nguye (Allow FullControl, Inherited=False)"
+    ],
+    "oauthEventsObservedInTrace": [
+      "oauth_authorize_rendered (2026-12-23T09:01:01.507Z, 2026-12-23T09:47:48.458Z)",
+      "oauth_authorize_approved (2026-12-23T09:01:19.947Z, 2026-12-23T09:48:06.325Z)",
+      "oauth_token_issued (grantType=authorization_code, 2026-12-23T09:01:27.523Z, 2026-12-23T09:48:14.481Z)"
+    ]
+  },
+  "readmeByteSizeReconciliation": {
+    "targetFile": "C:\\PROJECT\\Governance\\docs\\README.md",
+    "fsStatSizeBytes": 13297,
+    "utf8ByteLength": 13297,
+    "jsUtf16CodeUnits": 13127,
+    "byteMinusCodeUnitDiff": 170,
+    "crlfLineEndingsCount": 0,
+    "explanation": "docs/README.md is 13,297 UTF-8 bytes on disk (reported by fs.statSync().size / totalFileBytes / byteLength and confirmed by live ChatGPT Web E2E). JavaScript String.prototype.length measured 13,127 UTF-16 code units; the 170-byte difference is due to multi-byte UTF-8 punctuation (em-dashes, en-dashes, arrows).",
+    "liveRetestHttpTrace": {
+      "timestampUtc": "2026-12-23T09:49:22.352Z",
+      "toolName": "read_project_file",
+      "projectId": "gov-core",
+      "relativePath": "docs/README.md",
+      "ok": true,
+      "truncated": false,
+      "statusCode": 200,
+      "responseBytes": 13527,
+      "isError": false
+    }
+  },
+  "liveInboxSubmission": {
+    "taskId": "GOV-E2E-2",
+    "projectId": "gov-core",
+    "phase": "Phase 1",
+    "title": "Verify live ChatGPT Web MCP E2E submission",
+    "payloadHash": "259f72ce487477f9318ef790bed911a280d7d4b98669a5fa108915e4d2fcf68b",
+    "submissionSource": "chatgpt-web-oauth",
+    "submittedBy": "owner-oauth-approved",
+    "submittedAtUtc": "2026-12-23T09:02:52.202Z",
+    "status": "INBOX_PENDING_OWNER_APPROVAL",
+    "totalInboxSubmissions": 1,
+    "ownerApprovalOrDispatchOccurred": false
+  },
+  "liveToolsVerifiedInChatGptWeb": [
+    {
+      "toolName": "list_projects",
+      "timestampUtc": "2026-12-23T09:02:32.558Z",
+      "ok": true,
+      "statusCode": 200,
+      "negotiatedProtocolVersion": "2025-11-25"
+    },
+    {
+      "toolName": "read_project_file",
+      "timestampUtc": "2026-12-23T09:49:22.350Z",
+      "ok": true,
+      "statusCode": 200,
+      "negotiatedProtocolVersion": "2025-11-25",
+      "responseBytes": 13527,
+      "note": "Earlier 09:02:42.220Z call returned {} in ChatGPT Web due to JSON 'content' key parser quirk; fixed via fileText normalization in mcp-http-server.js and re-verified live at 09:49:22.350Z."
+    },
+    {
+      "toolName": "submit_task_inbox",
+      "timestampUtc": "2026-12-23T09:02:52.210Z",
+      "ok": true,
+      "statusCode": 200,
+      "negotiatedProtocolVersion": "2025-11-25",
+      "taskId": "GOV-E2E-2",
+      "status": "INBOX_PENDING_OWNER_APPROVAL"
+    }
+  ],
+  "backgroundCuaUiaVerification": {
+    "evidenceFile": "reports/p1/evidence/phase-1/cua-e2e-uia-verification.json",
+    "auditFile": "reports/p1/evidence/phase-1/cua-e2e-audit.jsonl",
+    "verifiedAtUtc": "2026-12-23T09:19:19.086Z",
+    "mode": "background-only",
+    "observedGovE2E2": true,
+    "observedPendingApprovalStatus": true,
+    "allTargetedRecordsSha256Verified": true,
+    "foregroundActivationCalls": 0,
+    "ownerApprovalActionsClicked": 0
+  }
+}

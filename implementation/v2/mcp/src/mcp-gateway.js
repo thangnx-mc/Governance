@@ -435,7 +435,7 @@ function createMcpGateway(core, options = {}) {
     ? options._testToolOverrides
     : {};
 
-  function executeToolSyncOrAsync(toolName, rawArgs, signal) {
+  function executeToolSyncOrAsync(toolName, rawArgs, signal, callContext = {}) {
     if (typeof toolOverrides[toolName] === 'function') {
       return toolOverrides[toolName](rawArgs, signal);
     }
@@ -664,16 +664,18 @@ function createMcpGateway(core, options = {}) {
     if (toolName === 'submit_task_inbox') {
       // Strictly delegates to GOV-P1-1 Task Inbox validator.
       // Never trusts caller-supplied actor/timestamp/status/approval fields and never auto-approves.
+      const effectiveSource = (callContext && typeof callContext.submissionSource === 'string' && callContext.submissionSource) || submissionSource;
+      const effectiveActor = (callContext && typeof callContext.verifiedActor === 'string' && callContext.verifiedActor) || 'UNKNOWN_ACTOR';
       return core.inbox.submitTask(args, {
-        submissionSource,
-        verifiedActor: 'UNKNOWN_ACTOR',
+        submissionSource: effectiveSource,
+        verifiedActor: effectiveActor,
       });
     }
 
     return { ok: false, code: 'TOOL_NOT_FOUND', message: `Unknown or unauthorized tool: ${String(toolName)}` };
   }
 
-  async function callToolWithTimeout(toolName, rawArgs) {
+  async function callToolWithTimeout(toolName, rawArgs, callContext = {}) {
     const knownTool = TOOL_DEFINITIONS.some((t) => t.name === toolName);
     if (!knownTool) {
       return { ok: false, code: 'TOOL_NOT_FOUND', message: `Unknown or unauthorized tool: ${String(toolName)}` };
@@ -694,15 +696,16 @@ function createMcpGateway(core, options = {}) {
         if (typeof timer.unref === 'function') timer.unref();
       });
 
-      const workPromise = Promise.resolve().then(() => executeToolSyncOrAsync(toolName, rawArgs, controller.signal));
+      const workPromise = Promise.resolve().then(() => executeToolSyncOrAsync(toolName, rawArgs, controller.signal, callContext));
       const result = await Promise.race([workPromise, timeoutPromise]);
 
       try {
+        const effectiveSource = (callContext && typeof callContext.submissionSource === 'string' && callContext.submissionSource) || submissionSource;
         core.store.appendAudit('mcp_tool_invoked', {
           toolName,
           ok: Boolean(result && result.ok),
           code: result && result.code ? result.code : null,
-          submissionSource,
+          submissionSource: effectiveSource,
         });
       } catch {
         // Audit failure must not crash protocol response

@@ -1,0 +1,26 @@
+{
+  "verifiedAtUtc": "2026-12-23T09:19:19.086Z",
+  "mode": "background-only",
+  "targetPid": 27020,
+  "windowId": 42010828,
+  "windowTitle": "Governance V2 Workspace",
+  "executableBasename": "GovernanceV2Desktop.exe",
+  "executableSha256": "65c6dff7b8fd74d3230c2dd16b19e1f94219dd202607fe96e691b9808e2d1d49",
+  "dashboardElementsCount": 81,
+  "tasksNavButtonLabel": "Tasks / Kanban",
+  "tasksClickSucceeded": true,
+  "tasksElementsCount": 41,
+  "observedGovE2E2": true,
+  "observedPendingApprovalStatus": true,
+  "observedSubmissionSource": false,
+  "matchingTaskStrings": [
+    "GOV-E2E-2",
+    "Verify live ChatGPT Web MCP E2E submission",
+    "INBOX_PENDING_OWNER_APPROVAL"
+  ],
+  "auditRecordCount": 9,
+  "postExecCount": 4,
+  "allTargetedRecordsSha256Verified": true,
+  "foregroundActivationCalls": 0,
+  "ownerApprovalActionsClicked": 0
+}

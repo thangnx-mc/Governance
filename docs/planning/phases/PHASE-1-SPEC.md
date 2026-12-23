@@ -3,7 +3,7 @@
 ## 1. Identity, Authority, Scope & Excluded Scope
 
 - **Phase ID & Title:** `Phase 1` — Core & Desktop MVP Completion (including `GOV-P1-4` Standard-Compatible HTTPS Custom MCP Connectivity & `P1` Exit Closure)
-- **Status:** **`PROPOSED — NOT AUTHORIZED FOR IMPLEMENTATION`** *(Foundation `GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` accepted; `GOV-P1-0` closed & `FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`; remaining `Phase 1` execution awaits explicit Owner authorization)*
+- **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`** *(Foundation `GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` accepted; `GOV-P1-0` closed & `FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`; `Phase 1` execution authorized via `DEC-021` on baseline `fb7ed1a1d3ab82a4550603709d0571a24233397a`)*
 - **Last Updated:** `2026-12-23`
 - **Specification Audit Baseline:** `41529b1f0422f8ef46c271c7c87b35136d781319` *(previous audit baseline `765983719cd628dac672bb49959789366e2c384f`)*
 - **Purpose:** Complete `Phase 1` (`P1`) autonomously as one Major Phase by implementing `GOV-P1-4` (standard-compatible HTTPS custom MCP connectivity for ChatGPT Web), integrating with accepted `GOV-P1-1..3` / `GOV-P1-5` / `GOV-CUA-INTEGRATION-01` components, verifying MCP security, permissions, and live end-to-end execution, and closing `P1` Exit Review.
@@ -25,8 +25,8 @@
   - `implementation/v2/mcp/src/mcp-gateway.js` & `mcp-stdio-server.js` (`GOV-P1-3`, `5b0e74c`, `OWNER APPROVED`) — exports `createMcpGateway`, `TOOL_DEFINITIONS`, `PROTOCOL_VERSION` (`2025-06-18`), and `SUPPORTED_PROTOCOL_VERSIONS` (`2024-11-05`, `2025-03-26`, `2025-06-18` for accepted **stdio** transport). Existing `GOV-P1-3` stdio constants and behavior MUST remain unchanged.
   - `implementation/v2/desktop/bridge/core-desktop-bridge.js` & `Governance.V2.Desktop` (`GOV-P1-5`, `ac48638`, `DEC-016`) — `readMcpStatus(core)` reads `%LOCALAPPDATA%\Governance\v2\mcp-health.json` (`tunnelState`, `connectionHealth`, `lastHeartbeatUtc`, `chatGptWebVerified`) and `systemHealth` requires `chatGptWebVerified === true` + `tunnelState === 'CONNECTED'` + `connectionHealth === 'HEALTHY'`.
   - `implementation/v2/cua-prototype/src/governance-cua-mcp-proxy.js` (`GOV-CUA-INTEGRATION-01`, `04e0a5b`, `DEC-008` / `ADR-012`).
-- **Explicit Authorization State:** **NOT AUTHORIZED FOR IMPLEMENTATION.** Requires explicit Owner authorization of `Phase 1` (`PHASE-1-SPEC.md`).
-- **Relevant Approved Decisions:** `DEC-002`, `DEC-004`–`DEC-008`, `DEC-015`–`DEC-017`, `DEC-019`, `DEC-020`, `ADR-002`, `ADR-003`, `ADR-006`–`ADR-009`, `ADR-011`, `ADR-012`, `ADR-016`, `ADR-018` (HTTPS custom MCP + Core-centric access/permission boundaries), `ADR-019` (numeric-only Major Phases).
+- **Explicit Authorization State:** **`IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`** (`DEC-021`, baseline `fb7ed1a1d3ab82a4550603709d0571a24233397a`). `Phase 2` remains **`ON HOLD`** (`DEC-013`).
+- **Relevant Approved Decisions:** `DEC-002`, `DEC-004`–`DEC-008`, `DEC-015`–`DEC-017`, `DEC-019`, `DEC-020`, `DEC-021`, `ADR-002`, `ADR-003`, `ADR-006`–`ADR-009`, `ADR-011`, `ADR-012`, `ADR-016`, `ADR-018` (HTTPS custom MCP + Core-centric access/permission boundaries), `ADR-019` (numeric-only Major Phases).
 - **Related Canonical Documents:**
   - [Phase Plan](../PHASE-PLAN.md) | [Roadmap](../ROADMAP.md)
   - [Target Architecture](../../architecture/TARGET-ARCHITECTURE.md) | [Component Boundaries](../../architecture/COMPONENT-BOUNDARIES.md)
@@ -43,7 +43,7 @@
 ## 2. Technical Architecture, MCP Transport/Auth & Expected Outcomes
 
 1. **Streamable HTTP MCP Server (`127.0.0.1:<port>/mcp`):**
-   - Wraps existing `createMcpGateway()` without duplicating tool logic; supports MCP JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` over **Streamable HTTP** (`2025-03-26` and `2025-06-18` ONLY, because MCP Streamable HTTP was introduced in `2025-03-26`).
+   - Wraps existing `createMcpGateway()` without duplicating tool logic; supports MCP JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` over **Streamable HTTP** (`2025-03-26`, `2025-06-18`, and `2025-11-25` ONLY, because MCP Streamable HTTP was introduced in `2025-03-26` and `2025-11-25` is required by live ChatGPT Web Streamable HTTP negotiation).
    - **Legacy `2024-11-05` HTTP+SSE Excluded:** Legacy `2024-11-05` HTTP+SSE transport is **excluded** from `GOV-P1-4` HTTP scope; `/mcp` MUST reject `2024-11-05` (and any non-Streamable-HTTP protocol version) fail-closed (`400` / `-32602`). Accepted `GOV-P1-3` **stdio** support for `2024-11-05` in `mcp-gateway.js` (`SUPPORTED_PROTOCOL_VERSIONS`) is preserved unchanged without modifying existing `P1-3` constants.
    - Binds strictly to loopback `127.0.0.1` (`0.0.0.0` binding prohibited); defaults to `OFF` until explicitly enabled by Owner/operator.
 2. **Preferred HTTPS Exposure (`ADR-018`, `DEC-020`):**
@@ -77,7 +77,7 @@
 - **Rationale:** ChatGPT Web custom MCP requires a standard-compatible HTTPS endpoint independent of workspace tier (`DEC-020`, `ADR-018`).
 - **Implementation Location / Component:** `implementation/v2/mcp/src/` (e.g., `mcp-http-server.js`, `https-tunnel-supervisor.js`, `index.js`).
 - **Dependencies:** `GOV-P1-1` (`2959ada`), `GOV-P1-2` (`36c5717`), `GOV-P1-3` (`5b0e74c`), `GOV-P1-0` (`DEC-020`).
-- **Required Behavior:** Bind HTTP server strictly to `127.0.0.1:<port>`; serve `POST`/`GET /mcp` JSON-RPC 2.0 for `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` over Streamable HTTP supporting MCP protocol versions **`2025-03-26` and `2025-06-18` ONLY** (Streamable HTTP was introduced in `2025-03-26`); exclude legacy `2024-11-05` HTTP+SSE transport from `GOV-P1-4` HTTP scope while preserving `GOV-P1-3` stdio behavior and `mcp-gateway.js` constants unchanged; supervise at most one active HTTPS tunnel child process (`Recreate` stop-before-start semantics); keep Gateway `OFF` by default; support optional `openai/tunnel-client` stdio mode without requiring it.
+- **Required Behavior:** Bind HTTP server strictly to `127.0.0.1:<port>`; serve `POST`/`GET /mcp` JSON-RPC 2.0 for `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` over Streamable HTTP supporting MCP protocol versions **`2025-03-26`, `2025-06-18`, and `2025-11-25` ONLY** (Streamable HTTP was introduced in `2025-03-26`); exclude legacy `2024-11-05` HTTP+SSE transport from `GOV-P1-4` HTTP scope while preserving `GOV-P1-3` stdio behavior and `mcp-gateway.js` constants unchanged; supervise at most one active HTTPS tunnel child process (`Recreate` stop-before-start semantics); keep Gateway `OFF` by default; support optional `openai/tunnel-client` stdio mode without requiring it.
 - **Failure Behavior:** Reject non-loopback bind attempts fail-closed; reject `2024-11-05` and any unsupported/non-Streamable-HTTP protocol versions on `/mcp` fail-closed (`400` / `-32602`); reject malformed JSON-RPC (`-32600` / `-32601` / `-32602`); on tunnel spawn failure or unexpected child exit, mark state `TUNNEL_DISCONNECTED` / `ERROR`, bound retries with backoff, and never expose unauthenticated plain HTTP publicly.
 - **Security Implications:** Prevents LAN/WAN exposure of the local port, prevents legacy HTTP+SSE protocol downgrade on `/mcp`, prevents duplicate orphan tunnel processes, and enforces `ADR-018` tier independence.
 - **Verification Procedure:** Run Node unit/integration tests verifying `127.0.0.1` binding, Streamable HTTP `2025-03-26` and `2025-06-18` acceptance, `2024-11-05` rejection on `/mcp`, preservation of `GOV-P1-3` stdio `mcp-gateway.test.js`, single-instance `Recreate` supervision, and mocked tunnel crash/disconnect recovery.
@@ -222,7 +222,7 @@ Once the Owner authorizes `Phase 1`, the Agent executes the entire Phase autonom
 ## 6. Objective Acceptance Criteria & Phase Exit Criteria
 
 ### 6.1 Per-Requirement Acceptance Criteria
-- `REQ-P1-001`: Loopback `127.0.0.1:<port>/mcp` Streamable HTTP adapter (`2025-03-26` & `2025-06-18` accepted; `2024-11-05` rejected on `/mcp`; `GOV-P1-3` stdio preserved) + single-instance HTTPS tunnel supervisor pass `100%` of protocol/supervisor tests with `0` tier restrictions.
+- `REQ-P1-001`: Loopback `127.0.0.1:<port>/mcp` Streamable HTTP adapter (`2025-03-26`, `2025-06-18`, & `2025-11-25` accepted; `2024-11-05` rejected on `/mcp`; `GOV-P1-3` stdio preserved) + single-instance HTTPS tunnel supervisor pass `100%` of protocol/supervisor tests with `0` tier restrictions.
 - `REQ-P1-002`: `OAuth 2.1 + PKCE (S256)` endpoints, 15m/7d token lifecycle, `/oauth/revoke`, DPAPI + `CurrentUser + SYSTEM` ACLs, and all `5` Origin/DNS-rebinding validation tests (trusted, untrusted, malformed, missing, hostile `Host`/`Origin`) pass `100%` with `0` leaked secrets.
 - `REQ-P1-003`: `9`-tool allowlist, `mcp:read` vs `mcp:inbox:write` separation, and denial of unknown tools/fs writes/deletes/shell exec pass `100%` of negative security tests.
 - `REQ-P1-004`: Path jail, symlink blocking, `ADR-011` `FORBIDDEN_SERVER_OWNED_FIELD`, `32 KB`/`10/min`/`50`-pending caps, `409` conflict, and `25s`/`30s` `TOOL_TIMEOUT` pass `100%` of tests.
