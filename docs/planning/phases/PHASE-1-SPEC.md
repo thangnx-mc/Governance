@@ -2,8 +2,8 @@
 
 ## 1. Identity, Authority, Scope & Excluded Scope
 
-- **Phase ID & Title:** `Phase 1` — Core & Desktop MVP Completion (including `GOV-P1-4` Standard-Compatible HTTPS Custom MCP Connectivity & `P1` Exit Closure)
-- **Status:** **`COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`** *(Foundation `GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` accepted; `GOV-P1-0` closed & `FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`; `Phase 1` execution authorized via `DEC-021` on baseline `fb7ed1a1d3ab82a4550603709d0571a24233397a`)*
+- **Phase ID & Title:** `Phase 1` — Core & Desktop MVP Completion (including `GOV-P1-4` Free-Tier Cloud MCP Connectivity & `P1` Exit Closure)
+- **Status:** **`OPEN / NOT COMPLETE — IMPLEMENTATION COMPLETE (1 OPEN RETRY-AFTER FINDING) / AUTOMATED VERIFICATION PASSED / INDEPENDENT REVIEW PASSED / DEPLOYMENT VERIFIED: BLOCKED / RUNTIME VERIFIED: BLOCKED / OWNER ACCEPTED: PENDING`** *(Foundation `GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` accepted; `GOV-P1-0` closed & `FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`; `Phase 1` execution authorized via `DEC-021`; Cloudflare Free serverless architecture & runtime acceptance gate reconciled via `DEC-022`)*
 - **Last Updated:** `2026-12-23`
 - **Specification Audit Baseline:** `41529b1f0422f8ef46c271c7c87b35136d781319` *(previous audit baseline `765983719cd628dac672bb49959789366e2c384f`)*
 - **Purpose:** Complete `Phase 1` (`P1`) autonomously as one Major Phase by implementing `GOV-P1-4` (standard-compatible HTTPS custom MCP connectivity for ChatGPT Web), integrating with accepted `GOV-P1-1..3` / `GOV-P1-5` / `GOV-CUA-INTEGRATION-01` components, verifying MCP security, permissions, and live end-to-end execution, and closing `P1` Exit Review.
@@ -25,8 +25,8 @@
   - `implementation/v2/mcp/src/mcp-gateway.js` & `mcp-stdio-server.js` (`GOV-P1-3`, `5b0e74c`, `OWNER APPROVED`) — exports `createMcpGateway`, `TOOL_DEFINITIONS`, `PROTOCOL_VERSION` (`2025-06-18`), and `SUPPORTED_PROTOCOL_VERSIONS` (`2024-11-05`, `2025-03-26`, `2025-06-18` for accepted **stdio** transport). Existing `GOV-P1-3` stdio constants and behavior MUST remain unchanged.
   - `implementation/v2/desktop/bridge/core-desktop-bridge.js` & `Governance.V2.Desktop` (`GOV-P1-5`, `ac48638`, `DEC-016`) — `readMcpStatus(core)` reads `%LOCALAPPDATA%\Governance\v2\mcp-health.json` (`tunnelState`, `connectionHealth`, `lastHeartbeatUtc`, `chatGptWebVerified`) and `systemHealth` requires `chatGptWebVerified === true` + `tunnelState === 'CONNECTED'` + `connectionHealth === 'HEALTHY'`.
   - `implementation/v2/cua-prototype/src/governance-cua-mcp-proxy.js` (`GOV-CUA-INTEGRATION-01`, `04e0a5b`, `DEC-008` / `ADR-012`).
-- **Explicit Authorization State:** **`IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`** (`DEC-021`, baseline `fb7ed1a1d3ab82a4550603709d0571a24233397a`). `Phase 2` remains **`ON HOLD`** (`DEC-013`).
-- **Relevant Approved Decisions:** `DEC-002`, `DEC-004`–`DEC-008`, `DEC-015`–`DEC-017`, `DEC-019`, `DEC-020`, `DEC-021`, `ADR-002`, `ADR-003`, `ADR-006`–`ADR-009`, `ADR-011`, `ADR-012`, `ADR-016`, `ADR-018` (HTTPS custom MCP + Core-centric access/permission boundaries), `ADR-019` (numeric-only Major Phases).
+- **Explicit Authorization State:** **`OPEN / NOT COMPLETE`** (`IMPLEMENTATION COMPLETE` with `1` open finding `FINDING-P1-RETRY-AFTER-01`; `AUTOMATED VERIFICATION PASSED`; `INDEPENDENT REVIEW PASSED`; `DEPLOYMENT VERIFIED: BLOCKED`; `RUNTIME VERIFIED: BLOCKED`; `OWNER ACCEPTED: PENDING` per `DEC-021` / `DEC-022`). `Phase 2` remains **`ON HOLD`** (`DEC-013`).
+- **Relevant Approved Decisions:** `DEC-002`, `DEC-004`–`DEC-008`, `DEC-015`–`DEC-022`, `ADR-002`, `ADR-003`, `ADR-006`–`ADR-009`, `ADR-011`, `ADR-012`, `ADR-016`, `ADR-018` (HTTPS custom MCP + Core-centric access/permission boundaries), `ADR-019` (numeric-only Major Phases).
 - **Related Canonical Documents:**
   - [Phase Plan](../PHASE-PLAN.md) | [Roadmap](../ROADMAP.md)
   - [Target Architecture](../../architecture/TARGET-ARCHITECTURE.md) | [Component Boundaries](../../architecture/COMPONENT-BOUNDARIES.md)
@@ -42,30 +42,42 @@
 
 ## 2. Technical Architecture, MCP Transport/Auth & Expected Outcomes
 
-1. **Streamable HTTP MCP Server (`127.0.0.1:<port>/mcp`):**
-   - Wraps existing `createMcpGateway()` without duplicating tool logic; supports MCP JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` over **Streamable HTTP** (`2025-03-26`, `2025-06-18`, and `2025-11-25` ONLY, because MCP Streamable HTTP was introduced in `2025-03-26` and `2025-11-25` is required by live ChatGPT Web Streamable HTTP negotiation).
-   - **Legacy `2024-11-05` HTTP+SSE Excluded:** Legacy `2024-11-05` HTTP+SSE transport is **excluded** from `GOV-P1-4` HTTP scope; `/mcp` MUST reject `2024-11-05` (and any non-Streamable-HTTP protocol version) fail-closed (`400` / `-32602`). Accepted `GOV-P1-3` **stdio** support for `2024-11-05` in `mcp-gateway.js` (`SUPPORTED_PROTOCOL_VERSIONS`) is preserved unchanged without modifying existing `P1-3` constants.
-   - Binds strictly to loopback `127.0.0.1` (`0.0.0.0` binding prohibited); defaults to `OFF` until explicitly enabled by Owner/operator.
-2. **Preferred HTTPS Exposure (`ADR-018`, `DEC-020`):**
-   - Standard-compatible HTTPS custom MCP is the preferred integration path, independent of ChatGPT subscription tier.
-   - Supports `cloudflared` (Quick Tunnel `*.trycloudflare.com` as zero-cost default for dev/E2E, or Named Tunnel if Owner configures one), Tailscale Funnel (`*.ts.net`), or equivalent HTTPS reverse-tunnel binary supervised as a single instance (`Recreate` stop-before-start semantics; zero overlapping instances). OpenAI Secure MCP Tunnel (`openai/tunnel-client`) remains optional.
-   - Public MCP implementations (`SUHUL MCP Test` or similar) are protocol/schema references only — never security authorities.
-3. **Core-Enforced OAuth 2.1 + PKCE Authentication, Origin Validation & DNS Rebinding Protection:**
-   - Endpoints: `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/oauth/authorize` (explicit Owner approval UI), `/oauth/token`, `/oauth/revoke`, and `/oauth/register` (Dynamic Client Registration) / CIMD.
-   - PKCE `S256` mandatory (`plain` rejected); 15-minute access tokens; 7-day rotating refresh tokens; immediate revocation via `/oauth/revoke` or Gateway stop; signing keys and refresh state encrypted with Windows DPAPI (`CurrentUser`) + `CurrentUser + SYSTEM` NTFS ACLs under `%LOCALAPPDATA%\Governance\v2\`.
-   - **HTTP `Origin` & `Host` Validation (DNS Rebinding Protection):** Every request to Streamable HTTP `/mcp` (and browser-facing OAuth endpoints) MUST validate `Origin` and `Host` server-side. Untrusted, unauthorized, or malformed `Origin` headers (and hostile `Host` headers outside loopback `127.0.0.1:<port>` / `localhost:<port>` or the active HTTPS tunnel host) MUST be rejected fail-closed (`403 FORBIDDEN_ORIGIN` / `403 FORBIDDEN_HOST`). **CORS headers alone are NOT sufficient Origin validation.** Non-browser/server-to-server MCP clients omitting `Origin` are permitted **only** with a valid OAuth 2.1 bearer token and valid `Host` header (never unauthenticated); browser-originated requests (e.g., `Sec-Fetch-Site` / `Sec-Fetch-Mode` present) with missing or `null` `Origin` MUST fail closed (`403`). *Bounded Phase 1 Technical Decision:* Exact trusted-origin allowlist configuration source (e.g., ChatGPT Web origins + active configured HTTPS tunnel origin, never wildcard `*`) is finalized as a bounded configuration detail during `Phase 1` execution.
-4. **Tool Contracts, Separation & Bounds:**
-   - Exactly `9` allowlisted tools (`8` read-only: `list_projects`, `get_project_context`, `list_project_docs`, `read_project_file`, `list_tasks`, `get_task_detail`, `list_reports`, `get_local_evidence`; `1` write-only: `submit_task_inbox`).
-   - `submit_task_inbox` enforces strict schema, `32 KB` max body, `10` submissions/minute rate limit, `50` max `INBOX_PENDING_OWNER_APPROVAL` items, `(projectId, taskId)` idempotency/conflict (`409 DUPLICATE_TASK_ID_CONFLICT`), and `ADR-011` server-owned fields (`FORBIDDEN_SERVER_OWNED_FIELD`).
-   - Per-tool execution timeout `25 s` default / `30 s` hard ceiling (`TOOL_TIMEOUT`); `read_project_file` `<= 128 KB`; `get_local_evidence` log tails `<= 64 KB`; list responses `<= 200` items.
-5. **Health, Desktop Integration & Deterministic Failure Handling:**
-   - Atomically updates `%LOCALAPPDATA%\Governance\v2\mcp-health.json` (`tunnelState`, `connectionHealth`, `lastHeartbeatUtc`, `chatGptWebVerified`, `transportMode`, `pid`) so `core-desktop-bridge.js` reports `CONNECTED` / `HEALTHY` / `DISCONNECTED` / `ERROR` / `UNKNOWN` accurately.
-   - Tunnel drop, child exit, or auth failure fails closed (`TUNNEL_DISCONNECTED` / `UNKNOWN`), terminates child processes via retained handle/Job Object, and never falls back to unauthenticated HTTP.
-6. **Expected Outcomes:**
-   - Standard-compatible custom MCP HTTPS integration (`GOV-P1-4`) operating over `127.0.0.1:<port>/mcp` with evaluated HTTPS exposure and DPAPI-protected credentials.
-   - Governance Core enforces separated read-only (`8`) vs. write-only `submit_task_inbox` permissions, path jail, `25s`/`30s` timeouts, `ADR-011` metadata, and explicit Desktop Owner confirmation.
-   - Redacted live ChatGPT Web E2E and background-only CUA UIA evidence demonstrate end-to-end tool invocation and `INBOX_PENDING_OWNER_APPROVAL` visibility in Governance Desktop.
-   - Consolidated `Phase 1` completion report closes `P1` Exit Review.
+### 2.1 Authoritative Free-Tier Serverless Cloud Architecture (`$0/month` — `DEC-022`)
+
+The authoritative `Phase 1` (`GOV-P1-4`) public MCP architecture uses **FREE-TIER PLATFORMS ONLY (`$0/month` recurring infrastructure cost)**:
+
+1. **Public Remote MCP Endpoint (`implementation/v2/mcp-cloud/` — Cloudflare Workers Free + `workers.dev`):**
+   - Exposes Streamable HTTP `/mcp` (`2025-03-26`, `2025-06-18`, `2025-11-25` ONLY; rejects `2024-11-05` fail-closed), `GET /health`, `GET /status`, OAuth 2.1 + PKCE (`S256`) endpoints, and authenticated `/agent/*` coordination endpoints over a free `*.workers.dev` HTTPS hostname.
+   - Zero-cost rule: **strictly Cloudflare Workers Free + D1 Free + `workers.dev`**. No Workers Paid, no paid VPS, no purchased custom domain, no Durable Objects, no paid add-ons, and no hidden billing. If Free-tier limits prevent a required capability, report the limitation honestly — never silently enable paid services.
+2. **Persistent Cloud Store (Cloudflare D1 Free — `migrations/0001_initial.sql`):**
+   - Stores OAuth clients/sessions/codes/refresh-token-hashes/revoked-JTIs, permitted non-sensitive `projects_metadata` & `tasks_metadata`, durable cloud `task_inbox` (`INBOX_PENDING_OWNER_APPROVAL`), ephemeral `local_requests` coordination queue (`30s` TTL), `local_agent_heartbeats`, `cloud_audit_events`, and `daily_quota_counters`.
+   - **Never** upload DPAPI secrets, Owner credentials, private local filesystem paths (`rootPath`, `allowedReadRoots`, `docsRoot`, `reportsRoot`), or unrestricted Owner files to D1.
+3. **Outbound-Only Windows Local Agent (`implementation/v2/mcp/src/local-agent-client.js`, integrated into `mcp-service-runner.js`):**
+   - Initiates **outbound-only `HTTPS`** polling/claiming/syncing to the Worker (`POST /agent/heartbeat`, `POST /agent/requests/claim`, `POST /agent/requests/:id/result`, `POST /agent/sync-metadata`, `GET /agent/inbox`, `POST /agent/inbox/ack`), authenticated with a DPAPI `CurrentUser` + `Owner + SYSTEM` ACL-protected bearer token (`SHA-256` hash in Worker secret `LOCAL_AGENT_TOKEN_HASH`).
+   - **Zero inbound public ports** on Windows; **no Cloudflare Tunnel required** for public MCP; **no requirement for the Owner's Windows PC to remain powered on** for cloud-native MCP functionality.
+   - Local files, evidence, DPAPI secrets, Owner approval, execution, Desktop Bridge, and private state remain strictly local.
+   - *Historical / Local Fallback Note:* The earlier loopback `127.0.0.1:<port>/mcp` + `cloudflared` tunnel server (`implementation/v2/mcp/src/mcp-http-server.js`) remains intact as local-fallback / historical `WP-1.1` implementation, but is **superseded** as the primary public MCP architecture by `implementation/v2/mcp-cloud/` + `local-agent-client.js`.
+
+### 2.2 Nine-Tool Classification Matrix & Offline Local Agent Behavior
+
+| # | Tool Name | Scope | Classification | Execution Location | Behavior When Local Agent Is Offline |
+|---|---|---|---|---|---|
+| 1 | `list_projects` | `mcp:read` | `CLOUD_NATIVE` | Cloudflare Worker + D1 (`projects_metadata`) | Fully operational |
+| 2 | `get_project_context` | `mcp:read` | `HYBRID` | Worker + D1 metadata/counts + optional Local Agent `docsReadme`/`phasePlan` | Returns cloud metadata/counts + `localAgentStatus: 'LOCAL_AGENT_OFFLINE'` |
+| 3 | `list_project_docs` | `mcp:read` | `LOCAL_AGENT_REQUIRED` | Enqueued in D1 `local_requests` -> Local Agent | Returns `ok: false, code: 'LOCAL_AGENT_OFFLINE'` |
+| 4 | `read_project_file` | `mcp:read` | `LOCAL_AGENT_REQUIRED` | Enqueued in D1 `local_requests` -> Local Agent (`fileText` normalized) | Returns `ok: false, code: 'LOCAL_AGENT_OFFLINE'` |
+| 5 | `list_tasks` | `mcp:read` | `CLOUD_NATIVE` | Cloudflare Worker + D1 (`tasks_metadata` + `task_inbox`) | Fully operational |
+| 6 | `get_task_detail` | `mcp:read` | `CLOUD_NATIVE` | Cloudflare Worker + D1 (`tasks_metadata` + `task_inbox`) | Fully operational |
+| 7 | `list_reports` | `mcp:read` | `LOCAL_AGENT_REQUIRED` | Enqueued in D1 `local_requests` -> Local Agent | Returns `ok: false, code: 'LOCAL_AGENT_OFFLINE'` |
+| 8 | `get_local_evidence` | `mcp:read` | `LOCAL_AGENT_REQUIRED` | Enqueued in D1 `local_requests` -> Local Agent | Returns `ok: false, code: 'LOCAL_AGENT_OFFLINE'` |
+| 9 | `submit_task_inbox` | `mcp:inbox:write` | `CLOUD_NATIVE` | Cloudflare Worker + D1 (`task_inbox`, `INBOX_PENDING_OWNER_APPROVAL`) | Fully operational; queued for Local Agent pull without auto-approval |
+
+### 2.3 Security, OAuth 2.1, Bounds & Health Rules
+
+1. **Streamable HTTP `/mcp`:** Supports `2025-03-26`, `2025-06-18`, and `2025-11-25` ONLY; excludes legacy `2024-11-05` HTTP+SSE (`400` / `-32602`). Preserves `fileText` normalization on `read_project_file` and `get_project_context` for ChatGPT Web compatibility.
+2. **OAuth 2.1 + PKCE (`S256`) + Origin/Host/Fetch Metadata:** Mandatory `S256` PKCE, 15m access tokens with mandatory `aud` (`401 INVALID_AUDIENCE`), 7d rotating refresh tokens (hashed in D1), `/oauth/revoke`, mandatory `gov_oauth_sid` cookie equality + CSRF + CSP `form-action 'self' <redirectOrigin>` on `/oauth/authorize`, and strict server-side `Origin`/`Host`/Fetch Metadata validation (no wildcard `*`).
+3. **Bounds & Owner Approval Boundary:** `submit_task_inbox` enforces `32 KB` body, `10/min` rate limit, `50` pending cap, `409 DUPLICATE_TASK_ID_CONFLICT`, `ADR-011` server-owned fields, and always lands in `INBOX_PENDING_OWNER_APPROVAL` (cloud can never approve or dispatch). Local reads remain bounded (`read_project_file <= 128 KB`, `get_local_evidence <= 64 KB`, list `<= 200` items, `25s`/`30s` `TOOL_TIMEOUT`).
+4. **Health & Adaptive Request Budget:** `mcp-health.json` surfaces `LOCAL_AGENT_ONLINE` and `localAgent` state alongside `SERVICE_RUNNING`/`LOCAL_MCP_HEALTHY`. Local Agent uses adaptive polling (`3s -> 30s` idle), heartbeat piggybacking, and exponential backoff (`5s–300s`) to remain well under the `80,000` req/day safety guard and `100,000` req/day Cloudflare Free quota.
 
 ---
 
@@ -231,10 +243,34 @@ Once the Owner authorizes `Phase 1`, the Agent executes the entire Phase autonom
 - `REQ-P1-007`: Redacted live ChatGPT Web E2E (`list_projects`, `read_project_file`, `submit_task_inbox`) and background-only CUA UIA `INBOX_PENDING_OWNER_APPROVAL` visibility check pass with `0` secrets and `0` foreground/approval violations.
 - `REQ-P1-008`: Protected state untouched (`0` legacy v1 changes), `PHASE-PLAN.md` reconciled, `9/9` acceptance package items delivered, `HEAD == origin/main`, clean working tree.
 
-### 6.2 Formal Phase Exit & Closure Distinction
-- **`IMPLEMENTATION COMPLETE` (Agent Milestone):** Achieved when `REQ-P1-001`–`REQ-P1-008` are verified and pushed to `origin/main` as `COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`.
-- **`INDEPENDENT ARCHITECT REVIEW PASS`:** External Architect independently verifies committed `HEAD`, diff, test outputs, redacted E2E, and CUA evidence.
-- **`OWNER ACCEPTED & CLOSED`:** Achieved **only** when the Project Owner explicitly accepts `Phase 1` in Git / `DECISION-LOG.md`. Agent never self-certifies Owner acceptance.
+### 6.2 Formal Phase Exit & Closure Distinction (`DEC-022` Status Semantics)
+
+These seven states are **strictly distinct and non-interchangeable**:
+1. **`IMPLEMENTATION COMPLETE`:** Code implementation is complete (currently **satisfied** for `mcp-cloud/` and `local-agent-client.js`, with `1` open finding `FINDING-P1-RETRY-AFTER-01`).
+2. **`AUTOMATED VERIFICATION PASSED`:** Recorded automated unit, integration, SDK, and regression suites pass (`109/109` Node, `11/11` `.NET 10` xUnit).
+3. **`INDEPENDENT REVIEW PASSED`:** Independent reviewer/architect verified committed code/evidence (`PASS` on `5627515`, subject to resolving `FINDING-P1-RETRY-AFTER-01` and runtime gates).
+4. **`DEPLOYMENT VERIFIED`:** Actual Cloudflare Workers Free + D1 Free deployment and public endpoints verified (`BLOCKED` — pending Owner `wrangler login`, D1 creation, secrets, and `wrangler deploy`).
+5. **`RUNTIME VERIFIED`:** Actual ChatGPT Web custom MCP connector integration across all 9 tools, Local Agent lifecycle/sync, offline/recovery, and Free-tier soak verified with live evidence (`BLOCKED` — pending deployment & Owner pairing).
+6. **`OWNER ACCEPTED`:** Explicit Owner acceptance recorded in Git / `DECISION-LOG.md` (`PENDING`).
+7. **`PHASE COMPLETE`:** Every required exit criterion (`GATE-P1-A`–`GATE-P1-G`) is evidenced and `OWNER ACCEPTED` exists. **Current `Phase 1` status is `OPEN / NOT COMPLETE`.**
+
+### 6.3 Authoritative Phase 1 MCP Runtime Acceptance Matrix (`GATE-P1-A`–`GATE-P1-G`)
+
+| Requirement ID | Expected Behavior | Verification Method | Required Evidence | Current Status | Explicit Blocker |
+|---|---|---|---|---|---|
+| **`GATE-P1-A`** *(Cloud Deployment)* | Actual Cloudflare Workers Free deployment (`workers.dev`), D1 Free DB + `0001_initial.sql` applied, `/health` & `/status` accurate, OAuth discovery live, `$0/month` Free plan verified (no paid resources). | `wrangler whoami`, `wrangler d1 info`, `curl` to `https://<worker>.workers.dev/health`, `/.well-known/oauth-authorization-server`. | Redacted deployment log, `GET /health` & `GET /status` JSON, Free-plan verification. | `BLOCKED` | Requires Owner `wrangler login`, D1 DB creation, `wrangler secret put`, `wrangler deploy`. |
+| **`GATE-P1-B`** *(Actual ChatGPT MCP Integration)* | ChatGPT Web connects via `workers.dev`, completes OAuth 2.1 + PKCE consent, lists and invokes **all 9 tools** (`list_projects`, `get_project_context`, `list_project_docs`, `read_project_file`, `list_tasks`, `get_task_detail`, `list_reports`, `get_local_evidence`, `submit_task_inbox`). Local SDK harness does NOT substitute. | Live ChatGPT Web custom MCP connector session exercising all 9 tools. | Redacted ChatGPT Web session trace/screenshots recording the actual result of all 9 tool invocations. | `BLOCKED` | Pending `GATE-P1-A` deployment & Owner ChatGPT Web pairing. |
+| **`GATE-P1-C`** *(Local Agent Integration)* | Local Agent starts/stops via `mcp-service-runner.js`, syncs metadata & cloud inbox, serves local file/doc/report/evidence tools through live ChatGPT Web, preserves idempotency & mandatory Owner approval (`INBOX_PENDING_OWNER_APPROVAL`). | Service runner + live ChatGPT Web tool calls + local Desktop/Core inbox inspection. | `mcp-health.json` (`LOCAL_AGENT_ONLINE`), Core `inbox.json` + `audit.jsonl` showing `INBOX_PENDING_OWNER_APPROVAL`. | `AUTOMATED VERIFICATION PASSED` / `RUNTIME VERIFIED: BLOCKED` | Local service integration passed (`4/4`); live ChatGPT-to-Local-Agent E2E pending `GATE-P1-A`/`B`. |
+| **`GATE-P1-D`** *(Offline & Recovery Behavior)* | Stop/disconnect Windows Local Agent -> cloud-native tools (`list_projects`, `list_tasks`, `get_task_detail`, `submit_task_inbox`) stay operational; local-dependent tools return `LOCAL_AGENT_OFFLINE`; restore Local Agent -> reconnects, syncs, and recovers without manual data repair. | Stop Local Agent service, invoke cloud-native & local tools from ChatGPT Web, restart service, re-verify sync & local tools. | Redacted ChatGPT Web trace during offline & after recovery + `mcp-health.json` / D1 sync logs. | `AUTOMATED VERIFICATION PASSED` / `RUNTIME VERIFIED: BLOCKED` | Offline/reconnect automated tests passed; live ChatGPT runtime test pending `GATE-P1-A`/`B`. |
+| **`GATE-P1-E`** *(Security & Governance)* | OAuth `aud`/PKCE/CSRF/`gov_oauth_sid`/Origin/Host/scopes enforced; path traversal & private path/secret leakage to D1 blocked; DPAPI + ACL enforced; no arbitrary fs/terminal/exec; `submit_task_inbox` never approves/dispatches (`INBOX_PENDING_OWNER_APPROVAL` only); `FINDING-P1-RETRY-AFTER-01` resolved. | Automated negative security suite + live OAuth/scope verification + `FINDING-P1-RETRY-AFTER-01` remediation test. | Security test logs + `0` secret scan hits + `FINDING-P1-RETRY-AFTER-01` fix & test log. | `PARTIAL — 1 OPEN FINDING` | `FINDING-P1-RETRY-AFTER-01` (`OPEN`) + live OAuth runtime verification pending `GATE-P1-A`/`B`. |
+| **`GATE-P1-F`** *(Free-Tier Sustainability)* | Official Cloudflare Free limits documented (`100k` req/day, `10 ms` CPU, `5M` D1 reads/day, `100k` D1 writes/day; no fabricated Free-plan SLA); simulated vs measured production usage compared across idle/normal/busy + quota exhaustion/recovery over a **24–72 hour** sustained soak. | 24–72h live Worker + Local Agent soak inspecting Cloudflare Worker/D1 analytics & `GET /status` `dailyQuota`. | 24–72h soak telemetry report (Worker reqs, CPU, D1 reads/writes, quota behavior). | `SIMULATED PASSED` / `PRODUCTION SOAK BLOCKED` | 24h simulation passed (`~2,904`–`4,174` req/day); 24–72h live soak pending `GATE-P1-A`. |
+| **`GATE-P1-G`** *(Final Acceptance)* | `GATE-P1-A`–`GATE-P1-F` all `PASS`, zero unresolved critical/high findings, evidence committed, Independent Architect Review `PASS`, and explicit Owner acceptance recorded. | Independent Architect review of committed evidence + Owner sign-off in `DECISION-LOG.md`. | Updated `PHASE-1-COMPLETION-REPORT.md` + Architect review + Owner `DEC-0xx` decision. | `BLOCKED / PENDING` | Pending `GATE-P1-A`–`GATE-P1-F`, Architect Review, and Owner Acceptance. |
+
+### 6.4 Open Unresolved Implementation Finding (`FINDING-P1-RETRY-AFTER-01`)
+
+- **Status:** **`OPEN — REQUIRES REMEDIATION & AUTOMATED TESTS`** *(Identified during independent review of `GOV-MCP-FREE-CLOUD-MIGRATION-REMEDIATION-02` at `5627515`)*
+- **Description:** The Cloud Worker (`implementation/v2/mcp-cloud/src/worker.js`) returns `HTTP 429` (`QUOTA_EXHAUSTED`) with `Retry-After: 3600` (1 hour). However, `implementation/v2/mcp/src/local-agent-client.js` computes the retry delay as `Math.min(errorMaxBackoffMs, err.retryAfterMs || errorMaxBackoffMs)` where `errorMaxBackoffMs` defaults to `300,000 ms` (5 minutes). This caps the server's requested 3,600-second delay to 5 minutes, which can cause repeated quota-exhausted requests before the server's requested recovery time.
+- **Required Action:** Preserve `err.retryAfterMs` up to a safe `Retry-After` ceiling (or honor `Retry-After` directly without truncating to 5 minutes) and add automated tests verifying `Retry-After: 3600` behavior. **Do not mark as fixed until implemented and tested.**
 
 ---
 

@@ -16,4 +16,4 @@ Under [Development Workflow](DEVELOPMENT-WORKFLOW.md) (`DEC-019`), **major Phase
 5. **Dependencies** (prerequisite tasks, documents, or runtime invariants).
 6. **Deliverables** (exact files, reports, or artifacts).
 7. **Acceptance Criteria & Required Verification** (exact tests, checks, and evidence classification).
-8. **Completion Status Semantics:** Use explicit, non-interchangeable statuses: `IMPLEMENTED`, `TESTED`, `INDEPENDENT REVIEW PASS`, `OWNER APPROVED`, `COMPLETE`, `UNKNOWN`, `NOT VERIFIED`, `PENDING REVIEW`, `PENDING OWNER APPROVAL`, `PARTIAL`, or `BLOCKED` (never self-approved; never equate implementation or review pass with Owner approval).
+8. **Completion Status Semantics:** Use explicit, non-interchangeable statuses: `IMPLEMENTATION COMPLETE`, `AUTOMATED VERIFICATION PASSED`, `INDEPENDENT REVIEW PASSED`, `DEPLOYMENT VERIFIED`, `RUNTIME VERIFIED`, `OWNER ACCEPTED`, `PHASE COMPLETE`, `OPEN / NOT COMPLETE`, `UNKNOWN`, `BLOCKED`, or `PARTIAL` (never self-approved; never equate implementation, automated tests, or deployment with live `RUNTIME VERIFIED` or `OWNER ACCEPTED`).

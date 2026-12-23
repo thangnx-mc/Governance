@@ -2,7 +2,7 @@
 
 **Owner:** Project Owner  
 **Purpose:** Authoritative phase breakdown, ordered MVP and proposed `P2` tasks, dependencies, verification status, and traceable hierarchy of nested research/prototype plans aligned with [Roadmap](ROADMAP.md).  
-**Status:** `AUTHORITATIVE — PHASE 1 IMPLEMENTATION COMPLETE (PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE) / PHASE 2 ON HOLD (DEC-013)`  
+**Status:** `AUTHORITATIVE — PHASE 1 OPEN / NOT COMPLETE (IMPLEMENTATION COMPLETE WITH 1 OPEN FINDING; DEPLOYMENT & CHATGPT RUNTIME VERIFICATION PENDING; OWNER ACCEPTANCE PENDING) / PHASE 2 ON HOLD (DEC-013)`  
 **Last Updated:** `2026-12-23`
 
 > [!NOTE]
@@ -15,7 +15,7 @@
 | Major Phase | Scope & Consolidated Items | Dependencies | Specification | Authorization & Current State |
 |---|---|---|---|---|
 | **Phase 0** | Reset, Workspace Audit & Canonical Docs (`GOV-RESET-P0`, `GOV-RESET-P0-C1/R1/R2`) | — | Section 1 below | **`OWNER APPROVED & CLOSED`** (`b111a67`..`dc78c64`) |
-| **Phase 1** | **Core & Desktop MVP Completion:** Accepted foundation (`GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` `DEC-016`, `GOV-P1-0` `DEC-020`) + remaining `GOV-P1-4` HTTPS custom MCP, security/E2E & `P1` Exit | `Phase 0`; `GOV-P1-0` accepted (`DEC-020`) | [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) | **`IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`** (`DEC-021`; baseline `fb7ed1a`; [Completion Report](../../reports/p1/PHASE-1-COMPLETION-REPORT.md)) |
+| **Phase 1** | **Core & Desktop MVP Completion:** Accepted foundation (`GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` `DEC-016`, `GOV-P1-0` `DEC-020`) + `GOV-P1-4` Cloudflare Workers Free + D1 Free MCP & Outbound Local Agent (`$0/month`), runtime acceptance gates (`GATE-P1-A`–`GATE-P1-G`), & `P1` Exit | `Phase 0`; `GOV-P1-0` accepted (`DEC-020`) | [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) | **`OPEN / NOT COMPLETE`** (`IMPLEMENTATION COMPLETE` w/ `1` open finding `FINDING-P1-RETRY-AFTER-01`; `AUTOMATED VERIFICATION PASSED`; `INDEPENDENT REVIEW PASSED`; `DEPLOYMENT VERIFIED: BLOCKED`; `RUNTIME VERIFIED: BLOCKED`; `OWNER ACCEPTED: PENDING` per `DEC-021`/`DEC-022`; [Completion Report](../../reports/p1/PHASE-1-COMPLETION-REPORT.md)) |
 | **Phase 2** | **Desktop Hardening & Assistant Runtime:** Consolidates `GOV-P1-5-FAST-STARTUP` (`R6`), Assistant Core (`GOV-P2-1`), `Command Contract v1` (`P2-2`), on-demand runtime (`P2-3`), Resource Admission (`P2-4`), Desktop Chat UI (`P2-5`), Telegram (`P2-6`), live calibration (`P2-7`), & runtime `Orchestrator + Executor` (`ADR-017`) | `Phase 1` Exit (`DEC-015`), `DEC-013` hold lifted, `Phase B` closure, `REC-001`–`REC-004`, `WP-2.1` timeout/threshold gate | [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md) | **`ON HOLD — PROPOSED / NOT AUTHORIZED`** (`DEC-013`) |
 | **Phase 3** | **Resource, Token, Context, Quota & Cost Intelligence** | `Phase 2` consolidated runtime | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`) |
 | **Phase 4** | **Policy Automation & Optional Wakeup-Only Notification Extension** | `Phase 3`, explicit Owner policy approval | [Roadmap](ROADMAP.md) | **`PLANNED — NOT AUTHORIZED`** (`ADR-014`, `DEC-011`) |
@@ -27,14 +27,15 @@
 
 ## Status Semantics Legend (Never Interchangeable)
 
-- **`IMPLEMENTED`:** Source code exists in the repository.
-- **`TESTED`:** Specific automated/smoke tests were executed and recorded.
-- **`INDEPENDENT REVIEW PASS`:** Independent Architect/Reviewer verified the evidence.
-- **`OWNER APPROVED`:** Explicit Owner approval exists in Git/Decision Log.
-- **`COMPLETE`:** All defined acceptance criteria and exit gates are evidenced.
+- **`IMPLEMENTATION COMPLETE`:** Code implementation is complete.
+- **`AUTOMATED VERIFICATION PASSED`:** Recorded automated unit, integration, SDK, and regression tests pass.
+- **`INDEPENDENT REVIEW PASSED`:** Independent Architect/Reviewer verified committed code/evidence.
+- **`DEPLOYMENT VERIFIED`:** Actual cloud deployment and public endpoints have been verified (`BLOCKED` until Owner deploys).
+- **`RUNTIME VERIFIED`:** Actual ChatGPT Web MCP connector integration (all 9 tools) and runtime/soak behaviors are verified with live evidence.
+- **`OWNER ACCEPTED`:** Explicit Owner acceptance exists in Git / `DECISION-LOG.md`.
+- **`PHASE COMPLETE`:** Every required exit criterion (`GATE-P1-A`–`GATE-P1-G`) is evidenced and `OWNER ACCEPTED` exists.
 - **`ON HOLD`:** Temporarily shelved by Owner decision (`DEC-013`); deferred, not cancelled, and not authorized for implementation.
-- **`NOT AUTHORIZED`:** Not approved for implementation or execution.
-- **`UNKNOWN` / `NOT VERIFIED` / `PENDING REVIEW` / `PENDING OWNER APPROVAL`:** Evidence or approval is insufficient or awaiting action.
+- **`NOT AUTHORIZED` / `OPEN / NOT COMPLETE` / `BLOCKED` / `UNKNOWN`:** Not approved, incomplete, blocked on an external/Owner gate, or lacking evidence.
 
 ---
 
@@ -51,7 +52,7 @@
 - **Dependency Graph:**
   - `GOV-P1-1` (`OWNER APPROVED`) → `GOV-P1-2` (`OWNER APPROVED`) → `GOV-P1-3` (`OWNER APPROVED`) → `GOV-P1-5` (`OWNER ACCEPTED & CLOSED`, `DEC-016`).
   - `GOV-P1-0` gates **`GOV-P1-4` only** (does not block `P1-1`–`P1-3`, `P1-5`). Local MCP Gateway (`GOV-P1-3`) does **not** prove ChatGPT Web connectivity (`GOV-P1-4`).
-  - **Execution Priority (`DEC-015`–`DEC-021`):** Complete `Phase 1` (`P1`) in Phase Plan order without reordering or closing existing tasks prematurely. `GOV-P1-5` is **`OWNER ACCEPTED & CLOSED`** (`ac48638`, `DEC-016`). `GOV-P1-0` (historical `R3` execution `4dd7796` recorded `UNKNOWN`) is now **`FEASIBILITY APPROVED — OWNER ACCEPTED`** via `DEC-020` (`P1-0-A`: `NOT_APPLICABLE`, `P1-0-B`: `PASS`, `P1-0-C`: `NOT_APPLICABLE`, `P1-0-D`: `PASS`). `Phase 1` execution (`GOV-P1-4` standard HTTPS custom MCP connectivity, security/E2E tests, background-only CUA UIA verification, and `P1` Exit package) was authorized via `DEC-021` and is now **`IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`** ([PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md), [Completion Report](../../reports/p1/PHASE-1-COMPLETION-REPORT.md)). `GOV-P1-5-FAST-STARTUP` (`DEC-018`) is consolidated into **`Phase 2`** (`WP-2.1` in [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md)), which remains **`ON HOLD — PROPOSED / NOT AUTHORIZED`** (`DEC-013`).
+  - **Execution Priority (`DEC-015`–`DEC-022`):** Complete `Phase 1` (`P1`) in Phase Plan order without reordering or closing existing tasks prematurely. `GOV-P1-5` is **`OWNER ACCEPTED & CLOSED`** (`ac48638`, `DEC-016`). `GOV-P1-0` (historical `R3` execution `4dd7796` recorded `UNKNOWN`) is now **`FEASIBILITY APPROVED — OWNER ACCEPTED`** via `DEC-020`. `Phase 1` execution (`GOV-P1-4`) was authorized via `DEC-021` and migrated to the authoritative **Cloudflare Workers Free + D1 Free + Outbound-Only Windows Local Agent (`$0/month`)** architecture (`5627515`, `DEC-022`), superseding the earlier loopback + `cloudflared` tunnel path. `Phase 1` remains **`OPEN / NOT COMPLETE`** until `FINDING-P1-RETRY-AFTER-01` is resolved and `GATE-P1-A`–`GATE-P1-G` (live deployment, 9-tool ChatGPT Web runtime verification, 24–72h soak, and explicit Owner acceptance) pass ([PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md)). `GOV-P1-5-FAST-STARTUP` (`DEC-018`) is consolidated into **`Phase 2`** (`WP-2.1` in [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md)), which remains **`ON HOLD — PROPOSED / NOT AUTHORIZED`** (`DEC-013`).
   - **CUA / `GOV-P1-5` Closure Note:** `GOV-CUA-INTEGRATION-01` (`R1`–`R5`, `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6`) is **`INDEPENDENT REVIEW PASS & OWNER APPROVED`**, and `GOV-P1-5` (`R1`–`R11`, `ac486384a612f7ce934dd0b115fdd6e8c9c6d0c3`) is **`OWNER ACCEPTED & CLOSED`** (`DEC-016`, `11/11` xUnit, `76/76` sequential Node, `R3`/`R6`/`R7` CUA verified, `R10` Architect Review `PASS` on committed code/report/evidence).
 
 | Task ID | Scope | Dependencies | Final Commit | Status & Verification |
@@ -60,12 +61,12 @@
 | **GOV-P1-1** | Core Local Store (`%LOCALAPPDATA%\Governance\v2\`), Project Registry, Owner SID Bootstrap (`owner-policy.json`), & strict Task Inbox validator (`implementation/v2/core/`) | `GOV-P1-R6` | `2959ada705a7906b70bd57d58f71a5ed10b76921` (`R3`) | **`OWNER APPROVED`** (`core-foundation.test.js` 17/17, `extension.test.js` 13/13) |
 | **GOV-P1-2** | Local Evidence Collector (`PRESENT`, `ABSENT`, `UNKNOWN`, `ERROR`, `STALE` + SHA-256 provenance) | `GOV-P1-1` | `36c571754999f1dce959f545698e7b266902f9ba` (`R4`) | **`OWNER APPROVED`** (`evidence-collector.test.js` 13/13) |
 | **GOV-P1-3** | Minimal Stdio MCP Gateway (8 read-only tools + `submit_task_inbox`, bounded traversal, path jail, `25s`/`30s` timeouts) | `GOV-P1-1`, `GOV-P1-2` | `5b0e74ceaebd4d3a7ea58cb3d3fb89c1a318df45` (`R3`) | **`OWNER APPROVED`** (`mcp-gateway.test.js` 11/11) |
-| **GOV-P1-4** | Standard-compatible HTTPS custom MCP connectivity (Cloudflare, Tailscale, or equivalent preferred; OpenAI Secure MCP Tunnel optional; plan-tier independent) & live ChatGPT Web E2E consolidated into [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) | `GOV-P1-0` (`DEC-020`), `GOV-P1-3` | `HEAD` (consolidated Phase 1 commit) | **`IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`** (`DEC-021`; `86/86` Node, `SDK` compat pass, `11/11` xUnit, live ChatGPT Web E2E + background CUA UIA verified) |
+| **GOV-P1-4** | Cloudflare Workers Free + D1 Free + `workers.dev` Remote MCP & Outbound-Only Windows Local Agent (`$0/month`, 9-tool allowlist) consolidated into [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) | `GOV-P1-0` (`DEC-020`), `GOV-P1-3` | `5627515` (`Remediation-02`) | **`OPEN / NOT COMPLETE`** (`IMPLEMENTATION COMPLETE` w/ `1` open finding `FINDING-P1-RETRY-AFTER-01`; `109/109` Node, `11/11` xUnit; `DEPLOYMENT VERIFIED: BLOCKED`; `RUNTIME VERIFIED: BLOCKED`; historical tunnel E2E superseded) |
 | **GOV-P1-5** | Native Desktop Workspace MVP (`.NET 10` WPF direct launch, 7 modules + stdio Core Bridge, isolated two-phase V2 installer & controlled-workspace tests) | `GOV-P1-1`–`P1-3` | `ac486384a612f7ce934dd0b115fdd6e8c9c6d0c3` (`R11`) | **`OWNER ACCEPTED & CLOSED`** (`DEC-016`; `11/11` xUnit, `76/76` sequential Node, `R3`/`R6`/`R7` CUA verified, `R10` Architect Review `PASS`) |
 | **GOV-P1-5-FAST-STARTUP** | Lazy module initialization (`WorkspaceViewModel.cs` / `MainWindow.xaml.cs`), separate time-to-usable-Workspace vs per-module startup benchmark instrumentation (`DEC-018`, `ADR-015`) | `GOV-P1-5`, `DEC-018` | — | **`CONSOLIDATED INTO PHASE 2 (WP-2.1) — ON HOLD / NOT AUTHORIZED`** (`DEC-013`, `DEC-020`; `R6` frozen baseline in [Fast Startup Spec](GOV-P1-5-FAST-STARTUP-SPEC.md) → [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md)) |
 | **GOV-CUA-INTEGRATION-01** | Independent background-only CUA Adapter (`governance-cua-mcp-proxy.js --mode background-only` + `cua-driver 0.76.7` + `governance-cua-background` MCP) | `GOV-P1-5`, `CUA-RESEARCH-01/02` | `04e0a5b2425920eb2f5aa2a571f8971ac2aa4cb6` (`R5`) | **`INDEPENDENT REVIEW PASS & OWNER APPROVED`** (`cua-proxy.test.js` 16/16, 14/14 Phase E acceptance, live MCP verified) |
 
-- **Overall `P1` Exit Criteria Status:** **`IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`** — Foundation (`GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` `DEC-016`), `GOV-P1-0` (`DEC-020`), and `GOV-P1-4` (`DEC-021`) are implemented and verified with [PHASE-1-COMPLETION-REPORT.md](../../reports/p1/PHASE-1-COMPLETION-REPORT.md); independent Architect review and explicit Owner acceptance remain pending.
+- **Overall `P1` Exit Criteria Status:** **`OPEN / NOT COMPLETE`** — Foundation (`GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` `DEC-016`) and `GOV-P1-0` (`DEC-020`) are accepted, and `GOV-P1-4` cloud migration implementation (`5627515`) passed automated tests (`109/109` Node, `11/11` xUnit) and independent code review, **but** `FINDING-P1-RETRY-AFTER-01` remains `OPEN`, `DEPLOYMENT VERIFIED` is `BLOCKED`, `RUNTIME VERIFIED` (live 9-tool ChatGPT Web + 24–72h soak) is `BLOCKED`, and `OWNER ACCEPTED` is `PENDING` ([PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) §6.3).
 
 ---
 
