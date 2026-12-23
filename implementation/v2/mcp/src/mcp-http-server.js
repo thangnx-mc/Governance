@@ -508,7 +508,7 @@ function createMcpHttpServer(core, options = {}) {
         const redirectUri = reqUrl.searchParams.get('redirect_uri') || '';
         const state = reqUrl.searchParams.get('state') || '';
         const scope = reqUrl.searchParams.get('scope') || 'mcp:read mcp:inbox:write';
-        const resource = reqUrl.searchParams.get('resource') || '';
+        const resource = reqUrl.searchParams.get('resource') || `${getIssuerBase(req)}/mcp`;
         const codeChallenge = reqUrl.searchParams.get('code_challenge') || '';
         const codeChallengeMethod = reqUrl.searchParams.get('code_challenge_method') || '';
         const client = oauthStore.getClient(clientId);
@@ -620,20 +620,25 @@ function createMcpHttpServer(core, options = {}) {
           } catch {}
         }
         if (params.grant_type === 'authorization_code') {
+          const defaultResource = `${getIssuerBase(req)}/mcp`;
           const tokens = oauthStore.exchangeAuthorizationCode({
             code: params.code,
             clientId: tokenClientId,
             redirectUri: params.redirect_uri,
             codeVerifier: params.code_verifier,
             resource: params.resource || null,
+            defaultResource,
           });
           emitAuditEvent('oauth_token_issued', { grantType: 'authorization_code' });
           return sendJson(res, 200, tokens);
         }
         if (params.grant_type === 'refresh_token') {
+          const defaultResource = `${getIssuerBase(req)}/mcp`;
           const tokens = oauthStore.exchangeRefreshToken({
             refreshToken: params.refresh_token,
             clientId: tokenClientId,
+            resource: params.resource || null,
+            defaultResource,
           });
           emitAuditEvent('oauth_token_refreshed', { grantType: 'refresh_token' });
           return sendJson(res, 200, tokens);
@@ -655,7 +660,8 @@ function createMcpHttpServer(core, options = {}) {
         if (req.method === 'POST') return await handleMcpPost(req, res);
         if (req.method === 'GET') {
           const tokenStr = extractBearerToken(req);
-          const tokenResult = tokenStr ? oauthStore.verifyAccessToken(tokenStr) : { ok: false };
+          const issuer = getIssuerBase(req);
+          const tokenResult = tokenStr ? oauthStore.verifyAccessToken(tokenStr, { expectedAudience: `${issuer}/mcp` }) : { ok: false };
           const originCheck = validateOriginAndHost(req, { expectedPort: boundPort, publicOrigin, publicHost, trustedOrigins, isAuthenticated: tokenResult.ok === true });
           if (!originCheck.ok) return sendJson(res, originCheck.statusCode, { ok: false, code: originCheck.code, message: originCheck.message });
           if (!tokenResult.ok) return sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', message: 'Bearer token required.' });

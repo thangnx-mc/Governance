@@ -1085,3 +1085,190 @@ test('Test 10: read_project_file and get_project_context normalize content to fi
   assert.equal(parsedMissing.ok, false);
   assert.equal(parsedMissing.code, 'FILE_NOT_FOUND');
 });
+
+test('Test 11: OAuth verifyAccessToken rejects missing or mismatched aud and preserves aud across code and refresh flows', async (t) => {
+  const { dataDir, core } = makeCore(t);
+  const storeDir = path.join(dataDir, 'aud-unit');
+  fs.mkdirSync(storeDir, { recursive: true });
+  const store = createOAuthStore(storeDir, createMockSecurityOps());
+
+  const client = store.registerClient({
+    client_name: 'Audience Test Client',
+    redirect_uris: ['https://chatgpt.com/connector/oauth/callback'],
+  });
+  const verifier = 'aud-verifier-string-012345678901234567890123456789';
+  const challenge = computeS256Challenge(verifier);
+
+  // Token minted without resource/defaultResource has no aud claim -> must be rejected when expectedAudience is required
+  const noAudCode = store.createAuthorizationCode({
+    clientId: client.client_id,
+    redirectUri: 'https://chatgpt.com/connector/oauth/callback',
+    codeChallenge: challenge,
+    codeChallengeMethod: 'S256',
+    scope: 'mcp:read',
+    ownerConfirmed: true,
+    resource: null,
+  });
+  const noAudTokens = store.exchangeAuthorizationCode({
+    code: noAudCode,
+    clientId: client.client_id,
+    redirectUri: 'https://chatgpt.com/connector/oauth/callback',
+    codeVerifier: verifier,
+    resource: null,
+    defaultResource: null,
+  });
+  const missingAudCheck = store.verifyAccessToken(noAudTokens.access_token, {
+    expectedAudience: 'http://127.0.0.1:9999/mcp',
+  });
+  assert.equal(missingAudCheck.ok, false);
+  assert.equal(missingAudCheck.code, 'INVALID_AUDIENCE');
+
+  // Mismatched aud is also rejected
+  const wrongAudCode = store.createAuthorizationCode({
+    clientId: client.client_id,
+    redirectUri: 'https://chatgpt.com/connector/oauth/callback',
+    codeChallenge: challenge,
+    codeChallengeMethod: 'S256',
+    scope: 'mcp:read',
+    ownerConfirmed: true,
+    resource: 'https://other.example/mcp',
+  });
+  const wrongAudTokens = store.exchangeAuthorizationCode({
+    code: wrongAudCode,
+    clientId: client.client_id,
+    redirectUri: 'https://chatgpt.com/connector/oauth/callback',
+    codeVerifier: verifier,
+  });
+  const wrongAudCheck = store.verifyAccessToken(wrongAudTokens.access_token, {
+    expectedAudience: 'http://127.0.0.1:9999/mcp',
+  });
+  assert.equal(wrongAudCheck.ok, false);
+  assert.equal(wrongAudCheck.code, 'INVALID_AUDIENCE');
+
+  // HTTP server enforces aud on /mcp and preserves default audience across authorization_code -> refresh_token
+  const srv = createMcpHttpServer(core, { port: 0, oauthOptions: createMockSecurityOps() });
+  const info = await srv.start();
+  t.after(() => srv.stop());
+  const baseUrl = `http://127.0.0.1:${info.port}`;
+
+  // Token signed by srv.oauthStore without aud is rejected 401 INVALID_AUDIENCE on POST /mcp
+  const srvClient = srv.oauthStore.registerClient({
+    client_name: 'Server Aud Test Client',
+    redirect_uris: ['https://chatgpt.com/connector/oauth/callback'],
+  });
+  const srvNoAudCode = srv.oauthStore.createAuthorizationCode({
+    clientId: srvClient.client_id,
+    redirectUri: 'https://chatgpt.com/connector/oauth/callback',
+    codeChallenge: challenge,
+    codeChallengeMethod: 'S256',
+    scope: 'mcp:read',
+    ownerConfirmed: true,
+    resource: null,
+  });
+  const srvNoAudTokens = srv.oauthStore.exchangeAuthorizationCode({
+    code: srvNoAudCode,
+    clientId: srvClient.client_id,
+    redirectUri: 'https://chatgpt.com/connector/oauth/callback',
+    codeVerifier: verifier,
+    resource: null,
+    defaultResource: null,
+  });
+  const noAudHttp = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${srvNoAudTokens.access_token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  assert.equal(noAudHttp.status, 401);
+  assert.equal(noAudHttp.json.code, 'INVALID_AUDIENCE');
+
+  // Full HTTP OAuth flow omitting resource defaults aud to `${baseUrl}/mcp` and preserves across refresh
+  const { clientId: httpClientId, tokens: firstTokens } = await issueBearerViaHttp(baseUrl, { scope: 'mcp:read' });
+  const firstCall = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${firstTokens.access_token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+  });
+  assert.equal(firstCall.status, 200);
+  assert.equal(firstCall.json.result.tools.length, 9);
+
+  const badRefresh = await httpRequest(`${baseUrl}/oauth/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: firstTokens.refresh_token,
+      client_id: httpClientId,
+      resource: 'https://evil.example/mcp',
+    }).toString(),
+  });
+  assert.equal(badRefresh.status, 400);
+  assert.equal(badRefresh.json.error, 'invalid_target');
+
+  const okRefresh = await httpRequest(`${baseUrl}/oauth/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: firstTokens.refresh_token,
+      client_id: httpClientId,
+    }).toString(),
+  });
+  assert.equal(okRefresh.status, 200);
+  const refreshedCall = await httpRequest(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${okRefresh.json.access_token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+  });
+  assert.equal(refreshedCall.status, 200);
+  assert.equal(refreshedCall.json.result.tools.length, 9);
+});
+
+test('Test 12: Tunnel supervisor passes tunnelToken via TUNNEL_TOKEN env only (never CLI args or health logs) and preserves Quick Tunnel', async (t) => {
+  const { dataDir } = makeCore(t);
+  const secretToken = 'super-secret-tunnel-token-xyz-987654';
+  const spawns = [];
+
+  const mockSpawnFn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.pid = 42000 + spawns.length;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {
+      child.emit('exit', 0, null);
+    };
+    spawns.push({ cmd, args, opts, child });
+    return child;
+  };
+
+  const sup = createHttpsTunnelSupervisor({ dataDir, spawnFn: mockSpawnFn });
+  await sup.start({
+    localPort: 54321,
+    provider: 'cloudflared',
+    executable: 'C:\\tools\\cloudflared.exe',
+    tunnelToken: secretToken,
+  });
+
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].args.includes('--token'), false);
+  assert.equal(spawns[0].args.join(' ').includes(secretToken), false);
+  assert.equal(spawns[0].opts.env.TUNNEL_TOKEN, secretToken);
+
+  // Error containing secret is redacted in mcp-health.json
+  sup.on('error', () => {});
+  spawns[0].child.emit('error', new Error(`Spawn failed with ${secretToken}`));
+  const healthPath = path.join(dataDir, 'mcp-health.json');
+  const healthRaw = fs.readFileSync(healthPath, 'utf8');
+  assert.equal(healthRaw.includes(secretToken), false);
+  assert.equal(JSON.stringify(sup.getStatus()).includes(secretToken), false);
+  await sup.stop();
+
+  // Quick Tunnel mode preserved
+  await sup.start({
+    localPort: 54322,
+    provider: 'cloudflared',
+    executable: 'C:\\tools\\cloudflared.exe',
+  });
+  assert.equal(spawns.length, 2);
+  assert.deepEqual(spawns[1].args, ['tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:54322']);
+  await sup.stop();
+});

@@ -61,30 +61,52 @@ function createHttpsTunnelSupervisor(options = {}) {
     });
   }
 
+  function sanitizeSecret(msg, secret) {
+    const str = msg ? String(msg) : '';
+    if (!secret || typeof secret !== 'string') return str;
+    return str.split(secret).join('[REDACTED]');
+  }
+
   function buildArgs(provider, localPort, providerOptions = {}) {
     if (provider === 'cloudflared') {
       if (providerOptions.tunnelToken) {
-        return { cmd: providerOptions.executable || 'cloudflared', args: ['tunnel', '--no-autoupdate', 'run', '--token', providerOptions.tunnelToken] };
+        return {
+          cmd: providerOptions.executable || 'cloudflared',
+          args: ['tunnel', '--no-autoupdate', 'run'],
+          env: { ...process.env, TUNNEL_TOKEN: providerOptions.tunnelToken },
+        };
       }
-      return { cmd: providerOptions.executable || 'cloudflared', args: ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${localPort}`] };
+      if (providerOptions.tunnelTokenFile) {
+        return {
+          cmd: providerOptions.executable || 'cloudflared',
+          args: ['tunnel', '--no-autoupdate', 'run', '--token-file', providerOptions.tunnelTokenFile],
+          env: process.env,
+        };
+      }
+      return {
+        cmd: providerOptions.executable || 'cloudflared',
+        args: ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${localPort}`],
+        env: process.env,
+      };
     }
     if (provider === 'tailscale') {
-      return { cmd: providerOptions.executable || 'tailscale', args: ['funnel', '--bg=false', `${localPort}`] };
+      return { cmd: providerOptions.executable || 'tailscale', args: ['funnel', '--bg=false', `${localPort}`], env: process.env };
     }
     throw new Error(`UNSUPPORTED_TUNNEL_PROVIDER: ${String(provider)}`);
   }
 
   function spawnChild(provider, localPort, providerOptions = {}) {
-    const { cmd, args } = buildArgs(provider, localPort, providerOptions);
+    const { cmd, args, env } = buildArgs(provider, localPort, providerOptions);
     const child = spawnFn(cmd, args, {
       windowsHide: true,
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     activeChild = child;
 
     const handleOutput = (chunk) => {
       const text = chunk.toString('utf8');
-      const m = (provider === 'cloudflared' && !providerOptions.tunnelToken)
+      const m = (provider === 'cloudflared' && !providerOptions.tunnelToken && !providerOptions.tunnelTokenFile)
         ? text.match(CLOUDFLARED_URL_RE)
         : (text.match(CLOUDFLARED_URL_RE) || text.match(GENERIC_HTTPS_URL_RE));
       if (m && m[1] && !publicUrl) {
@@ -101,8 +123,9 @@ function createHttpsTunnelSupervisor(options = {}) {
     child.on('error', (err) => {
       if (activeChild === child) activeChild = null;
       publicUrl = null;
-      updateHealth('ERROR', 'ERROR', { error: err && err.message ? err.message : 'Tunnel spawn error.' });
-      emitter.emit('error', err);
+      const safeErrMsg = sanitizeSecret(err && err.message ? err.message : 'Tunnel spawn error.', providerOptions.tunnelToken);
+      updateHealth('ERROR', 'ERROR', { error: safeErrMsg });
+      emitter.emit('error', new Error(safeErrMsg));
     });
 
     child.on('exit', (code, signal) => {

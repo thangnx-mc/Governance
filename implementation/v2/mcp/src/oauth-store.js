@@ -389,7 +389,7 @@ function createOAuthStore(dataDir, options = {}) {
     };
   }
 
-  function exchangeAuthorizationCode({ code, clientId, redirectUri, codeVerifier, resource = null }) {
+  function exchangeAuthorizationCode({ code, clientId, redirectUri, codeVerifier, resource = null, defaultResource = null }) {
     if (typeof code !== 'string' || typeof codeVerifier !== 'string' || !codeVerifier) {
       throw new OAuthStoreError('invalid_request', 'code and code_verifier are required.', 400);
     }
@@ -417,13 +417,14 @@ function createOAuthStore(dataDir, options = {}) {
       saveState(state);
       throw new OAuthStoreError('invalid_grant', 'PKCE code_verifier verification failed.', 400);
     }
-    const effectiveResource = rec.resource || normReqRes || null;
+    const normDefaultRes = typeof defaultResource === 'string' && defaultResource.trim() ? defaultResource.trim().replace(/\/+$/, '') : null;
+    const effectiveResource = rec.resource || normReqRes || normDefaultRes || null;
     const tokens = issueTokenPair(state, { clientId: rec.clientId, scopes: rec.scopes, sub: rec.sub, resource: effectiveResource });
     saveState(state);
     return tokens;
   }
 
-  function exchangeRefreshToken({ refreshToken, clientId }) {
+  function exchangeRefreshToken({ refreshToken, clientId, resource = null, defaultResource = null }) {
     if (typeof refreshToken !== 'string' || !refreshToken) {
       throw new OAuthStoreError('invalid_request', 'refresh_token is required.', 400);
     }
@@ -446,12 +447,17 @@ function createOAuthStore(dataDir, options = {}) {
       saveState(state);
       throw new OAuthStoreError('invalid_grant', 'Refresh token expired.', 400);
     }
+    const normReqRes = typeof resource === 'string' && resource.trim() ? resource.trim().replace(/\/+$/, '') : null;
+    const normDefaultRes = typeof defaultResource === 'string' && defaultResource.trim() ? defaultResource.trim().replace(/\/+$/, '') : null;
+    if (rec.resource && normReqRes && rec.resource !== normReqRes) {
+      throw new OAuthStoreError('invalid_target', 'Requested resource does not match refresh grant.', 400);
+    }
     rec.rotated = true;
     const tokens = issueTokenPair(state, {
       clientId: rec.clientId,
       scopes: rec.scopes,
       sub: rec.sub,
-      resource: rec.resource || null,
+      resource: rec.resource || normReqRes || normDefaultRes || null,
       familyId: rec.familyId,
     });
     saveState(state);
@@ -496,11 +502,11 @@ function createOAuthStore(dataDir, options = {}) {
     if (claims.jti && state.revokedAccessJtis[claims.jti]) {
       return { ok: false, code: 'TOKEN_REVOKED', message: 'Bearer token has been revoked.' };
     }
-    if (expectedAudience && claims.aud) {
+    if (expectedAudience) {
       const normExpected = String(expectedAudience).trim().replace(/\/+$/, '');
-      const normAud = String(claims.aud).trim().replace(/\/+$/, '');
-      if (normExpected !== normAud) {
-        return { ok: false, code: 'INVALID_AUDIENCE', message: 'Bearer token audience does not match MCP resource.' };
+      const normAud = typeof claims.aud === 'string' ? claims.aud.trim().replace(/\/+$/, '') : '';
+      if (!normAud || normExpected !== normAud) {
+        return { ok: false, code: 'INVALID_AUDIENCE', message: 'Bearer token audience is missing or does not match MCP resource.' };
       }
     }
     return {

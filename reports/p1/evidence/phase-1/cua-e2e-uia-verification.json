@@ -1,26 +1,54 @@
 {
-  "verifiedAtUtc": "2026-12-23T09:19:19.086Z",
+  "verifiedAtUtc": "2026-12-23T10:04:32.799Z",
   "mode": "background-only",
-  "targetPid": 27020,
-  "windowId": 42010828,
+  "targetPid": 26132,
+  "windowId": 287704982,
   "windowTitle": "Governance V2 Workspace",
   "executableBasename": "GovernanceV2Desktop.exe",
   "executableSha256": "65c6dff7b8fd74d3230c2dd16b19e1f94219dd202607fe96e691b9808e2d1d49",
-  "dashboardElementsCount": 81,
-  "tasksNavButtonLabel": "Tasks / Kanban",
-  "tasksClickSucceeded": true,
-  "tasksElementsCount": 41,
-  "observedGovE2E2": true,
-  "observedPendingApprovalStatus": true,
-  "observedSubmissionSource": false,
-  "matchingTaskStrings": [
-    "GOV-E2E-2",
-    "Verify live ChatGPT Web MCP E2E submission",
-    "INBOX_PENDING_OWNER_APPROVAL"
-  ],
-  "auditRecordCount": 9,
-  "postExecCount": 4,
-  "allTargetedRecordsSha256Verified": true,
-  "foregroundActivationCalls": 0,
-  "ownerApprovalActionsClicked": 0
+  "commandExecution": {
+    "tool": "click",
+    "targetControlLabel": "Tasks / Kanban",
+    "auditRequestId": "237ba93c-f6e8-49ed-92db-a726bdd8aff2",
+    "proxyResultClassification": "UNVERIFIABLE",
+    "proxyTransportError": false,
+    "note": "Proxy classifies click post_exec as UNVERIFIABLE because click itself does not capture post-action state; interaction outcome is corroborated by the subsequent post-click get_window_state snapshot."
+  },
+  "observedUiState": {
+    "preClickDashboard": {
+      "auditRequestId": "49599a60-e3a6-412d-a362-bb8d972d9f01",
+      "proxyResultClassification": "CONFIRMED",
+      "verificationEvidenceRef": "C:\\PROJECT\\Governance\\reports\\p1\\evidence\\phase-1\\cua-screenshots\\01-dashboard.png",
+      "screenshotRelativePath": "reports/p1/evidence/phase-1/cua-screenshots/01-dashboard.png",
+      "screenshotSha256": "2b7a48f13694a70c9655f1e2f2d485b024bc117c293f3eb461ad0760857e5e30",
+      "elementsCount": 89
+    },
+    "postClickTasksInbox": {
+      "auditRequestId": "7d30649d-1966-4f6a-8164-dcb7e6260c96",
+      "proxyResultClassification": "CONFIRMED",
+      "verificationEvidenceRef": "C:\\PROJECT\\Governance\\reports\\p1\\evidence\\phase-1\\cua-screenshots\\02-tasks-inbox.png",
+      "screenshotRelativePath": "reports/p1/evidence/phase-1/cua-screenshots/02-tasks-inbox.png",
+      "screenshotSha256": "1450d0b166bc2a83ebb1e1166f1fde7d9ebe7506c0be8a3b3fef511c0ef690a1",
+      "uiaSnapshotRelativePath": "reports/p1/evidence/phase-1/cua-e2e-postclick-uia-snapshot.json",
+      "uiaSnapshotSha256": "8632201c46ef65327a452f1aa2d710821efbc7d7c8dc2711f96273b20efabf44",
+      "elementsCount": 41,
+      "observedGovE2E2": true,
+      "observedPendingApprovalStatus": true,
+      "matchingTaskStrings": [
+        "Tasks / Kanban",
+        "Tasks / Kanban",
+        "GOV-E2E-2",
+        "Verify live ChatGPT Web MCP E2E submission",
+        "INBOX_PENDING_OWNER_APPROVAL"
+      ]
+    }
+  },
+  "verifiedInteractionOutcome": {
+    "stateTransitionCorroborated": true,
+    "auditRecordCount": 9,
+    "postExecCount": 4,
+    "allTargetedRecordsSha256Verified": true,
+    "foregroundActivationCalls": 0,
+    "ownerApprovalActionsClicked": 0
+  }
 }

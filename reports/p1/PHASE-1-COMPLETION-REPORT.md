@@ -2,7 +2,8 @@
 
 **Project:** Governance V2 (`thangnx-mc/Governance`)  
 **Branch:** `main`  
-**Baseline Commit:** `fb7ed1a1d3ab82a4550603709d0571a24233397a`  
+**Original Phase 1 Baseline:** `fb7ed1a1d3ab82a4550603709d0571a24233397a`  
+**Remediation-01 Review Baseline:** `4c3f07ecc45262475e42dd7573e5c120b9d73354`  
 **Authoritative Spec:** [PHASE-1-SPEC.md](../../docs/planning/phases/PHASE-1-SPEC.md)  
 **Authorization:** `DEC-021` (`OWNER AUTHORIZED — IMPLEMENTATION IN PROGRESS`)  
 **Report Date:** `2026-12-23`  
@@ -18,12 +19,12 @@
 
 | Requirement ID | Acceptance Criterion | Result | Evidence Reference | Verification |
 |---|---|---|---|---|
-| `REQ-P1-001` | Loopback `127.0.0.1:<port>/mcp` Streamable HTTP (`2025-03-26`/`2025-06-18`/`2025-11-25`; `2024-11-05` rejected; `P1-3` stdio preserved) + HTTPS supervisor | `PASS` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt), [sdk-compat-harness-log.txt](evidence/phase-1/sdk-compat-harness-log.txt), [cloudflared-verification.json](evidence/phase-1/cloudflared-verification.json) | `mcp-http-adapter.test.js` (`10/10`), `mcp-gateway.test.js` (`11/11`), `sdk-compat-harness.mjs` |
+| `REQ-P1-001` | Loopback `127.0.0.1:<port>/mcp` Streamable HTTP (`2025-03-26`/`2025-06-18`/`2025-11-25`; `2024-11-05` rejected; `P1-3` stdio preserved) + HTTPS supervisor | `PASS` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt), [sdk-compat-harness-log.txt](evidence/phase-1/sdk-compat-harness-log.txt), [cloudflared-verification.json](evidence/phase-1/cloudflared-verification.json) | `mcp-http-adapter.test.js` (`12/12`), `mcp-gateway.test.js` (`11/11`), `sdk-compat-harness.mjs` |
 | `REQ-P1-002` | `OAuth 2.1 + PKCE (S256)`, 15m/7d tokens, `/oauth/revoke`, DPAPI+ACL, `5` Origin/DNS-rebinding tests, `0` leaked secrets | `PASS` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt), [security-and-protected-state-log.txt](evidence/phase-1/security-and-protected-state-log.txt), [live-e2e-summary.json](evidence/phase-1/live-e2e-summary.json) | Real Win32 DPAPI + NTFS ACL test, Origin/Host matrix, secret scan (`0` hits) |
 | `REQ-P1-003` | Core sole authority, `9`-tool allowlist, `mcp:read` vs `mcp:inbox:write`, `0` fs/exec access | `PASS` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt), [sdk-compat-harness-log.txt](evidence/phase-1/sdk-compat-harness-log.txt) | `tools/list` (`9` tools), scope rejection (`403 -32003`), unknown tool rejection |
 | `REQ-P1-004` | Path jail, `ADR-011` server fields, `32 KB`/`10/min`/`50` caps, `409` conflict, `25s`/`30s` `TOOL_TIMEOUT` | `PASS` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt), [security-and-protected-state-log.txt](evidence/phase-1/security-and-protected-state-log.txt) | `mcp-gateway.test.js`, `mcp-http-adapter.test.js`, `CORE_SRC_DIFF_COUNT=0` |
 | `REQ-P1-005` | Atomic `mcp-health.json`, `core-desktop-bridge.js` `systemHealth`, disconnect/restart recovery | `PASS` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt), [dotnet-release-log.txt](evidence/phase-1/dotnet-release-log.txt) | `desktop-bridge.test.js` (`4/4`), `mcp-http-adapter.test.js` supervisor/health tests |
-| `REQ-P1-006` | All `6` sequential Node suites (`76/76`+), new `P1-4` tests, Release build & xUnit (`11/11`+) exit `0` | `PASS` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt), [dotnet-release-log.txt](evidence/phase-1/dotnet-release-log.txt), [sdk-compat-harness-log.txt](evidence/phase-1/sdk-compat-harness-log.txt) | `86/86` Node sequential, `SDK_COMPAT_HARNESS_PASSED=True`, `11/11` xUnit, `0` build warnings/errors |
+| `REQ-P1-006` | All `6` sequential Node suites (`76/76`+), new `P1-4` tests, Release build & xUnit (`11/11`+) exit `0` | `PASS` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt), [dotnet-release-log.txt](evidence/phase-1/dotnet-release-log.txt), [sdk-compat-harness-log.txt](evidence/phase-1/sdk-compat-harness-log.txt) | `88/88` Node sequential, `SDK_COMPAT_HARNESS_PASSED=True`, `11/11` xUnit, `0` build warnings/errors |
 | `REQ-P1-007` | Redacted live ChatGPT Web E2E + background-only CUA UIA `INBOX_PENDING_OWNER_APPROVAL` check | `PASS` | [live-e2e-summary.json](evidence/phase-1/live-e2e-summary.json), [live-e2e-trace.jsonl](evidence/phase-1/live-e2e-trace.jsonl), [cua-e2e-uia-verification.json](evidence/phase-1/cua-e2e-uia-verification.json), [cua-e2e-audit.jsonl](evidence/phase-1/cua-e2e-audit.jsonl) | Live ChatGPT Web `list_projects`, `read_project_file`, `submit_task_inbox` (`GOV-E2E-2`) + CUA background UIA |
 | `REQ-P1-008` | Protected state untouched, `PHASE-PLAN.md` reconciled, 9-item acceptance package pushed | `PASS` | [PHASE-PLAN.md](../../docs/planning/PHASE-PLAN.md), [security-and-protected-state-log.txt](evidence/phase-1/security-and-protected-state-log.txt), [PHASE-1-COMPLETION-REPORT.md](PHASE-1-COMPLETION-REPORT.md) | `0` protected-path diffs, 9/9 acceptance items, single consolidated commit |
 
@@ -54,10 +55,10 @@ All automated suites ran sequentially from `C:\PROJECT\Governance` after the fin
 | `core-foundation.test.js` | `17` | `0` | `0` | `0` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt) |
 | `evidence-collector.test.js` | `13` | `0` | `0` | `0` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt) |
 | `mcp-gateway.test.js` | `11` | `0` | `0` | `0` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt) |
-| `mcp-http-adapter.test.js` | `10` | `0` | `0` | `0` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt) |
+| `mcp-http-adapter.test.js` | `12` | `0` | `0` | `0` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt) |
 | `desktop-bridge.test.js` | `4` | `0` | `0` | `0` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt) |
 | `installer-rollback.test.js` | `14` | `0` | `0` | `0` | [node-suites-log.txt](evidence/phase-1/node-suites-log.txt) |
-| **Total Sequential Node Suites (7/7)** | **`86`** | **`0`** | **`0`** | **`0`** | `ALL_7_NODE_SUITES_EXIT=0` |
+| **Total Sequential Node Suites (7/7)** | **`88`** | **`0`** | **`0`** | **`0`** | `ALL_7_NODE_SUITES_EXIT=0` |
 | `sdk-compat-harness.mjs` (`@modelcontextprotocol/sdk@1.25.2`) | `PASS` | `0` | `0` | `0` | [sdk-compat-harness-log.txt](evidence/phase-1/sdk-compat-harness-log.txt) |
 | `dotnet build -c Release` | `0` errors | `0` warnings | — | `0` | [dotnet-release-log.txt](evidence/phase-1/dotnet-release-log.txt) |
 | `dotnet test -c Release --no-build` | `11` | `0` | `0` | `0` | [dotnet-release-log.txt](evidence/phase-1/dotnet-release-log.txt) |
@@ -73,10 +74,16 @@ All automated suites ran sequentially from `C:\PROJECT\Governance` after the fin
   - `read_project_file` (`2026-12-23T09:49:22.350Z`): Initial `09:02:42.220Z` call returned `{}` in ChatGPT Web due to a known ChatGPT MCP response-parser quirk when serialized JSON inside `result.content[0].text` contains a `"content"` key. Resolved via `normalizeHttpToolPayload()` in `mcp-http-server.js` (renaming `content` → `fileText` for HTTP responses only, preserving `GOV-P1-3` stdio), and re-verified live on `docs/README.md` (`ok: true`, `truncated: false`, `responseBytes: 13527`, `isError: false`, `fileText` returned).
   - **`docs/README.md` Byte-Size Reconciliation (`13,297` vs `13,127`):** `C:\PROJECT\Governance\docs\README.md` is `13,297` UTF-8 bytes on disk (`fs.statSync().size === 13297`, `Buffer.byteLength === 13297`, `0` CRLF), which matches the live E2E `13,297`-byte report. An earlier `node -e` inspection printed `raw.length === 13127` (JavaScript UTF-16 code units); the `170`-byte difference is caused by multi-byte UTF-8 punctuation (`—`, `–`, `→`).
   - **OAuth & Tunnel Shutdown:** `mcp-oauth-state.dpapi.json` exists with `PROTECTED=True` and NTFS ACL restricted to `NT AUTHORITY\SYSTEM` and `LEGION15IAH7\nguye` (`Inherited=False`). Temporary Quick Tunnel and E2E server were shut down after evidence collection (`cloudflaredRunningCount: 0`).
-- **Background-Only CUA UIA Verification ([cua-e2e-uia-verification.json](evidence/phase-1/cua-e2e-uia-verification.json), [cua-e2e-audit.jsonl](evidence/phase-1/cua-e2e-audit.jsonl)):**
-  - Inspected installed `%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe` (`SHA-256: 65c6dff7b8fd74d3230c2dd16b19e1f94219dd202607fe96e691b9808e2d1d49`) pointed at isolated `--data-dir` `e2e-session` using `governance-cua-mcp-proxy.js --mode background-only` (PID `27020`, HWND `42010828`).
-  - Background-clicked `Tasks / Kanban` and observed `GOV-E2E-2`, `Verify live ChatGPT Web MCP E2E submission`, and `INBOX_PENDING_OWNER_APPROVAL` in the UIA tree, with `allTargetedRecordsSha256Verified: true`, `foregroundActivationCalls: 0`, and `ownerApprovalActionsClicked: 0`.
-- **Independent Reviewer Verdict (`research` subagent `6588cd85-6ab6-4c0f-9935-9fd5b00df20e`):** **`PASS`** with `0` material findings (and `4` non-blocking observations noted in Section 8).
+- **Background-Only CUA UIA Verification ([cua-e2e-uia-verification.json](evidence/phase-1/cua-e2e-uia-verification.json), [cua-e2e-audit.jsonl](evidence/phase-1/cua-e2e-audit.jsonl), [cua-e2e-postclick-uia-snapshot.json](evidence/phase-1/cua-e2e-postclick-uia-snapshot.json)):**
+  - Inspected installed `%LOCALAPPDATA%\Governance\v2\app\GovernanceV2Desktop.exe` (`SHA-256: 65c6dff7b8fd74d3230c2dd16b19e1f94219dd202607fe96e691b9808e2d1d49`) pointed at isolated `--data-dir` `e2e-session` using `governance-cua-mcp-proxy.js --mode background-only` (PID `26132`, HWND `287704982`).
+  - **Command Execution vs. Observed State vs. Verified Outcome (`GOV-P1-FINAL-REVIEW-REMEDIATION-01` Finding 3):**
+    1. *Pre-click Dashboard (`get_window_state`, `auditRequestId: 49599a60-e3a6-412d-a362-bb8d972d9f01`):* `CONFIRMED`, `verificationEvidenceRef`: [01-dashboard.png](evidence/phase-1/cua-screenshots/01-dashboard.png) (`SHA-256: 2b7a48f13694a70c9655f1e2f2d485b024bc117c293f3eb461ad0760857e5e30`).
+    2. *Command Execution (`click` on `Tasks / Kanban`, `auditRequestId: 237ba93c-f6e8-49ed-92db-a726bdd8aff2`):* Proxy classifies `click` `post_exec` as `UNVERIFIABLE` because `click` itself does not capture post-action state.
+    3. *Post-click Tasks / Kanban (`get_window_state`, `auditRequestId: 7d30649d-1966-4f6a-8164-dcb7e6260c96`):* `CONFIRMED`, `verificationEvidenceRef`: [02-tasks-inbox.png](evidence/phase-1/cua-screenshots/02-tasks-inbox.png) (`SHA-256: 1450d0b166bc2a83ebb1e1166f1fde7d9ebe7506c0be8a3b3fef511c0ef690a1`) and UIA snapshot [cua-e2e-postclick-uia-snapshot.json](evidence/phase-1/cua-e2e-postclick-uia-snapshot.json) (`SHA-256: 8632201c46ef65327a452f1aa2d710821efbc7d7c8dc2711f96273b20efabf44`), observing `GOV-E2E-2`, `Verify live ChatGPT Web MCP E2E submission`, and `INBOX_PENDING_OWNER_APPROVAL` with `allTargetedRecordsSha256Verified: true`, `foregroundActivationCalls: 0`, and `ownerApprovalActionsClicked: 0`.
+- **Remediation Summary (`GOV-P1-FINAL-REVIEW-REMEDIATION-01` on `4c3f07e`):**
+  - **Finding 1 (HIGH — OAuth `aud` Enforcement):** `oauth-store.js` `verifyAccessToken()` now rejects both missing and mismatched `aud` fail-closed (`INVALID_AUDIENCE`) whenever `expectedAudience` is set; `mcp-http-server.js` defaults `resource` to `${issuer}/mcp` across `/oauth/authorize` and `/oauth/token` (`authorization_code` and `refresh_token`) and passes `expectedAudience` on `GET /mcp`. Verified by `Test 11` in `mcp-http-adapter.test.js`.
+  - **Finding 2 (MEDIUM — Tunnel Token CLI Exposure):** `https-tunnel-supervisor.js` removes `--token` from `buildArgs()` completely, delivers `tunnelToken` solely via child `env.TUNNEL_TOKEN` (or `--token-file` when `tunnelTokenFile` is provided), redacts `tunnelToken` from health/error outputs, and preserves Quick Tunnel. Verified by `Test 12` in `mcp-http-adapter.test.js`.
+  - **Finding 3 (MEDIUM — CUA Evidence Reconciliation):** Re-ran background CUA verification with linked `verificationEvidenceRef` screenshots (`01-dashboard.png`, `02-tasks-inbox.png`), SHA-256 hashes, and explicit separation of `click` (`UNVERIFIABLE`) from corroborated post-click `get_window_state` (`CONFIRMED`).
 
 ---
 
@@ -137,10 +144,9 @@ All automated suites ran sequentially from `C:\PROJECT\Governance` after the fin
 1. **Ephemeral Quick Tunnel URLs:** Live `*.trycloudflare.com` URLs are ephemeral and intended for dev/E2E verification; the E2E tunnel was shut down after verification (`cloudflaredRunningCount: 0`). Production long-lived use requires a Named Cloudflare Tunnel or equivalent stable HTTPS endpoint.
 2. **Mocked DPAPI/ACL in Unit Matrix vs. Win32 Integration:** Most cases in `mcp-http-adapter.test.js` and `sdk-compat-harness.mjs` use in-memory `dpapiOps`/`aclOps` mocks for speed/isolation; real Windows DPAPI + NTFS ACL enforcement is verified by the dedicated Win32 test in `mcp-http-adapter.test.js` and live `e2e-session/mcp-oauth-state.dpapi.json`.
 3. **Non-Blocking Reviewer Observations:**
-   - `node-suites-log.txt` and `dotnet-release-log.txt` contain mixed UTF-8 / UTF-16LE encoding from PowerShell `Tee-Object`.
+   - `node-suites-log.txt` and `dotnet-release-log.txt` were rewritten as clean UTF-8 without BOM in Remediation-01.
    - `live-e2e-trace.jsonl` line 1 retains an early `2026-12-22` pre-fix `tunnel_ready` URL (`website-terms`), superseded by subsequent `*.trycloudflare.com` runs.
-   - `GET /mcp` calls `verifyAccessToken(tokenStr)` without `{ expectedAudience }` (it always returns `405` or `401` with no data exposure).
-   - `cua-e2e-uia-verification.json` recorded `observedSubmissionSource: false` because the Tasks card UIA text displays `GOV-E2E-2`, title, and `INBOX_PENDING_OWNER_APPROVAL` while `submissionSource` is stored and verified in `inbox.json` and `audit.jsonl`.
+   - `cua-e2e-uia-verification.json` (`cua-e2e-postclick-uia-snapshot.json`) shows `GOV-E2E-2`, title, and `INBOX_PENDING_OWNER_APPROVAL` in the Tasks card UIA text while `submissionSource` is stored and verified in `inbox.json` and `audit.jsonl`.
 
 ---
 
