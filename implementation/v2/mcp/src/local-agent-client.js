@@ -271,6 +271,7 @@ function createLocalAgentClient(core, options = {}) {
   let recoveryTimer = null;
   let inFlightRunPromise = null;
   let inFlightRecoveryPromise = null;
+  let pendingRecoveryRetry = false;
   let recoveryActive = false;
   let recoveryAttemptCount = 0;
   let nextRecoveryRetryAtUtc = null;
@@ -372,7 +373,12 @@ function createLocalAgentClient(core, options = {}) {
   }
 
   function schedulePersistenceRecovery() {
-    if (stopped || recoveryTimer || inFlightRecoveryPromise) return;
+    if (stopped || recoveryTimer) return;
+    if (inFlightRecoveryPromise) {
+      pendingRecoveryRetry = true;
+      return;
+    }
+    pendingRecoveryRetry = false;
     clearNormalTimer();
     const delay = computeBackoffMs(recoveryAttemptCount + 1, {
       baseMs: persistenceRecoveryBaseMs,
@@ -397,11 +403,10 @@ function createLocalAgentClient(core, options = {}) {
     quotaPersistenceHealthy = false;
     quotaCooldownDurable = false;
     clearNormalTimer();
+    if (stopped) return;
     const msg = err && err.message ? err.message : 'Quota state persistence unavailable.';
     transitionState('QUOTA_PERSISTENCE_DEGRADED', msg);
-    if (!stopped) {
-      schedulePersistenceRecovery();
-    }
+    schedulePersistenceRecovery();
   }
 
   function verifyQuotaStorageReady() {
@@ -570,7 +575,9 @@ function createLocalAgentClient(core, options = {}) {
     quotaRetryAtUtc = new Date(quotaBlockedUntilMs).toISOString();
     try {
       persistQuotaState(quotaBlockedUntilMs, quotaRetryAtUtc);
-      transitionState('QUOTA_DEGRADED', message);
+      if (!stopped) {
+        transitionState('QUOTA_DEGRADED', message);
+      }
       return { persisted: true, delayMs: safeDelay };
     } catch (persistErr) {
       enterPersistenceDegraded(persistErr);
@@ -1021,7 +1028,6 @@ function createLocalAgentClient(core, options = {}) {
           return { ok: true, recovered: true, state: 'QUOTA_DEGRADED' };
         }
       } catch (storageErr) {
-        inFlightRecoveryPromise = null;
         enterPersistenceDegraded(storageErr);
         return { ok: false, recovered: false, error: lastError };
       }
@@ -1076,6 +1082,11 @@ function createLocalAgentClient(core, options = {}) {
       }
     })().finally(() => {
       inFlightRecoveryPromise = null;
+      const shouldRetry = pendingRecoveryRetry || (!stopped && (!quotaPersistenceHealthy || state === 'QUOTA_PERSISTENCE_DEGRADED'));
+      pendingRecoveryRetry = false;
+      if (shouldRetry && !stopped && !recoveryTimer) {
+        schedulePersistenceRecovery();
+      }
     });
 
     return inFlightRecoveryPromise;
@@ -1084,6 +1095,7 @@ function createLocalAgentClient(core, options = {}) {
   async function start() {
     if (running) return getStatus();
     stopped = false;
+    pendingRecoveryRetry = false;
     clearRecoveryTimer();
     recoveryAttemptCount = 0;
     running = true;
@@ -1126,6 +1138,7 @@ function createLocalAgentClient(core, options = {}) {
 
   function stop() {
     stopped = true;
+    pendingRecoveryRetry = false;
     running = false;
     clearNormalTimer();
     clearRecoveryTimer();

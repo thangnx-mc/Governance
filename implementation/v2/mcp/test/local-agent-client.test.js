@@ -1031,3 +1031,318 @@ test('11. Autonomous Recovery Scenario E: Exclusive timers and concurrency guard
   assert.equal(core.store.readCollection('inbox').submissions.length, 1);
   agent.stop();
 });
+
+test('12. Reentrancy Scenario F: Bootstrap recovery hitting 429 + persistence failure schedules deferred recovery timer and honors stop()', async (t) => {
+  const tmpRoot = workspace.makeTmpDir('reentrancy-f-', t);
+  const { core, dataDir } = makeTestCore(tmpRoot);
+  const quotaPath = path.join(dataDir, DEFAULT_QUOTA_STATE_FILE_NAME);
+
+  let simNow = 1_708_000_000_000;
+  let storageBroken = true;
+  let failPersistOnly = false;
+  let return429OnBootstrap = true;
+  const counts = { heartbeat: 0, syncMetadata: 0, claim: 0, inbox: 0 };
+  const scheduler = createFakeScheduler(() => simNow);
+
+  const storageOps = {
+    writeJsonAtomic: (filePath, data) => {
+      if (storageBroken || (failPersistOnly && !filePath.includes('.probe.'))) {
+        const e = new Error('quota persist denied');
+        e.code = 'EACCES';
+        throw e;
+      }
+      return writeJsonAtomic(filePath, data);
+    },
+    readFileSync: fs.readFileSync,
+    existsSync: fs.existsSync,
+    unlinkSync: fs.unlinkSync,
+  };
+
+  const agent = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_reentrancy_f',
+    nowMsFn: () => simNow,
+    randomFn: () => 0,
+    activePollIntervalMs: 1000,
+    persistenceRecoveryBaseMs: 500,
+    persistenceRecoveryMaxMs: 4000,
+    setTimeoutFn: scheduler.setTimeoutFn,
+    clearTimeoutFn: scheduler.clearTimeoutFn,
+    quotaStateFilePath: quotaPath,
+    quotaStorageOps: storageOps,
+    fetchFn: async (url) => {
+      if (url.endsWith('/agent/heartbeat')) {
+        counts.heartbeat += 1;
+        if (return429OnBootstrap) {
+          failPersistOnly = true;
+          return new Response(
+            JSON.stringify({ ok: false, code: 'QUOTA_EXHAUSTED' }),
+            { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith('/agent/sync-metadata')) {
+        counts.syncMetadata += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith('/agent/requests/claim')) {
+        counts.claim += 1;
+        return new Response(JSON.stringify({ ok: true, hasPendingInbox: false, claimed: null }), { status: 200 });
+      }
+      if (url.endsWith('/agent/inbox?onlyUnsynced=1')) {
+        counts.inbox += 1;
+        return new Response(JSON.stringify({ ok: true, items: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  // 1. Start with storage unavailable -> QUOTA_PERSISTENCE_DEGRADED, 0 HTTP calls
+  const stInit = await agent.start();
+  assert.equal(stInit.state, 'QUOTA_PERSISTENCE_DEGRADED');
+  assert.equal(stInit.running, false);
+  assert.equal(stInit.online, false);
+  assert.equal(scheduler.activeCount(), 1);
+  assert.equal(counts.heartbeat, 0);
+
+  // 2. Restore storage readiness, but during bootstrap sendHeartbeat() return 429 and fail persistQuotaState()
+  storageBroken = false;
+  simNow += 500;
+  await scheduler.fireNext();
+
+  // Critical Scenario F assertion: deferred recovery timer MUST be scheduled after recovery promise settles!
+  const stSecondFail = agent.getStatus();
+  assert.equal(stSecondFail.state, 'QUOTA_PERSISTENCE_DEGRADED');
+  assert.equal(stSecondFail.running, false);
+  assert.equal(stSecondFail.online, false);
+  assert.equal(stSecondFail.quotaPersistenceHealthy, false);
+  assert.equal(stSecondFail.quotaCooldownDurable, false);
+  assert.equal(stSecondFail.quotaPersistenceRecovery.active, true);
+  assert.equal(scheduler.activeCount(), 1, 'Deferred recovery timer must be scheduled after second persistence failure');
+  assert.equal(scheduler.maxConcurrentTimers(), 1, 'Normal polling timer must never coexist with recovery timer');
+  assert.equal(counts.heartbeat, 1);
+
+  // 3. Restore storage without manual start()/runOnce() -> reconciles 3600s cooldown with 0 cloud requests
+  failPersistOnly = false;
+  return429OnBootstrap = false;
+  simNow += 500;
+  await scheduler.fireNext();
+
+  const stReconciled = agent.getStatus();
+  assert.equal(stReconciled.state, 'QUOTA_DEGRADED');
+  assert.equal(stReconciled.running, true);
+  assert.equal(stReconciled.online, false);
+  assert.equal(stReconciled.quotaCooldownDurable, true);
+  assert.equal(counts.heartbeat, 1, 'Zero cloud requests before Retry-After expiry');
+  assert.equal(fs.existsSync(quotaPath), true);
+  const persisted = JSON.parse(fs.readFileSync(quotaPath, 'utf8'));
+  assert.equal(persisted.quotaBlockedUntilMs, 1_708_000_000_500 + 3_600_000);
+
+  // 4. Advance clock past expiry and fire poll timer -> completes bootstrap and resumes ONLINE
+  simNow = persisted.quotaBlockedUntilMs + 1;
+  await scheduler.fireNext();
+
+  const stOnline = agent.getStatus();
+  assert.equal(stOnline.state, 'ONLINE');
+  assert.equal(stOnline.running, true);
+  assert.equal(stOnline.online, true);
+  assert.equal(fs.existsSync(quotaPath), false);
+  assert.equal(counts.heartbeat, 1);
+  assert.equal(counts.claim, 1);
+  assert.equal(counts.syncMetadata, 1);
+  assert.equal(counts.inbox, 1);
+  agent.stop();
+  assert.equal(scheduler.activeCount(), 0);
+
+  // 5. Sub-check: stop() during the deferred-retry window prevents any deferred recovery timer from being scheduled
+  let resolveSlowFetch;
+  const slowFetchGate = new Promise((resolve) => { resolveSlowFetch = resolve; });
+  let stopTestStorageBroken = true;
+  let stopTestFailPersist = false;
+  let stopTestHttpCalls = 0;
+  const stopScheduler = createFakeScheduler(() => simNow);
+
+  const agentStopWindow = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_reentrancy_stop',
+    nowMsFn: () => simNow,
+    randomFn: () => 0,
+    persistenceRecoveryBaseMs: 500,
+    setTimeoutFn: stopScheduler.setTimeoutFn,
+    clearTimeoutFn: stopScheduler.clearTimeoutFn,
+    quotaStateFilePath: quotaPath,
+    quotaStorageOps: {
+      writeJsonAtomic: (filePath, data) => {
+        if (stopTestStorageBroken || (stopTestFailPersist && !filePath.includes('.probe.'))) {
+          const e = new Error('persist denied');
+          e.code = 'EACCES';
+          throw e;
+        }
+        return writeJsonAtomic(filePath, data);
+      },
+      readFileSync: fs.readFileSync,
+      existsSync: fs.existsSync,
+      unlinkSync: fs.unlinkSync,
+    },
+    fetchFn: async () => {
+      stopTestHttpCalls += 1;
+      await slowFetchGate;
+      stopTestFailPersist = true;
+      return new Response(
+        JSON.stringify({ ok: false, code: 'QUOTA_EXHAUSTED' }),
+        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
+      );
+    },
+  });
+
+  await agentStopWindow.start();
+  stopTestStorageBroken = false;
+  simNow += 500;
+  const recoveryInFlight = stopScheduler.fireNext();
+  // Yield a microtask so sendHeartbeat() is in flight inside attemptPersistenceRecovery()
+  await Promise.resolve();
+  await Promise.resolve();
+  agentStopWindow.stop();
+  resolveSlowFetch();
+  await recoveryInFlight;
+
+  assert.equal(agentStopWindow.getStatus().state, 'STOPPED');
+  assert.equal(agentStopWindow.isRunning, false);
+  assert.equal(stopScheduler.activeCount(), 0, 'stop() during deferred-retry window must prevent deferred timer scheduling');
+  assert.equal(stopTestHttpCalls, 1);
+});
+
+test('13. Reentrancy Scenario G: Normal polling after recovery hitting 429 + persistence failure schedules recovery and resumes after expiry', async (t) => {
+  const tmpRoot = workspace.makeTmpDir('reentrancy-g-', t);
+  const { core, dataDir } = makeTestCore(tmpRoot);
+  const quotaPath = path.join(dataDir, DEFAULT_QUOTA_STATE_FILE_NAME);
+
+  let simNow = 1_709_000_000_000;
+  let storageBroken = true;
+  let failPersistOnly = false;
+  let return429OnClaim = true;
+  const counts = { heartbeat: 0, claim: 0, syncMetadata: 0, inbox: 0 };
+  const scheduler = createFakeScheduler(() => simNow);
+
+  // Seed an active cooldown before starting with storageBroken = true
+  writeJsonAtomic(quotaPath, {
+    schemaVersion: 1,
+    quotaBlockedUntilMs: simNow + 5_000,
+    quotaRetryAtUtc: new Date(simNow + 5_000).toISOString(),
+    updatedAtUtc: new Date(simNow).toISOString(),
+  });
+
+  const agent = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_reentrancy_g',
+    nowMsFn: () => simNow,
+    randomFn: () => 0,
+    activePollIntervalMs: 1000,
+    persistenceRecoveryBaseMs: 500,
+    persistenceRecoveryMaxMs: 4000,
+    setTimeoutFn: scheduler.setTimeoutFn,
+    clearTimeoutFn: scheduler.clearTimeoutFn,
+    quotaStateFilePath: quotaPath,
+    quotaStorageOps: {
+      writeJsonAtomic: (filePath, data) => {
+        if (storageBroken || (failPersistOnly && !filePath.includes('.probe.'))) {
+          const e = new Error('disk full');
+          e.code = 'ENOSPC';
+          throw e;
+        }
+        return writeJsonAtomic(filePath, data);
+      },
+      readFileSync: (filePath, enc) => {
+        if (storageBroken) {
+          const e = new Error('read denied');
+          e.code = 'EACCES';
+          throw e;
+        }
+        return fs.readFileSync(filePath, enc);
+      },
+      existsSync: fs.existsSync,
+      unlinkSync: fs.unlinkSync,
+    },
+    fetchFn: async (url) => {
+      if (url.endsWith('/agent/heartbeat')) {
+        counts.heartbeat += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith('/agent/sync-metadata')) {
+        counts.syncMetadata += 1;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith('/agent/requests/claim')) {
+        counts.claim += 1;
+        if (return429OnClaim) {
+          failPersistOnly = true;
+          return new Response(
+            JSON.stringify({ ok: false, code: 'QUOTA_EXHAUSTED' }),
+            { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
+          );
+        }
+        return new Response(JSON.stringify({ ok: true, hasPendingInbox: false, claimed: null }), { status: 200 });
+      }
+      if (url.endsWith('/agent/inbox?onlyUnsynced=1')) {
+        counts.inbox += 1;
+        return new Response(JSON.stringify({ ok: true, items: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  // 1. Start with active cooldown + storage unavailable -> QUOTA_PERSISTENCE_DEGRADED
+  const stInit = await agent.start();
+  assert.equal(stInit.state, 'QUOTA_PERSISTENCE_DEGRADED');
+  assert.equal(stInit.running, false);
+  assert.equal(counts.claim, 0);
+
+  // 2. Restore storage -> recovery reconciles initial 5s cooldown (QUOTA_DEGRADED, 0 cloud calls)
+  storageBroken = false;
+  simNow += 500;
+  await scheduler.fireNext();
+  assert.equal(agent.getStatus().state, 'QUOTA_DEGRADED');
+  assert.equal(agent.getStatus().quotaCooldownDurable, true);
+  assert.equal(agent.getStatus().running, true);
+  assert.equal(counts.claim, 0);
+
+  // 3. Advance past initial cooldown expiry -> poll timer fires, claim returns 429, and persist fails (ENOSPC)
+  simNow = 1_709_000_005_001;
+  await scheduler.fireNext();
+  assert.equal(counts.claim, 1);
+  assert.equal(agent.getStatus().state, 'QUOTA_PERSISTENCE_DEGRADED');
+  assert.equal(agent.getStatus().running, false);
+  assert.equal(agent.getStatus().online, false);
+  assert.equal(agent.getStatus().quotaPersistenceHealthy, false);
+  assert.equal(agent.getStatus().quotaPersistenceRecovery.active, true);
+  assert.equal(scheduler.activeCount(), 1, 'Recovery timer must be scheduled after 429 persistence failure');
+  assert.equal(scheduler.maxConcurrentTimers(), 1);
+
+  // 4. Restore storage without manual calls -> recovery reconciles second 3600s cooldown with 0 cloud calls
+  failPersistOnly = false;
+  return429OnClaim = false;
+  simNow += 500;
+  await scheduler.fireNext();
+  assert.equal(agent.getStatus().state, 'QUOTA_DEGRADED');
+  assert.equal(agent.getStatus().running, true);
+  assert.equal(agent.getStatus().online, false);
+  assert.equal(agent.getStatus().quotaCooldownDurable, true);
+  assert.equal(counts.claim, 1, 'Zero cloud requests before second cooldown expiry');
+  const secondPersisted = JSON.parse(fs.readFileSync(quotaPath, 'utf8'));
+  assert.equal(secondPersisted.quotaBlockedUntilMs, 1_709_000_005_001 + 3_600_000);
+
+  // 5. Advance clock past second cooldown expiry -> resumes ONLINE cleanly
+  simNow = secondPersisted.quotaBlockedUntilMs + 1;
+  await scheduler.fireNext();
+  assert.equal(agent.getStatus().state, 'ONLINE');
+  assert.equal(agent.getStatus().running, true);
+  assert.equal(agent.getStatus().online, true);
+  assert.equal(fs.existsSync(quotaPath), false);
+  assert.equal(counts.claim, 2);
+  assert.equal(counts.heartbeat, 0);
+  assert.equal(counts.syncMetadata, 2);
+  assert.equal(counts.inbox, 1);
+  agent.stop();
+  assert.equal(scheduler.activeCount(), 0);
+});
