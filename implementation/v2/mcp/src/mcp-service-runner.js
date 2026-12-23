@@ -386,6 +386,7 @@ function createMcpServiceRunner(options = {}) {
           agentId: options.cloudAgentId,
           tokenFilePath: options.cloudTokenFilePath,
           tokenProvider: options.cloudTokenProvider,
+          quotaStateFilePath: options.cloudQuotaStateFilePath,
           fetchFn: options.cloudFetchFn,
           nowMsFn: options.nowMsFn,
           allowInsecureLoopbackForTest: options.allowInsecureLoopbackForTest === true,

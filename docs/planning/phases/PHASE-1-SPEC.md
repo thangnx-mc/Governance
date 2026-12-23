@@ -3,7 +3,7 @@
 ## 1. Identity, Authority, Scope & Excluded Scope
 
 - **Phase ID & Title:** `Phase 1` — Core & Desktop MVP Completion (including `GOV-P1-4` Free-Tier Cloud MCP Connectivity & `P1` Exit Closure)
-- **Status:** **`OPEN / NOT COMPLETE — IMPLEMENTATION COMPLETE / AUTOMATED VERIFICATION PASSED (111/111 NODE, 11/11 .NET) / DEPLOYMENT VERIFIED: BLOCKED ON OWNER / RUNTIME VERIFIED: BLOCKED ON OWNER / OWNER ACCEPTED: PENDING`** *(Foundation `GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` accepted; `GOV-P1-0` closed via `DEC-020`; `Phase 1` execution authorized via `DEC-021`; Cloudflare Free serverless architecture & runtime acceptance gate reconciled via `DEC-022`; `FINDING-P1-RETRY-AFTER-01` resolved & automated verified)*
+- **Status:** **`OPEN / NOT COMPLETE — IMPLEMENTATION COMPLETE / AUTOMATED VERIFICATION PASSED (113/113 NODE, 11/11 .NET) / DEPLOYMENT VERIFIED: BLOCKED ON OWNER / RUNTIME VERIFIED: BLOCKED ON OWNER / OWNER ACCEPTED: PENDING`** *(Foundation `GOV-P1-1..3`, `GOV-CUA-INTEGRATION-01`, `GOV-P1-5` accepted; `GOV-P1-0` closed via `DEC-020`; `Phase 1` execution authorized via `DEC-021`; Cloudflare Free serverless architecture & runtime acceptance gate reconciled via `DEC-022`; `FINDING-P1-RETRY-AFTER-01` & post-implementation remediation `GOV-P1-POSTIMPLEMENTATION-REMEDIATION-01` automated verified)*
 - **Last Updated:** `2026-12-23`
 - **Specification Audit Baseline:** `41529b1f0422f8ef46c271c7c87b35136d781319` *(previous audit baseline `765983719cd628dac672bb49959789366e2c384f`; cloud migration baseline `5627515ee0c4755e43ec969f8ed4f93133479418`; final spec consistency baseline `faa8413993b264563252f003264e3c0e1f2e94b3`)*
 - **Purpose:** Complete `Phase 1` (`P1`) by delivering a fully operational Governance MCP integration on **Cloudflare Workers Free + Cloudflare D1 Free + `workers.dev` + Outbound-Only Windows Local Agent (`$0/month`)**, resolving `FINDING-P1-RETRY-AFTER-01`, passing all live runtime acceptance gates (`GATE-P1-A`–`GATE-P1-G`, including live ChatGPT Web execution across all 9 tools and a 24–72h Free-tier soak), and closing `P1` Exit Review with explicit Owner acceptance.
@@ -11,7 +11,7 @@
 - **Included Scope (Internal Work Packages):**
   - **`WP-1.1` (`GOV-P1-4` Free-Tier Cloud MCP Endpoint & Outbound-Only Local Agent):** Cloudflare Workers Free + D1 Free (`implementation/v2/mcp-cloud/`) serving Streamable HTTP `/mcp` over `*.workers.dev`, paired with the outbound-only Windows Local Agent (`implementation/v2/mcp/src/local-agent-client.js`) integrated into `mcp-service-runner.js` and `mcp-health.js` (`LOCAL_AGENT_ONLINE`). *(Historical/Fallback: `mcp-http-server.js` + `https-tunnel-supervisor.js` loopback/tunnel implementation is preserved as local-fallback only and is NOT a mandatory primary public MCP deliverable.)*
   - **`WP-1.2` (Core-Centric Authentication, Permissions & Security Enforcement):** D1-backed `OAuth 2.1 + PKCE` (`S256`) with mandatory `aud`, `gov_oauth_sid` consent cookie + CSRF + CSP `form-action`, `Origin`/`Host`/Fetch Metadata guard (`origin-guard-web.js`), Local Agent DPAPI `CurrentUser` + `CurrentUser + SYSTEM` NTFS ACL bearer token, separated read-only (`8` tools) vs. constrained write-only (`submit_task_inbox`) permissions, path jail, `ADR-011` server-owned fields, replay/rate limits, `25s`/`30s` `TOOL_TIMEOUT`, D1 atomic claiming, and `429 Retry-After` remediation (`FINDING-P1-RETRY-AFTER-01`).
-  - **`WP-1.3` (Automated Testing, Live 9-Tool ChatGPT Web E2E, Offline/Recovery, CUA UIA & 24–72h Soak):** All `11` sequential Node regression suites (`109/109`+ tests) + `FINDING-P1-RETRY-AFTER-01` tests, `@modelcontextprotocol/sdk@1.25.2` compatibility, `.NET 10` Release build + xUnit (`11/11`+), live Cloudflare Free deployment (`GATE-P1-A`), live ChatGPT Web E2E recording all 9 individual tool results (`GATE-P1-B`), Local Agent sync & background-only CUA UIA verification (`GATE-P1-C`), offline/recovery test (`GATE-P1-D`), and 24–72h Free-tier soak (`GATE-P1-F`).
+  - **`WP-1.3` (Automated Testing, Live 9-Tool ChatGPT Web E2E, Offline/Recovery, CUA UIA & 24–72h Soak):** All `12` sequential Node regression suites (`113/113` tests, including `FINDING-P1-RETRY-AFTER-01`, restart-persisted quota cooldown, and `runOnce()` concurrency guard), `@modelcontextprotocol/sdk@1.25.2` compatibility, `.NET 10` Release build + xUnit (`11/11`), live Cloudflare Free deployment (`GATE-P1-A`), live ChatGPT Web E2E recording all 9 individual tool results (`GATE-P1-B`), Local Agent sync & background-only CUA UIA verification (`GATE-P1-C`), offline/recovery test (`GATE-P1-D`), and 24–72h Free-tier soak (`GATE-P1-F`).
   - **`WP-1.4` (`P1` Exit Closure & Acceptance Package):** Reconcile `PHASE-PLAN.md` `P1` Exit Checklist, verify protected state untouched, and deliver final `reports/p1/PHASE-1-COMPLETION-REPORT.md` for Independent Architect Review and explicit Owner acceptance (`GATE-P1-G`).
 - **Explicitly Excluded Scope:**
   - Any `Phase 2` work (`GOV-P1-5-FAST-STARTUP`, `GOV-P2-1..7`, `ADR-017` runtime `Orchestrator + Executor`, Hermes/LLM/GGUF downloads) — **`ON HOLD`** (`DEC-013`).
@@ -25,7 +25,7 @@
   - `implementation/v2/core/src/evidence-collector.js` (`GOV-P1-2`, `36c5717`, `OWNER APPROVED`).
   - `implementation/v2/mcp/src/mcp-gateway.js` & `mcp-stdio-server.js` (`GOV-P1-3`, `5b0e74c`, `OWNER APPROVED`) — stdio constants (`2024-11-05`, `2025-03-26`, `2025-06-18`) and behavior MUST remain unchanged; reused locally by `local-agent-client.js`.
   - `implementation/v2/mcp-cloud/` (`src/worker.js`, `src/oauth-d1.js`, `src/origin-guard-web.js`, `src/cloud-inbox.js`, `src/local-agent-api.js`, `src/crypto-web.js`, `migrations/0001_initial.sql`, `wrangler.toml`) — authoritative Cloudflare Workers Free + D1 Free remote MCP endpoint (`IMPLEMENTATION COMPLETE`, `DEPLOYMENT VERIFIED: BLOCKED`).
-  - `implementation/v2/mcp/src/local-agent-client.js`, `mcp-service-runner.js`, `mcp-health.js` — outbound-only Windows Local Agent integrated into service lifecycle (`IMPLEMENTATION COMPLETE`, `1` open finding `FINDING-P1-RETRY-AFTER-01`).
+  - `implementation/v2/mcp/src/local-agent-client.js`, `mcp-service-runner.js`, `mcp-health.js` — outbound-only Windows Local Agent integrated into service lifecycle (`IMPLEMENTATION COMPLETE`, `FINDING-P1-RETRY-AFTER-01` `RESOLVED — AUTOMATED VERIFIED`, restart-persisted quota cooldown & `runOnce()` concurrency guard verified).
   - `implementation/v2/mcp/src/mcp-http-server.js` & `https-tunnel-supervisor.js` — historical/local-fallback loopback HTTP + tunnel adapter (not required for public cloud MCP).
   - `implementation/v2/desktop/bridge/core-desktop-bridge.js` & `Governance.V2.Desktop` (`GOV-P1-5`, `ac48638`, `DEC-016`).
   - `implementation/v2/cua-prototype/src/governance-cua-mcp-proxy.js` (`GOV-CUA-INTEGRATION-01`, `04e0a5b`, `DEC-008` / `ADR-012`).
@@ -145,12 +145,12 @@ The authoritative `Phase 1` (`GOV-P1-4`) public MCP architecture uses **FREE-TIE
 ### `REQ-P1-006` — Automated Unit, Integration, SDK, Regression & Release Build Verification (`WP-1.3`)
 - **Requirement ID:** `REQ-P1-006`
 - **Mapped Gates:** `GATE-P1-C`, `GATE-P1-D`, `GATE-P1-E`, `GATE-P1-F`
-- **Statement:** Execute and pass all `11` sequential Node regression suites (`109/109`+ tests, including new `FINDING-P1-RETRY-AFTER-01` tests), `@modelcontextprotocol/sdk@1.25.2` compatibility, `.NET 10` Release build, and `.NET 10` xUnit (`11/11`+) inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`.
+- **Statement:** Execute and pass all `12` sequential Node regression suites (`113/113` tests, including `FINDING-P1-RETRY-AFTER-01`, restart-persisted quota cooldown, and `runOnce()` concurrency guard tests), `@modelcontextprotocol/sdk@1.25.2` compatibility, `.NET 10` Release build, and `.NET 10` xUnit (`11/11`) inside `%LOCALAPPDATA%\Governance\v2\test-workspace\gov-p1-5\`.
 - **Implementation Location:** `implementation/v2/mcp-cloud/test/`, `implementation/v2/mcp/test/`, `implementation/v2/desktop/test/`, `implementation/v2/desktop/tests/`, `implementation/v2/core/test/`, `implementation/v2/cua-prototype/test/`.
 - **Dependencies:** `REQ-P1-001`–`REQ-P1-005`.
 - **Required Behavior:** Confine all Node test temp artifacts via `controlled-workspace.js`; pass every suite with exit code `0` after the final code edit.
 - **Verification & Evidence:** Exact command logs and pass counts in `reports/p1/PHASE-1-COMPLETION-REPORT.md` & `GOV-MCP-FREE-CLOUD-MIGRATION-REMEDIATION-02.md`.
-- **Current Status:** `AUTOMATED VERIFICATION PASSED` on `5627515` (`109/109` Node, `11/11` xUnit); re-run required after `FINDING-P1-RETRY-AFTER-01` code fix.
+- **Current Status:** `AUTOMATED VERIFICATION PASSED` (`113/113` Node across `12` suites, `11/11` `.NET 10` xUnit; `FINDING-P1-RETRY-AFTER-01` & post-implementation remediation `GOV-P1-POSTIMPLEMENTATION-REMEDIATION-01` verified).
 
 ### `REQ-P1-007` — Live Cloud Deployment, 9-Tool ChatGPT Web E2E, Offline/Recovery, CUA UIA & 24–72h Soak (`WP-1.3`)
 - **Requirement ID:** `REQ-P1-007`
@@ -220,16 +220,16 @@ Execution MUST stop and escalate if any of the following occurs:
 | `REQ-P1-003` | `worker.js`, `local-agent-api.js`, `local-agent-client.js` | `GATE-P1-B`, `E` | Scope/allowlist negative tests + live 9-tool ChatGPT invocations | Test logs + 9-tool ChatGPT trace | `IMPLEMENTATION COMPLETE` / `RUNTIME BLOCKED` |
 | `REQ-P1-004` | `cloud-inbox.js`, `local-agent-api.js`, `mcp-gateway.js` | `GATE-P1-C`, `E` | Path-jail, `ADR-011`, atomic claim, `409` conflict tests + live CUA/inbox | Test logs + `inbox.json` + CUA audit | `IMPLEMENTATION COMPLETE` / `RUNTIME BLOCKED` |
 | `REQ-P1-005` | `mcp-service-runner.js`, `mcp-health.js`, `local-agent-client.js`, `worker.js` | `GATE-P1-A`, `C`, `D`, `E`, `F` | `local-agent-service-integration.test.js` + `mcp-cloud-nine-tools-and-security.test.js` + 24–72h soak | Integration/budget/`Retry-After` logs + soak telemetry | `AUTOMATED VERIFICATION PASSED` / `RUNTIME BLOCKED` |
-| `REQ-P1-006` | All 12 Node suites + `.NET 10` Release xUnit | `GATE-P1-C`, `D`, `E`, `F` | Sequential `node --test` + `dotnet test -c Release` in controlled workspace | Full suite logs (`111/111` Node, `11/11` xUnit) | `AUTOMATED VERIFICATION PASSED` |
+| `REQ-P1-006` | All 12 Node suites + `.NET 10` Release xUnit | `GATE-P1-C`, `D`, `E`, `F` | Sequential `node --test` + `dotnet test -c Release` in controlled workspace | Full suite logs (`113/113` Node, `11/11` xUnit) | `AUTOMATED VERIFICATION PASSED` |
 | `REQ-P1-007` | Live `*.workers.dev` + ChatGPT Web + Local Agent + CUA | `GATE-P1-A`–`F` | Live deploy + 9-tool ChatGPT Web + offline/recovery + CUA UIA + 24–72h soak | Redacted 9-tool trace, CUA audit, soak report | `BLOCKED` (pending `GATE-P1-A` & Owner pairing) |
 | `REQ-P1-008` | `PHASE-PLAN.md`, `DECISION-LOG.md`, `PHASE-1-COMPLETION-REPORT.md` | `GATE-P1-G` | Protected-state check, link audit, Architect Review, Owner sign-off | Updated completion report + `DEC-0xx` | `BLOCKED / PENDING` |
 
 ### 6.2 Formal Phase Exit & Closure Distinction (`DEC-022` Status Semantics)
 
 These seven states are **strictly distinct and non-interchangeable**:
-1. **`IMPLEMENTATION COMPLETE`:** Code implementation is complete (currently **satisfied** for `mcp-cloud/` and `local-agent-client.js`, with `1` open finding `FINDING-P1-RETRY-AFTER-01`).
-2. **`AUTOMATED VERIFICATION PASSED`:** Recorded automated unit, integration, SDK, and regression suites pass (`109/109` Node, `11/11` `.NET 10` xUnit).
-3. **`INDEPENDENT REVIEW PASSED`:** Independent reviewer/architect verified committed code/evidence (`PASS` on `5627515`, subject to resolving `FINDING-P1-RETRY-AFTER-01` and runtime gates).
+1. **`IMPLEMENTATION COMPLETE`:** Code implementation is complete (currently **satisfied** for `mcp-cloud/` and `local-agent-client.js`, with `FINDING-P1-RETRY-AFTER-01` and post-implementation remediation `GOV-P1-POSTIMPLEMENTATION-REMEDIATION-01` implemented).
+2. **`AUTOMATED VERIFICATION PASSED`:** Recorded automated unit, integration, SDK, and regression suites pass (`113/113` across `12` sequential Node suites, `11/11` `.NET 10` xUnit).
+3. **`INDEPENDENT REVIEW PASSED`:** Independent reviewer/architect verified committed code/evidence (`PASS` on `5627515` and `413b1c3`, with `GOV-P1-POSTIMPLEMENTATION-REMEDIATION-01` pending independent review; runtime gates remain `BLOCKED ON OWNER`).
 4. **`DEPLOYMENT VERIFIED`:** Actual Cloudflare Workers Free + D1 Free deployment and public endpoints verified (`BLOCKED` — pending Owner `wrangler login`, D1 creation, secrets, and `wrangler deploy`).
 5. **`RUNTIME VERIFIED`:** Actual ChatGPT Web custom MCP connector integration across all 9 tools, Local Agent lifecycle/sync, offline/recovery, and Free-tier soak verified with live evidence (`BLOCKED` — pending deployment & Owner pairing).
 6. **`OWNER ACCEPTED`:** Explicit Owner acceptance recorded in Git / `DECISION-LOG.md` (`PENDING`).
@@ -237,7 +237,7 @@ These seven states are **strictly distinct and non-interchangeable**:
 
 #### 6.2.1 Six Distinct Acceptance Layers (Never Conflated)
 
-1. **Automated Unit / Integration Verification:** Local Node/D1-mock/xUnit suites (`109/109` Node, `11/11` xUnit).
+1. **Automated Unit / Integration Verification:** Local Node/D1-mock/xUnit suites (`113/113` Node across `12` suites, `11/11` xUnit).
 2. **MCP SDK Protocol Verification:** `@modelcontextprotocol/sdk@1.25.2` `StreamableHTTPClientTransport` compatibility harness.
 3. **Agent Self-Test Through a Real MCP Client:** Real MCP client self-test (meaningful runtime evidence, but **must not** be represented as proof of ChatGPT Web compatibility if the tested client differs in authentication or transport).
 4. **AI Web Client Installation, Authentication, Discovery & Tool Execution:** Official installation/configuration, OAuth 2.1 + PKCE consent, `initialize`, `tools/list`, and individual `tools/call` across all 9 tools via the target AI Web client.
@@ -274,8 +274,8 @@ These seven states are **strictly distinct and non-interchangeable**:
 
 ### 6.4 Resolved Implementation Finding (`FINDING-P1-RETRY-AFTER-01`)
 
-- **Status:** **`RESOLVED — AUTOMATED VERIFIED`** *(Remediated in `implementation/v2/mcp/src/local-agent-client.js` & `mcp-service-runner.js`; verified by `implementation/v2/mcp-cloud/test/mcp-cloud-nine-tools-and-security.test.js` Test 1)*
-- **Resolution:** Added RFC 9110 `parseRetryAfterMs()` honoring `Retry-After: 3600` (`3,600,000 ms`) and future HTTP-dates up to `DEFAULT_MAX_RETRY_AFTER_MS` (24h), deterministic `300,000 ms` fallback for missing/malformed/`0`/negative/past values, `quotaBlockedUntilMs` request suppression (zero repeated requests during active quota window), `QUOTA_DEGRADED` + `quotaRetryAtUtc` reporting in `mcp-health.json`, automatic recovery to `ONLINE` after window expiry, and clean `stop()`/`start()` restart while `QUOTA_DEGRADED`.
+- **Status:** **`RESOLVED — AUTOMATED VERIFIED`** *(Remediated in `implementation/v2/mcp/src/local-agent-client.js` & `mcp-service-runner.js`; verified by `implementation/v2/mcp-cloud/test/mcp-cloud-nine-tools-and-security.test.js` Tests 1, 3, and 4)*
+- **Resolution:** Added RFC 9110 `parseRetryAfterMs()` honoring `Retry-After: 3600` (`3,600,000 ms`) and future HTTP-dates up to `DEFAULT_MAX_RETRY_AFTER_MS` (24h), deterministic `300,000 ms` fallback for missing/malformed/`0`/negative/past values, `quotaBlockedUntilMs` request suppression (zero repeated requests during active quota window), restart-persisted non-secret cooldown state (`local-agent-quota-state.json` with corrupt-state safe fallback and clock-skew clamping), `runOnce()` in-flight concurrency guard, `QUOTA_DEGRADED` + `quotaRetryAtUtc` reporting in `mcp-health.json`, automatic recovery to `ONLINE` after window expiry, and clean `stop()`/`start()` restart while `QUOTA_DEGRADED`.
 
 ---
 
@@ -285,7 +285,7 @@ These seven states are **strictly distinct and non-interchangeable**:
 |---|---|---|
 | **1. Cloud Worker & D1 Unit/Integration Tests** | `node --test implementation/v2/mcp-cloud/test/mcp-cloud.test.js` (`/health`, `/status`, OAuth 2.1 + PKCE/`aud`/cookie/Origin/Host, all 9 tools, D1 restart persistence, concurrent atomic claim, idempotency/`409`, `429` quota, `@modelcontextprotocol/sdk@1.25.2`). | `REQ-P1-001`–`006` |
 | **2. Local Agent Unit & Service Integration Tests** | `node --test implementation/v2/mcp/test/local-agent-client.test.js` + `node --test implementation/v2/mcp/test/local-agent-service-integration.test.js` (17 scenarios: lifecycle start/stop, DPAPI+ACL fail-closed, metadata/inbox sync, offline/reconnect, 24h idle/busy/outage budgets, `429` quota, duplicate service lock) + new `FINDING-P1-RETRY-AFTER-01` test. | `REQ-P1-001`–`006` |
-| **3. Existing Sequential Node & .NET 10 Regression Suites** | Sequential `node --test` across `cua-proxy`, `core-foundation`, `evidence-collector`, `mcp-gateway`, `desktop-bridge`, `installer-rollback`, `mcp-http-adapter`, `mcp-always-on`, `mcp-cloud`, `local-agent-client`, `local-agent-service-integration` (`109/109`+ PASS) + `dotnet test implementation/v2/desktop/Governance.V2.Desktop.sln -c Release --no-restore` (`11/11` PASS) in controlled workspace. | `REQ-P1-006` |
+| **3. Existing Sequential Node & .NET 10 Regression Suites** | Sequential `node --test` across `cua-proxy`, `core-foundation`, `evidence-collector`, `mcp-gateway`, `desktop-bridge`, `installer-rollback`, `mcp-http-adapter`, `mcp-always-on`, `mcp-cloud`, `mcp-cloud-nine-tools-and-security`, `local-agent-client`, `local-agent-service-integration` (`113/113` PASS across `12` suites) + `dotnet test implementation/v2/desktop/Governance.V2.Desktop.sln -c Release --no-restore` (`11/11` PASS) in controlled workspace. | `REQ-P1-006` |
 | **4. Live Cloud Deployment & ChatGPT Web 9-Tool E2E** | `GATE-P1-A` (`wrangler` deploy + `/health` + `/status` + Free-plan check) + `GATE-P1-B` (live ChatGPT Web OAuth + individual results for all 9 tools + unique isolated `submit_task_inbox` remaining `INBOX_PENDING_OWNER_APPROVAL`). *(Historical `4c3f07e` Quick Tunnel 3-tool E2E preserved as historical only.)* | `REQ-P1-007`, `GATE-P1-A`, `B` |
 | **5. Live Local Agent Offline/Recovery & CUA UIA** | `GATE-P1-C` & `GATE-P1-D`: Stop Local Agent -> verify cloud-native works & local tools return `LOCAL_AGENT_OFFLINE` -> restart Local Agent -> verify auto-recovery + background-only CUA UIA check (`0` foreground/approval clicks). | `REQ-P1-007`, `GATE-P1-C`, `D` |
 | **6. Sustained 24–72h Free-Tier Production Soak** | `GATE-P1-F`: Measure actual Worker requests, CPU ms, D1 reads/writes, and quota recovery over 24–72h and compare against simulated estimates (`~2,904`–`4,174` req/day). | `REQ-P1-005`, `007`, `GATE-P1-F` |
@@ -298,7 +298,7 @@ These seven states are **strictly distinct and non-interchangeable**:
 ## 8. Failure Handling, Recovery & Escalation Conditions
 
 1. **Local Agent Offline / Network Outage:** Cloud MCP stays `HEALTHY` for `CLOUD_NATIVE` tools and returns explicit `LOCAL_AGENT_OFFLINE` for `LOCAL_AGENT_REQUIRED` tools; Local Agent uses `5s–300s` exponential backoff with jitter and automatically resumes heartbeat, metadata sync, and cloud inbox sync on reconnect.
-2. **Quota Exhaustion (`429 QUOTA_EXHAUSTED`):** Worker enforces `MAX_DAILY_REQUESTS_GUARD = 80000` / `MAX_DAILY_WRITES_GUARD = 80000` returning `429` with `Retry-After: 3600`; Local Agent transitions to `QUOTA_DEGRADED` (subject to `FINDING-P1-RETRY-AFTER-01` fix so `3600s` is honored).
+2. **Quota Exhaustion (`429 QUOTA_EXHAUSTED`):** Worker enforces `MAX_DAILY_REQUESTS_GUARD = 80000` / `MAX_DAILY_WRITES_GUARD = 80000` returning `429` with `Retry-After: 3600`; Local Agent honors `Retry-After` up to 24h, persists non-secret cooldown across restarts (`local-agent-quota-state.json`), and transitions to `QUOTA_DEGRADED`.
 3. **DPAPI / ACL / Auth Failure:** Local Agent fails closed (`START_FAILED`, `LOCAL_AGENT_ONLINE: false` in `mcp-health.json`) and never falls back to unauthenticated requests.
 4. **Escalation Triggers (Stop & Request Owner Input):**
    - `GATE-P1-A`: Owner `wrangler login`, D1 creation, `wrangler secret put`, or `wrangler deploy`.

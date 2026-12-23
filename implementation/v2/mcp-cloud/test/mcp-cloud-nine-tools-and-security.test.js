@@ -21,6 +21,7 @@ const {
   saveDpapiAgentToken,
   DEFAULT_QUOTA_FALLBACK_MS,
   DEFAULT_MAX_RETRY_AFTER_MS,
+  DEFAULT_QUOTA_STATE_FILE_NAME,
 } = require('../../mcp/src/local-agent-client');
 const { buildEvidenceRecord } = require('../../core/src/evidence-collector');
 const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
@@ -161,7 +162,7 @@ test('1. FINDING-P1-RETRY-AFTER-01: parses Retry-After (3600s, HTTP-date, malfor
   assert.equal(runner.getStatus().localAgent.state, 'ONLINE');
   assert.equal(readMcpHealth(dataDir).payload.dimensions.LOCAL_AGENT_ONLINE, true);
 
-  // Stop while QUOTA_DEGRADED and restart cleanly
+  // Stop while QUOTA_DEGRADED: persisted cooldown prevents bypass on restart until expiry
   quotaExhausted = true;
   const agentDirect = createLocalAgentClient(core, {
     cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
@@ -174,7 +175,15 @@ test('1. FINDING-P1-RETRY-AFTER-01: parses Retry-After (3600s, HTTP-date, malfor
   agentDirect.stop();
   assert.equal(agentDirect.getStatus().state, 'STOPPED');
   assert.equal(agentDirect.isRunning, false);
+
+  const callsBeforeRestart = httpCalls;
   quotaExhausted = false;
+  await agentDirect.start();
+  assert.equal(agentDirect.getStatus().state, 'QUOTA_DEGRADED', 'Restart before cooldown expiry must remain QUOTA_DEGRADED');
+  assert.equal(httpCalls, callsBeforeRestart, 'Restart before cooldown expiry must send zero HTTP requests');
+  agentDirect.stop();
+
+  simNow += 3_600_001;
   await agentDirect.start();
   assert.equal(agentDirect.getStatus().state, 'ONLINE');
   agentDirect.stop();
@@ -275,14 +284,15 @@ test('2. All 9 MCP tools individually verified (Online + Offline + Official @mod
     const toolsList = await mcpClient.listTools();
     assert.equal(toolsList.tools.length, 9);
 
-    // Start Local Agent and sync metadata
+    // Start Local Agent with a single deterministic internal scheduler
     const agent = createLocalAgentClient(core, {
       cloudBaseUrl: baseUrl,
       allowInsecureLoopbackForTest: true,
       tokenProvider: () => agentToken,
+      activePollIntervalMs: 20,
+      maxIdlePollIntervalMs: 20,
     });
     await agent.start();
-    const agentLoop = setInterval(() => { agent.runOnce().catch(() => {}); }, 20);
 
     try {
       // 1. list_projects
@@ -349,7 +359,6 @@ test('2. All 9 MCP tools individually verified (Online + Offline + Official @mod
       assert.equal(r8.ok, true);
       assert.ok(r8.records.length >= 1);
     } finally {
-      clearInterval(agentLoop);
       agent.stop();
     }
 
@@ -385,4 +394,229 @@ test('2. All 9 MCP tools individually verified (Online + Offline + Official @mod
     await new Promise((resolve) => server.close(resolve));
     db.close();
   }
+});
+
+test('3. Remediation A: Quota cooldown persists across restarts, blocks bypasses, handles corrupt/clock-skew state safely, and recovers', async (t) => {
+  const tmpRoot = workspace.makeTmpDir('quota-persist-', t);
+  const secOps = makeSecurityOps();
+  const { core, dataDir } = setupTestCore(tmpRoot, secOps);
+  const quotaStatePath = path.join(dataDir, DEFAULT_QUOTA_STATE_FILE_NAME);
+
+  let simNow = 1_700_500_000_000;
+  let return429 = true;
+  let httpCalls = 0;
+
+  const mockFetch = async (url) => {
+    httpCalls += 1;
+    if (return429) {
+      return new Response(
+        JSON.stringify({ ok: false, code: 'QUOTA_EXHAUSTED', message: 'Daily quota guard reached.' }),
+        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
+      );
+    }
+    if (url.endsWith('/agent/requests/claim')) {
+      return new Response(JSON.stringify({ ok: true, hasPendingInbox: false, claimed: null }), { status: 200 });
+    }
+    if (url.endsWith('/agent/inbox?onlyUnsynced=1')) {
+      return new Response(JSON.stringify({ ok: true, items: [] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  // (1) Receive HTTP 429 Retry-After: 3600 -> persists non-secret cooldown file
+  const agent1 = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_secret_never_persisted',
+    fetchFn: mockFetch,
+    nowMsFn: () => simNow,
+  });
+  const st1 = await agent1.start();
+  assert.equal(st1.state, 'QUOTA_DEGRADED');
+  assert.equal(fs.existsSync(quotaStatePath), true);
+  const persistedRaw = fs.readFileSync(quotaStatePath, 'utf8');
+  assert.ok(!persistedRaw.includes('tok_secret_never_persisted'), 'Quota state must not persist credentials');
+  const persisted = JSON.parse(persistedRaw);
+  assert.equal(persisted.schemaVersion, 1);
+  assert.equal(persisted.quotaBlockedUntilMs, simNow + 3_600_000);
+  agent1.stop();
+
+  // (2) & (3) Stop & restart new Local Agent instance while active -> zero HTTP requests before retry time
+  simNow += 300_000; // +5 min (< 60 min)
+  return429 = false; // Even if cloud would return 200, Local Agent must not call it before retry time
+  const callsAfterFirstRun = httpCalls;
+
+  // (4) Repeated restarts while cooldown active never bypass cooldown
+  for (let i = 0; i < 3; i += 1) {
+    const restarted = createLocalAgentClient(core, {
+      cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+      tokenProvider: () => 'tok_secret_never_persisted',
+      fetchFn: mockFetch,
+      nowMsFn: () => simNow,
+    });
+    const rst = await restarted.start();
+    assert.equal(rst.state, 'QUOTA_DEGRADED');
+    assert.equal(rst.online, false);
+    assert.equal(rst.quotaBlockedUntilMs, persisted.quotaBlockedUntilMs);
+    const skipRes = await restarted.runOnce();
+    assert.equal(skipRes.skippedQuotaWindow, true);
+    assert.equal(httpCalls, callsAfterFirstRun, `Restart #${i + 1} must send zero HTTP requests during active cooldown`);
+    restarted.stop();
+  }
+
+  // (5) Advance clock past persisted retry time -> requests resume and persisted state is cleared
+  simNow = persisted.quotaBlockedUntilMs + 1;
+  const agentRecovered = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_secret_never_persisted',
+    fetchFn: mockFetch,
+    nowMsFn: () => simNow,
+  });
+  const recSt = await agentRecovered.start();
+  assert.equal(recSt.state, 'ONLINE');
+  assert.equal(recSt.online, true);
+  assert.ok(httpCalls > callsAfterFirstRun, 'Requests must resume after persisted retry time expires');
+  assert.equal(fs.existsSync(quotaStatePath), false, 'Expired cooldown state file must be cleaned up');
+  agentRecovered.stop();
+
+  // (6) Malformed/corrupted persisted state -> safe fallback cooldown (DEFAULT_QUOTA_FALLBACK_MS), then clean recovery
+  fs.writeFileSync(quotaStatePath, '{not-valid-json', 'utf8');
+  const callsBeforeCorrupt = httpCalls;
+  const agentCorrupt = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_secret_never_persisted',
+    fetchFn: mockFetch,
+    nowMsFn: () => simNow,
+  });
+  const corruptSt = await agentCorrupt.start();
+  assert.equal(corruptSt.state, 'QUOTA_DEGRADED');
+  assert.equal(corruptSt.quotaBlockedUntilMs, simNow + DEFAULT_QUOTA_FALLBACK_MS);
+  assert.equal(httpCalls, callsBeforeCorrupt, 'Corrupted persisted quota state must fail safely without immediate request storm');
+  agentCorrupt.stop();
+
+  simNow += DEFAULT_QUOTA_FALLBACK_MS + 1;
+  const agentAfterCorrupt = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_secret_never_persisted',
+    fetchFn: mockFetch,
+    nowMsFn: () => simNow,
+  });
+  const afterCorruptSt = await agentAfterCorrupt.start();
+  assert.equal(afterCorruptSt.state, 'ONLINE');
+  agentAfterCorrupt.stop();
+
+  // (6b) Backward clock skew clamping (> now + maxRetryAfterMs clamped to now + maxRetryAfterMs)
+  fs.writeFileSync(quotaStatePath, JSON.stringify({
+    schemaVersion: 1,
+    quotaBlockedUntilMs: simNow + DEFAULT_MAX_RETRY_AFTER_MS * 10,
+    quotaRetryAtUtc: new Date(simNow + DEFAULT_MAX_RETRY_AFTER_MS * 10).toISOString(),
+  }), 'utf8');
+  const agentSkew = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_secret_never_persisted',
+    fetchFn: mockFetch,
+    nowMsFn: () => simNow,
+  });
+  const skewSt = await agentSkew.start();
+  assert.equal(skewSt.state, 'QUOTA_DEGRADED');
+  assert.equal(skewSt.quotaBlockedUntilMs, simNow + DEFAULT_MAX_RETRY_AFTER_MS);
+  // (7) Clean shutdown & recovery after clamped window
+  agentSkew.stop();
+  assert.equal(agentSkew.getStatus().state, 'STOPPED');
+  simNow += DEFAULT_MAX_RETRY_AFTER_MS + 1;
+  const agentFinal = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_secret_never_persisted',
+    fetchFn: mockFetch,
+    nowMsFn: () => simNow,
+  });
+  assert.equal((await agentFinal.start()).state, 'ONLINE');
+  agentFinal.stop();
+});
+
+test('4. Remediation B: runOnce() concurrency guard prevents duplicate claims, executions, or inbox acks', async (t) => {
+  const tmpRoot = workspace.makeTmpDir('runonce-guard-', t);
+  const secOps = makeSecurityOps();
+  const { core } = setupTestCore(tmpRoot, secOps);
+
+  const counts = {
+    claim: 0,
+    result: 0,
+    inbox: 0,
+    ack: 0,
+    metadata: 0,
+  };
+
+  const delayedFetch = async (url) => {
+    await new Promise((r) => setTimeout(r, 25));
+    if (url.endsWith('/agent/sync-metadata')) {
+      counts.metadata += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (url.endsWith('/agent/requests/claim')) {
+      counts.claim += 1;
+      return new Response(JSON.stringify({
+        ok: true,
+        hasPendingInbox: true,
+        claimed: {
+          requestId: 'req-concurrent-1',
+          toolName: 'list_project_docs',
+          args: { projectId: 'gov-core' },
+          expiresAtMs: Date.now() + 60_000,
+        },
+      }), { status: 200 });
+    }
+    if (url.includes('/agent/requests/req-concurrent-1/result')) {
+      counts.result += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (url.endsWith('/agent/inbox?onlyUnsynced=1')) {
+      counts.inbox += 1;
+      return new Response(JSON.stringify({
+        ok: true,
+        items: [{
+          taskId: 'GOV-CONCURRENT-1',
+          projectId: 'gov-core',
+          phase: 'P1',
+          title: 'Concurrent Guard Check',
+          scope: 'Verify single claim and single ack under concurrent runOnce.',
+          nonGoals: ['None'],
+          dependencies: [],
+          deliverables: ['Single ack'],
+          acceptanceCriteria: ['No duplicates'],
+          status: 'INBOX_PENDING_OWNER_APPROVAL',
+          submissionSource: 'chatgpt-web-oauth',
+          submittedBy: 'owner-oauth-approved',
+        }],
+      }), { status: 200 });
+    }
+    if (url.endsWith('/agent/inbox/ack')) {
+      counts.ack += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const agent = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_concurrent',
+    fetchFn: delayedFetch,
+  });
+
+  const [r1, r2, r3] = await Promise.all([
+    agent.runOnce(),
+    agent.runOnce(),
+    agent.runOnce(),
+  ]);
+
+  const results = [r1, r2, r3];
+  const processed = results.filter((r) => r.processed === true);
+  const skipped = results.filter((r) => r.skippedConcurrent === true);
+
+  assert.equal(processed.length, 1, 'Exactly one concurrent runOnce() call may execute');
+  assert.equal(skipped.length, 2, 'Overlapping runOnce() calls must be skipped cleanly');
+  assert.equal(counts.claim, 1, 'Exactly 1 /agent/requests/claim call');
+  assert.equal(counts.result, 1, 'Exactly 1 /result call');
+  assert.equal(counts.inbox, 1, 'Exactly 1 /agent/inbox call');
+  assert.equal(counts.ack, 1, 'Exactly 1 /agent/inbox/ack call');
+  assert.equal(core.store.readCollection('inbox').submissions.length, 1);
 });

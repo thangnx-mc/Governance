@@ -36,6 +36,7 @@ const DEFAULT_ERROR_BASE_BACKOFF_MS = 5_000;
 const DEFAULT_ERROR_MAX_BACKOFF_MS = 300_000;
 const DEFAULT_QUOTA_FALLBACK_MS = 300_000; // 5 minutes when Retry-After missing/malformed/<=0
 const DEFAULT_MAX_RETRY_AFTER_MS = 86_400_000; // 24 hours safe ceiling
+const DEFAULT_QUOTA_STATE_FILE_NAME = 'local-agent-quota-state.json';
 
 function parseRetryAfterMs(
   rawHeader,
@@ -246,8 +247,11 @@ function createLocalAgentClient(core, options = {}) {
       );
 
   const completedCache = new Map();
+  const quotaStateFilePath = options.quotaStateFilePath
+    || path.join(core.store.paths.dataDir, DEFAULT_QUOTA_STATE_FILE_NAME);
   let running = false;
   let timer = null;
+  let inFlightRunPromise = null;
   let state = 'STOPPED'; // STOPPED | STARTING | ONLINE | DEGRADED | QUOTA_DEGRADED | START_FAILED
   let lastError = null;
   let lastHeartbeatMs = 0;
@@ -308,6 +312,93 @@ function createLocalAgentClient(core, options = {}) {
     if (changed && onStateChange) {
       try { onStateChange(getStatus()); } catch {}
     }
+  }
+
+  function persistQuotaState(untilMs, retryAtUtc) {
+    try {
+      writeJsonAtomic(quotaStateFilePath, {
+        schemaVersion: 1,
+        quotaBlockedUntilMs: untilMs,
+        quotaRetryAtUtc: retryAtUtc,
+        updatedAtUtc: new Date(nowMsFn()).toISOString(),
+      });
+    } catch {}
+  }
+
+  function clearPersistedQuotaState() {
+    try {
+      if (fs.existsSync(quotaStateFilePath)) {
+        fs.unlinkSync(quotaStateFilePath);
+      }
+    } catch {}
+  }
+
+  function loadPersistedQuotaState(now) {
+    if (!fs.existsSync(quotaStateFilePath)) {
+      return { active: false, reason: 'missing' };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(quotaStateFilePath, 'utf8'));
+    } catch {
+      clearPersistedQuotaState();
+      const fallbackUntil = now + quotaFallbackMs;
+      const fallbackUtc = new Date(fallbackUntil).toISOString();
+      persistQuotaState(fallbackUntil, fallbackUtc);
+      return {
+        active: true,
+        quotaBlockedUntilMs: fallbackUntil,
+        quotaRetryAtUtc: fallbackUtc,
+        reason: 'corrupt_fallback',
+      };
+    }
+    if (
+      !parsed ||
+      parsed.schemaVersion !== 1 ||
+      !Number.isFinite(parsed.quotaBlockedUntilMs) ||
+      parsed.quotaBlockedUntilMs <= 0
+    ) {
+      clearPersistedQuotaState();
+      const fallbackUntil = now + quotaFallbackMs;
+      const fallbackUtc = new Date(fallbackUntil).toISOString();
+      persistQuotaState(fallbackUntil, fallbackUtc);
+      return {
+        active: true,
+        quotaBlockedUntilMs: fallbackUntil,
+        quotaRetryAtUtc: fallbackUtc,
+        reason: 'corrupt_fallback',
+      };
+    }
+    if (parsed.quotaBlockedUntilMs <= now) {
+      clearPersistedQuotaState();
+      return { active: false, reason: 'expired' };
+    }
+    if (parsed.quotaBlockedUntilMs - now > maxRetryAfterMs) {
+      const clampedUntil = now + maxRetryAfterMs;
+      const clampedUtc = new Date(clampedUntil).toISOString();
+      persistQuotaState(clampedUntil, clampedUtc);
+      return {
+        active: true,
+        quotaBlockedUntilMs: clampedUntil,
+        quotaRetryAtUtc: clampedUtc,
+        reason: 'clamped_clock_skew',
+      };
+    }
+    return {
+      active: true,
+      quotaBlockedUntilMs: parsed.quotaBlockedUntilMs,
+      quotaRetryAtUtc: new Date(parsed.quotaBlockedUntilMs).toISOString(),
+      reason: 'persisted_active',
+    };
+  }
+
+  function applyQuotaCooldown(delayMs, message = 'Cloud quota exhausted (429).') {
+    const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? Math.min(delayMs, maxRetryAfterMs) : quotaFallbackMs;
+    quotaBlockedUntilMs = nowMsFn() + safeDelay;
+    quotaRetryAtUtc = new Date(quotaBlockedUntilMs).toISOString();
+    persistQuotaState(quotaBlockedUntilMs, quotaRetryAtUtc);
+    transitionState('QUOTA_DEGRADED', message);
+    return safeDelay;
   }
 
   function rememberCompleted(requestId, outcome) {
@@ -509,7 +600,7 @@ function createLocalAgentClient(core, options = {}) {
     return outcome;
   }
 
-  async function runOnce() {
+  async function executeRunOnce() {
     const now = nowMsFn();
     if (quotaBlockedUntilMs > 0 && now < quotaBlockedUntilMs) {
       const remainingMs = quotaBlockedUntilMs - now;
@@ -525,44 +616,62 @@ function createLocalAgentClient(core, options = {}) {
     if (quotaBlockedUntilMs > 0 && now >= quotaBlockedUntilMs) {
       quotaBlockedUntilMs = 0;
       quotaRetryAtUtc = null;
+      clearPersistedQuotaState();
     }
 
-    // 1. Periodic metadata sync (fingerprint-skipped if unchanged)
-    if (now - lastMetadataCheckMs >= metadataSyncIntervalMs) {
-      await syncPermittedMetadata({ force: false, fullSync: true });
-    }
+    try {
+      // 1. Periodic metadata sync (fingerprint-skipped if unchanged)
+      if (now - lastMetadataCheckMs >= metadataSyncIntervalMs) {
+        await syncPermittedMetadata({ force: false, fullSync: true });
+      }
 
-    // 2. Poll/claim next local request (also piggybacks heartbeat on the Worker)
-    const claimResp = await postCloudJson('/agent/requests/claim', {});
-    lastHeartbeatMs = nowMsFn();
-    lastHeartbeatUtc = new Date(lastHeartbeatMs).toISOString();
+      // 2. Poll/claim next local request (also piggybacks heartbeat on the Worker)
+      const claimResp = await postCloudJson('/agent/requests/claim', {});
+      lastHeartbeatMs = nowMsFn();
+      lastHeartbeatUtc = new Date(lastHeartbeatMs).toISOString();
 
-    // 3. Sync cloud inbox if Worker signaled pending items or fallback interval elapsed
-    if ((claimResp && claimResp.hasPendingInbox === true) || now - lastInboxSyncMs >= inboxSyncIntervalMs) {
-      await syncCloudInbox();
-    }
+      // 3. Sync cloud inbox if Worker signaled pending items or fallback interval elapsed
+      if ((claimResp && claimResp.hasPendingInbox === true) || now - lastInboxSyncMs >= inboxSyncIntervalMs) {
+        await syncCloudInbox();
+      }
 
-    // 4. Fallback explicit heartbeat only if interval elapsed without claim refresh
-    if (nowMsFn() - lastHeartbeatMs >= heartbeatIntervalMs) {
-      await sendHeartbeat();
-    }
+      // 4. Fallback explicit heartbeat only if interval elapsed without claim refresh
+      if (nowMsFn() - lastHeartbeatMs >= heartbeatIntervalMs) {
+        await sendHeartbeat();
+      }
 
-    consecutiveFailures = 0;
-    if (!claimResp || !claimResp.claimed) {
-      consecutiveIdlePolls += 1;
-      nextPollDelayMs = computeAdaptivePollIntervalMs(consecutiveIdlePolls, {
-        activeMs: activePollIntervalMs,
-        maxIdleMs: maxIdlePollIntervalMs,
-      });
+      consecutiveFailures = 0;
+      if (!claimResp || !claimResp.claimed) {
+        consecutiveIdlePolls += 1;
+        nextPollDelayMs = computeAdaptivePollIntervalMs(consecutiveIdlePolls, {
+          activeMs: activePollIntervalMs,
+          maxIdleMs: maxIdlePollIntervalMs,
+        });
+        transitionState('ONLINE', null);
+        return { ok: true, processed: false, nextPollDelayMs };
+      }
+
+      consecutiveIdlePolls = 0;
+      nextPollDelayMs = activePollIntervalMs;
+      const outcome = await executeClaimedRequest(claimResp.claimed);
       transitionState('ONLINE', null);
-      return { ok: true, processed: false, nextPollDelayMs };
+      return { ok: true, processed: true, requestId: claimResp.claimed.requestId, outcome, nextPollDelayMs };
+    } catch (err) {
+      if (err && err.statusCode === 429) {
+        applyQuotaCooldown(err.retryAfterMs, err.message);
+      }
+      throw err;
     }
+  }
 
-    consecutiveIdlePolls = 0;
-    nextPollDelayMs = activePollIntervalMs;
-    const outcome = await executeClaimedRequest(claimResp.claimed);
-    transitionState('ONLINE', null);
-    return { ok: true, processed: true, requestId: claimResp.claimed.requestId, outcome, nextPollDelayMs };
+  async function runOnce() {
+    if (inFlightRunPromise) {
+      return { ok: true, skippedConcurrent: true, nextPollDelayMs };
+    }
+    inFlightRunPromise = executeRunOnce().finally(() => {
+      inFlightRunPromise = null;
+    });
+    return inFlightRunPromise;
   }
 
   function scheduleNext(delayMs) {
@@ -576,10 +685,10 @@ function createLocalAgentClient(core, options = {}) {
       } catch (err) {
         consecutiveFailures += 1;
         if (err && err.statusCode === 429) {
-          const delay = Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0 ? err.retryAfterMs : quotaFallbackMs;
-          quotaBlockedUntilMs = nowMsFn() + delay;
-          quotaRetryAtUtc = new Date(quotaBlockedUntilMs).toISOString();
-          transitionState('QUOTA_DEGRADED', err.message);
+          const now = nowMsFn();
+          const delay = quotaBlockedUntilMs > now
+            ? quotaBlockedUntilMs - now
+            : applyQuotaCooldown(err.retryAfterMs, err.message);
           scheduleNext(delay);
           return;
         }
@@ -604,6 +713,25 @@ function createLocalAgentClient(core, options = {}) {
     running = true;
     consecutiveFailures = 0;
     consecutiveIdlePolls = 0;
+
+    const now = nowMsFn();
+    const persisted = loadPersistedQuotaState(now);
+    let activeUntilMs = Math.max(
+      quotaBlockedUntilMs > now ? quotaBlockedUntilMs : 0,
+      persisted.active ? persisted.quotaBlockedUntilMs : 0
+    );
+    if (activeUntilMs > now) {
+      activeUntilMs = Math.min(activeUntilMs, now + maxRetryAfterMs);
+      quotaBlockedUntilMs = activeUntilMs;
+      quotaRetryAtUtc = new Date(activeUntilMs).toISOString();
+      const reasonMsg = persisted.reason === 'corrupt_fallback'
+        ? 'Persisted quota cooldown state was malformed; applying safe fallback cooldown.'
+        : 'Persisted cloud quota cooldown active.';
+      transitionState('QUOTA_DEGRADED', reasonMsg);
+      scheduleNext(activeUntilMs - now);
+      return getStatus();
+    }
+
     quotaBlockedUntilMs = 0;
     quotaRetryAtUtc = null;
     transitionState('STARTING', null);
@@ -622,10 +750,7 @@ function createLocalAgentClient(core, options = {}) {
       }
       consecutiveFailures += 1;
       if (err && err.statusCode === 429) {
-        const delay = Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0 ? err.retryAfterMs : quotaFallbackMs;
-        quotaBlockedUntilMs = nowMsFn() + delay;
-        quotaRetryAtUtc = new Date(quotaBlockedUntilMs).toISOString();
-        transitionState('QUOTA_DEGRADED', err.message);
+        const delay = applyQuotaCooldown(err.retryAfterMs, err.message);
         scheduleNext(delay);
       } else {
         transitionState('DEGRADED', err && err.message ? err.message : 'Transient startup failure');
@@ -682,6 +807,7 @@ module.exports = {
   DEFAULT_ERROR_MAX_BACKOFF_MS,
   DEFAULT_QUOTA_FALLBACK_MS,
   DEFAULT_MAX_RETRY_AFTER_MS,
+  DEFAULT_QUOTA_STATE_FILE_NAME,
   parseRetryAfterMs,
   validateCloudBaseUrl,
   saveDpapiAgentToken,

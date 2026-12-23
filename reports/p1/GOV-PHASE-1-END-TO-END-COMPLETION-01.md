@@ -28,7 +28,7 @@
 - **Code Changes:**
   - [`implementation/v2/mcp/src/local-agent-client.js`](../../implementation/v2/mcp/src/local-agent-client.js): Added RFC 9110 `parseRetryAfterMs()` honoring `3600s` (`3,600,000 ms`) and HTTP-dates up to `DEFAULT_MAX_RETRY_AFTER_MS` (`86,400,000 ms` = 24h), deterministic `300,000 ms` fallback on missing/malformed/`0`/negative/past values, `quotaBlockedUntilMs` HTTP request suppression in `runOnce()`, `QUOTA_DEGRADED` + `quotaRetryAtUtc` state tracking, automatic recovery to `ONLINE` after window expiry, and clean `stop()`/`start()` while `QUOTA_DEGRADED`.
   - [`implementation/v2/mcp/src/mcp-service-runner.js`](../../implementation/v2/mcp/src/mcp-service-runner.js): Surfaced `quotaRetryAtUtc` in `mcp-health.json` `localAgent` summary.
-- **Automated Verification:** `implementation/v2/mcp-cloud/test/mcp-cloud-nine-tools-and-security.test.js` Test 1 (`PASS`).
+- **Automated Verification:** `implementation/v2/mcp-cloud/test/mcp-cloud-nine-tools-and-security.test.js` Test 1 (`PASS`). *(Note: Post-implementation remediation in [GOV-P1-POSTIMPLEMENTATION-REMEDIATION-01](GOV-P1-POSTIMPLEMENTATION-REMEDIATION-01.md) subsequently added restart-persisted quota cooldown, `runOnce()` concurrency guard, deterministic single-scheduler testing, and expanded the total Node suite count to `113/113` across `12` suites.)*
 
 ---
 
