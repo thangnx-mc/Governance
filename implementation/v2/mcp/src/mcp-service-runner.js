@@ -205,6 +205,7 @@ function createMcpServiceRunner(options = {}) {
           lastHeartbeatUtc: agentStatus ? agentStatus.lastHeartbeatUtc : null,
           lastMetadataSyncUtc: agentStatus ? agentStatus.lastMetadataSyncUtc : null,
           lastInboxSyncUtc: agentStatus ? agentStatus.lastInboxSyncUtc : null,
+          quotaRetryAtUtc: agentStatus ? agentStatus.quotaRetryAtUtc : null,
           error: (agentStatus && agentStatus.lastError) || localAgentStartupError || null,
         }
       : { enabled: false, state: 'DISABLED' };

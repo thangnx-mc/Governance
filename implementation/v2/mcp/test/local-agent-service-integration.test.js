@@ -445,11 +445,18 @@ test('10–14: 24-hour simulated request budgets (Idle, Busy, Network Outage) st
     cloudFetchFn: quotaCloud.cloudFetch,
     securityOps: secOps,
   });
-  await runner.start();
-  // Next runOnce hits MAX_DAILY_REQUESTS_GUARD=2 and triggers 429
-  await assert.rejects(() => runner.syncLocalAgentNow(), /quota/i);
-  const statusAfterQuota = runner.getStatus();
-  assert.equal(statusAfterQuota.localAgent.counters.quotaExhaustedCount >= 1, true);
-  await runner.stop('done');
-  quotaCloud.db.close();
+  try {
+    await runner.start();
+    // start() hits MAX_DAILY_REQUESTS_GUARD=2 on its 3rd call and enters QUOTA_DEGRADED
+    const statusAfterStart = runner.getStatus();
+    assert.equal(statusAfterStart.localAgent.state, 'QUOTA_DEGRADED');
+    assert.equal(statusAfterStart.localAgent.counters.quotaExhaustedCount >= 1, true);
+    // Subsequent runOnce() during active Retry-After window skips without issuing repeated requests
+    const skipped = await runner.syncLocalAgentNow();
+    assert.equal(skipped.ok, false);
+    assert.equal(skipped.skippedQuotaWindow, true);
+  } finally {
+    await runner.stop('done');
+    quotaCloud.db.close();
+  }
 });

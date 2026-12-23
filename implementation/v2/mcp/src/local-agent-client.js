@@ -34,6 +34,44 @@ const DEFAULT_METADATA_FORCE_REFRESH_MS = 3_600_000; // 1 hour
 const DEFAULT_INBOX_SYNC_INTERVAL_MS = 300_000; // 5 minutes (plus immediate on hasPendingInbox)
 const DEFAULT_ERROR_BASE_BACKOFF_MS = 5_000;
 const DEFAULT_ERROR_MAX_BACKOFF_MS = 300_000;
+const DEFAULT_QUOTA_FALLBACK_MS = 300_000; // 5 minutes when Retry-After missing/malformed/<=0
+const DEFAULT_MAX_RETRY_AFTER_MS = 86_400_000; // 24 hours safe ceiling
+
+function parseRetryAfterMs(
+  rawHeader,
+  { nowMs = Date.now(), fallbackMs = DEFAULT_QUOTA_FALLBACK_MS, maxRetryAfterMs = DEFAULT_MAX_RETRY_AFTER_MS } = {}
+) {
+  if (typeof rawHeader !== 'string') {
+    return { delayMs: fallbackMs, source: 'fallback_missing' };
+  }
+  const trimmed = rawHeader.trim();
+  if (!trimmed) {
+    return { delayMs: fallbackMs, source: 'fallback_empty' };
+  }
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed);
+    if (!Number.isFinite(sec) || sec <= 0) {
+      return { delayMs: fallbackMs, source: 'fallback_non_positive' };
+    }
+    const ms = Math.round(sec * 1000);
+    return {
+      delayMs: Math.min(maxRetryAfterMs, ms),
+      source: ms > maxRetryAfterMs ? 'clamped_seconds' : 'header_seconds',
+    };
+  }
+  const parsedDateMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedDateMs)) {
+    return { delayMs: fallbackMs, source: 'fallback_malformed' };
+  }
+  const deltaMs = parsedDateMs - nowMs;
+  if (deltaMs <= 0) {
+    return { delayMs: fallbackMs, source: 'fallback_past_date' };
+  }
+  return {
+    delayMs: Math.min(maxRetryAfterMs, deltaMs),
+    source: deltaMs > maxRetryAfterMs ? 'clamped_http_date' : 'header_http_date',
+  };
+}
 
 const PERMANENT_STARTUP_ERROR_CODES = new Set([
   'INVALID_CLOUD_URL',
@@ -223,6 +261,14 @@ function createLocalAgentClient(core, options = {}) {
   let consecutiveFailures = 0;
   let consecutiveIdlePolls = 0;
   let nextPollDelayMs = activePollIntervalMs;
+  let quotaBlockedUntilMs = 0;
+  let quotaRetryAtUtc = null;
+  const maxRetryAfterMs = Number.isInteger(options.maxRetryAfterMs) && options.maxRetryAfterMs > 0
+    ? options.maxRetryAfterMs
+    : DEFAULT_MAX_RETRY_AFTER_MS;
+  const quotaFallbackMs = Number.isInteger(options.quotaFallbackMs) && options.quotaFallbackMs > 0
+    ? options.quotaFallbackMs
+    : DEFAULT_QUOTA_FALLBACK_MS;
 
   const counters = {
     totalRequests: 0,
@@ -249,6 +295,8 @@ function createLocalAgentClient(core, options = {}) {
       lastHeartbeatUtc,
       lastMetadataSyncUtc,
       lastInboxSyncUtc,
+      quotaBlockedUntilMs,
+      quotaRetryAtUtc,
       counters: { ...counters },
     };
   }
@@ -305,10 +353,14 @@ function createLocalAgentClient(core, options = {}) {
       err.code = parsed.code || 'CLOUD_HTTP_ERROR';
       if (res.status === 429) {
         counters.quotaExhaustedCount += 1;
-        const retryAfterSec = Number(res.headers && res.headers.get ? res.headers.get('retry-after') : 0);
-        if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-          err.retryAfterMs = retryAfterSec * 1000;
-        }
+        const rawRetryAfter = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
+        const parsedRetry = parseRetryAfterMs(rawRetryAfter, {
+          nowMs: nowMsFn(),
+          fallbackMs: quotaFallbackMs,
+          maxRetryAfterMs,
+        });
+        err.retryAfterMs = parsedRetry.delayMs;
+        err.retryAfterSource = parsedRetry.source;
       }
       throw err;
     }
@@ -459,6 +511,21 @@ function createLocalAgentClient(core, options = {}) {
 
   async function runOnce() {
     const now = nowMsFn();
+    if (quotaBlockedUntilMs > 0 && now < quotaBlockedUntilMs) {
+      const remainingMs = quotaBlockedUntilMs - now;
+      nextPollDelayMs = remainingMs;
+      return {
+        ok: false,
+        skippedQuotaWindow: true,
+        quotaBlockedUntilMs,
+        quotaRetryAtUtc,
+        nextPollDelayMs: remainingMs,
+      };
+    }
+    if (quotaBlockedUntilMs > 0 && now >= quotaBlockedUntilMs) {
+      quotaBlockedUntilMs = 0;
+      quotaRetryAtUtc = null;
+    }
 
     // 1. Periodic metadata sync (fingerprint-skipped if unchanged)
     if (now - lastMetadataCheckMs >= metadataSyncIntervalMs) {
@@ -509,7 +576,9 @@ function createLocalAgentClient(core, options = {}) {
       } catch (err) {
         consecutiveFailures += 1;
         if (err && err.statusCode === 429) {
-          const delay = Math.min(errorMaxBackoffMs, err.retryAfterMs || errorMaxBackoffMs);
+          const delay = Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0 ? err.retryAfterMs : quotaFallbackMs;
+          quotaBlockedUntilMs = nowMsFn() + delay;
+          quotaRetryAtUtc = new Date(quotaBlockedUntilMs).toISOString();
           transitionState('QUOTA_DEGRADED', err.message);
           scheduleNext(delay);
           return;
@@ -535,6 +604,8 @@ function createLocalAgentClient(core, options = {}) {
     running = true;
     consecutiveFailures = 0;
     consecutiveIdlePolls = 0;
+    quotaBlockedUntilMs = 0;
+    quotaRetryAtUtc = null;
     transitionState('STARTING', null);
     try {
       await sendHeartbeat();
@@ -551,7 +622,9 @@ function createLocalAgentClient(core, options = {}) {
       }
       consecutiveFailures += 1;
       if (err && err.statusCode === 429) {
-        const delay = Math.min(errorMaxBackoffMs, err.retryAfterMs || errorMaxBackoffMs);
+        const delay = Number.isFinite(err.retryAfterMs) && err.retryAfterMs > 0 ? err.retryAfterMs : quotaFallbackMs;
+        quotaBlockedUntilMs = nowMsFn() + delay;
+        quotaRetryAtUtc = new Date(quotaBlockedUntilMs).toISOString();
         transitionState('QUOTA_DEGRADED', err.message);
         scheduleNext(delay);
       } else {
@@ -607,6 +680,9 @@ module.exports = {
   DEFAULT_INBOX_SYNC_INTERVAL_MS,
   DEFAULT_ERROR_BASE_BACKOFF_MS,
   DEFAULT_ERROR_MAX_BACKOFF_MS,
+  DEFAULT_QUOTA_FALLBACK_MS,
+  DEFAULT_MAX_RETRY_AFTER_MS,
+  parseRetryAfterMs,
   validateCloudBaseUrl,
   saveDpapiAgentToken,
   loadDpapiAgentToken,
