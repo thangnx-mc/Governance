@@ -11,9 +11,17 @@ const { createMcpGateway } = require('../../mcp/src/mcp-gateway');
 
 const MAX_ACTIVITY_ITEMS = 200;
 
-function readMcpStatus(core) {
+function readMcpStatus(core, { nowMs = Date.now(), defaultTtlMs = 90_000 } = {}) {
   const healthPath = path.join(core.store.paths.dataDir, 'mcp-health.json');
   const healthExistence = inspectPathExistence(healthPath);
+
+  const defaultDimensions = {
+    SERVICE_RUNNING: false,
+    LOCAL_MCP_HEALTHY: false,
+    TUNNEL_CONNECTED: false,
+    PUBLIC_ENDPOINT_HEALTHY: false,
+    CHATGPT_WEB_VERIFIED: false,
+  };
 
   const base = {
     ok: true,
@@ -23,6 +31,13 @@ function readMcpStatus(core) {
     connectionHealth: 'UNKNOWN',
     chatGptWebVerified: false,
     lastHeartbeatUtc: null,
+    stale: false,
+    servicePid: null,
+    tunnelMode: 'none',
+    stableEndpointUrl: null,
+    retryCount: 0,
+    errorClass: null,
+    dimensions: { ...defaultDimensions },
     toolsCount: 9,
     readOnlyToolsCount: 8,
     writeToolsCount: 1,
@@ -53,13 +68,67 @@ function readMcpStatus(core) {
         error: 'Malformed mcp-health.json payload.',
       };
     }
+
+    const schemaVersion = Number.isInteger(parsed.schemaVersion) ? parsed.schemaVersion : 1;
+    const ttlMs = Number.isInteger(parsed.heartbeatTtlMs) && parsed.heartbeatTtlMs > 0 ? parsed.heartbeatTtlMs : defaultTtlMs;
+    const lastHeartbeatUtc = typeof parsed.lastHeartbeatUtc === 'string' ? parsed.lastHeartbeatUtc : null;
+    let stale = false;
+    if (lastHeartbeatUtc) {
+      const hbMs = Date.parse(lastHeartbeatUtc);
+      stale = !Number.isFinite(hbMs) || (nowMs - hbMs) > ttlMs;
+    } else if (schemaVersion >= 2) {
+      stale = true;
+    }
+
+    const rawDims = parsed.dimensions && typeof parsed.dimensions === 'object' ? parsed.dimensions : {};
+    const rawTunnelState = typeof parsed.tunnelState === 'string' && parsed.tunnelState.trim() ? parsed.tunnelState.trim() : 'UNKNOWN';
+    const rawConnHealth = typeof parsed.connectionHealth === 'string' && parsed.connectionHealth.trim() ? parsed.connectionHealth.trim() : 'UNKNOWN';
+
+    if (stale) {
+      return {
+        ...base,
+        gatewayConfigured: true,
+        tunnelState: 'STALE',
+        connectionHealth: 'STALE',
+        lastHeartbeatUtc,
+        chatGptWebVerified: false,
+        stale: true,
+        servicePid: Number.isInteger(parsed.servicePid) ? parsed.servicePid : null,
+        tunnelMode: typeof parsed.tunnelMode === 'string' ? parsed.tunnelMode : 'none',
+        stableEndpointUrl: typeof parsed.stableEndpointUrl === 'string' ? parsed.stableEndpointUrl : null,
+        retryCount: Number.isInteger(parsed.retryCount) ? parsed.retryCount : 0,
+        errorClass: 'STALE_HEARTBEAT',
+        dimensions: {
+          ...defaultDimensions,
+          CHATGPT_WEB_VERIFIED: false,
+        },
+        error: 'mcp-health.json heartbeat is stale.',
+      };
+    }
+
     return {
       ...base,
       gatewayConfigured: true,
-      tunnelState: typeof parsed.tunnelState === 'string' && parsed.tunnelState.trim() ? parsed.tunnelState.trim() : 'UNKNOWN',
-      connectionHealth: typeof parsed.connectionHealth === 'string' && parsed.connectionHealth.trim() ? parsed.connectionHealth.trim() : 'UNKNOWN',
-      lastHeartbeatUtc: typeof parsed.lastHeartbeatUtc === 'string' ? parsed.lastHeartbeatUtc : null,
+      tunnelState: rawTunnelState,
+      connectionHealth: rawConnHealth,
+      lastHeartbeatUtc,
       chatGptWebVerified: parsed.chatGptWebVerified === true,
+      stale: false,
+      servicePid: Number.isInteger(parsed.servicePid) ? parsed.servicePid : null,
+      tunnelMode: typeof parsed.tunnelMode === 'string' ? parsed.tunnelMode : 'none',
+      stableEndpointUrl: typeof parsed.stableEndpointUrl === 'string' ? parsed.stableEndpointUrl : null,
+      retryCount: Number.isInteger(parsed.retryCount) ? parsed.retryCount : 0,
+      errorClass: typeof parsed.errorClass === 'string' ? parsed.errorClass : null,
+      dimensions: {
+        SERVICE_RUNNING: typeof rawDims.SERVICE_RUNNING === 'boolean' ? rawDims.SERVICE_RUNNING : false,
+        LOCAL_MCP_HEALTHY: typeof rawDims.LOCAL_MCP_HEALTHY === 'boolean' ? rawDims.LOCAL_MCP_HEALTHY : false,
+        TUNNEL_CONNECTED: typeof rawDims.TUNNEL_CONNECTED === 'boolean'
+          ? rawDims.TUNNEL_CONNECTED
+          : (rawTunnelState === 'CONNECTED' && rawConnHealth === 'HEALTHY'),
+        PUBLIC_ENDPOINT_HEALTHY: typeof rawDims.PUBLIC_ENDPOINT_HEALTHY === 'boolean' ? rawDims.PUBLIC_ENDPOINT_HEALTHY : false,
+        CHATGPT_WEB_VERIFIED: parsed.chatGptWebVerified === true && rawDims.CHATGPT_WEB_VERIFIED !== false,
+      },
+      error: typeof parsed.error === 'string' ? parsed.error : null,
     };
   } catch (err) {
     return {

@@ -539,6 +539,8 @@ module.exports = {
   AUTH_CODE_TTL_MS,
   VALID_SCOPES,
   OAuthStoreError,
+  defaultProtectDpapi,
+  defaultUnprotectDpapi,
   isAllowedRedirectUri,
   computeS256Challenge,
   createOAuthStore,

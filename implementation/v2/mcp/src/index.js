@@ -7,6 +7,8 @@ const oauthStore = require('./oauth-store');
 const originGuard = require('./origin-guard');
 const mcpHealth = require('./mcp-health');
 const tunnelSupervisor = require('./https-tunnel-supervisor');
+const watchdog = require('./mcp-watchdog');
+const serviceRunner = require('./mcp-service-runner');
 
 module.exports = {
   ...gateway,
@@ -16,4 +18,6 @@ module.exports = {
   ...originGuard,
   ...mcpHealth,
   ...tunnelSupervisor,
+  ...watchdog,
+  ...serviceRunner,
 };
