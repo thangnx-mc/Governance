@@ -206,6 +206,8 @@ function createMcpServiceRunner(options = {}) {
           lastMetadataSyncUtc: agentStatus ? agentStatus.lastMetadataSyncUtc : null,
           lastInboxSyncUtc: agentStatus ? agentStatus.lastInboxSyncUtc : null,
           quotaRetryAtUtc: agentStatus ? agentStatus.quotaRetryAtUtc : null,
+          quotaPersistenceHealthy: agentStatus ? agentStatus.quotaPersistenceHealthy : false,
+          quotaCooldownDurable: agentStatus ? agentStatus.quotaCooldownDurable : false,
           error: (agentStatus && agentStatus.lastError) || localAgentStartupError || null,
         }
       : { enabled: false, state: 'DISABLED' };
@@ -387,6 +389,7 @@ function createMcpServiceRunner(options = {}) {
           tokenFilePath: options.cloudTokenFilePath,
           tokenProvider: options.cloudTokenProvider,
           quotaStateFilePath: options.cloudQuotaStateFilePath,
+          quotaStorageOps: options.cloudQuotaStorageOps,
           fetchFn: options.cloudFetchFn,
           nowMsFn: options.nowMsFn,
           allowInsecureLoopbackForTest: options.allowInsecureLoopbackForTest === true,

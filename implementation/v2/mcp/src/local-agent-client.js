@@ -249,10 +249,16 @@ function createLocalAgentClient(core, options = {}) {
   const completedCache = new Map();
   const quotaStateFilePath = options.quotaStateFilePath
     || path.join(core.store.paths.dataDir, DEFAULT_QUOTA_STATE_FILE_NAME);
+  const quotaStorageOps = {
+    writeJsonAtomic: (options.quotaStorageOps && options.quotaStorageOps.writeJsonAtomic) || writeJsonAtomic,
+    readFileSync: (options.quotaStorageOps && options.quotaStorageOps.readFileSync) || fs.readFileSync,
+    existsSync: (options.quotaStorageOps && options.quotaStorageOps.existsSync) || fs.existsSync,
+    unlinkSync: (options.quotaStorageOps && options.quotaStorageOps.unlinkSync) || fs.unlinkSync,
+  };
   let running = false;
   let timer = null;
   let inFlightRunPromise = null;
-  let state = 'STOPPED'; // STOPPED | STARTING | ONLINE | DEGRADED | QUOTA_DEGRADED | START_FAILED
+  let state = 'STOPPED'; // STOPPED | STARTING | ONLINE | DEGRADED | QUOTA_DEGRADED | QUOTA_PERSISTENCE_DEGRADED | START_FAILED
   let lastError = null;
   let lastHeartbeatMs = 0;
   let lastHeartbeatUtc = null;
@@ -267,6 +273,8 @@ function createLocalAgentClient(core, options = {}) {
   let nextPollDelayMs = activePollIntervalMs;
   let quotaBlockedUntilMs = 0;
   let quotaRetryAtUtc = null;
+  let quotaPersistenceHealthy = true;
+  let quotaCooldownDurable = false;
   const maxRetryAfterMs = Number.isInteger(options.maxRetryAfterMs) && options.maxRetryAfterMs > 0
     ? options.maxRetryAfterMs
     : DEFAULT_MAX_RETRY_AFTER_MS;
@@ -301,6 +309,8 @@ function createLocalAgentClient(core, options = {}) {
       lastInboxSyncUtc,
       quotaBlockedUntilMs,
       quotaRetryAtUtc,
+      quotaPersistenceHealthy,
+      quotaCooldownDurable,
       counters: { ...counters },
     };
   }
@@ -314,32 +324,122 @@ function createLocalAgentClient(core, options = {}) {
     }
   }
 
+  function sanitizeStorageError(prefix, err) {
+    const code = err && err.code ? String(err.code) : 'IO_ERROR';
+    return `${prefix} (${code}) for ${path.basename(quotaStateFilePath)}.`;
+  }
+
+  function enterPersistenceDegraded(err) {
+    running = false;
+    quotaPersistenceHealthy = false;
+    quotaCooldownDurable = false;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const msg = err && err.message ? err.message : 'Quota state persistence unavailable.';
+    transitionState('QUOTA_PERSISTENCE_DEGRADED', msg);
+  }
+
+  function verifyQuotaStorageReady() {
+    const probePath = `${quotaStateFilePath}.probe.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      quotaStorageOps.writeJsonAtomic(probePath, {
+        schemaVersion: 1,
+        probe: true,
+        checkedAtUtc: new Date(nowMsFn()).toISOString(),
+      });
+      try {
+        quotaStorageOps.unlinkSync(probePath);
+      } catch (unlinkErr) {
+        if (!unlinkErr || unlinkErr.code !== 'ENOENT') {
+          throw unlinkErr;
+        }
+      }
+      quotaPersistenceHealthy = true;
+      return { ok: true };
+    } catch (rawErr) {
+      try {
+        if (quotaStorageOps.existsSync(probePath)) {
+          quotaStorageOps.unlinkSync(probePath);
+        }
+      } catch {}
+      quotaPersistenceHealthy = false;
+      quotaCooldownDurable = false;
+      const err = new Error(sanitizeStorageError('QUOTA_STORAGE_UNAVAILABLE', rawErr));
+      err.code = 'QUOTA_STORAGE_UNAVAILABLE';
+      err.causeCode = rawErr && rawErr.code ? String(rawErr.code) : 'IO_ERROR';
+      throw err;
+    }
+  }
+
   function persistQuotaState(untilMs, retryAtUtc) {
     try {
-      writeJsonAtomic(quotaStateFilePath, {
+      quotaStorageOps.writeJsonAtomic(quotaStateFilePath, {
         schemaVersion: 1,
         quotaBlockedUntilMs: untilMs,
         quotaRetryAtUtc: retryAtUtc,
         updatedAtUtc: new Date(nowMsFn()).toISOString(),
       });
-    } catch {}
+      quotaPersistenceHealthy = true;
+      quotaCooldownDurable = true;
+      return { ok: true, durable: true, quotaBlockedUntilMs: untilMs, quotaRetryAtUtc: retryAtUtc };
+    } catch (rawErr) {
+      quotaPersistenceHealthy = false;
+      quotaCooldownDurable = false;
+      const err = new Error(sanitizeStorageError('QUOTA_STATE_PERSIST_FAILED', rawErr));
+      err.code = 'QUOTA_STATE_PERSIST_FAILED';
+      err.causeCode = rawErr && rawErr.code ? String(rawErr.code) : 'IO_ERROR';
+      throw err;
+    }
   }
 
   function clearPersistedQuotaState() {
+    if (!quotaStorageOps.existsSync(quotaStateFilePath)) {
+      quotaCooldownDurable = false;
+      return { ok: true, cleared: false };
+    }
     try {
-      if (fs.existsSync(quotaStateFilePath)) {
-        fs.unlinkSync(quotaStateFilePath);
+      quotaStorageOps.unlinkSync(quotaStateFilePath);
+      quotaCooldownDurable = false;
+      return { ok: true, cleared: true };
+    } catch (rawErr) {
+      if (rawErr && rawErr.code === 'ENOENT') {
+        quotaCooldownDurable = false;
+        return { ok: true, cleared: false };
       }
-    } catch {}
+      quotaPersistenceHealthy = false;
+      const err = new Error(sanitizeStorageError('QUOTA_STATE_CLEAR_FAILED', rawErr));
+      err.code = 'QUOTA_STATE_CLEAR_FAILED';
+      err.causeCode = rawErr && rawErr.code ? String(rawErr.code) : 'IO_ERROR';
+      throw err;
+    }
   }
 
   function loadPersistedQuotaState(now) {
-    if (!fs.existsSync(quotaStateFilePath)) {
+    if (!quotaStorageOps.existsSync(quotaStateFilePath)) {
+      quotaCooldownDurable = false;
       return { active: false, reason: 'missing' };
     }
+    let raw;
+    try {
+      raw = quotaStorageOps.readFileSync(quotaStateFilePath, 'utf8');
+    } catch (ioErr) {
+      if (ioErr && ioErr.code === 'ENOENT') {
+        quotaCooldownDurable = false;
+        return { active: false, reason: 'missing' };
+      }
+      quotaPersistenceHealthy = false;
+      quotaCooldownDurable = false;
+      const err = new Error(sanitizeStorageError('QUOTA_STATE_READ_FAILED', ioErr));
+      err.code = 'QUOTA_STATE_READ_FAILED';
+      err.causeCode = ioErr && ioErr.code ? String(ioErr.code) : 'IO_ERROR';
+      throw err;
+    }
+
     let parsed;
     try {
-      parsed = JSON.parse(fs.readFileSync(quotaStateFilePath, 'utf8'));
+      parsed = JSON.parse(raw);
     } catch {
       clearPersistedQuotaState();
       const fallbackUntil = now + quotaFallbackMs;
@@ -347,6 +447,7 @@ function createLocalAgentClient(core, options = {}) {
       persistQuotaState(fallbackUntil, fallbackUtc);
       return {
         active: true,
+        durable: true,
         quotaBlockedUntilMs: fallbackUntil,
         quotaRetryAtUtc: fallbackUtc,
         reason: 'corrupt_fallback',
@@ -364,6 +465,7 @@ function createLocalAgentClient(core, options = {}) {
       persistQuotaState(fallbackUntil, fallbackUtc);
       return {
         active: true,
+        durable: true,
         quotaBlockedUntilMs: fallbackUntil,
         quotaRetryAtUtc: fallbackUtc,
         reason: 'corrupt_fallback',
@@ -373,22 +475,28 @@ function createLocalAgentClient(core, options = {}) {
       clearPersistedQuotaState();
       return { active: false, reason: 'expired' };
     }
+    const updatedAtMs = typeof parsed.updatedAtUtc === 'string' ? Date.parse(parsed.updatedAtUtc) : NaN;
+    const backwardClockSkew = (parsed.quotaBlockedUntilMs - now > maxRetryAfterMs)
+      || (Number.isFinite(updatedAtMs) && updatedAtMs > now);
     if (parsed.quotaBlockedUntilMs - now > maxRetryAfterMs) {
       const clampedUntil = now + maxRetryAfterMs;
       const clampedUtc = new Date(clampedUntil).toISOString();
       persistQuotaState(clampedUntil, clampedUtc);
       return {
         active: true,
+        durable: true,
         quotaBlockedUntilMs: clampedUntil,
         quotaRetryAtUtc: clampedUtc,
         reason: 'clamped_clock_skew',
       };
     }
+    quotaCooldownDurable = true;
     return {
       active: true,
+      durable: true,
       quotaBlockedUntilMs: parsed.quotaBlockedUntilMs,
       quotaRetryAtUtc: new Date(parsed.quotaBlockedUntilMs).toISOString(),
-      reason: 'persisted_active',
+      reason: backwardClockSkew ? 'persisted_active_clock_skew' : 'persisted_active',
     };
   }
 
@@ -396,9 +504,14 @@ function createLocalAgentClient(core, options = {}) {
     const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? Math.min(delayMs, maxRetryAfterMs) : quotaFallbackMs;
     quotaBlockedUntilMs = nowMsFn() + safeDelay;
     quotaRetryAtUtc = new Date(quotaBlockedUntilMs).toISOString();
-    persistQuotaState(quotaBlockedUntilMs, quotaRetryAtUtc);
-    transitionState('QUOTA_DEGRADED', message);
-    return safeDelay;
+    try {
+      persistQuotaState(quotaBlockedUntilMs, quotaRetryAtUtc);
+      transitionState('QUOTA_DEGRADED', message);
+      return { persisted: true, delayMs: safeDelay };
+    } catch (persistErr) {
+      enterPersistenceDegraded(persistErr);
+      return { persisted: false, delayMs: safeDelay, error: persistErr };
+    }
   }
 
   function rememberCompleted(requestId, outcome) {
@@ -602,6 +715,42 @@ function createLocalAgentClient(core, options = {}) {
 
   async function executeRunOnce() {
     const now = nowMsFn();
+    if (!quotaPersistenceHealthy) {
+      try {
+        verifyQuotaStorageReady();
+        const persisted = loadPersistedQuotaState(now);
+        const activeUntilMs = Math.max(
+          quotaBlockedUntilMs > now ? quotaBlockedUntilMs : 0,
+          persisted.active ? persisted.quotaBlockedUntilMs : 0
+        );
+        if (activeUntilMs > now) {
+          const clampedUntil = Math.min(activeUntilMs, now + maxRetryAfterMs);
+          quotaBlockedUntilMs = clampedUntil;
+          quotaRetryAtUtc = new Date(clampedUntil).toISOString();
+          if (!persisted.active || persisted.quotaBlockedUntilMs < clampedUntil) {
+            persistQuotaState(quotaBlockedUntilMs, quotaRetryAtUtc);
+          }
+          transitionState('QUOTA_DEGRADED', 'Recovered quota storage with active cooldown.');
+          const remainingMs = quotaBlockedUntilMs - now;
+          nextPollDelayMs = remainingMs;
+          return {
+            ok: false,
+            skippedQuotaWindow: true,
+            quotaBlockedUntilMs,
+            quotaRetryAtUtc,
+            nextPollDelayMs: remainingMs,
+          };
+        }
+      } catch (storageErr) {
+        enterPersistenceDegraded(storageErr);
+        return {
+          ok: false,
+          skippedPersistenceUnavailable: true,
+          error: lastError,
+        };
+      }
+    }
+
     if (quotaBlockedUntilMs > 0 && now < quotaBlockedUntilMs) {
       const remainingMs = quotaBlockedUntilMs - now;
       nextPollDelayMs = remainingMs;
@@ -614,9 +763,18 @@ function createLocalAgentClient(core, options = {}) {
       };
     }
     if (quotaBlockedUntilMs > 0 && now >= quotaBlockedUntilMs) {
-      quotaBlockedUntilMs = 0;
-      quotaRetryAtUtc = null;
-      clearPersistedQuotaState();
+      try {
+        clearPersistedQuotaState();
+        quotaBlockedUntilMs = 0;
+        quotaRetryAtUtc = null;
+      } catch (clearErr) {
+        enterPersistenceDegraded(clearErr);
+        return {
+          ok: false,
+          skippedPersistenceUnavailable: true,
+          error: lastError,
+        };
+      }
     }
 
     try {
@@ -685,11 +843,18 @@ function createLocalAgentClient(core, options = {}) {
       } catch (err) {
         consecutiveFailures += 1;
         if (err && err.statusCode === 429) {
+          if (!quotaPersistenceHealthy || state === 'QUOTA_PERSISTENCE_DEGRADED') {
+            return;
+          }
           const now = nowMsFn();
-          const delay = quotaBlockedUntilMs > now
-            ? quotaBlockedUntilMs - now
-            : applyQuotaCooldown(err.retryAfterMs, err.message);
-          scheduleNext(delay);
+          if (quotaBlockedUntilMs > now) {
+            scheduleNext(quotaBlockedUntilMs - now);
+            return;
+          }
+          const res = applyQuotaCooldown(err.retryAfterMs, err.message);
+          if (res.persisted) {
+            scheduleNext(res.delayMs);
+          }
           return;
         }
         if (isPermanentStartupError(err)) {
@@ -715,25 +880,36 @@ function createLocalAgentClient(core, options = {}) {
     consecutiveIdlePolls = 0;
 
     const now = nowMsFn();
-    const persisted = loadPersistedQuotaState(now);
-    let activeUntilMs = Math.max(
-      quotaBlockedUntilMs > now ? quotaBlockedUntilMs : 0,
-      persisted.active ? persisted.quotaBlockedUntilMs : 0
-    );
-    if (activeUntilMs > now) {
-      activeUntilMs = Math.min(activeUntilMs, now + maxRetryAfterMs);
-      quotaBlockedUntilMs = activeUntilMs;
-      quotaRetryAtUtc = new Date(activeUntilMs).toISOString();
-      const reasonMsg = persisted.reason === 'corrupt_fallback'
-        ? 'Persisted quota cooldown state was malformed; applying safe fallback cooldown.'
-        : 'Persisted cloud quota cooldown active.';
-      transitionState('QUOTA_DEGRADED', reasonMsg);
-      scheduleNext(activeUntilMs - now);
+    let persisted;
+    try {
+      verifyQuotaStorageReady();
+      persisted = loadPersistedQuotaState(now);
+      let activeUntilMs = Math.max(
+        quotaBlockedUntilMs > now ? quotaBlockedUntilMs : 0,
+        persisted.active ? persisted.quotaBlockedUntilMs : 0
+      );
+      if (activeUntilMs > now) {
+        activeUntilMs = Math.min(activeUntilMs, now + maxRetryAfterMs);
+        quotaBlockedUntilMs = activeUntilMs;
+        quotaRetryAtUtc = new Date(activeUntilMs).toISOString();
+        if (!persisted.active || persisted.quotaBlockedUntilMs < activeUntilMs) {
+          persistQuotaState(quotaBlockedUntilMs, quotaRetryAtUtc);
+        }
+        const reasonMsg = persisted.reason === 'corrupt_fallback'
+          ? 'Persisted quota cooldown state was malformed; applying safe fallback cooldown.'
+          : 'Persisted cloud quota cooldown active.';
+        transitionState('QUOTA_DEGRADED', reasonMsg);
+        scheduleNext(activeUntilMs - now);
+        return getStatus();
+      }
+    } catch (storageErr) {
+      enterPersistenceDegraded(storageErr);
       return getStatus();
     }
 
     quotaBlockedUntilMs = 0;
     quotaRetryAtUtc = null;
+    quotaCooldownDurable = false;
     transitionState('STARTING', null);
     try {
       await sendHeartbeat();
@@ -750,8 +926,10 @@ function createLocalAgentClient(core, options = {}) {
       }
       consecutiveFailures += 1;
       if (err && err.statusCode === 429) {
-        const delay = applyQuotaCooldown(err.retryAfterMs, err.message);
-        scheduleNext(delay);
+        const res = applyQuotaCooldown(err.retryAfterMs, err.message);
+        if (res.persisted) {
+          scheduleNext(res.delayMs);
+        }
       } else {
         transitionState('DEGRADED', err && err.message ? err.message : 'Transient startup failure');
         scheduleNext(computeBackoffMs(consecutiveFailures, {

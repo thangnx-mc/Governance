@@ -9,12 +9,16 @@ const path = require('node:path');
 const { createGovernanceCore } = require('../../core/src/index');
 const {
   ALLOWED_LOCAL_TOOLS,
+  DEFAULT_QUOTA_STATE_FILE_NAME,
   validateCloudBaseUrl,
   saveDpapiAgentToken,
   loadDpapiAgentToken,
   computeBackoffMs,
   createLocalAgentClient,
 } = require('../src/local-agent-client');
+const { createMcpServiceRunner } = require('../src/mcp-service-runner');
+const { readMcpHealth } = require('../src/mcp-health');
+const { writeJsonAtomic } = require('../../core/src/core-store');
 const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
 
 const workspace = createWorkspaceTracker();
@@ -271,4 +275,273 @@ test('3. Duplicate delivery protection, expired task rejection, unauthorized too
   assert.equal(b1, 1000);
   assert.equal(b2, 2000);
   assert.equal(b3, 4000);
+});
+
+test('4. Fault-injection (1–3 & 6): writeJsonAtomic throw (EIO), permission-denied (EACCES), and atomic rename failure (EPERM) on 429 halt polling fail-closed', async (t) => {
+  const tmpRoot = workspace.makeTmpDir('fi-429-', t);
+  const { core, dataDir } = makeTestCore(tmpRoot);
+  const quotaPath = path.join(dataDir, DEFAULT_QUOTA_STATE_FILE_NAME);
+
+  const scenarios = [
+    { name: 'EIO write failure', errCode: 'EIO', errMsg: 'disk I/O failure' },
+    { name: 'EACCES permission denied', errCode: 'EACCES', errMsg: 'permission denied' },
+    { name: 'EPERM atomic rename failure', errCode: 'EPERM', errMsg: 'rename operation not permitted' },
+  ];
+
+  for (const sc of scenarios) {
+    let simNow = 1_701_000_000_000;
+    let httpCalls = 0;
+    let failStateWrites = false;
+
+    const storageOps = {
+      writeJsonAtomic: (filePath, data) => {
+        if (failStateWrites && !filePath.includes('.probe.')) {
+          const e = new Error(sc.errMsg);
+          e.code = sc.errCode;
+          throw e;
+        }
+        return writeJsonAtomic(filePath, data);
+      },
+      readFileSync: fs.readFileSync,
+      existsSync: fs.existsSync,
+      unlinkSync: fs.unlinkSync,
+    };
+
+    const agent = createLocalAgentClient(core, {
+      cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+      tokenProvider: () => 'tok_fault_secret_123',
+      nowMsFn: () => simNow,
+      activePollIntervalMs: 25,
+      quotaStateFilePath: quotaPath,
+      quotaStorageOps: storageOps,
+      fetchFn: async () => {
+        httpCalls += 1;
+        failStateWrites = true;
+        return new Response(
+          JSON.stringify({ ok: false, code: 'QUOTA_EXHAUSTED' }),
+          { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
+        );
+      },
+    });
+
+    const st = await agent.start();
+    assert.equal(st.state, 'QUOTA_PERSISTENCE_DEGRADED', `${sc.name}: must enter QUOTA_PERSISTENCE_DEGRADED`);
+    assert.equal(st.running, false, `${sc.name}: must halt polling`);
+    assert.equal(st.quotaPersistenceHealthy, false);
+    assert.equal(st.quotaCooldownDurable, false);
+    assert.ok(st.lastError.includes(sc.errCode), `${sc.name}: error must include ${sc.errCode}`);
+    assert.ok(!st.lastError.includes('tok_fault_secret_123'), `${sc.name}: error must never expose token`);
+    assert.equal(fs.existsSync(quotaPath), false, `${sc.name}: failed persist must not leave partial file`);
+
+    const callsAfterFailure = httpCalls;
+    // Wait past activePollIntervalMs and also invoke runOnce() manually: zero further HTTP requests allowed
+    await new Promise((r) => setTimeout(r, 60));
+    const runRes = await agent.runOnce();
+    assert.equal(runRes.ok, false);
+    assert.equal(runRes.skippedPersistenceUnavailable, true);
+    assert.equal(httpCalls, callsAfterFailure, `${sc.name}: zero further outbound polling allowed`);
+    agent.stop();
+  }
+});
+
+test('5. Fault-injection (4–9): Storage unavailable at startup, during active cooldown, across restarts, and safe recovery preserving cooldown', async (t) => {
+  const tmpRoot = workspace.makeTmpDir('fi-recover-', t);
+  const { core, dataDir } = makeTestCore(tmpRoot);
+  const quotaPath = path.join(dataDir, DEFAULT_QUOTA_STATE_FILE_NAME);
+
+  let simNow = 1_702_000_000_000;
+  let httpCalls = 0;
+  let storageBroken = true;
+  let return429 = false;
+
+  const storageOps = {
+    writeJsonAtomic: (filePath, data) => {
+      if (storageBroken) {
+        const e = new Error('storage offline');
+        e.code = 'EACCES';
+        throw e;
+      }
+      return writeJsonAtomic(filePath, data);
+    },
+    readFileSync: (filePath, enc) => {
+      if (storageBroken) {
+        const e = new Error('read denied');
+        e.code = 'EACCES';
+        throw e;
+      }
+      return fs.readFileSync(filePath, enc);
+    },
+    existsSync: fs.existsSync,
+    unlinkSync: (filePath) => {
+      if (storageBroken) {
+        const e = new Error('unlink denied');
+        e.code = 'EPERM';
+        throw e;
+      }
+      return fs.unlinkSync(filePath);
+    },
+  };
+
+  const mockFetch = async (url) => {
+    httpCalls += 1;
+    if (return429) {
+      return new Response(
+        JSON.stringify({ ok: false, code: 'QUOTA_EXHAUSTED' }),
+        { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
+      );
+    }
+    if (url.endsWith('/agent/requests/claim')) {
+      return new Response(JSON.stringify({ ok: true, hasPendingInbox: false, claimed: null }), { status: 200 });
+    }
+    if (url.endsWith('/agent/inbox?onlyUnsynced=1')) {
+      return new Response(JSON.stringify({ ok: true, items: [] }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  // (4) Storage unavailable during startup -> zero outbound requests
+  const agentStartupFail = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_recover_secret_456',
+    nowMsFn: () => simNow,
+    quotaStateFilePath: quotaPath,
+    quotaStorageOps: storageOps,
+    fetchFn: mockFetch,
+  });
+  const stFail = await agentStartupFail.start();
+  assert.equal(stFail.state, 'QUOTA_PERSISTENCE_DEGRADED');
+  assert.equal(stFail.running, false);
+  assert.equal(stFail.online, false);
+  assert.equal(stFail.quotaPersistenceHealthy, false);
+  assert.equal(httpCalls, 0, 'Zero outbound HTTP requests when storage is unavailable at startup');
+
+  // (7) Restart (new instance) while storage remains unavailable -> still fails closed with 0 HTTP requests
+  const agentRestartFail = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_recover_secret_456',
+    nowMsFn: () => simNow,
+    quotaStateFilePath: quotaPath,
+    quotaStorageOps: storageOps,
+    fetchFn: mockFetch,
+  });
+  const stRestartFail = await agentRestartFail.start();
+  assert.equal(stRestartFail.state, 'QUOTA_PERSISTENCE_DEGRADED');
+  assert.equal(stRestartFail.running, false);
+  assert.equal(httpCalls, 0);
+
+  // (8) Restore storage -> agent starts cleanly, hits 429, persists cooldown durably
+  storageBroken = false;
+  return429 = true;
+  const agentActive = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_recover_secret_456',
+    nowMsFn: () => simNow,
+    quotaStateFilePath: quotaPath,
+    quotaStorageOps: storageOps,
+    fetchFn: mockFetch,
+  });
+  const st429 = await agentActive.start();
+  assert.equal(st429.state, 'QUOTA_DEGRADED');
+  assert.equal(st429.quotaPersistenceHealthy, true);
+  assert.equal(st429.quotaCooldownDurable, true);
+  assert.equal(fs.existsSync(quotaPath), true);
+  const persisted = JSON.parse(fs.readFileSync(quotaPath, 'utf8'));
+  assert.equal(persisted.quotaBlockedUntilMs, simNow + 3_600_000);
+  agentActive.stop();
+
+  // (9) Successfully persisted cooldown survives restart (0 HTTP calls before expiry)
+  return429 = false;
+  const callsBeforeRestart = httpCalls;
+  simNow += 600_000;
+  const agentPersistedRestart = createLocalAgentClient(core, {
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    tokenProvider: () => 'tok_recover_secret_456',
+    nowMsFn: () => simNow,
+    quotaStateFilePath: quotaPath,
+    quotaStorageOps: storageOps,
+    fetchFn: mockFetch,
+  });
+  const stSurvived = await agentPersistedRestart.start();
+  assert.equal(stSurvived.state, 'QUOTA_DEGRADED');
+  assert.equal(stSurvived.quotaCooldownDurable, true);
+  assert.equal(httpCalls, callsBeforeRestart, 'Restart during persisted cooldown must send 0 HTTP requests');
+
+  // (5) Storage becomes unavailable during active cooldown expiry (unlinkSync fails) -> halts fail-closed
+  simNow = persisted.quotaBlockedUntilMs + 1;
+  storageBroken = true;
+  const expiryFailRes = await agentPersistedRestart.runOnce();
+  assert.equal(expiryFailRes.ok, false);
+  assert.equal(expiryFailRes.skippedPersistenceUnavailable, true);
+  assert.equal(agentPersistedRestart.getStatus().state, 'QUOTA_PERSISTENCE_DEGRADED');
+  assert.equal(agentPersistedRestart.isRunning, false);
+  assert.equal(httpCalls, callsBeforeRestart, 'Must not send outbound requests when clearing expired cooldown fails');
+
+  // (8b) Restore storage and verify clean recovery without duplicate requests
+  storageBroken = false;
+  const recoverRes = await agentPersistedRestart.runOnce();
+  assert.equal(recoverRes.ok, true);
+  assert.equal(agentPersistedRestart.getStatus().state, 'ONLINE');
+  assert.equal(fs.existsSync(quotaPath), false);
+  agentPersistedRestart.stop();
+});
+
+test('6. Fault-injection (10): Zero secrets written to quota-state file, lastError, or mcp-health.json across success and failure', async (t) => {
+  const tmpRoot = workspace.makeTmpDir('fi-secrets-', t);
+  const { core, dataDir } = makeTestCore(tmpRoot);
+  const secretToken = 'gov_super_secret_agent_token_99999';
+  const tokenPath = path.join(dataDir, 'local-agent-token.dpapi.json');
+  const quotaPath = path.join(dataDir, DEFAULT_QUOTA_STATE_FILE_NAME);
+  const secOps = {
+    dpapiOps: {
+      protect: (plain) => `DPAPI:${Buffer.from(plain, 'utf8').toString('base64')}`,
+      unprotect: (cipher) => Buffer.from(cipher.replace(/^DPAPI:/, ''), 'base64').toString('utf8'),
+    },
+    aclOps: {
+      getPrincipal: () => ({ sid: 'S-1-5-21-TEST-OWNER', account: 'TEST\\Owner' }),
+      applyAndVerify: () => ({ ok: true }),
+      verify: () => ({ ok: true }),
+    },
+  };
+  saveDpapiAgentToken(tokenPath, secretToken, secOps);
+
+  const runner = createMcpServiceRunner({
+    dataDir,
+    port: 0,
+    tunnelMode: 'none',
+    core,
+    cloudBaseUrl: 'https://governance-mcp-cloud.test.workers.dev',
+    cloudTokenFilePath: tokenPath,
+    cloudQuotaStateFilePath: quotaPath,
+    securityOps: secOps,
+    cloudQuotaStorageOps: {
+      writeJsonAtomic: (filePath, data) => {
+        if (!filePath.includes('.probe.')) {
+          const e = new Error(`Failed writing for ${secretToken}`);
+          e.code = 'ENOSPC';
+          throw e;
+        }
+        return writeJsonAtomic(filePath, data);
+      },
+      readFileSync: fs.readFileSync,
+      existsSync: fs.existsSync,
+      unlinkSync: fs.unlinkSync,
+    },
+    cloudFetchFn: async () => new Response(
+      JSON.stringify({ ok: false, code: 'QUOTA_EXHAUSTED' }),
+      { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': '3600' } }
+    ),
+  });
+
+  try {
+    const st = await runner.start();
+    assert.equal(st.localAgent.state, 'QUOTA_PERSISTENCE_DEGRADED');
+    assert.equal(st.localAgent.quotaPersistenceHealthy, false);
+    assert.equal(st.localAgent.quotaCooldownDurable, false);
+    assert.ok(!st.localAgent.lastError.includes(secretToken), 'Sanitized error must never include secret token');
+
+    const healthRaw = JSON.stringify(readMcpHealth(dataDir).payload);
+    assert.ok(!healthRaw.includes(secretToken), 'mcp-health.json must never contain secret token');
+  } finally {
+    await runner.stop('done');
+  }
 });
