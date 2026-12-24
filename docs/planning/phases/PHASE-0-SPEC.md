@@ -7,6 +7,7 @@
 Establish the greenfield Application Core (`2`), Workspace & Project Management (`3`), Persistence & Recovery (`19`), Configuration & Secrets (`18`), Permission & Authorization System (`16`), Execution Gateway (`9`), File & Worktree Management (`15`), and Evidence & Audit System (`17`).
 
 ## 2. Scope
+- **Complete Source-Code Replacement Cleanup:** Remove obsolete application source code, obsolete MCP source code, obsolete old-architecture tests, and obsolete runtime/packaging implementations (no compatibility layers unless explicitly approved by the Owner).
 - SQLite WAL operational database schema + migrations + crash recovery reconciliation.
 - Workspace/project registration with canonical path confinement, traversal/symlink/junction blocking, and protected segment denial.
 - DPAPI (`CurrentUser`) + owner-only NTFS ACL secret store + deterministic secret redaction.

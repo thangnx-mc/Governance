@@ -1,0 +1,21 @@
+# Governance — Proposed Architecture Decision Records
+
+**Status:** `PROPOSED — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER APPROVAL`  
+All records below are proposed greenfield decisions and are **not binding** until independently reviewed and accepted by the Owner.
+
+---
+
+| ID | Title | Status | Summary |
+|---|---|---|---|
+| `ADR-01` | **Modular Monolith Core + Isolated Execution/MCP Boundaries** | `PROPOSED` | Keep Components `2`–`10` and `14`–``20`` in-process; isolate child processes strictly for ConPTY/Job Objects, CLI agents, and external MCP interfaces. |
+| `ADR-02` | **Provider-Agnostic Adapter & Capability Manifest** | `PROPOSED` | Abstract CLI, API, MCP, and custom runtimes behind `IProviderAdapter` with explicit capability discovery rather than vendor lock-in. |
+| `ADR-03` | **Chat-Centric UI with Settings-Only Provider/Role Config** | `PROPOSED` | Keep the primary chat screen clean; place provider, model, runtime, role, and permission configuration in Settings. |
+| `ADR-04` | **Strict Orchestrator / Executor Authority Separation** | `PROPOSED` | Orchestrator plans, delegates, and reviews; Executor implements, tests, and reports; Executor never self-approves or expands scope. |
+| `ADR-05` | **Persisted Session Tree & Real Split View Routing** | `PROPOSED` | Persist root, nested, and forked sessions in SQLite WAL; render actual Event Bus messages in Split View. |
+| `ADR-06` | **Windows Job Objects + ConPTY for Supervised Terminals** | `PROPOSED` | Run CMD/PowerShell/CLI executions inside `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Objects with bounded timeouts and cancellation. |
+| `ADR-07` | **Hybrid MCP Architecture (Mode A App-Backed + Mode B Direct)** | `PROPOSED` | Separate direct read/query/evidence tools (`Mode B`) from brokered Desktop-App execution (`Mode A`), sharing server-side authorization. |
+| `ADR-08` | **Fail-Closed Execution Gateway & Policy Matrix** | `PROPOSED` | Route all mutations and commands through a single policy gate validating canonical paths, symlinks, command profiles, and Owner approvals. |
+| `ADR-09` | **DPAPI CurrentUser + Owner-Only NTFS ACL Secret Store** | `PROPOSED` | Encrypt provider keys and OAuth tokens locally with DPAPI and deterministic log/evidence redaction. |
+| `ADR-10` | **Explicit Deferral of Internal AI Assistant** | `PROPOSED` | Defer any internal AI assistant (`DEF-01`) with zero schema, startup, or runtime coupling. |
+| `ADR-11` | **Git Worktree Isolation Support for Parallel Executors** | `PROPOSED` | Support isolated Git worktrees per Executor group to prevent concurrent file-edit collisions. |
+| `ADR-12` | **Zero-Cost / No Hidden Billing Default** | `PROPOSED` | Support local-first and free-tier remote connectivity by default; require explicit Owner approval for any paid infrastructure. |

@@ -1,4 +1,4 @@
-# Governance — Component Boundaries & Legacy Migration Plan
+# Governance — Component Boundaries & Source-Code Replacement Policy
 
 **Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`
 
@@ -28,15 +28,12 @@ MCP Gateway (11)
 
 ---
 
-## 2. Legacy Source Code Deprecation & Migration Plan
+## 2. Source-Code Replacement Policy (Next Implementation Stage)
 
-Existing files under `implementation/` belong to pre-greenfield V1 and V2 prototypes. Under `GOV-FULL-GREENFIELD-REBASELINE-AND-ARCHITECTURE-01`, **zero source code is deleted or modified during the documentation rebaseline**. During future implementation phases, legacy directories follow this disposition:
+This documentation task does **not** modify or delete source code. However, the next implementation stage is a **complete source-code replacement** rather than an incremental patch over prior code:
 
-| Legacy Path | Prior Role | Greenfield Disposition | Rationale |
-|---|---|---|---|
-| `implementation/broker/`, `implementation/desktop/`, `implementation/extension-host/`, `implementation/owner-console/`, `implementation/browser-extension/` | Legacy V1 system | **DEPRECATE & ARCHIVE / RETIRE** after Owner confirms no live V1 dependency | Superseded by greenfield Workspace & Hybrid MCP |
-| `implementation/v2/desktop/` | Pre-greenfield WPF MVP | **REWRITE / REPLACE** in Phase 2 | Old dashboard/tab UI is incompatible with new chat-centric Split View workspace |
-| `implementation/v2/core/` | Pre-greenfield JSON file store, registry, inbox, evidence | **REDESIGN & MIGRATE** in Phase 0 | Retain proven security patterns (path confinement, symlink checks, DPAPI/SID ACLs, redaction); replace flat JSON inbox/tasks with greenfield SQLite WAL + session/workspace engine |
-| `implementation/v2/mcp/` & `implementation/v2/mcp-cloud/` | Pre-greenfield 9-tool MCP + Cloudflare Worker + Local Agent | **REDESIGN & REBUILD** in Phase 5 | Retain proven OAuth 2.1 PKCE, origin guard, atomic D1 sync, and quota-protection patterns; rebuild around Mode A App-backed Broker + Mode B Direct tools |
-| `implementation/v2/cua-prototype/` | Background CUA UIA test driver | **RETAIN AS TEST UTILITY (OPTIONAL)** | Useful for automated GUI acceptance testing in Phase 6; not a runtime product dependency |
-| `implementation/v2/assistant-prototype/` | Hermes sidecar & resource admission prototype | **ARCHIVE / HOLD** | Internal AI Assistant is `DEFERRED`; Windows Job Object supervisor pattern may inform Component `10` |
+1. **Remove Obsolete Application Source Code:** Remove prior desktop UI, prior core store/registry/inbox implementations, and prior assistant runtime prototypes.
+2. **Remove Obsolete MCP Source Code:** Remove prior MCP server, tunnel, and cloud-sync implementations.
+3. **Remove Obsolete Tests & Packaging:** Remove automated tests and packaging/installer scripts that only validate obsolete architecture.
+4. **Rebuild from New Specifications:** Build the new Desktop Application, Application Core, Provider Integration Layer, Orchestrator/Executor engine, Terminal Supervision, and Hybrid MCP (Mode A + Mode B) cleanly from the greenfield specifications.
+5. **No Default Compatibility Layers:** Do not preserve prior implementations through compatibility shims unless the Owner explicitly approves a specific exception.

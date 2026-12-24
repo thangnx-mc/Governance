@@ -1,7 +1,6 @@
 # Governance — Greenfield Phase Plan (`Phase 0` – `Phase 6`)
 
-**Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`  
-**Note:** Pre-greenfield Phase 1 / Phase 2 plans are archived under [docs/archive/legacy-v2-pre-greenfield/](../archive/legacy-v2-pre-greenfield/README.md) and do not constrain this plan.
+**Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`
 
 ---
 
@@ -22,7 +21,7 @@ flowchart LR
 
 | Phase | Title | Blocking `ODD`s | Status | Specification |
 |---|---|---|---|---|
-| **Phase 0** | Foundation, Core Runtime & Security Baseline | `ODD-02` | `PROPOSED — NOT AUTHORIZED` | [PHASE-0-SPEC.md](phases/PHASE-0-SPEC.md) |
+| **Phase 0** | Foundation, Core Runtime, Source Replacement & Security Baseline | `ODD-02` | `PROPOSED — NOT AUTHORIZED` | [PHASE-0-SPEC.md](phases/PHASE-0-SPEC.md) |
 | **Phase 1** | Provider Integration Layer & Runtime Adapters | `ODD-02` | `PROPOSED — NOT AUTHORIZED` | [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) |
 | **Phase 2** | Desktop Application Shell, Workspace & Session Engine | `ODD-01` | `PROPOSED — NOT AUTHORIZED` | [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md) |
 | **Phase 3** | Orchestrator, Executor & Terminal Supervision | `ODD-04`, `ODD-05` | `PROPOSED — NOT AUTHORIZED` | [PHASE-3-SPEC.md](phases/PHASE-3-SPEC.md) |

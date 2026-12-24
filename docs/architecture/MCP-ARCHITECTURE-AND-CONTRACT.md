@@ -44,4 +44,4 @@ Governance MCP exposes a unified, authenticated MCP server (Streamable HTTP + OA
 - **Correlation & Idempotency:** Every Mode A call requires a `correlationId` and supports `idempotencyKey` to prevent duplicate builds or edits on network retry.
 - **Deployment Options (Zero Hidden Billing):**
   1. **Local-Only Mode:** Loopback stdio/HTTP MCP (`$0`, zero cloud dependency).
-  2. **Remote Free-Tier Mode:** Edge MCP Gateway + Outbound-only authenticated App channel (`$0/month` free-tier target) or Owner-selected tunnel/self-hosted endpoint (see `ODD-03` in Decision Log).
+  2. **Remote Free-Tier Mode:** Edge MCP Gateway + Outbound-only authenticated App channel (`$0/month` free-tier target) or Owner-selected tunnel/self-hosted endpoint (see `ODD-03` in [Unresolved Design Decisions](../planning/UNRESOLVED-DESIGN-DECISIONS.md)).

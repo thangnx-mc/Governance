@@ -10,7 +10,7 @@ Complete comprehensive end-to-end security hardening, full-platform integration 
 - Full security audit and negative matrix (prompt injection, path/symlink escape, OAuth bypass, process tree containment, secret redaction).
 - Full-stack E2E acceptance suite covering `REQ-PRD-001`–`REQ-PRD-035` and `REQ-NFR-001`–`REQ-NFR-012`.
 - Windows installer/packager with pre-finalize smoke verification and atomic rollback.
-- Owner-authorized archival/removal of deprecated legacy V1/V2 implementations per [Component Boundaries](../../architecture/COMPONENT-BOUNDARIES.md).
+- Verification that zero obsolete pre-greenfield application, MCP, or test code remains in the repository.
 
 ## 3. Dependencies
 - Phase 4, Phase 5, and Owner resolution of `ODD-06`.

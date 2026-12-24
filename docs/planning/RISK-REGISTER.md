@@ -13,4 +13,4 @@
 | `RSK-05` | **High-frequency terminal/token streams freeze Desktop UI** | Medium | Medium | Coalesced Event Bus batching (`30–60 Hz`), bounded ring buffers, off-UI-thread I/O | Phase 2 & 3 |
 | `RSK-06` | **Mode A MCP requests time out due to polling/execution mismatch** | Medium | Medium | Enforce `maxAppPollDelay + boundedExec < waitTimeout < requestTtl` positive margin + stage timestamps | Phase 5 |
 | `RSK-07` | **Free-tier remote MCP quota exhaustion (`ODD-03`)** | Medium | Low | Server-side daily guards, adaptive polling, `Retry-After` persistence, fail-closed degradation | Phase 5 |
-| `RSK-08` | **Scope creep from deferred Internal AI Assistant (`DEF-01`)** | Medium | Low | Explicit architectural isolation (`NG-08`, `ADR-G10`, `REQ-NFR-012`) | Architect |
+| `RSK-08` | **Scope creep from deferred Internal AI Assistant (`DEF-01`)** | Medium | Low | Explicit architectural isolation (`ADR-10`, `REQ-NFR-012`) | Architect |

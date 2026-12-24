@@ -1,3 +1,0 @@
-{"ts":"2026-12-17T09:48:12.382Z","mode":"readonly","event":"tool_call","tool":"list_windows","pid":null,"window_id":null,"decision":"ALLOW","hasError":false}
-{"ts":"2026-12-17T09:48:12.581Z","mode":"readonly","event":"tool_call","tool":"get_window_state","pid":2668,"window_id":7211270,"decision":"ALLOW","hasError":false}
-{"ts":"2026-12-17T09:48:12.585Z","mode":"readonly","event":"tool_call","tool":"click","pid":2668,"window_id":7211270,"decision":"REFUSE","reason":"READONLY_MODE_POLICY"}

@@ -3,7 +3,7 @@
 **Product:** Governance  
 **Category:** Multi-Provider AI Agent Workspace (Local-First Desktop Platform)  
 **Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`  
-**Effective Baseline:** `GOV-FULL-GREENFIELD-REBASELINE-AND-ARCHITECTURE-01` (`2026-12-25`)
+**Effective Baseline:** `2026-12-25` (Full Greenfield Baseline)
 
 ---
 
@@ -29,4 +29,4 @@ Governance is **provider-agnostic**. It is not locked to Claude, Codex, Antigrav
 
 - **Single-User Local-First Desktop App:** No user account registration, login walls, subscriptions, or billing management.
 - **Internal AI Assistant DEFERRED:** Governance does not include an internal chatbot/assistant in this baseline; no architectural coupling to a deferred assistant is permitted.
-- **Greenfield Clean Break:** Pre-greenfield Phase 1/Phase 2 plans and legacy V1/V2 implementations are deprecated and do not constrain the target design.
+- **Greenfield Clean Break:** Governance is designed from zero for the Multi-Provider AI Agent Workspace. Previous implementations, assumptions, and constraints do not carry over.
