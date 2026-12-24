@@ -959,3 +959,126 @@ test('8. Stage A Finding A: Atomic metadata sync validates full payload pre-writ
 
   db.close();
 });
+
+test('9. Stage A Finding C: Strict validation rejects malformed project/task entries without pruning or partial writes', async () => {
+  const db = createD1SqliteAdapter(':memory:', MIGRATION_SQL);
+  const worker = createCloudWorker();
+  const env = makeEnv(db);
+  const hostHdr = { Host: new URL(TEST_PUBLIC_ORIGIN).host, Origin: 'https://chatgpt.com' };
+  const { tokens } = await issueOAuthTokens(worker, env);
+  const access_token = tokens.access_token;
+
+  async function callMcpTool(name, args = {}) {
+    const res = await worker.fetch(
+      new Request(`${TEST_PUBLIC_ORIGIN}/mcp`, {
+        method: 'POST',
+        headers: { ...hostHdr, Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    return JSON.parse((await res.json()).result.content[0].text);
+  }
+
+  async function snapshotTables() {
+    const proj = await db.prepare('SELECT * FROM projects_metadata ORDER BY project_id ASC').all();
+    const tasks = await db.prepare('SELECT * FROM tasks_metadata ORDER BY project_id ASC, task_id ASC').all();
+    return JSON.stringify({ projects: proj.results, tasks: tasks.results });
+  }
+
+  // Seed initial verified project & task
+  const initRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projects: [{ projectId: 'gov-keep', name: 'Keep Project', status: 'ACTIVE', activePhase: 'P1', description: 'Baseline' }],
+        tasks: [{ projectId: 'gov-keep', taskId: 'GOV-KEEP-1', phase: 'P1', title: 'Keep Task', status: 'DONE', scope: 'Keep' }],
+        fullSync: true,
+        sourceReadVerified: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(initRes.status, 200);
+  const baselineSnapshot = await snapshotTables();
+  const baselineProv = (await callMcpTool('list_projects', {})).syncProvenance;
+  const savedSuccessAt = baselineProv.lastSuccessAtUtc;
+  assert.equal(baselineProv.status, 'SYNCED');
+  assert.ok(savedSuccessAt);
+
+  const malformedCases = [
+    {
+      label: 'missing projectId',
+      body: { projects: [{ name: 'Missing ID' }], tasks: [], fullSync: true, sourceReadVerified: true },
+    },
+    {
+      label: 'missing task projectId',
+      body: { projects: [{ projectId: 'gov-keep', name: 'Keep Project' }], tasks: [{ taskId: 'T1', title: 'No proj' }], fullSync: true, sourceReadVerified: true },
+    },
+    {
+      label: 'missing task taskId',
+      body: { projects: [{ projectId: 'gov-keep', name: 'Keep Project' }], tasks: [{ projectId: 'gov-keep', title: 'No taskId' }], fullSync: true, sourceReadVerified: true },
+    },
+    {
+      label: 'null, primitive, and array project/task entries',
+      body: { projects: [null, 'bad', 42, []], tasks: [null, 'oops', 99, ['x']], fullSync: true, sourceReadVerified: true },
+    },
+    {
+      label: 'mixed valid and invalid entries with fullSync=true',
+      body: {
+        projects: [{ projectId: 'gov-new', name: 'New Project' }, { name: 'Malformed Second' }],
+        tasks: [{ projectId: 'gov-new', taskId: 'GOV-NEW-1', title: 'Valid Task' }],
+        fullSync: true,
+        sourceReadVerified: true,
+      },
+    },
+    {
+      label: 'completely malformed payload with sourceReadVerified=true and fullSync=true',
+      body: { projects: [null, 123, ['nested']], tasks: [false, 'invalid'], fullSync: true, sourceReadVerified: true },
+    },
+  ];
+
+  for (const mc of malformedCases) {
+    const res = await worker.fetch(
+      new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+        body: JSON.stringify(mc.body),
+      }),
+      env
+    );
+    assert.equal(res.status, 400, `${mc.label}: expected HTTP 400`);
+    const payload = await res.json();
+    assert.equal(payload.code, 'INVALID_METADATA_PAYLOAD', `${mc.label}: expected INVALID_METADATA_PAYLOAD`);
+    assert.equal(payload.syncStatus, 'SYNC_FAILED', `${mc.label}: expected SYNC_FAILED`);
+
+    assert.equal(await snapshotTables(), baselineSnapshot, `${mc.label}: metadata tables must remain byte-for-byte unchanged`);
+    const listRes = await callMcpTool('list_projects', {});
+    assert.equal(listRes.syncProvenance.status, 'SYNC_FAILED', `${mc.label}: provenance must be SYNC_FAILED`);
+    assert.equal(listRes.syncProvenance.lastErrorCode, 'INVALID_METADATA_PAYLOAD');
+    assert.equal(listRes.syncProvenance.lastSuccessAtUtc, savedSuccessAt, `${mc.label}: lastSuccessAtUtc must be preserved`);
+  }
+
+  // Clean recovery after a subsequent valid sync
+  const recoverRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projects: [{ projectId: 'gov-recovered', name: 'Recovered After Malformed', status: 'ACTIVE', activePhase: 'P1' }],
+        tasks: [{ projectId: 'gov-recovered', taskId: 'GOV-REC-1', phase: 'P1', title: 'Recovered Task', status: 'DONE' }],
+        fullSync: true,
+        sourceReadVerified: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(recoverRes.status, 200);
+  const pRec = await callMcpTool('list_projects', {});
+  assert.deepEqual(pRec.projects.map((p) => p.projectId), ['gov-recovered']);
+  assert.equal(pRec.syncProvenance.status, 'SYNCED');
+
+  db.close();
+});

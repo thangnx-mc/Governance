@@ -43,7 +43,7 @@ To satisfy the Architect's zero-margin requirement (`10s` idle poll + `15s` exec
 3. [`implementation/v2/mcp-cloud/src/local-agent-api.js`](file:///C:/PROJECT/Governance/implementation/v2/mcp-cloud/src/local-agent-api.js):
    - Added `correlationId` & stage timestamps (`enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`) across enqueue/claim/result/status and stale-claim requeue.
    - Added `getMetadataSyncProvenance(db)` and fail-closed, **atomic** `syncPermittedMetadata()` (`NEVER_SYNCED`, `SYNC_FAILED`, `SYNCED_EMPTY` requiring `sourceReadVerified: true`, `SYNCED`):
-     - Validates the entire `projects` and `tasks` payload before any DB writes occur.
+     - Strictly validates the entire payload and every project/task entry against the required schema before any DB writes occur (rejecting malformed, `null`, primitive, array, or missing-ID entries with `400 INVALID_METADATA_PAYLOAD` and `SYNC_FAILED` instead of silently skipping).
      - Executes project upserts, task upserts, optional `fullSync` pruning, and `metadata_sync_state` updates in a single atomic `db.batch()` transaction, rolling back all writes on failure and recording `SYNC_FAILED` without wiping existing metadata or `last_success_at_utc`.
 4. [`implementation/v2/mcp-cloud/src/worker.js`](file:///C:/PROJECT/Governance/implementation/v2/mcp-cloud/src/worker.js):
    - Updated defaults (`LOCAL_WAIT_TIMEOUT_MS=28000`, `LOCAL_REQUEST_TTL_MS=45000`, `LOCAL_POLL_INTERVAL_MS=500`, `LOCAL_AGENT_HEARTBEAT_TTL_MS=150000`).
@@ -95,7 +95,7 @@ Normal small-queue operation (`0–5` active rows) scans ~10–20 rows/poll (`~1
 ## 5. Verification Summary
 
 - `node --check implementation/v2/mcp/packaging/register-governance-project.js`: **PASS**
-- **12/12 Sequential Node.js Suites (127/127 tests PASS):**
+- **12/12 Sequential Node.js Suites (129/129 tests PASS):**
   - `core-foundation.test.js`: 17/17 PASS
   - `evidence-collector.test.js`: 13/13 PASS
   - `cua-proxy.test.js`: 17/17 PASS
@@ -105,8 +105,8 @@ Normal small-queue operation (`0–5` active rows) scans ~10–20 rows/poll (`~1
   - `mcp-http-adapter.test.js`: 15/15 PASS
   - `mcp-always-on.test.js`: 6/6 PASS
   - `local-agent-client.test.js`: 14/14 PASS
-  - `local-agent-service-integration.test.js`: 5/5 PASS (includes measured 24h D1 read/write budgets & isolated `registerGovernanceProject` E2E test)
-  - `mcp-cloud.test.js`: 7/7 PASS (includes `syncProvenance` transitions & 23,000 ms worst-case latency / `+5,000 ms` margin / stale-claim requeue / timeout lifecycle)
+  - `local-agent-service-integration.test.js`: 5/5 PASS (includes measured SQLite 24h budgets + conservative CF D1 scan upper-bound estimates & isolated `registerGovernanceProject` E2E test)
+  - `mcp-cloud.test.js`: 9/9 PASS (includes `syncProvenance` transitions, 23,000 ms worst-case latency / `+5,000 ms` margin, atomic `db.batch()` fault-injection Test 8, and strict malformed-entry rejection Test 9)
   - `mcp-cloud-nine-tools-and-security.test.js`: 4/4 PASS
 - **.NET 10 Release Desktop Tests (`Governance.V2.Desktop.Tests.csproj`):** **11/11 PASS** (`Failed: 0, Passed: 11, Skipped: 0`).
 - **Protected Paths & Working Tree:**

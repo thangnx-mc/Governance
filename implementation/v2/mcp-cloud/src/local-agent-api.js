@@ -284,7 +284,25 @@ export async function getMetadataSyncProvenance(db) {
 
 export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now(), { agentId = null } = {}) {
   const updatedAtUtc = new Date(nowMs).toISOString();
-  if (body && (body.syncError || body.sourceReadVerified === false)) {
+  async function failValidation(code, message) {
+    await upsertSyncState(db, {
+      status: 'SYNC_FAILED',
+      nowIso: updatedAtUtc,
+      lastSuccessAtUtc: null,
+      agentId,
+      projectsCount: 0,
+      tasksCount: 0,
+      errorCode: code,
+      errorMessage: message,
+    });
+    return { ok: false, statusCode: 400, code, syncStatus: 'SYNC_FAILED', message };
+  }
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return failValidation('INVALID_METADATA_PAYLOAD', 'Metadata sync body must be a JSON object.');
+  }
+
+  if (body.syncError || body.sourceReadVerified === false) {
     const errCode = (body.syncError && body.syncError.code) || 'LOCAL_METADATA_READ_FAILED';
     const errMsg = (body.syncError && body.syncError.message) || 'Local metadata source read failed or was unverified.';
     await upsertSyncState(db, {
@@ -306,76 +324,59 @@ export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now(), {
     };
   }
 
+  if (body.projects !== undefined && !Array.isArray(body.projects)) {
+    return failValidation('INVALID_METADATA_PAYLOAD', 'projects must be an array.');
+  }
+  if (body.tasks !== undefined && !Array.isArray(body.tasks)) {
+    return failValidation('INVALID_METADATA_PAYLOAD', 'tasks must be an array.');
+  }
+
   const rawProjects = Array.isArray(body.projects) ? body.projects : [];
   const rawTasks = Array.isArray(body.tasks) ? body.tasks : [];
 
-  // Pre-write validation across the entire payload before any DB writes occur
+  // Pre-write strict validation across EVERY entry before any DB writes occur
   const validProjects = [];
-  for (const p of rawProjects) {
-    if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
+  for (let i = 0; i < rawProjects.length; i += 1) {
+    const p = rawProjects[i];
+    if (!p || typeof p !== 'object' || Array.isArray(p)) {
+      return failValidation('INVALID_METADATA_PAYLOAD', `Project entry at index ${i} must be a non-null object.`);
+    }
     for (const k of Object.keys(p)) {
       if (FORBIDDEN_METADATA_KEYS.has(k)) {
-        const errMsg = `Field '${k}' is prohibited in cloud metadata.`;
-        await upsertSyncState(db, {
-          status: 'SYNC_FAILED',
-          nowIso: updatedAtUtc,
-          lastSuccessAtUtc: null,
-          agentId,
-          projectsCount: 0,
-          tasksCount: 0,
-          errorCode: 'FORBIDDEN_PRIVATE_FIELD',
-          errorMessage: errMsg,
-        });
-        return { ok: false, statusCode: 400, code: 'FORBIDDEN_PRIVATE_FIELD', syncStatus: 'SYNC_FAILED', message: errMsg };
+        return failValidation('FORBIDDEN_PRIVATE_FIELD', `Field '${k}' is prohibited in cloud metadata.`);
       }
     }
-    if (typeof p.projectId === 'string' && p.projectId.trim()) {
-      validProjects.push(p);
+    if (typeof p.projectId !== 'string' || !p.projectId.trim()) {
+      return failValidation('INVALID_METADATA_PAYLOAD', `Project entry at index ${i} is missing a non-empty projectId.`);
     }
+    if (p.status !== undefined && p.status !== 'ACTIVE' && p.status !== 'ARCHIVED') {
+      return failValidation('INVALID_METADATA_PAYLOAD', `Project entry at index ${i} has invalid status.`);
+    }
+    validProjects.push(p);
   }
 
   const validTasks = [];
-  for (const t of rawTasks) {
-    if (!t || typeof t !== 'object' || Array.isArray(t)) continue;
+  for (let i = 0; i < rawTasks.length; i += 1) {
+    const t = rawTasks[i];
+    if (!t || typeof t !== 'object' || Array.isArray(t)) {
+      return failValidation('INVALID_METADATA_PAYLOAD', `Task entry at index ${i} must be a non-null object.`);
+    }
     for (const k of Object.keys(t)) {
       if (FORBIDDEN_METADATA_KEYS.has(k)) {
-        const errMsg = `Field '${k}' is prohibited in cloud metadata.`;
-        await upsertSyncState(db, {
-          status: 'SYNC_FAILED',
-          nowIso: updatedAtUtc,
-          lastSuccessAtUtc: null,
-          agentId,
-          projectsCount: 0,
-          tasksCount: 0,
-          errorCode: 'FORBIDDEN_PRIVATE_FIELD',
-          errorMessage: errMsg,
-        });
-        return { ok: false, statusCode: 400, code: 'FORBIDDEN_PRIVATE_FIELD', syncStatus: 'SYNC_FAILED', message: errMsg };
+        return failValidation('FORBIDDEN_PRIVATE_FIELD', `Field '${k}' is prohibited in cloud metadata.`);
       }
     }
-    if (typeof t.projectId === 'string' && t.projectId.trim() && typeof t.taskId === 'string' && t.taskId.trim()) {
-      validTasks.push(t);
+    if (typeof t.projectId !== 'string' || !t.projectId.trim()) {
+      return failValidation('INVALID_METADATA_PAYLOAD', `Task entry at index ${i} is missing a non-empty projectId.`);
     }
+    if (typeof t.taskId !== 'string' || !t.taskId.trim()) {
+      return failValidation('INVALID_METADATA_PAYLOAD', `Task entry at index ${i} is missing a non-empty taskId.`);
+    }
+    validTasks.push(t);
   }
 
   if (validProjects.length === 0 && validTasks.length === 0 && body.sourceReadVerified !== true) {
-    await upsertSyncState(db, {
-      status: 'SYNC_FAILED',
-      nowIso: updatedAtUtc,
-      lastSuccessAtUtc: null,
-      agentId,
-      projectsCount: 0,
-      tasksCount: 0,
-      errorCode: 'UNVERIFIED_EMPTY_SYNC',
-      errorMessage: 'Empty metadata sync requires sourceReadVerified=true.',
-    });
-    return {
-      ok: false,
-      statusCode: 400,
-      code: 'UNVERIFIED_EMPTY_SYNC',
-      syncStatus: 'SYNC_FAILED',
-      message: 'Empty metadata sync requires sourceReadVerified=true.',
-    };
+    return failValidation('UNVERIFIED_EMPTY_SYNC', 'Empty metadata sync requires sourceReadVerified=true.');
   }
 
   // Build one atomic batch of upserts + optional fullSync pruning + metadata_sync_state update
