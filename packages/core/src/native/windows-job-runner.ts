@@ -1,0 +1,222 @@
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import type { ValidationManifest } from '../types.ts';
+
+/**
+ * Scoped Windows native Job Object runner + ODD-07 immutable manifest-hash verifier.
+ * - Callers supply `profileId` only; server resolves & verifies `manifestHash` internally.
+ * - Runs child inside a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+ * - Strips Governance secrets via explicit envAllowlist.
+ */
+
+export function computeManifestHash(manifest: Omit<ValidationManifest, 'manifestHash'>): string {
+  const canonical = JSON.stringify({
+    profileId: manifest.profileId,
+    profileVersion: manifest.profileVersion,
+    executable: manifest.executable,
+    args: manifest.args,
+    cwd: manifest.cwd,
+    envAllowlist: [...manifest.envAllowlist].sort(),
+    timeoutMs: manifest.timeoutMs,
+    maxOutputBytes: manifest.maxOutputBytes,
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+export interface JobRunResult {
+  profileId: string;
+  profileVersion: string;
+  manifestHash: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+}
+
+export class ValidationProfileRegistry {
+  private readonly manifests = new Map<string, ValidationManifest>();
+
+  registerApprovedManifest(manifest: ValidationManifest): void {
+    const expected = computeManifestHash({
+      profileId: manifest.profileId,
+      profileVersion: manifest.profileVersion,
+      executable: manifest.executable,
+      args: manifest.args,
+      cwd: manifest.cwd,
+      envAllowlist: manifest.envAllowlist,
+      timeoutMs: manifest.timeoutMs,
+      maxOutputBytes: manifest.maxOutputBytes,
+    });
+    if (expected !== manifest.manifestHash) {
+      throw new Error(`MANIFEST_HASH_MISMATCH_ON_REGISTER: ${manifest.profileId}`);
+    }
+    this.manifests.set(manifest.profileId, { ...manifest, args: [...manifest.args], envAllowlist: [...manifest.envAllowlist] });
+  }
+
+  resolveAndVerify(profileId: string): ValidationManifest {
+    const m = this.manifests.get(profileId);
+    if (!m) {
+      throw new Error(`UNKNOWN_VALIDATION_PROFILE: ${profileId}`);
+    }
+    const recomputed = computeManifestHash({
+      profileId: m.profileId,
+      profileVersion: m.profileVersion,
+      executable: m.executable,
+      args: m.args,
+      cwd: m.cwd,
+      envAllowlist: m.envAllowlist,
+      timeoutMs: m.timeoutMs,
+      maxOutputBytes: m.maxOutputBytes,
+    });
+    if (recomputed !== m.manifestHash) {
+      throw new Error(`MANIFEST_TAMPERED: ${profileId}`);
+    }
+    return m;
+  }
+}
+
+export function runBoundedValidationProfile(
+  registry: ValidationProfileRegistry,
+  profileId: string,
+): JobRunResult {
+  const manifest = registry.resolveAndVerify(profileId);
+  const sanitizedEnv: Record<string, string> = {};
+  for (const key of manifest.envAllowlist) {
+    const val = process.env[key];
+    if (val !== undefined) sanitizedEnv[key] = val;
+  }
+
+  const psScript = `
+    $code = @'
+    using System;
+    using System.ComponentModel;
+    using System.Diagnostics;
+    using System.Runtime.InteropServices;
+    public static class GovJobRunner {
+      [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+      public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool CloseHandle(IntPtr hObject);
+
+      [StructLayout(LayoutKind.Sequential)]
+      public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+      }
+      [StructLayout(LayoutKind.Sequential)]
+      public struct IO_COUNTERS {
+        public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount;
+        public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount;
+      }
+      [StructLayout(LayoutKind.Sequential)]
+      public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+      }
+      public static IntPtr CreateKillOnCloseJob() {
+        IntPtr h = CreateJobObject(IntPtr.Zero, null);
+        if (h == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = 0x00002000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        if (!SetInformationJobObject(h, 9, ref info, (uint)size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        return h;
+      }
+    }
+'@
+    Add-Type -TypeDefinition $code -Language CSharp
+    $cfg = $env:GOV_JOB_CFG | ConvertFrom-Json
+    $job = [GovJobRunner]::CreateKillOnCloseJob()
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $cfg.executable
+    $psi.Arguments = [string]$cfg.argumentsLine
+    $psi.WorkingDirectory = $cfg.cwd
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.Environment.Clear()
+    foreach ($prop in $cfg.env.PSObject.Properties) {
+      $psi.Environment[$prop.Name] = [string]$prop.Value
+    }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    [void][GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $exited = $proc.WaitForExit([int]$cfg.timeoutMs)
+    $timedOut = $false
+    if (-not $exited) {
+      $timedOut = $true
+      [void][GovJobRunner]::TerminateJobObject($job, 124)
+      $proc.WaitForExit(2000) | Out-Null
+    }
+    $sw.Stop()
+    $stdout = if ($outTask.Wait(1000)) { $outTask.Result } else { '' }
+    $stderr = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
+    [void][GovJobRunner]::CloseHandle($job)
+    $maxB = [int]$cfg.maxOutputBytes
+    $trunc = $false
+    if ($stdout.Length -gt $maxB) { $stdout = $stdout.Substring(0, $maxB); $trunc = $true }
+    if ($stderr.Length -gt $maxB) { $stderr = $stderr.Substring(0, $maxB); $trunc = $true }
+    @{
+      exitCode = if ($timedOut) { $null } else { $proc.ExitCode }
+      timedOut = $timedOut
+      durationMs = [int]$sw.ElapsedMilliseconds
+      stdout = $stdout
+      stderr = $stderr
+      truncated = $trunc
+    } | ConvertTo-Json -Compress
+  `;
+
+  const quoteWinArg = (arg: string): string => {
+    if (arg.length > 0 && !/[\s"\\]/.test(arg)) return arg;
+    return '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+  };
+
+  const payload = JSON.stringify({
+    executable: manifest.executable,
+    argumentsLine: manifest.args.map(quoteWinArg).join(' '),
+    cwd: manifest.cwd,
+    env: sanitizedEnv,
+    timeoutMs: manifest.timeoutMs,
+    maxOutputBytes: manifest.maxOutputBytes,
+  });
+
+  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+  const raw = execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+    {
+      encoding: 'utf8',
+      env: { ...process.env, GOV_JOB_CFG: payload },
+      windowsHide: true,
+    },
+  );
+  const parsed = JSON.parse(raw.trim()) as Omit<JobRunResult, 'profileId' | 'profileVersion' | 'manifestHash'>;
+  return {
+    profileId: manifest.profileId,
+    profileVersion: manifest.profileVersion,
+    manifestHash: manifest.manifestHash,
+    ...parsed,
+  };
+}

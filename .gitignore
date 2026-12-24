@@ -26,3 +26,5 @@ implementation/desktop/packaging/dist/
 .vs/
 *.user
 *.suo
+dist/
+*.tsbuildinfo

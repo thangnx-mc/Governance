@@ -1,0 +1,227 @@
+import crypto from 'node:crypto';
+import type { GovernanceStorage } from './storage.ts';
+import type { FileOwnershipLock } from './types.ts';
+
+/**
+ * Atomic File Ownership Lock manager (ODD-05).
+ * - Prevents simultaneous conflicting writes via SQLite UNIQUE active-lock index.
+ * - Protects active Agent locks against release by another Agent.
+ * - Never uses timeout alone to declare a lock stale; requires corroborated liveness failure.
+ * - Preserves uncommitted/unprotected changes on crash recovery.
+ */
+
+export interface AcquireLockResult {
+  acquired: boolean;
+  lock: FileOwnershipLock | null;
+  isolationFallbackRequired: boolean;
+  reason: string;
+}
+
+export interface LivenessProbe {
+  isProcessAlive(pid: number): boolean;
+  isSessionTerminal(sessionId: string): boolean;
+}
+
+export const defaultLivenessProbe = (storage: GovernanceStorage): LivenessProbe => ({
+  isProcessAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  },
+  isSessionTerminal(sessionId: string): boolean {
+    const sess = storage.getSession(sessionId);
+    if (!sess) return true;
+    return ['COMPLETED', 'FAILED', 'CANCELLED', 'ARCHIVED', 'INTERRUPTED_BY_CRASH'].includes(sess.state);
+  },
+});
+
+export class FileOwnershipLockManager {
+  private readonly storage: GovernanceStorage;
+  private readonly liveness: LivenessProbe;
+
+  constructor(storage: GovernanceStorage, liveness?: LivenessProbe) {
+    this.storage = storage;
+    this.liveness = liveness ?? defaultLivenessProbe(storage);
+  }
+
+  acquire(params: {
+    workspaceId: string;
+    canonicalPath: string;
+    agentId: string;
+    sessionId: string;
+    ownerPid: number | null;
+    leaseMs?: number;
+    nowUtc?: string;
+  }): AcquireLockResult {
+    const now = params.nowUtc ?? new Date().toISOString();
+    const leaseMs = params.leaseMs ?? 30_000;
+    const lockId = `lock_${crypto.randomUUID()}`;
+
+    this.storage.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const existing = this.getActiveLockRow(params.workspaceId, params.canonicalPath);
+      if (existing) {
+        if (existing.agentId === params.agentId && existing.sessionId === params.sessionId) {
+          this.storage.db.prepare(`
+            UPDATE file_ownership_locks SET heartbeat_at_utc = ?, lease_ms = ?
+            WHERE lock_id = ?
+          `).run(now, leaseMs, existing.lockId);
+          this.storage.db.exec('COMMIT;');
+          return {
+            acquired: true,
+            lock: { ...existing, heartbeatAtUtc: now, leaseMs },
+            isolationFallbackRequired: false,
+            reason: 'REENTRANT_SAME_OWNER_RENEWED',
+          };
+        }
+        this.storage.db.exec('ROLLBACK;');
+        return {
+          acquired: false,
+          lock: existing,
+          isolationFallbackRequired: true,
+          reason: `LOCK_HELD_BY_OTHER_OWNER (${existing.agentId}/${existing.sessionId})`,
+        };
+      }
+
+      this.storage.db.prepare(`
+        INSERT INTO file_ownership_locks (
+          lock_id, workspace_id, canonical_path, agent_id, session_id,
+          owner_pid, acquired_at_utc, heartbeat_at_utc, lease_ms, status, uncommitted_changes_preserved
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1)
+      `).run(
+        lockId,
+        params.workspaceId,
+        params.canonicalPath,
+        params.agentId,
+        params.sessionId,
+        params.ownerPid,
+        now,
+        now,
+        leaseMs,
+      );
+      this.storage.db.exec('COMMIT;');
+
+      return {
+        acquired: true,
+        lock: {
+          lockId,
+          workspaceId: params.workspaceId,
+          canonicalPath: params.canonicalPath,
+          agentId: params.agentId,
+          sessionId: params.sessionId,
+          ownerPid: params.ownerPid,
+          acquiredAtUtc: now,
+          heartbeatAtUtc: now,
+          leaseMs,
+          status: 'ACTIVE',
+          uncommittedChangesPreserved: true,
+        },
+        isolationFallbackRequired: false,
+        reason: 'LOCK_ACQUIRED',
+      };
+    } catch (err) {
+      try { this.storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  release(params: {
+    workspaceId: string;
+    canonicalPath: string;
+    agentId: string;
+    sessionId: string;
+    ownerAdminOverride?: boolean;
+  }): boolean {
+    this.storage.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const existing = this.getActiveLockRow(params.workspaceId, params.canonicalPath);
+      if (!existing) {
+        this.storage.db.exec('COMMIT;');
+        return false;
+      }
+      const sameOwner = existing.agentId === params.agentId && existing.sessionId === params.sessionId;
+      if (!sameOwner && !params.ownerAdminOverride) {
+        this.storage.db.exec('ROLLBACK;');
+        throw new Error(`LOCK_RELEASE_FORBIDDEN: active lock owned by ${existing.agentId}/${existing.sessionId}`);
+      }
+      this.storage.db.prepare(`UPDATE file_ownership_locks SET status = 'RELEASED' WHERE lock_id = ?`).run(existing.lockId);
+      this.storage.db.exec('COMMIT;');
+      return true;
+    } catch (err) {
+      try { this.storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  recoverStaleLock(params: {
+    workspaceId: string;
+    canonicalPath: string;
+    nowMs?: number;
+  }): { recovered: boolean; reason: string; uncommittedChangesPreserved: boolean } {
+    const nowMs = params.nowMs ?? Date.now();
+    this.storage.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const existing = this.getActiveLockRow(params.workspaceId, params.canonicalPath);
+      if (!existing) {
+        this.storage.db.exec('COMMIT;');
+        return { recovered: false, reason: 'NO_ACTIVE_LOCK', uncommittedChangesPreserved: true };
+      }
+
+      const heartbeatMs = Date.parse(existing.heartbeatAtUtc);
+      const leaseExpired = nowMs - heartbeatMs > existing.leaseMs;
+      const pidDead = existing.ownerPid !== null ? !this.liveness.isProcessAlive(existing.ownerPid) : false;
+      const sessionTerminal = this.liveness.isSessionTerminal(existing.sessionId);
+      const corroboratedCrash = pidDead || sessionTerminal;
+
+      // Never use timeout alone as proof that a lock is stale.
+      if (!leaseExpired || !corroboratedCrash) {
+        this.storage.db.exec('ROLLBACK;');
+        return {
+          recovered: false,
+          reason: leaseExpired ? 'TIMEOUT_ALONE_INSUFFICIENT_OWNER_STILL_LIVE' : 'LEASE_NOT_EXPIRED',
+          uncommittedChangesPreserved: true,
+        };
+      }
+
+      this.storage.db.prepare(`
+        UPDATE file_ownership_locks
+        SET status = 'RECOVERED_STALE', uncommitted_changes_preserved = 1
+        WHERE lock_id = ?
+      `).run(existing.lockId);
+      this.storage.db.exec('COMMIT;');
+
+      return {
+        recovered: true,
+        reason: 'CORROBORATED_CRASH_RECOVERED_CHANGES_PRESERVED',
+        uncommittedChangesPreserved: true,
+      };
+    } catch (err) {
+      try { this.storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+
+  private getActiveLockRow(workspaceId: string, canonicalPath: string): FileOwnershipLock | null {
+    const row = this.storage.db.prepare(`
+      SELECT * FROM file_ownership_locks
+      WHERE workspace_id = ? AND canonical_path = ? AND status = 'ACTIVE'
+    `).get(workspaceId, canonicalPath) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      lockId: String(row.lock_id),
+      workspaceId: String(row.workspace_id),
+      canonicalPath: String(row.canonical_path),
+      agentId: String(row.agent_id),
+      sessionId: String(row.session_id),
+      ownerPid: row.owner_pid === null ? null : Number(row.owner_pid),
+      acquiredAtUtc: String(row.acquired_at_utc),
+      heartbeatAtUtc: String(row.heartbeat_at_utc),
+      leaseMs: Number(row.lease_ms),
+      status: row.status as FileOwnershipLock['status'],
+      uncommittedChangesPreserved: Number(row.uncommitted_changes_preserved) === 1,
+    };
+  }
+}

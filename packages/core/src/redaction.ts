@@ -1,0 +1,56 @@
+/**
+ * Deterministic secret redaction pipeline for logs, audit events, and evidence.
+ */
+
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PEM_KEY]'],
+  [/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]'],
+  [/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_API_KEY]'],
+  [/\bghp_[A-Za-z0-9]{20,}\b/g, '[REDACTED_GITHUB_TOKEN]'],
+  [/\bAIza[0-9A-Za-z\-_]{25,}\b/g, '[REDACTED_GOOGLE_KEY]'],
+  [/("?(?:apiKey|api_key|accessToken|access_token|refreshToken|refresh_token|clientSecret|client_secret|password|dpapiCiphertext|ciphertextBase64)"?\s*:\s*")([^"]+)(")/gi, '$1[REDACTED]$3'],
+];
+
+export class SecretRedactor {
+  private readonly registeredSecrets = new Set<string>();
+
+  registerSecret(secret: string): void {
+    if (secret && secret.length >= 6) {
+      this.registeredSecrets.add(secret);
+    }
+  }
+
+  redactString(input: string): string {
+    let out = input;
+    for (const secret of this.registeredSecrets) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join('[REDACTED_SECRET]');
+      }
+    }
+    for (const [pattern, replacement] of SECRET_PATTERNS) {
+      out = out.replace(pattern, replacement);
+    }
+    return out;
+  }
+
+  redactValue<T>(value: T): T {
+    if (typeof value === 'string') {
+      return this.redactString(value) as unknown as T;
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.redactValue(item)) as unknown as T;
+    }
+    if (value !== null && typeof value === 'object') {
+      const result: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (/^(?:apiKey|accessToken|refreshToken|clientSecret|password|dpapiCiphertext|ciphertextBase64|secret)$/i.test(k)) {
+          result[k] = '[REDACTED]';
+        } else {
+          result[k] = this.redactValue(v);
+        }
+      }
+      return result as T;
+    }
+    return value;
+  }
+}
