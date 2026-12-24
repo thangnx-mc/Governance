@@ -31,14 +31,14 @@
 | `REQ-PRD-023` | Execution event streaming | `10`, `14`, `20` | Phase 4 | Event stream sequence test |
 | `REQ-PRD-024` | MCP Mode A — App-backed execution via Broker (contract Phase 1, live E2E Phase 4) | `11`, `12`, `9` | Phase 1 / Phase 4 | Broker contract + live Mode A E2E test |
 | `REQ-PRD-025` | MCP Mode B — Direct read/search/git-state/evidence tools | `11`, `13`, `16` | Phase 1 | Direct MCP tool suite & offline test |
-| `REQ-PRD-036` | Direct MCP bounded doc create/update/patch (confinement, atomic, backup, diff) | `11`, `13`, `15`, `16`, `17` | Phase 1 | Doc mutation, backup & negative matrix |
-| `REQ-PRD-037` | Direct MCP predefined validation profiles (commit SHA + worktree evidence) | `11`, `13`, `10`, `16`, `17` | Phase 1 | Profile allowlist, timeout & SHA evidence test |
+| `REQ-PRD-036` | Direct MCP policy-auto-approved doc create/update/patch (`allowedDocRoots`, confinement, atomic, backup, pre/post hashes, diff) | `11`, `13`, `15`, `16`, `17` | Phase 1 | Doc mutation, backup, hash & negative matrix |
+| `REQ-PRD-037` | Direct MCP policy-auto-approved immutable validation profiles (`manifestHash`, commit SHA + worktree evidence) | `11`, `13`, `10`, `16`, `17` | Phase 1 | Profile manifest-hash, tamper, timeout & SHA evidence test |
 | `REQ-PRD-038` | Shared policy, correlation, audit & evidence contract across Direct & Mode A | `9`, `11`, `12`, `13`, `16`, `17` | Phase 0 / Phase 1 | Cross-path policy & evidence schema test |
 | `REQ-PRD-026` | Clear Direct / Mode A boundary (no general source edit or open shell in Direct) | `11`, `12`, `13` | Phase 1 | Tool classification & boundary negative test |
 | `REQ-PRD-027` | OAuth 2.1 PKCE & server-side scope authorization | `11`, `16` | Phase 1 | OAuth & scope negative matrix |
 | `REQ-PRD-028` | Request correlation & idempotency | `12`, `17`, `20` | Phase 1 | Correlation & duplicate-retry test |
-| `REQ-PRD-029` | Fail-closed `APP_OFFLINE` handling for Mode A | `12` | Phase 1 | Offline App fail-closed test |
-| `REQ-PRD-030` | Zero-cost / no hidden billing default | `11`, `12` | Phase 1 | Budget & local-only mode audit |
+| `REQ-PRD-029` | Fail-closed `APP_OFFLINE` for Mode A & explicit unavailable error when PC/MCP/tunnel offline | `11`, `12` | Phase 1 | Offline App & stopped-server fail-closed tests |
+| `REQ-PRD-030` | Zero-cost / no hidden billing default (local + on-demand tunnel, verified limits) | `11`, `12` | Phase 1 | Budget, local-only & tunnel audit |
 | `REQ-PRD-031` | DPAPI `CurrentUser` secrets + NTFS ACLs + redaction | `17`, `18` | Phase 0 | DPAPI/ACL & log redaction test |
 | `REQ-PRD-032` | Append-only tamper-evident audit & evidence store | `17`, `19` | Phase 0 | Append-only audit & recovery test |
 | `REQ-PRD-033` | Owner approval gates vs policy auto-approval | `9`, `16`, `1` | Phase 0 / Phase 4 | Approval gate enforcement test |

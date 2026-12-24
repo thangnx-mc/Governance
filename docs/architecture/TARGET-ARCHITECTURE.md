@@ -11,7 +11,7 @@ Governance uses a **modular monolith + isolated execution/MCP boundary** archite
 - **In-Process Core Modules** inside the Desktop / Application Core for low-latency UI, session management, orchestration, state persistence, and event streaming (avoiding premature microservices).
 - **Process-Isolated Boundaries** strictly where OS security or external connectivity requires them:
   1. **Supervised Child Processes** (ConPTY / Windows Job Objects) for Executor terminals, build/test runners, and CLI-based AI agents.
-  2. **Hybrid MCP Gateway & Edge/Local Server** for external AI clients (ChatGPT Web, external MCP clients) with OAuth 2.1 + PKCE and App-backed Request Broker.
+  2. **Local Hybrid MCP Gateway & Server** for external AI clients (ChatGPT Web, external MCP clients) bound to loopback with OAuth 2.1 + PKCE, App-backed Request Broker, and an Owner-managed secure tunnel for remote ingress (`ODD-03`).
 
 ---
 
@@ -57,6 +57,7 @@ flowchart TB
   end
 
   ExtAI["External AI Clients (ChatGPT Web / MCP Clients)"]
+  Tunnel["Owner-Managed Secure Tunnel (Transport Only)"]
 
   UI <--> Router
   Orch <--> Sess
@@ -74,8 +75,9 @@ flowchart TB
   Core --> Cfg
   Core --> Diag
 
-  ExtAI <-->|"OAuth 2.1 + PKCE / Streamable HTTP"| MCPLayer
-  Broker <-->|"Authenticated App Channel"| GW
+  ExtAI <-->|"HTTPS / OAuth 2.1 + PKCE"| Tunnel
+  Tunnel <-->|"Loopback 127.0.0.1"| MCPLayer
+  Broker <-->|"Authenticated Local App Channel"| GW
   Direct --> Perm
   Direct --> FW
   Direct --> Evid
@@ -190,11 +192,12 @@ sequenceDiagram
 
 ## 6. Local-Only vs. Remote-Access Operating Scenarios
 
-| Scenario | Desktop App | MCP Mode B | MCP Mode A | Network Exposure |
-|---|---|---|---|---|
-| **Local-Only Workspace** | Active | Optional loopback stdio/HTTP | Loopback or disabled | Zero Internet exposure |
-| **Remote AI Client (ChatGPT Web)** | Active | Online (Cloud/Edge or Tunnel) | Online via authenticated outbound App channel | HTTPS + OAuth 2.1 PKCE only |
-| **Remote AI Client (Desktop App Offline)** | Offline | Online (for cloud-synced/permitted read metadata) | **Fail-closed** (`APP_OFFLINE`) | Zero unauthenticated local access |
+| Scenario | Desktop App | Local MCP + Tunnel | MCP Mode B (`13A`/`13B`) | MCP Mode A (`12`) | Network Exposure |
+|---|---|---|---|---|---|
+| **Local-Only Workspace** | Active | Loopback only (no tunnel) | Online locally | Online locally | Zero Internet exposure |
+| **On-Demand Remote Session (App Active)** | Active | Running (Owner-managed tunnel) | Online locally via tunnel | Online via local App channel | Tunnel transport + HTTPS + OAuth 2.1 PKCE |
+| **On-Demand Remote Session (App Offline)** | Offline | Running (Owner-managed tunnel) | Online locally via tunnel | **Fail-closed (`APP_OFFLINE`)** | Tunnel transport + HTTPS + OAuth 2.1 PKCE |
+| **PC Off / MCP or Tunnel Stopped** | Offline | Stopped | **Unavailable (Connection Error)** | **Unavailable (Connection Error)** | Zero exposure; no cloud fallback or fabricated results |
 
 ---
 

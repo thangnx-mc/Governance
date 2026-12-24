@@ -26,7 +26,7 @@ MCP Gateway (11)
 2. **Providers Never Execute Unchecked Side Effects:** Runtime Adapters (`6`) return structured tool-call intents or text streams; every file write, Git mutation, or shell command passes through Execution Gateway (`9`) + Permission Engine (`16`).
 3. **Direct MCP vs. General Source Implementation:** Direct MCP (`13A`/`13B`) supports bounded documentation mutations (`allowedDocRoots`) and predefined validation profiles, sharing the exact same Permission Engine (`16`), File/Worktree (`15`), and Evidence (`17`) contracts. General source-code implementation and arbitrary/Executor workflows require **Mode A** through the Desktop App Execution Gateway (`9`) and Orchestrator/Executor (`7`/`8`).
 4. **Independent Testability Before Desktop App:** MCP Gateway (`11`), Direct MCP Runtime (`13A`), Direct Validation Runtime (`13B`), and Mode A Request Broker (`12` contract + `APP_OFFLINE` fail-closed behavior) are built and independently tested in **Phase 1** before the Desktop App exists. Live App-backed E2E completes in **Phase 4** once the Desktop App Execution Gateway (`9`) is online.
-5. **No Microservice Bloat:** Core modules (`2`–`10`, `14`–`20`) share clean in-process library boundaries, using child processes strictly for supervised terminals (`10`), CLI adapters (`6`), and optional MCP edge/host processes (`11`).
+5. **No Microservice Bloat:** Core modules (`2`–`10`, `14`–`20`) share clean in-process library boundaries, using child processes strictly for supervised terminals (`10`), CLI adapters (`6`), and local loopback MCP server processes (`11`) (with external access solely via an Owner-managed secure tunnel; no cloud broker).
 
 ---
 

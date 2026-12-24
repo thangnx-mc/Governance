@@ -21,7 +21,7 @@ flowchart LR
 | Phase | Title | Blocking `ODD`s | Status | Specification |
 |---|---|---|---|---|
 | **Phase 0** | Foundation, Complete Source Replacement & Shared Security/Evidence Contracts | `ODD-02` | `PROPOSED — NOT AUTHORIZED` | [PHASE-0-SPEC.md](phases/PHASE-0-SPEC.md) |
-| **Phase 1** | MCP Server, Direct Runtime, Direct Validation & Broker Contract (**MCP First**) | `ODD-03`, `ODD-07`, `ODD-08` | `PROPOSED — NOT AUTHORIZED` | [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) |
+| **Phase 1** | MCP Server, Direct Runtime, Direct Validation & Broker Contract (**MCP First**) | — (`ODD-03`, `ODD-07`, `ODD-08` resolved; inherits Phase 0 `ODD-02`) | `PROPOSED — NOT AUTHORIZED` | [PHASE-1-SPEC.md](phases/PHASE-1-SPEC.md) |
 | **Phase 2** | Provider Integration Layer & Runtime Adapters | `ODD-02` | `PROPOSED — NOT AUTHORIZED` | [PHASE-2-SPEC.md](phases/PHASE-2-SPEC.md) |
 | **Phase 3** | Desktop Application Shell, Workspace & Session Engine | `ODD-01` | `PROPOSED — NOT AUTHORIZED` | [PHASE-3-SPEC.md](phases/PHASE-3-SPEC.md) |
 | **Phase 4** | Execution Gateway, Orchestrator/Executor, Terminal & Live App-Backed MCP | `ODD-04`, `ODD-05` | `PROPOSED — NOT AUTHORIZED` | [PHASE-4-SPEC.md](phases/PHASE-4-SPEC.md) |

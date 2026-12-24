@@ -8,7 +8,7 @@
 
 ## Product (`docs/product/`)
 - [Product Constitution](product/PRODUCT-CONSTITUTION.md) — Mission, multi-provider identity, and constitutional boundaries.
-- [Product Requirements](product/PRODUCT-REQUIREMENTS.md) — Complete functional (`REQ-PRD-001`–`035`) and non-functional (`REQ-NFR-001`–`012`) requirements.
+- [Product Requirements](product/PRODUCT-REQUIREMENTS.md) — Complete functional (`REQ-PRD-001`–`038`) and non-functional (`REQ-NFR-001`–`012`) requirements.
 - [UX & UI Design Principles](product/USER-EXPERIENCE-PRINCIPLES.md) — Chat-centric minimal UI, Split View, Settings-only provider/model config, progressive disclosure.
 - [Non-Goals & Deferred Features](product/NON-GOALS-AND-DEFERRED.md) — Explicit exclusions and `DEF-01` (Internal AI Assistant DEFERRED).
 
@@ -35,8 +35,8 @@
 ## Planning (`docs/planning/`)
 - [Product Roadmap](planning/ROADMAP.md) — Greenfield milestones `M0`–`M6`.
 - [Phase Plan](planning/PHASE-PLAN.md) — Greenfield `Phase 0`–`Phase 6` dependency graph & `ODD` gates.
-- [Proposed Architecture Decision Records](planning/ARCHITECTURE-DECISION-RECORDS.md) — `ADR-01`–`ADR-14` (`PROPOSED`).
-- [Unresolved Design Decisions](planning/UNRESOLVED-DESIGN-DECISIONS.md) — `ODD-01`–`ODD-08` (`PROPOSED / PENDING OWNER DECISION`).
+- [Proposed Architecture Decision Records](planning/ARCHITECTURE-DECISION-RECORDS.md) — `ADR-01`–`ADR-17` (`PROPOSED` / `ODD-03`, `ODD-07`, `ODD-08` incorporated).
+- [Design Decisions](planning/UNRESOLVED-DESIGN-DECISIONS.md) — `ODD-01`/`02`/`04`/`05`/`06` (`PENDING OWNER DECISION`); `ODD-03`, `ODD-07`, `ODD-08` (`RESOLVED`).
 - [Risk Register](planning/RISK-REGISTER.md) — Architectural/security risks & mitigations.
 - **Phase Specifications (`docs/planning/phases/` — MCP-First Sequence):**
   - [Phase 0: Foundation, Source Replacement & Shared Contracts](planning/phases/PHASE-0-SPEC.md)

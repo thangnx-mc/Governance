@@ -7,8 +7,8 @@
 
 ## 1. Configuration Separation
 
-- **Non-Sensitive Settings (`settings.json`):** UI layout preferences, active workspace ID, provider adapter bindings, role assignments (`Orchestrator`, `Executor`), default command timeouts, and permission policy profiles. Configured exclusively via **Settings** or contextual drawers — never fixed cards on the primary chat screen.
-- **Sensitive Secrets (`secrets/*.dpapi.json`):** Provider API keys, OAuth signing secrets, refresh tokens, and remote MCP agent bearer tokens.
+- **Non-Sensitive Settings (`settings.json`):** UI layout preferences, active workspace ID, provider adapter bindings, role assignments (`Orchestrator`, `Executor`), default command timeouts, Owner-configured `allowedDocRoots`, immutable validation profile manifests (`manifestHash`), and permission policy profiles. Configured exclusively via **Settings** or contextual drawers (or Owner-authorized config) — never fixed cards on the primary chat screen.
+- **Sensitive Secrets (`secrets/*.dpapi.json`):** Provider API keys, OAuth signing secrets, refresh tokens, and any Owner-managed tunnel credentials/tokens (e.g., Cloudflare Tunnel token if used).
 
 ## 2. Secret Protection Invariants
 
