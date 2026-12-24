@@ -1,37 +1,35 @@
-# Phase 2 Specification — Desktop Application Shell, Workspace & Session Engine
+# Phase 2 Specification — Provider Integration Layer & Runtime Adapters
 
 **Status:** `PROPOSED — NOT AUTHORIZED`  
-**Blocking Owner Decisions:** `ODD-01` (Desktop UI stack)
+**Blocking Owner Decisions:** `ODD-02`
 
 ## 1. Objective
-Build the greenfield Desktop Application (`1`) with direct launch, a clean chat-centric primary workspace, Settings-only provider/model/role/permission configuration, Session & Nested Session Management (`4`), File & Change Inspector (`15`), and Event Bus (`14`) UI binding.
+Implement the provider-agnostic Provider Integration Layer (`5`) and concrete Agent Runtime Adapters (`6`) supporting CLI-based agents, API-based model providers, MCP-compatible agents/services, and extensible custom adapters with capability discovery.
 
 ## 2. Scope
-- Direct-launch main window (zero login/account/billing screens, zero blocking startup scans).
-- Chat-centric primary workspace with **no fixed provider/model selection cards** on the main chat screen.
-- Settings UI for provider connections, model selection, role bindings, and permission policies.
-- Session tree supporting root sessions, nested child sessions, forked/branched sessions, and worktree/project groups.
-- File browser & diff/change inspector panel.
+- `IProviderAdapter` contract, Capability Manifest schema, and Adapter Registry.
+- Streaming turn execution (`TEXT_DELTA`, `TOOL_INTENT`, `USAGE`, `ERROR`, `TURN_COMPLETE`) + cancellation.
+- Concrete reference adapters: CLI agent adapter, OpenAI/Anthropic-compatible API adapter, MCP client adapter.
+- Untrusted provider output sanitizer and schema validator.
 
 ## 3. Dependencies
-- Phase 0 (`2`, `3`, `15`, `18`, `19`) and Owner resolution of `ODD-01`.
+- Phase 0 (`2`, `9`, `16`, `18`, `20`).
 
 ## 4. Deliverables
-- Desktop Application (`1`), Session Manager (`4`), Event Router (`14`).
-- UI layout, session tree, Settings, and persistence integration tests.
+- Provider Integration Layer (`5`) and Runtime Adapters (`6`).
+- Adapter contract test harness and capability discovery matrix tests.
 
 ## 5. Acceptance Criteria
-- App launches directly into usable workspace shell asynchronously.
-- Primary chat screen contains zero fixed provider/model selection cards.
-- Users can create, nest, fork, switch, and archive sessions with full SQLite WAL persistence across restarts.
-- File & change inspector displays workspace files and diffs accurately.
+- Adding a new provider requires only an adapter module + manifest without modifying Core/UI.
+- Missing capabilities (e.g., `nativeSessions=false`, `fileEdit=false`) are handled gracefully via Governance Core fallback.
+- Cancelling a turn aborts HTTP streams or terminates supervised CLI processes cleanly.
 
 ## 6. Security Gates
-- UI never accesses DPAPI secrets directly or executes commands outside Execution Gateway (`9`).
-- Settings masks secret inputs and writes only via Config & Secrets Manager (`18`).
+- Provider outputs treated strictly as untrusted data; malformed/injection payloads cannot bypass Execution Gateway (`9`).
+- API keys decrypted only in-memory inside adapter transport; stripped from child CLI environments unless explicitly scoped.
 
 ## 7. Test Strategy
-- Session tree/fork unit tests, SQLite persistence tests, and automated UIA/GUI layout verification.
+- Mock/loopback HTTP SSE servers, fake CLI agent processes, capability mismatch tests, and malformed-output negative tests.
 
 ## 8. Exit Criteria
 - 100% Phase 2 tests passing, Independent Architect Review `PASS`, and Owner Phase 2 acceptance.

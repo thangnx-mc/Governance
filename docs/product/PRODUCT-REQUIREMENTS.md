@@ -38,13 +38,16 @@
 - **`REQ-PRD-022` Policy-Based Command Allowlisting:** Enforce command allowlists, argument validation, and workspace path confinement; never expose unrestricted remote shell access.
 - **`REQ-PRD-023` Execution Event Streaming:** Stream structured terminal/process lifecycle events (`STARTED`, `STDOUT`, `STDERR`, `EXITED`, `TIMED_OUT`, `CANCELLED`) to the UI and Event Log.
 
-### 1.5 Hybrid MCP Architecture (`REQ-PRD-024` – `REQ-PRD-030`)
+### 1.5 Hybrid MCP Architecture (`REQ-PRD-024` – `REQ-PRD-030`, `REQ-PRD-036` – `REQ-PRD-038`)
 - **`REQ-PRD-024` Mode A — App-Backed Execution:** External AI clients (e.g., ChatGPT Web) send authenticated, scoped MCP requests; the Request Broker routes them to the Desktop App / Execution Gateway -> appropriate runtime/Executor -> returns structured results and evidence without manual CMD copy-paste.
-- **`REQ-PRD-025` Mode B — Direct MCP Execution:** MCP exposes independent, narrowly scoped tools (read permitted files, search docs, inspect Git state, retrieve project metadata, access approved evidence) that execute directly without requiring an active Executor turn.
-- **`REQ-PRD-026` Clear Mode A / Mode B Boundary:** Every MCP tool is explicitly classified (`DIRECT` vs `APP_BACKED`); Mode B cannot bypass Execution Gateway or Executor permissions.
+- **`REQ-PRD-025` Mode B — Direct MCP Runtime (Read, Query & Git State):** MCP exposes independent, bounded tools (read permitted files, search project documentation, inspect Git state, list workspaces/sessions, retrieve execution evidence) that execute directly without requiring the Desktop App.
+- **`REQ-PRD-036` Direct MCP Bounded Documentation Editing:** External AI clients can directly create, update, and apply scoped patches to permitted project documentation files (`allowedDocRoots`) through Direct MCP, enforcing canonical root confinement, symlink/traversal blocking, atomic writes, diff/preview, pre-mutation backup/recovery, secret/protected-file exclusion, and explicit approval/audit policy — distinct from general source-code implementation.
+- **`REQ-PRD-037` Direct MCP Predefined Validation Runtime:** External AI clients can invoke predefined, explicitly approved validation profiles directly through MCP (using bounded process execution, returning exit code, stdout/stderr, duration, timeout/cancellation status, and evidence tied to exact commit SHA and worktree) without accepting arbitrary shell commands.
+- **`REQ-PRD-038` Shared Policy & Evidence Contract:** Direct MCP Runtime, Direct MCP Validation Runtime, and App-Backed Execution share identical server-side authorization, path/command policy, correlation ID, audit, and evidence contracts.
+- **`REQ-PRD-026` Clear Mode A / Direct Boundary:** Every MCP tool is explicitly classified (`DIRECT_READ` | `DIRECT_DOC_WRITE` | `DIRECT_VALIDATION` | `APP_BACKED`); Direct MCP must never become unrestricted filesystem access, general source-code editing, or arbitrary shell execution.
 - **`REQ-PRD-027` Server-Side Authorization & Scope Enforcement:** Authenticate external MCP callers (OAuth 2.1 + PKCE) and enforce tool/project/scope authorization strictly server-side.
 - **`REQ-PRD-028` Request Correlation & Idempotency:** Every MCP and App-backed request carries a `correlationId`, idempotency key (where mutating/dispatched), stage timestamps, and bounded TTL.
-- **`REQ-PRD-029` Offline / App-Unavailable Handling:** When Desktop App is offline, Mode B direct read tools continue operating (where local/cloud-cached), while Mode A app-backed requests fail closed with explicit `APP_OFFLINE` diagnostics.
+- **`REQ-PRD-029` Offline / App-Unavailable Handling:** When Desktop App is offline, Direct MCP (`Mode B` + `Direct Validation`) continues operating within local/edge policy, while Mode A App-backed requests fail closed with explicit `APP_OFFLINE` diagnostics (no fabricated App completion).
 - **`REQ-PRD-030` Zero-Cost / No Hidden Billing Default:** Support local-only and free-tier remote connectivity without mandatory paid cloud infrastructure unless Owner explicitly approves.
 
 ### 1.6 Security, Persistence & Observability (`REQ-PRD-031` – `REQ-PRD-035`)

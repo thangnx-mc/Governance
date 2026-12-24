@@ -1,34 +1,36 @@
-# Phase 4 Specification — Split View & Real-Time Multi-Agent Communication
+# Phase 4 Specification — Execution Gateway, Orchestrator/Executor, Terminal & Live App-Backed MCP
 
 **Status:** `PROPOSED — NOT AUTHORIZED`  
-**Blocking Owner Decisions:** None
+**Blocking Owner Decisions:** `ODD-04` (Default approval policy), `ODD-05` (Worktree default)
 
 ## 1. Objective
-Deliver the Split View multi-session workspace (`1`) backed by real persisted `Orchestrator <-> Executor` message routing (`14`), live role activity indicators, and nested/forked session inspection.
+Implement the Orchestrator (`7`) and multi-Executor (`8`) role engines, ConPTY / Windows Job Object Terminal & Process Supervision (`10`), Integrated Terminal / Execution Log UI, and wire the real Desktop App Execution Gateway (`9`) to the Phase 1 MCP Request Broker (`12`) to complete live **Mode A App-Backed Execution**.
 
 ## 2. Scope
-- Side-by-side Split View supporting Orchestrator + Executor, Executor A + Executor B, or Parent + Forked Branch.
-- Real-time rendering of `DELEGATION_SENT`, `TASK_RECEIVED`, live tool/terminal progress, and `EXECUTION_REPORT` envelopes.
-- Session tree live status badges and clickable links between Orchestrator delegation cards and nested Executor panes.
+- Orchestrator planning, `TaskAssignment` delegation, multi-Executor concurrency, and `ExecutionReport` evaluation.
+- Executor execution loop with policy-checked file/command tools and structured evidence generation.
+- ConPTY / pipe multiplexing with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, CMD/PowerShell execution, live stdout/stderr streaming, exit codes, durations, timeouts, and cancellation.
+- Inline Owner approval prompts for policy-gated actions.
+- Live authenticated App channel connecting Desktop App Execution Gateway (`9`) to MCP Request Broker (`12`) for `submit_work_request`, `apply_app_code_change`, and `get_execution_status` with positive timing margin.
 
 ## 3. Dependencies
-- Phase 3 (`7`, `8`, `10`, `14`).
+- Phase 1 (`11`, `12`), Phase 2 (`5`, `6`), Phase 3 (`1`, `4`, `14`), and Owner resolution of `ODD-04`, `ODD-05`.
 
 ## 4. Deliverables
-- Split View UI & synchronized Event Bus (`14`) routing.
-- Real-time E2E Split View integration and UIA/GUI tests.
+- Orchestrator (`7`), Executor (`8`), Terminal & Process Supervisor (`10`), Integrated Terminal UI, and live Desktop App ↔ MCP Mode A integration.
+- Multi-Executor, Job Object cleanup, timeout/cancel, authority-boundary, and live Mode A App-backed E2E tests.
 
 ## 5. Acceptance Criteria
-- Users can communicate with Orchestrator in the left pane while observing actual forwarded messages, live terminal/file activity, and Executor responses in the right pane.
-- Opening nested or forked sessions displays complete persisted context and live updates.
-- High-frequency streams do not stall UI responsiveness.
+- Orchestrator delegates parallel tasks to multiple Executors using different providers/worktrees.
+- Executor cannot approve its own work or execute unapproved/outside-root commands.
+- Terminal panel streams live stdout/stderr, exit codes, and durations; cancelling terminates the entire Job Object process tree.
+- External AI client (e.g., ChatGPT Web) submits Mode A work/code requests through MCP and receives real Desktop App execution results and evidence without manual CMD copy-paste.
 
 ## 6. Security Gates
-- Untrusted provider text rendered safely without script/control injection.
-- Approval cards in Split View bind strictly to exact `assignmentId`/`correlationId`.
+- Strict `Orchestrator` vs `Executor` authority enforcement (`REQ-PRD-016`); command allowlists; sanitized child env vars; server-side Mode A authorization.
 
 ## 7. Test Strategy
-- Event ordering (`seq`) tests, backpressure/coalescing tests, and end-to-end Split View UI verification.
+- Multi-Executor concurrency tests, Win32 Job Object process-tree kill tests, authority-escalation negative tests, and live Mode A App-backed MCP E2E verification.
 
 ## 8. Exit Criteria
-- 100% Phase 4 tests passing, Independent Architect Review `PASS`, and Owner Phase 4 acceptance.
+- 100% Phase 4 tests + live Mode A App-backed E2E passing, Independent Architect Review `PASS`, and Owner Phase 4 acceptance.

@@ -4,22 +4,21 @@
 **Blocking Owner Decisions:** `ODD-06` (Packaging/update mechanism)
 
 ## 1. Objective
-Complete comprehensive end-to-end security hardening, full-platform integration acceptance across Desktop + Multi-Provider + Split View + Terminal + Hybrid MCP, Windows release packaging with rollback safety, and retirement of legacy pre-greenfield code.
+Complete comprehensive end-to-end security hardening, full-platform integration acceptance across Desktop + Multi-Provider + Split View + Terminal + Hybrid MCP (Direct + App-backed), and Windows release packaging with rollback safety.
 
 ## 2. Scope
 - Full security audit and negative matrix (prompt injection, path/symlink escape, OAuth bypass, process tree containment, secret redaction).
-- Full-stack E2E acceptance suite covering `REQ-PRD-001`–`REQ-PRD-035` and `REQ-NFR-001`–`REQ-NFR-012`.
+- Full-stack E2E acceptance suite covering `REQ-PRD-001`–`REQ-PRD-038` and `REQ-NFR-001`–`REQ-NFR-012`.
 - Windows installer/packager with pre-finalize smoke verification and atomic rollback.
-- Verification that zero obsolete pre-greenfield application, MCP, or test code remains in the repository.
 
 ## 3. Dependencies
-- Phase 4, Phase 5, and Owner resolution of `ODD-06`.
+- Phase 5 and Owner resolution of `ODD-06`.
 
 ## 4. Deliverables
-- Hardened release build & installer, full security & E2E acceptance evidence package, legacy retirement report.
+- Hardened release build & installer, and full security & E2E acceptance evidence package.
 
 ## 5. Acceptance Criteria
-- All 12 non-functional requirements and 35 functional requirements verified with zero critical/high open security findings.
+- All 12 non-functional requirements and 38 functional requirements verified with zero critical/high open security findings.
 - Clean install, upgrade, and rollback verified on Windows 11.
 
 ## 6. Security Gates

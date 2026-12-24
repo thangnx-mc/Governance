@@ -16,15 +16,17 @@ Desktop UI (1)
                    └──> Persistence (19), Config/Secrets (18), Diagnostics (20)
 
 MCP Gateway (11)
-   ├──> Mode B Direct Runtime (13) ──> Permission Engine (16), File/Worktree (15), Evidence (17)
-   └──> Mode A Broker (12) ──> Authenticated Channel ──> Execution Gateway (9)
+   ├──> Direct MCP Runtime (13A: Read + Bounded Doc Edit) ──> Permission Engine (16), File/Worktree (15), Evidence (17)
+   ├──> Direct MCP Validation Runtime (13B: Predefined Profiles) ──> Permission Engine (16), Terminal Supervisor (10), Evidence (17)
+   └──> Mode A Broker (12) ──> Authenticated Channel ──> Desktop App Execution Gateway (9)
 ```
 
 ### Hard Boundary Invariants
 1. **UI Never Executes Tools or Touches Secrets:** Desktop UI (`1`) communicates exclusively through typed commands/events with Application Core (`2`) and never spawns shells, reads DPAPI keys, or bypasses Execution Gateway (`9`).
 2. **Providers Never Execute Unchecked Side Effects:** Runtime Adapters (`6`) return structured tool-call intents or text streams; every file write, Git mutation, or shell command passes through Execution Gateway (`9`) + Permission Engine (`16`).
-3. **Mode B Never Bypasses Execution Policies:** Direct MCP tools (`13`) are strictly read/query/evidence scoped and share the same path-confinement and secret-redaction rules.
-4. **No Microservice Bloat:** Components `2`–`10` and `14`–`20` live as cleanly separated modules/libraries within the Desktop Application Core process, using child processes only for supervised terminals (`10`), CLI agent adapters (`6`), and optional external MCP edge/bridge endpoints (`11`).
+3. **Direct MCP vs. General Source Implementation:** Direct MCP (`13A`/`13B`) supports bounded documentation mutations (`allowedDocRoots`) and predefined validation profiles, sharing the exact same Permission Engine (`16`), File/Worktree (`15`), and Evidence (`17`) contracts. General source-code implementation and arbitrary/Executor workflows require **Mode A** through the Desktop App Execution Gateway (`9`) and Orchestrator/Executor (`7`/`8`).
+4. **Independent Testability Before Desktop App:** MCP Gateway (`11`), Direct MCP Runtime (`13A`), Direct Validation Runtime (`13B`), and Mode A Request Broker (`12` contract + `APP_OFFLINE` fail-closed behavior) are built and independently tested in **Phase 1** before the Desktop App exists. Live App-backed E2E completes in **Phase 4** once the Desktop App Execution Gateway (`9`) is online.
+5. **No Microservice Bloat:** Core modules (`2`–`10`, `14`–`20`) share clean in-process library boundaries, using child processes strictly for supervised terminals (`10`), CLI adapters (`6`), and optional MCP edge/host processes (`11`).
 
 ---
 

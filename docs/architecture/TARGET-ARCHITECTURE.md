@@ -52,7 +52,8 @@ flowchart TB
 
   subgraph MCPLayer["11. MCP Gateway & Server"]
     Broker["12. App-Backed MCP Request Broker (Mode A)"]
-    Direct["13. Direct MCP Tool Runtime (Mode B)"]
+    Direct["13A. Direct MCP Runtime (Read + Bounded Doc Edit)"]
+    DirectVal["13B. Direct MCP Validation Runtime (Predefined Profiles)"]
   end
 
   ExtAI["External AI Clients (ChatGPT Web / MCP Clients)"]
@@ -78,6 +79,9 @@ flowchart TB
   Direct --> Perm
   Direct --> FW
   Direct --> Evid
+  DirectVal --> Perm
+  DirectVal --> Term
+  DirectVal --> Evid
 ```
 
 ---
@@ -98,7 +102,7 @@ flowchart TB
 | 10 | **Terminal & Process Supervision** | OS Isolation Layer | ConPTY/pipes, Windows Job Objects (`KILL_ON_JOB_CLOSE`), stdout/stderr streaming, timeout/cancel | [Terminal Supervision](TERMINAL-AND-PROCESS-SUPERVISION.md) |
 | 11 | **MCP Gateway & Server** | External Interface | Streamable HTTP / stdio MCP transport, OAuth 2.1 + PKCE, Origin/Host guard, tool routing | [MCP Architecture](MCP-ARCHITECTURE-AND-CONTRACT.md) |
 | 12 | **App-Backed MCP Request Broker** | MCP Mode A | Enqueues, correlates, and routes Mode A requests to Desktop App Execution Gateway | [MCP Architecture](MCP-ARCHITECTURE-AND-CONTRACT.md) |
-| 13 | **Direct MCP Tool Runtime** | MCP Mode B | Independent, narrowly scoped read/search/metadata/git-status/evidence tools | [MCP Architecture](MCP-ARCHITECTURE-AND-CONTRACT.md) |
+| 13 | **Direct MCP Tool & Validation Runtimes** | MCP Mode B | `13A`: Direct read/search/git/evidence + bounded doc create/update/patch; `13B`: Predefined validation profiles | [MCP Architecture](MCP-ARCHITECTURE-AND-CONTRACT.md) |
 | 14 | **Event Streaming & Message Routing** | Core Event Bus | Typed pub/sub for `Orchestrator <-> Executor` messages, terminal chunks, and UI updates | [Session & Comm](SESSION-AND-MULTI-AGENT-COMMUNICATION.md) |
 | 15 | **File & Worktree Management** | Core + Git Layer | Path confinement, symlink/junction blocking, atomic writes, diff generation, Git worktrees | [Data & Storage](DATA-AND-STORAGE-ARCHITECTURE.md) |
 | 16 | **Permission & Authorization System** | Core Security Engine | Policy evaluation, command allowlists, Owner approval gates, server-side scope checks | [Security Model](SECURITY-AND-PERMISSION-MODEL.md) |
@@ -136,26 +140,36 @@ sequenceDiagram
   Orch-->>User: Synthesized review & final response
 ```
 
-### 4.2 Hybrid MCP Flows (Mode A vs. Mode B)
+### 4.2 Hybrid MCP Flows (Direct Runtime, Direct Validation & App-Backed Mode A)
 
 ```mermaid
 sequenceDiagram
   participant Client as External AI (ChatGPT Web)
   participant MCP as 11. MCP Gateway
-  participant Direct as 13. Mode B Direct Runtime
+  participant Direct as 13A. Direct MCP Runtime
+  participant DirectVal as 13B. Direct Validation Runtime
   participant Broker as 12. Mode A Broker
   participant App as Desktop App / 9. Execution Gateway
 
   Client->>MCP: POST /mcp tools/call (OAuth Bearer + correlationId)
-  alt Mode B: Direct Tool (e.g. read_project_file, inspect_git_state)
-    MCP->>Direct: Validate scope + path policy
-    Direct-->>Client: Return bounded result directly
-  else Mode A: App-Backed Tool (e.g. run_build_test, submit_work_request)
+  alt Direct Read / Search / Bounded Doc Edit (13A)
+    MCP->>Direct: Validate scope, allowedDocRoots, confinement & policy
+    Direct->>Direct: Atomic write + pre-mutation backup + diff + audit
+    Direct-->>Client: Return bounded result / diff / backupRef
+  else Direct Predefined Validation Profile (13B)
+    MCP->>DirectVal: Validate profile allowlist (no arbitrary shell)
+    DirectVal->>DirectVal: Bounded Job Object exec -> capture stdout/stderr/exitCode
+    DirectVal-->>Client: Return result + commitSha/worktree evidence
+  else Mode A App-Backed Execution (12)
     MCP->>Broker: Enqueue request (idempotencyKey, TTL, correlationId)
-    Broker->>App: Deliver to online Desktop App
-    App->>App: Permission check / Owner approval (if required) -> Execute
-    App-->>Broker: Return structured result + evidence + stage timestamps
-    Broker-->>Client: Return result (or fail-closed APP_OFFLINE / TIMEOUT)
+    alt Desktop App Online
+      Broker->>App: Deliver to Desktop App Execution Gateway
+      App->>App: Policy / Owner approval -> Executor / Runtime
+      App-->>Broker: Return structured result + evidence + stage timestamps
+      Broker-->>Client: Return result
+    else Desktop App Offline
+      Broker-->>Client: Fail closed APP_OFFLINE (no fabricated execution)
+    end
   end
 ```
 

@@ -10,7 +10,7 @@ Governance is a provider-agnostic, local-first Windows desktop workspace where u
 - **Chat-Centric Minimal Workspace:** Direct launch into active sessions, nested/forked session trees, Git worktree groups, file/diff inspection, and Settings-only provider/model/role/policy configuration.
 - **Multi-Agent Roles & Live Split View:** Explicit **Orchestrator** and **Executor** separation with side-by-side Split View showing real inter-agent communication and live execution state.
 - **Supervised Terminal & Process Execution:** ConPTY + Windows Job Objects (`KILL_ON_JOB_CLOSE`) for CMD, PowerShell, and build/test runs with streaming stdout/stderr, exit codes, duration, cancellation, and timeouts.
-- **Hybrid MCP Architecture:** **Mode A** (App-backed execution routed through the Desktop App Execution Gateway) and **Mode B** (Direct read/query/Git-status/evidence tools).
+- **Hybrid MCP Architecture (MCP-First):** **Direct MCP Runtime & Validation** (read/search/git-state/evidence, bounded doc create/update/patch, and predefined validation profiles) + **Mode A App-Backed Execution** (routed through the Desktop App Execution Gateway).
 - **Explicitly Excluded / Deferred:** No user account registration, no subscriptions/billing, and the **Internal AI Assistant (`DEF-01`) is explicitly DEFERRED**.
 
 ## Canonical Documentation

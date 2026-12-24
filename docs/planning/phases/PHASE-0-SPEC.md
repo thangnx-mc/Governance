@@ -1,39 +1,37 @@
-# Phase 0 Specification — Foundation, Core Runtime & Security Baseline
+# Phase 0 Specification — Foundation, Source Replacement & Shared Contracts
 
 **Status:** `PROPOSED — NOT AUTHORIZED`  
 **Blocking Owner Decisions:** `ODD-02` (Core runtime language)
 
 ## 1. Objective
-Establish the greenfield Application Core (`2`), Workspace & Project Management (`3`), Persistence & Recovery (`19`), Configuration & Secrets (`18`), Permission & Authorization System (`16`), Execution Gateway (`9`), File & Worktree Management (`15`), and Evidence & Audit System (`17`).
+Execute complete source-code replacement cleanup and establish the shared Application Core (`2`), Workspace Management (`3`), Persistence & Recovery (`19`), Configuration & Secrets (`18`), Permission System (`16`), Execution Gateway (`9`), File & Worktree Management (`15`), Bounded Profile Runner (`10` core primitive), and Evidence & Audit System (`17`) — providing the shared contracts required by MCP (Phase 1) and Desktop App (Phase 3–4).
 
 ## 2. Scope
 - **Complete Source-Code Replacement Cleanup:** Remove obsolete application source code, obsolete MCP source code, obsolete old-architecture tests, and obsolete runtime/packaging implementations (no compatibility layers unless explicitly approved by the Owner).
-- SQLite WAL operational database schema + migrations + crash recovery reconciliation.
-- Workspace/project registration with canonical path confinement, traversal/symlink/junction blocking, and protected segment denial.
+- SQLite WAL operational schema + migrations + crash recovery reconciliation.
+- Workspace registration with canonical path confinement, traversal/symlink/junction blocking, atomic writes, diff generation, and pre-mutation backup snapshots.
 - DPAPI (`CurrentUser`) + owner-only NTFS ACL secret store + deterministic secret redaction.
-- Permission policy engine (Owner approval vs policy auto-approval) and Execution Gateway choke point.
-- Append-only JSONL security audit and structured evidence store.
-- Git worktree create/list/cleanup primitives.
+- Shared Permission Engine (`16`), bounded Windows Job Object profile runner, and append-only JSONL audit/evidence store (`17`).
 
 ## 3. Dependencies
 - Owner resolution of `ODD-02` and Architect approval of greenfield baseline.
 
 ## 4. Deliverables
-- Core runtime modules (`2`, `3`, `9`, `15`, `16`, `17`, `18`, `19`, `20`).
-- Automated unit, concurrency, crash-recovery, and security negative tests.
+- Clean repository free of obsolete pre-greenfield code/tests.
+- Core shared modules (`2`, `3`, `9`, `15`, `16`, `17`, `18`, `19`, `20`).
+- Automated unit, concurrency, crash-recovery, atomic-backup, and security negative tests.
 
 ## 5. Acceptance Criteria
-- All file mutations and command checks route exclusively through Execution Gateway (`9`).
+- Zero obsolete source code or old-architecture tests remain.
 - Symlinks, junctions, `..` traversal, `.git`, `.env*`, and `*.dpapi.json` are blocked fail-closed.
-- DPAPI secrets decrypt only for current Owner SID and are redacted from all logs/evidence.
-- Crash recovery reconciles interrupted states cleanly.
+- Atomic file mutations produce accurate diffs and pre-mutation `backupRef` snapshots.
+- DPAPI secrets decrypt only for Owner SID and are redacted from all logs/evidence.
 
 ## 6. Security Gates
-- Zero secrets in logs/SQLite plaintext.
-- Fail-closed policy evaluation on unknown tools, paths, or commands.
+- Zero secrets in logs/SQLite plaintext; fail-closed policy evaluation on unknown tools, paths, or commands.
 
 ## 7. Test Strategy
-- Real SQLite WAL tests, NTFS ACL/DPAPI tests, symlink/junction escape matrix, and atomic crash-recovery tests in isolated temp workspaces.
+- Real SQLite WAL tests, NTFS ACL/DPAPI tests, symlink/junction escape matrix, atomic write/backup tests, and Win32 Job Object tests in isolated temp workspaces.
 
 ## 8. Exit Criteria
 - 100% Phase 0 tests passing, Independent Architect Review `PASS`, and Owner Phase 0 acceptance.

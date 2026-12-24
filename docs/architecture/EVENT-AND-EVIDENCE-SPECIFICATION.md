@@ -5,15 +5,15 @@
 
 ---
 
-## 1. Execution Evidence Model
+## 1. Shared Execution Evidence Model
 
-Every meaningful Executor action and Mode A MCP request produces verifiable **Execution Evidence** rather than unverified prose claims:
-- **Build & Test Evidence:** Exact command, working directory, exit code, duration, pass/fail/skip counts, and bounded output excerpt.
-- **File Change Evidence:** Modified file paths, line delta summary, and diff reference.
+Direct MCP (`13A`/`13B`), App-Backed MCP (`12`), and Desktop Executor (`8`/`9`) share one unified **Execution Evidence** schema:
+- **Build & Test Validation Evidence (`DIRECT_VALIDATION` | `APP_BACKED`):** `evidenceId`, `executionPath`, `profileId` or `command`, `commitSha`, `worktreePath`, `exitCode`, `durationMs`, `timedOut`, `cancelled`, bounded `stdout`/`stderr`, and `correlationId`.
+- **Documentation & File Change Evidence (`DIRECT_DOC_WRITE` | `APP_BACKED`):** Modified file paths, `diffSummary`, `backupRef` (pre-mutation snapshot), and `correlationId`.
 - **Git State Evidence:** Branch, HEAD commit SHA, dirty-tree status.
 - **MCP Lifecycle Evidence:** `correlationId`, `requestId`, stage timestamps (`enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`, `respondedAtUtc`), and outcome.
 
-Every evidence record includes provenance metadata: `evidenceId`, `producedByRole`, `sessionId`, `correlationId`, `timestampUtc`, and `integrityStatus` (`VERIFIED` | `FAILED` | `INCOMPLETE`).
+Every evidence record includes provenance metadata: `evidenceId`, `producedByRole`, `executionPath`, `sessionId` (if App-backed), `correlationId`, `timestampUtc`, and `integrityStatus` (`VERIFIED` | `FAILED` | `INCOMPLETE`).
 
 ---
 

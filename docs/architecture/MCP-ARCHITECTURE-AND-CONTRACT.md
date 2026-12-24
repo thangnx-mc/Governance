@@ -1,47 +1,104 @@
 # Governance — Hybrid MCP Architecture & Tool Contract
 
 **Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`  
-**Components Covered:** `11. MCP Gateway & Server`, `12. App-Backed MCP Request Broker`, `13. Direct MCP Tool Runtime`
+**Components Covered:** `11. MCP Gateway & Server`, `12. App-Backed MCP Request Broker`, `13A. Direct MCP Runtime`, `13B. Direct MCP Validation Runtime`
 
 ---
 
-## 1. Hybrid Operating Model
+## 1. Hybrid Operating Architecture (MCP-First Ready)
 
-Governance MCP exposes a unified, authenticated MCP server (Streamable HTTP + OAuth 2.1/PKCE for remote clients such as ChatGPT Web; stdio/loopback for local MCP clients) divided strictly into **Mode A** and **Mode B**:
+Governance MCP is independently testable in **Phase 1** (before the Desktop App exists) and integrates live App-backed execution in **Phase 4**. It separates three bounded execution paths sharing identical Policy (`16`), File/Worktree (`15`), and Evidence (`17`) contracts:
 
-| Dimension | Mode A — App-Backed Execution (`12`) | Mode B — Direct MCP Execution (`13`) |
-|---|---|---|
-| **Purpose** | Initiate & inspect real workspace/runtime work (build/test, doc/code edits via policy, Executor delegation, live runtime evidence) without manual CMD copy-paste | Independent, narrowly scoped read, search, metadata, Git status, and stored evidence retrieval |
-| **Execution Path** | `MCP -> Request Broker (12) -> Authenticated App Channel -> Desktop App Execution Gateway (9) -> Runtime/Executor (6/8/10)` | `MCP -> Direct Tool Runtime (13) -> Permission Engine (16) -> Local/Cached Read Store` |
-| **When Desktop App Is Offline** | **Fails closed** (`APP_OFFLINE`) | Continues operating for permitted read/cached metadata |
-| **Authority Boundary** | Subject to Desktop App policy, allowlists, and Owner approval gates | Strictly read-only or narrowly scoped non-destructive operations; **cannot** bypass Execution Gateway |
-
----
-
-## 2. Mode B Direct Tools (Independent Read/Query Scope)
-
-- `list_workspaces` / `get_workspace_summary`: Registered workspace/project metadata (no local secret paths leaked to remote clients).
-- `list_project_docs` / `read_project_file`: Bounded UTF-8 reads (`<= 128 KB`) strictly inside allowed project roots with symlink/traversal blocking and secret redaction.
-- `search_project_docs`: Bounded text/pattern search over permitted documentation roots.
-- `inspect_git_state`: Read-only Git branch, HEAD SHA, status, and recent commit summary.
-- `list_sessions` / `get_session_summary`: Read-only session/worktree status.
-- `get_evidence`: Retrieve persisted build/test/audit evidence records.
+| Path | Component | Independent of Desktop App? | Allowed Capabilities | When Desktop App Is Offline |
+|---|---|---|---|---|
+| **Direct MCP Runtime** | `13A` | **YES** (Phase 1) | Read permitted files, search docs, inspect Git state, retrieve evidence, and **bounded documentation create/update/patch** (`allowedDocRoots`) | **Operates normally** within policy |
+| **Direct MCP Validation Runtime** | `13B` | **YES** (Phase 1) | Run **predefined, explicitly approved validation profiles** via bounded Job Object execution (no arbitrary shell) | **Operates normally** within policy |
+| **Mode A — App-Backed Execution** | `12` → `9` | **NO** (Contract in Phase 1; Live E2E in Phase 4) | Submit structured `TaskAssignment` / work requests, general source-code implementation, Executor workflows, interactive/approval-gated operations | **Fails closed (`APP_OFFLINE`)** — never fabricates completion |
 
 ---
 
-## 3. Mode A App-Backed Tools (Brokered Through Desktop App)
+## 2. MCP Tool Capability Matrix
 
-- `run_build_test_profile`: Execute a named, pre-approved build/test profile in a target project/worktree via Execution Gateway (`9`) + Terminal Supervisor (`10`), returning exit code, duration, and structured output.
-- `submit_work_request`: Submit a structured `TaskAssignment` / work request to the Desktop App Orchestrator (policy-gated: queued for Owner approval or auto-executed only if explicitly permitted by Owner policy).
-- `apply_doc_or_code_change`: Propose or apply a scoped file/doc change through Execution Gateway (`9`) (subject to path policy and Owner approval rules).
-- `get_execution_status`: Poll or await a correlated Mode A request (`correlationId`, `requestId`, stage timestamps `enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`, `respondedAtUtc`).
+| Tool Name | Path | Scope Required | Purpose & Constraints |
+|---|---|---|---|
+| `list_workspaces` | `13A` Direct | `mcp:read` | List registered workspaces/projects (non-sensitive metadata). |
+| `list_project_docs` | `13A` Direct | `mcp:read` | List readable files under `allowedDocRoots` / `allowedReadRoots`. |
+| `read_project_file` | `13A` Direct | `mcp:read` | Bounded UTF-8 read (`<= 128 KB`), symlink/traversal blocked, secrets redacted. |
+| `search_project_docs` | `13A` Direct | `mcp:read` | Bounded search across permitted documentation roots. |
+| `inspect_git_state` | `13A` Direct | `mcp:read` | Read-only branch, HEAD SHA, status, and recent commit summary. |
+| `get_evidence` | `13A` Direct | `mcp:read` | Retrieve persisted build/test/doc-mutation/audit evidence records. |
+| `create_doc_file` | `13A` Direct | `mcp:docs:write` | Create a new documentation file strictly inside `allowedDocRoots` (refuses overwrite). |
+| `update_doc_file` | `13A` Direct | `mcp:docs:write` | Replace/update an existing documentation file inside `allowedDocRoots` with atomic write + backup. |
+| `patch_doc_file` | `13A` Direct | `mcp:docs:write` | Apply scoped search/replace or unified patch inside `allowedDocRoots` with preview/diff + backup. |
+| `run_validation_profile` | `13B` Direct | `mcp:validate` | Execute a named, predefined validation profile (no arbitrary shell); returns exit code, stdout/stderr, duration, timeout/cancel status, and SHA/worktree evidence. |
+| `submit_work_request` | `12` Mode A | `mcp:app:write` | Enqueue structured work/implementation request for Desktop App Orchestrator/Executor (`correlationId`, `idempotencyKey`, TTL). |
+| `apply_app_code_change` | `12` Mode A | `mcp:app:write` | Request general source-code changes routed through Desktop App Execution Gateway (`9`). |
+| `get_execution_status` | `12` Mode A | `mcp:read` | Retrieve status, `correlationId`, and stage timestamps (`enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`, `respondedAtUtc`). |
 
 ---
 
-## 4. Reliability, Timing & Connectivity Invariants
+## 3. Direct vs. App-Backed Execution Sequence
 
-- **Positive Timing Margin:** Every Mode A brokered wait enforces `maxAppPollDelay + boundedExecutionTimeout < brokerWaitTimeout < requestTtl` so valid operations never spuriously time out.
-- **Correlation & Idempotency:** Every Mode A call requires a `correlationId` and supports `idempotencyKey` to prevent duplicate builds or edits on network retry.
-- **Deployment Options (Zero Hidden Billing):**
-  1. **Local-Only Mode:** Loopback stdio/HTTP MCP (`$0`, zero cloud dependency).
-  2. **Remote Free-Tier Mode:** Edge MCP Gateway + Outbound-only authenticated App channel (`$0/month` free-tier target) or Owner-selected tunnel/self-hosted endpoint (see `ODD-03` in [Unresolved Design Decisions](../planning/UNRESOLVED-DESIGN-DECISIONS.md)).
+```mermaid
+sequenceDiagram
+  participant AI as External AI (ChatGPT Web)
+  participant MCP as 11. MCP Gateway (OAuth 2.1 PKCE)
+  participant Doc as 13A. Direct Doc Runtime
+  participant Val as 13B. Direct Validation Runtime
+  participant Brk as 12. Mode A Request Broker
+  participant App as Desktop App Execution Gateway (9)
+
+  AI->>MCP: tools/call (Bearer JWT + correlationId)
+  alt Direct Doc Mutation (create_doc_file / update_doc_file / patch_doc_file)
+    MCP->>Doc: Check mcp:docs:write + allowedDocRoots + approval policy (ODD-08)
+    Doc->>Doc: Canonicalize -> Backup -> Atomic write -> Diff + Audit/Evidence
+    Doc-->>AI: { ok, path, diffSummary, backupRef, evidenceId }
+  else Direct Validation (run_validation_profile)
+    MCP->>Val: Check mcp:validate + predefined profile allowlist (ODD-07)
+    Val->>Val: Spawn Job Object (no arbitrary shell) -> Capture exitCode/stdout/stderr
+    Val-->>AI: { ok, exitCode, durationMs, commitSha, worktreePath, evidenceId }
+  else Mode A App-Backed (submit_work_request / apply_app_code_change)
+    MCP->>Brk: Enqueue (idempotencyKey, TTL)
+    alt App Online (Phase 4+)
+      Brk->>App: Forward via authenticated App channel
+      App-->>Brk: Structured result + evidence
+      Brk-->>AI: Result + stage timestamps
+    else App Offline
+      Brk-->>AI: Fail closed { ok: false, code: "APP_OFFLINE" }
+    end
+  end
+```
+
+---
+
+## 4. Direct Documentation Mutation Contract (vs. General Source Code)
+
+1. **Documentation vs. Source-Code Boundary:** Direct MCP (`13A`) is permitted to mutate **only** files inside configured `allowedDocRoots` (e.g., `docs/`, `reports/`, `README.md`, `*.md` as defined by project policy). General source-code implementation (`implementation/`, `src/`, build configs, `.gitignore`, secrets) is **blocked** in Direct MCP and must go through Mode A / Desktop App Execution Gateway (`9`) and Orchestrator/Executor (`7`/`8`).
+2. **Mandatory Mutation Safeguards:**
+   - **Canonical Root Confinement:** `realpath` resolution inside `canonicalRootPath` and `allowedDocRoots`.
+   - **Symlink/Junction/Traversal Rejection:** Reject `..`, symlinks, NTFS junctions, dangling links, `.git`, `.env*`, `*.dpapi.json`.
+   - **Atomic Writes:** Write temp file in target directory, flush, atomic rename.
+   - **Diff / Preview Support:** Support `dryRun: true` preview returning unified diff before applying; always return `diffSummary` on write.
+   - **Backup / Recovery Strategy:** Snapshot pre-mutation file bytes to `%LOCALAPPDATA%\Governance\backups\<workspaceId>\<correlationId>\` before overwrite/patch, returning `backupRef`.
+   - **Approval Policy:** Governed by `ODD-08` (Owner choice: auto-approve inside `allowedDocRoots` vs. prompt/preview).
+   - **Audit & Evidence:** Every mutation emits an append-only audit entry and structured evidence record.
+
+---
+
+## 5. Direct Validation Profile Contract
+
+- Accepts **only** `profileId` (e.g., `node-tests`, `dotnet-release-tests`, `doc-link-check`) + optional bounded `worktreeId` — **never** raw `command` or `shell` strings.
+- Executes in a Windows Job Object (`KILL_ON_JOB_CLOSE`) with explicit timeout and cancellation.
+- Returns `exitCode`, bounded `stdout`/`stderr`, `durationMs`, `timedOut`, `cancelled`, and evidence bound to exact `commitSha` and `worktreePath`.
+
+---
+
+## 6. Architectural Questions Surfaced for Owner Decision
+
+See [Unresolved Design Decisions](../planning/UNRESOLVED-DESIGN-DECISIONS.md) for trade-offs on:
+1. Direct MCP predefined validation profile execution & approval (`ODD-07`).
+2. Which documentation mutations can be policy-auto-approved vs. Owner-approved (`ODD-08`).
+3. General file/source mutation approval (`ODD-04`).
+4. Remote MCP connectivity to the local machine (`ODD-03`).
+5. App-backed `APP_OFFLINE` fail-closed behavior (`REQ-PRD-029`, Section 1 above).
+6. Shared Security & Evidence contracts (Section 1 above + [Security Model](SECURITY-AND-PERMISSION-MODEL.md) + [Event & Evidence](EVENT-AND-EVIDENCE-SPECIFICATION.md)).

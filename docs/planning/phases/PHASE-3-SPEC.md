@@ -1,35 +1,37 @@
-# Phase 3 Specification — Orchestrator, Executor & Terminal Supervision
+# Phase 3 Specification — Desktop Application Shell, Workspace & Session Engine
 
 **Status:** `PROPOSED — NOT AUTHORIZED`  
-**Blocking Owner Decisions:** `ODD-04` (Default approval policy), `ODD-05` (Worktree default)
+**Blocking Owner Decisions:** `ODD-01` (Desktop UI stack)
 
 ## 1. Objective
-Implement the Orchestrator (`7`) and multi-Executor (`8`) role engines together with ConPTY / Windows Job Object Terminal & Process Supervision (`10`) and integrated Terminal / Execution Log panels.
+Build the greenfield Desktop Application (`1`) with direct launch, a clean chat-centric primary workspace, Settings-only provider/model/role/permission configuration, Session & Nested Session Management (`4`), File & Change Inspector (`15`), and Event Bus (`14`) UI binding.
 
 ## 2. Scope
-- Orchestrator planning, `TaskAssignment` delegation, multi-Executor concurrency, and `ExecutionReport` evaluation.
-- Executor execution loop with policy-checked file/command tools and structured evidence generation.
-- ConPTY / pipe multiplexing with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, CMD/PowerShell execution, live stdout/stderr streaming, exit codes, durations, timeouts, and cancellation.
-- Inline Owner approval prompts for policy-gated actions.
+- Direct-launch main window (zero login/account/billing screens, zero blocking startup scans).
+- Chat-centric primary workspace with **no fixed provider/model selection cards** on the main chat screen.
+- Settings UI for provider connections, model selection, role bindings, and permission policies.
+- Session tree supporting root sessions, nested child sessions, forked/branched sessions, and worktree/project groups.
+- File browser & diff/change inspector panel.
 
 ## 3. Dependencies
-- Phase 1 (`5`, `6`) and Phase 2 (`1`, `4`, `14`).
+- Phase 0 (`2`, `3`, `15`, `18`, `19`) and Owner resolution of `ODD-01`.
 
 ## 4. Deliverables
-- Orchestrator (`7`), Executor (`8`), Terminal & Process Supervisor (`10`), Integrated Terminal UI.
-- Multi-Executor, Job Object cleanup, timeout/cancel, and authority-boundary tests.
+- Desktop Application (`1`), Session Manager (`4`), Event Router (`14`).
+- UI layout, session tree, Settings, and persistence integration tests.
 
 ## 5. Acceptance Criteria
-- Orchestrator can delegate parallel tasks to multiple Executors using different providers/worktrees.
-- Executor cannot approve its own work or execute unapproved/outside-root commands.
-- Terminal panel streams live stdout/stderr, exit codes, and durations; cancelling terminates the entire Job Object process tree.
+- App launches directly into usable workspace shell asynchronously.
+- Primary chat screen contains zero fixed provider/model selection cards.
+- Users can create, nest, fork, switch, and archive sessions with full SQLite WAL persistence across restarts.
+- File & change inspector displays workspace files and diffs accurately.
 
 ## 6. Security Gates
-- Strict `Orchestrator` vs `Executor` authority enforcement (`REQ-PRD-016`).
-- Command allowlists, sanitized child env vars, and Job Object zero-orphan guarantee.
+- UI never accesses DPAPI secrets directly or executes commands outside Execution Gateway (`9`).
+- Settings masks secret inputs and writes only via Config & Secrets Manager (`18`).
 
 ## 7. Test Strategy
-- Multi-Executor concurrency tests, Win32 Job Object process-tree kill tests, timeout/cancel tests, and authority-escalation negative tests.
+- Session tree/fork unit tests, SQLite persistence tests, and automated UIA/GUI layout verification.
 
 ## 8. Exit Criteria
 - 100% Phase 3 tests passing, Independent Architect Review `PASS`, and Owner Phase 3 acceptance.

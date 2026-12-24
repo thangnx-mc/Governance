@@ -35,14 +35,14 @@
 ## Planning (`docs/planning/`)
 - [Product Roadmap](planning/ROADMAP.md) — Greenfield milestones `M0`–`M6`.
 - [Phase Plan](planning/PHASE-PLAN.md) — Greenfield `Phase 0`–`Phase 6` dependency graph & `ODD` gates.
-- [Proposed Architecture Decision Records](planning/ARCHITECTURE-DECISION-RECORDS.md) — `ADR-01`–`ADR-12` (`PROPOSED`).
-- [Unresolved Design Decisions](planning/UNRESOLVED-DESIGN-DECISIONS.md) — `ODD-01`–`ODD-06` (`PROPOSED / PENDING OWNER DECISION`).
+- [Proposed Architecture Decision Records](planning/ARCHITECTURE-DECISION-RECORDS.md) — `ADR-01`–`ADR-14` (`PROPOSED`).
+- [Unresolved Design Decisions](planning/UNRESOLVED-DESIGN-DECISIONS.md) — `ODD-01`–`ODD-08` (`PROPOSED / PENDING OWNER DECISION`).
 - [Risk Register](planning/RISK-REGISTER.md) — Architectural/security risks & mitigations.
-- **Phase Specifications (`docs/planning/phases/`):**
-  - [Phase 0: Foundation, Core Runtime, Source Replacement & Security Baseline](planning/phases/PHASE-0-SPEC.md)
-  - [Phase 1: Provider Integration Layer & Runtime Adapters](planning/phases/PHASE-1-SPEC.md)
-  - [Phase 2: Desktop Application Shell, Workspace & Session Engine](planning/phases/PHASE-2-SPEC.md)
-  - [Phase 3: Orchestrator, Executor & Terminal Supervision](planning/phases/PHASE-3-SPEC.md)
-  - [Phase 4: Split View & Real-Time Multi-Agent Communication](planning/phases/PHASE-4-SPEC.md)
-  - [Phase 5: Hybrid MCP Integration (Mode B Direct + Mode A App-Backed)](planning/phases/PHASE-5-SPEC.md)
+- **Phase Specifications (`docs/planning/phases/` — MCP-First Sequence):**
+  - [Phase 0: Foundation, Source Replacement & Shared Contracts](planning/phases/PHASE-0-SPEC.md)
+  - [Phase 1: MCP Server, Direct Runtime, Direct Validation & Broker Contract](planning/phases/PHASE-1-SPEC.md)
+  - [Phase 2: Provider Integration Layer & Runtime Adapters](planning/phases/PHASE-2-SPEC.md)
+  - [Phase 3: Desktop Application Shell, Workspace & Session Engine](planning/phases/PHASE-3-SPEC.md)
+  - [Phase 4: Execution Gateway, Orchestrator/Executor, Terminal & Live App-Backed MCP](planning/phases/PHASE-4-SPEC.md)
+  - [Phase 5: Split View & Real-Time Multi-Agent Communication](planning/phases/PHASE-5-SPEC.md)
   - [Phase 6: Security Hardening, Integration Acceptance & Release Packaging](planning/phases/PHASE-6-SPEC.md)
