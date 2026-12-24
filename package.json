@@ -7,9 +7,14 @@
     "node": ">=24.0.0"
   },
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "core-unit-tests": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts",
     "core-security-tests": "node --test packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts",
     "doc-link-check": "node scripts/validate-docs.mjs",
     "test": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
   }
 }

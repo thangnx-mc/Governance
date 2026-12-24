@@ -80,6 +80,7 @@ export class ValidationProfileRegistry {
 export function runBoundedValidationProfile(
   registry: ValidationProfileRegistry,
   profileId: string,
+  options?: { _testFailMode?: 'CREATE_FAILED' | 'ASSIGN_FAILED' },
 ): JobRunResult {
   const manifest = registry.resolveAndVerify(profileId);
   const sanitizedEnv: Record<string, string> = {};
@@ -145,47 +146,76 @@ export function runBoundedValidationProfile(
 '@
     Add-Type -TypeDefinition $code -Language CSharp
     $cfg = $env:GOV_JOB_CFG | ConvertFrom-Json
-    $job = [GovJobRunner]::CreateKillOnCloseJob()
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $cfg.executable
-    $psi.Arguments = [string]$cfg.argumentsLine
-    $psi.WorkingDirectory = $cfg.cwd
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $psi.Environment.Clear()
-    foreach ($prop in $cfg.env.PSObject.Properties) {
-      $psi.Environment[$prop.Name] = [string]$prop.Value
+    $job = [IntPtr]::Zero
+    $proc = $null
+    try {
+      if ($cfg.testFailMode -eq 'CREATE_FAILED') {
+        throw 'JOB_OBJECT_CREATE_FAILED: simulated creation failure'
+      }
+      $job = [GovJobRunner]::CreateKillOnCloseJob()
+      if ($job -eq [IntPtr]::Zero) {
+        throw 'JOB_OBJECT_CREATE_FAILED: null handle'
+      }
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $cfg.executable
+      $psi.Arguments = [string]$cfg.argumentsLine
+      $psi.WorkingDirectory = $cfg.cwd
+      $psi.UseShellExecute = $false
+      $psi.RedirectStandardOutput = $true
+      $psi.RedirectStandardError = $true
+      $psi.CreateNoWindow = $true
+      $psi.Environment.Clear()
+      foreach ($prop in $cfg.env.PSObject.Properties) {
+        $psi.Environment[$prop.Name] = [string]$prop.Value
+      }
+      $proc = [System.Diagnostics.Process]::Start($psi)
+      if ($null -eq $proc) {
+        throw 'PROCESS_START_FAILED'
+      }
+      if ($cfg.testFailMode -eq 'ASSIGN_FAILED') {
+        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+        throw 'JOB_OBJECT_ASSIGN_FAILED: simulated assignment failure'
+      }
+      if (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle)) {
+        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+        throw "JOB_OBJECT_ASSIGN_FAILED: Win32 error $err"
+      }
+      $outTask = $proc.StandardOutput.ReadToEndAsync()
+      $errTask = $proc.StandardError.ReadToEndAsync()
+      $exited = $proc.WaitForExit([int]$cfg.timeoutMs)
+      $timedOut = $false
+      if (-not $exited) {
+        $timedOut = $true
+        if (-not [GovJobRunner]::TerminateJobObject($job, 124)) {
+          try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+        }
+        $proc.WaitForExit(2000) | Out-Null
+      }
+      $sw.Stop()
+      $stdout = if ($outTask.Wait(1000)) { $outTask.Result } else { '' }
+      $stderr = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
+      $maxB = [int]$cfg.maxOutputBytes
+      $trunc = $false
+      if ($stdout.Length -gt $maxB) { $stdout = $stdout.Substring(0, $maxB); $trunc = $true }
+      if ($stderr.Length -gt $maxB) { $stderr = $stderr.Substring(0, $maxB); $trunc = $true }
+      @{
+        exitCode = if ($timedOut) { $null } else { $proc.ExitCode }
+        timedOut = $timedOut
+        durationMs = [int]$sw.ElapsedMilliseconds
+        stdout = $stdout
+        stderr = $stderr
+        truncated = $trunc
+      } | ConvertTo-Json -Compress
+    } finally {
+      if ($null -ne $proc) {
+        try { $proc.Dispose() } catch {}
+      }
+      if ($job -ne [IntPtr]::Zero) {
+        [void][GovJobRunner]::CloseHandle($job)
+      }
     }
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    [void][GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle)
-    $outTask = $proc.StandardOutput.ReadToEndAsync()
-    $errTask = $proc.StandardError.ReadToEndAsync()
-    $exited = $proc.WaitForExit([int]$cfg.timeoutMs)
-    $timedOut = $false
-    if (-not $exited) {
-      $timedOut = $true
-      [void][GovJobRunner]::TerminateJobObject($job, 124)
-      $proc.WaitForExit(2000) | Out-Null
-    }
-    $sw.Stop()
-    $stdout = if ($outTask.Wait(1000)) { $outTask.Result } else { '' }
-    $stderr = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
-    [void][GovJobRunner]::CloseHandle($job)
-    $maxB = [int]$cfg.maxOutputBytes
-    $trunc = $false
-    if ($stdout.Length -gt $maxB) { $stdout = $stdout.Substring(0, $maxB); $trunc = $true }
-    if ($stderr.Length -gt $maxB) { $stderr = $stderr.Substring(0, $maxB); $trunc = $true }
-    @{
-      exitCode = if ($timedOut) { $null } else { $proc.ExitCode }
-      timedOut = $timedOut
-      durationMs = [int]$sw.ElapsedMilliseconds
-      stdout = $stdout
-      stderr = $stderr
-      truncated = $trunc
-    } | ConvertTo-Json -Compress
   `;
 
   const quoteWinArg = (arg: string): string => {
@@ -200,6 +230,7 @@ export function runBoundedValidationProfile(
     env: sanitizedEnv,
     timeoutMs: manifest.timeoutMs,
     maxOutputBytes: manifest.maxOutputBytes,
+    testFailMode: options?._testFailMode ?? null,
   });
 
   const encoded = Buffer.from(psScript, 'utf16le').toString('base64');

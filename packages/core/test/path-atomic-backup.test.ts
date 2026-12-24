@@ -89,3 +89,44 @@ test('Atomic mutation computes pre/post SHA-256, diffSummary, backupRef, and sup
   rollbackFromBackup(docPath, res.backupRef);
   assert.equal(fs.readFileSync(docPath, 'utf8'), 'line1\nline2\n');
 });
+
+test('Atomic mutation cleans up temp files on failure and preserves original content across Windows replacement', (t) => {
+  const dir = createIsolatedTestDir(t, 'atomic-fail');
+  const root = path.join(dir, 'repo');
+  const docsDir = path.join(root, 'docs');
+  const docPath = path.join(docsDir, 'critical.md');
+  const backupRoot = path.join(dir, 'backups');
+  fs.mkdirSync(docsDir, { recursive: true });
+  fs.writeFileSync(docPath, 'original-safe-content\n', 'utf8');
+
+  for (const stage of ['AFTER_WRITE', 'BEFORE_RENAME'] as const) {
+    assert.throws(() => {
+      mutateFileWithBackup({
+        targetPath: docPath,
+        newContent: 'corrupted-partial-content\n',
+        backupRootDir: backupRoot,
+        workspaceId: 'ws-1',
+        correlationId: `corr-${stage}`,
+        _testFailAt: stage,
+      });
+    }, new RegExp(`ATOMIC_WRITE_INJECTED_FAILURE: ${stage}`));
+
+    // Original content preserved byte-for-byte
+    assert.equal(fs.readFileSync(docPath, 'utf8'), 'original-safe-content\n');
+
+    // Zero .tmp-* files left in target directory
+    const leftovers = fs.readdirSync(docsDir).filter((n) => n.includes('.tmp-'));
+    assert.equal(leftovers.length, 0, `Expected 0 temp files after ${stage}, found: ${leftovers.join(',')}`);
+  }
+
+  // Subsequent successful atomic replacement on Windows overwrites cleanly
+  const ok = mutateFileWithBackup({
+    targetPath: docPath,
+    newContent: 'replaced-cleanly\n',
+    backupRootDir: backupRoot,
+    workspaceId: 'ws-1',
+    correlationId: 'corr-ok',
+  });
+  assert.equal(fs.readFileSync(docPath, 'utf8'), 'replaced-cleanly\n');
+  assert.equal(ok.postMutationSha256, sha256Hex('replaced-cleanly\n'));
+});

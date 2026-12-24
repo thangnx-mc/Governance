@@ -1,6 +1,6 @@
 # Phase 0 Specification — Foundation, Source Replacement & Shared Contracts
 
-**Status:** `PROPOSED — NOT AUTHORIZED`  
+**Status:** `IMPLEMENTED & REMEDIATED — PENDING INDEPENDENT RE-REVIEW & OWNER ACCEPTANCE`  
 **Blocking Owner Decisions:** None (`ODD-02` resolved: single Node.js / TypeScript Core Runtime for V1)
 
 ## 1. Objective
@@ -18,7 +18,7 @@ Execute complete source-code replacement cleanup and establish the single **Node
 
 ## 4. Deliverables
 - Clean repository free of tracked obsolete pre-greenfield code/tests (`packages/core/` established).
-- Core shared modules (`2`, `3`, `9`, `15`, `16`, `17`, `18`, `19`, `20`) and Phase 0 validation profiles (`core-unit-tests`, `core-security-tests`, `doc-link-check`).
+- Core shared modules (`2`, `3`, `9`, `15`, `16`, `17`, `18`, `19`, `20`) and Phase 0 validation profiles (`typecheck`, `core-unit-tests`, `core-security-tests`, `doc-link-check`).
 - Automated unit, concurrency, crash-recovery, atomic-backup, and security negative tests.
 
 ## 5. Acceptance Criteria

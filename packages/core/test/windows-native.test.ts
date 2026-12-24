@@ -24,7 +24,7 @@ test('Windows DPAPI CurrentUser + Owner-only NTFS ACL roundtrip and verification
   assert.equal(decrypted, secretVal);
 });
 
-test('Windows Job Object bounded validation profile: profileId-only, tamper fail-closed, sanitized env, timeout kill', (t) => {
+test('Windows Job Object bounded validation profile: profileId-only, tamper fail-closed, sanitized env, timeout kill', async (t) => {
   const dir = createIsolatedTestDir(t, 'job-runner');
   const registry = new ValidationProfileRegistry();
 
@@ -82,4 +82,34 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   });
   const timed = runBoundedValidationProfile(registry, 'node-timeout');
   assert.equal(timed.timedOut, true);
+
+  // Fail-closed Win32 Job Object creation failure
+  assert.throws(
+    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'CREATE_FAILED' }),
+    /JOB_OBJECT_CREATE_FAILED/,
+  );
+
+  // Fail-closed Win32 Job Object assignment failure terminates child and does not leave marker file
+  const markerPath = path.join(dir, 'should-not-exist.txt');
+  const fs = await import('node:fs');
+  const markerBase = {
+    profileId: 'node-marker',
+    profileVersion: '1.0.0',
+    executable: process.execPath,
+    args: ['-e', `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(markerPath)}, 'RAN'), 500)`],
+    cwd: dir,
+    envAllowlist: ['SystemRoot'],
+    timeoutMs: 3000,
+    maxOutputBytes: 1024,
+  };
+  registry.registerApprovedManifest({
+    ...markerBase,
+    manifestHash: computeManifestHash(markerBase),
+  });
+  assert.throws(
+    () => runBoundedValidationProfile(registry, 'node-marker', { _testFailMode: 'ASSIGN_FAILED' }),
+    /JOB_OBJECT_ASSIGN_FAILED/,
+  );
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(fs.existsSync(markerPath), false);
 });

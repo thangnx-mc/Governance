@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
   FileOwnershipLockManager,
   GovernanceCoreHost,
@@ -238,4 +240,173 @@ test('ODD-05 File Ownership Lock: atomic, active-owner protected, non-timeout-al
   assert.equal(crashed.uncommittedChangesPreserved, true);
 
   host.shutdown();
+});
+
+test('ODD-05 File Ownership Lock: canonical path identity rejects escapes and prevents case/separator duplicates', (t) => {
+  const dir = createIsolatedTestDir(t, 'lock-canon');
+  const wsRoot = path.join(dir, 'repo');
+  const outside = path.join(dir, 'outside');
+  fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+
+  const host = new GovernanceCoreHost(path.join(dir, 'data'));
+  host.storage.registerWorkspace({
+    workspaceId: 'ws-1',
+    name: 'TestRepo',
+    canonicalRootPath: wsRoot,
+    allowedReadRoots: ['.'],
+    allowedDocRoots: ['docs'],
+    defaultWorktreeRoot: path.join(dir, 'worktrees'),
+    activePolicyProfileId: 'default',
+    createdAtUtc: '2026-12-25T00:00:00.000Z',
+  });
+
+  const lockMgr = new FileOwnershipLockManager(host.storage);
+
+  // Outside-workspace, traversal, protected, and unknown-workspace paths are rejected
+  assert.throws(() => lockMgr.acquire({
+    workspaceId: 'unknown-ws',
+    canonicalPath: 'src/index.ts',
+    agentId: 'a1',
+    sessionId: 's1',
+    ownerPid: process.pid,
+  }), /UNKNOWN_WORKSPACE/);
+  assert.throws(() => lockMgr.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: '../outside/file.ts',
+    agentId: 'a1',
+    sessionId: 's1',
+    ownerPid: process.pid,
+  }), /PATH_TRAVERSAL_BLOCKED/);
+  assert.throws(() => lockMgr.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: path.join(outside, 'file.ts'),
+    agentId: 'a1',
+    sessionId: 's1',
+    ownerPid: process.pid,
+  }), /PATH_OUTSIDE_ROOT/);
+  assert.throws(() => lockMgr.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: '.git/config',
+    agentId: 'a1',
+    sessionId: 's1',
+    ownerPid: process.pid,
+  }), /PROTECTED_PATH_BLOCKED/);
+
+  // Acquire via forward-slash mixed-case relative path
+  const acq1 = lockMgr.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/Index.ts',
+    agentId: 'agent-1',
+    sessionId: 'sess-1',
+    ownerPid: process.pid,
+  });
+  assert.equal(acq1.acquired, true);
+
+  // Conflicting acquisition via Windows backslash + uppercase absolute path MUST collide
+  const altAbs = path.join(wsRoot, 'SRC', 'index.TS').toUpperCase();
+  const acq2 = lockMgr.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: altAbs,
+    agentId: 'agent-2',
+    sessionId: 'sess-2',
+    ownerPid: process.pid,
+  });
+  assert.equal(acq2.acquired, false);
+  assert.equal(acq2.isolationFallbackRequired, true);
+
+  // Owner can release using alternate path representation
+  const released = lockMgr.release({
+    workspaceId: 'ws-1',
+    canonicalPath: 'SRC\\index.ts',
+    agentId: 'agent-1',
+    sessionId: 'sess-1',
+  });
+  assert.equal(released, true);
+
+  host.shutdown();
+});
+
+test('ODD-05 File Ownership Lock: true multi-process concurrent SQLite WAL race yields single owner', async (t) => {
+  const dir = createIsolatedTestDir(t, 'lock-race');
+  const wsRoot = path.join(dir, 'repo');
+  const dataDir = path.join(dir, 'data');
+  fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
+
+  const host = new GovernanceCoreHost(dataDir);
+  host.storage.registerWorkspace({
+    workspaceId: 'ws-1',
+    name: 'RaceRepo',
+    canonicalRootPath: wsRoot,
+    allowedReadRoots: ['.'],
+    allowedDocRoots: ['docs'],
+    defaultWorktreeRoot: path.join(dir, 'worktrees'),
+    activePolicyProfileId: 'default',
+    createdAtUtc: '2026-12-25T00:00:00.000Z',
+  });
+  host.shutdown();
+
+  const indexModuleUrl = pathToFileURL(path.resolve('packages/core/src/index.ts')).href;
+  const pathVariants = ['src/shared.ts', 'SRC\\shared.ts', 'src/SHARED.TS', path.join(wsRoot, 'src', 'shared.ts')];
+
+  const runWorker = (idx: number, targetPath: string): Promise<{ acquired: boolean; isolationFallbackRequired: boolean; agentId: string }> =>
+    new Promise((resolve, reject) => {
+      const script = `
+        import { GovernanceCoreHost } from ${JSON.stringify(indexModuleUrl)};
+        const host = new GovernanceCoreHost(${JSON.stringify(dataDir)});
+        const res = host.locks.acquire({
+          workspaceId: 'ws-1',
+          canonicalPath: ${JSON.stringify(targetPath)},
+          agentId: 'worker-${idx}',
+          sessionId: 'sess-${idx}',
+          ownerPid: process.pid,
+          leaseMs: 60000
+        });
+        host.shutdown();
+        process.stdout.write(JSON.stringify({ acquired: res.acquired, isolationFallbackRequired: res.isolationFallbackRequired, agentId: 'worker-${idx}' }));
+      `;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => { out += String(d); });
+      child.stderr.on('data', (d) => { err += String(d); });
+      child.on('exit', (code) => {
+        if (code !== 0) reject(new Error(`Worker ${idx} exited ${code}: ${err}`));
+        else resolve(JSON.parse(out.trim()));
+      });
+    });
+
+  const results = await Promise.all(pathVariants.map((p, i) => runWorker(i, p)));
+  const winners = results.filter((r) => r.acquired);
+  const losers = results.filter((r) => !r.acquired);
+
+  assert.equal(winners.length, 1);
+  assert.equal(losers.length, 3);
+  assert.ok(losers.every((l) => l.isolationFallbackRequired === true));
+
+  // Verify non-winner cannot release winner's lock
+  const verifier = new GovernanceCoreHost(dataDir);
+  const loser = losers[0];
+  assert.throws(() => {
+    verifier.locks.release({
+      workspaceId: 'ws-1',
+      canonicalPath: 'src/shared.ts',
+      agentId: loser.agentId,
+      sessionId: loser.agentId.replace('worker-', 'sess-'),
+    });
+  }, /LOCK_RELEASE_FORBIDDEN/);
+
+  // Timeout alone MUST NOT recover when worker exited? Wait: worker exited -> corroborated dead PID!
+  // Verify corroborated recovery works cleanly now that winner worker process exited, preserving uncommitted changes.
+  const rec = verifier.locks.recoverStaleLock({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/shared.ts',
+    nowMs: Date.now() + 120_000,
+  });
+  assert.equal(rec.recovered, true);
+  assert.equal(rec.uncommittedChangesPreserved, true);
+  verifier.shutdown();
 });

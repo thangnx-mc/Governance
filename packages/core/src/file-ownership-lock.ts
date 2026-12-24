@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { resolveConfinedPath } from './path-confinement.ts';
 import type { GovernanceStorage } from './storage.ts';
 import type { FileOwnershipLock } from './types.ts';
 
@@ -47,6 +49,18 @@ export class FileOwnershipLockManager {
     this.liveness = liveness ?? defaultLivenessProbe(storage);
   }
 
+  private normalizeWorkspaceLockPath(workspaceId: string, requestedPath: string): string {
+    const ws = this.storage.getWorkspace(workspaceId);
+    if (!ws) {
+      throw new Error(`UNKNOWN_WORKSPACE: ${workspaceId}`);
+    }
+    const confined = resolveConfinedPath(requestedPath, {
+      canonicalRootPath: ws.canonicalRootPath,
+    });
+    const resolved = path.resolve(confined);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
   acquire(params: {
     workspaceId: string;
     canonicalPath: string;
@@ -56,13 +70,14 @@ export class FileOwnershipLockManager {
     leaseMs?: number;
     nowUtc?: string;
   }): AcquireLockResult {
+    const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     const now = params.nowUtc ?? new Date().toISOString();
     const leaseMs = params.leaseMs ?? 30_000;
     const lockId = `lock_${crypto.randomUUID()}`;
 
     this.storage.db.exec('BEGIN IMMEDIATE;');
     try {
-      const existing = this.getActiveLockRow(params.workspaceId, params.canonicalPath);
+      const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
       if (existing) {
         if (existing.agentId === params.agentId && existing.sessionId === params.sessionId) {
           this.storage.db.prepare(`
@@ -94,7 +109,7 @@ export class FileOwnershipLockManager {
       `).run(
         lockId,
         params.workspaceId,
-        params.canonicalPath,
+        canonicalPath,
         params.agentId,
         params.sessionId,
         params.ownerPid,
@@ -109,7 +124,7 @@ export class FileOwnershipLockManager {
         lock: {
           lockId,
           workspaceId: params.workspaceId,
-          canonicalPath: params.canonicalPath,
+          canonicalPath,
           agentId: params.agentId,
           sessionId: params.sessionId,
           ownerPid: params.ownerPid,
@@ -135,9 +150,10 @@ export class FileOwnershipLockManager {
     sessionId: string;
     ownerAdminOverride?: boolean;
   }): boolean {
+    const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     this.storage.db.exec('BEGIN IMMEDIATE;');
     try {
-      const existing = this.getActiveLockRow(params.workspaceId, params.canonicalPath);
+      const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
       if (!existing) {
         this.storage.db.exec('COMMIT;');
         return false;
@@ -161,10 +177,11 @@ export class FileOwnershipLockManager {
     canonicalPath: string;
     nowMs?: number;
   }): { recovered: boolean; reason: string; uncommittedChangesPreserved: boolean } {
+    const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     const nowMs = params.nowMs ?? Date.now();
     this.storage.db.exec('BEGIN IMMEDIATE;');
     try {
-      const existing = this.getActiveLockRow(params.workspaceId, params.canonicalPath);
+      const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
       if (!existing) {
         this.storage.db.exec('COMMIT;');
         return { recovered: false, reason: 'NO_ACTIVE_LOCK', uncommittedChangesPreserved: true };

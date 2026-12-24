@@ -11,18 +11,37 @@ export function sha256Hex(content: string | Buffer): string {
   return crypto.createHash('sha256').update(content).digest('hex');
 }
 
-export function writeFileAtomic(targetPath: string, content: string | Buffer): void {
+export interface AtomicWriteOptions {
+  _testFailAt?: 'AFTER_WRITE' | 'BEFORE_RENAME';
+}
+
+export function writeFileAtomic(targetPath: string, content: string | Buffer, options?: AtomicWriteOptions): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`);
-  const fd = fs.openSync(tmpPath, 'w');
   try {
-    fs.writeSync(fd, typeof content === 'string' ? Buffer.from(content, 'utf8') : content);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    const fd = fs.openSync(tmpPath, 'w');
+    try {
+      fs.writeSync(fd, typeof content === 'string' ? Buffer.from(content, 'utf8') : content);
+      if (options?._testFailAt === 'AFTER_WRITE') {
+        throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: AFTER_WRITE');
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (options?._testFailAt === 'BEFORE_RENAME') {
+      throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: BEFORE_RENAME');
+    }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+    throw err;
   }
-  fs.renameSync(tmpPath, targetPath);
 }
 
 export interface MutationResult {
@@ -48,6 +67,7 @@ export function mutateFileWithBackup(params: {
   workspaceId: string;
   correlationId: string;
   relLabel?: string;
+  _testFailAt?: 'AFTER_WRITE' | 'BEFORE_RENAME';
 }): MutationResult {
   const existed = fs.existsSync(params.targetPath);
   const beforeBuf = existed ? fs.readFileSync(params.targetPath) : null;
@@ -61,7 +81,7 @@ export function mutateFileWithBackup(params: {
     writeFileAtomic(backupRef, beforeBuf);
   }
 
-  writeFileAtomic(params.targetPath, params.newContent);
+  writeFileAtomic(params.targetPath, params.newContent, { _testFailAt: params._testFailAt });
   const postMutationSha256 = sha256Hex(Buffer.from(params.newContent, 'utf8'));
   const diffSummary = computeSimpleDiffSummary(
     beforeBuf ? beforeBuf.toString('utf8') : null,
