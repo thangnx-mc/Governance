@@ -18,6 +18,7 @@ implementation/broker/state/
 **/obj/
 TestResults/
 node_modules/
+**/.wrangler/
 implementation/desktop/packaging/dist/
 .install-backups/
 .pending-updates/

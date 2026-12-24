@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { createD1SqliteAdapter, loadMigrationSql } from './d1-sqlite-adapter.js';
+import { createD1SqliteAdapter, loadAllMigrationsSql } from './d1-sqlite-adapter.js';
 import { createCloudWorker, TOOL_CLASSIFICATION } from '../src/worker.js';
 import { sha256Hex } from '../src/crypto-web.js';
 import { claimNextLocalRequest, enqueueLocalRequest } from '../src/local-agent-api.js';
@@ -16,7 +16,7 @@ const { createWorkspaceTracker } = require('../../test-helpers/controlled-worksp
 const workspace = createWorkspaceTracker();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATION_SQL = loadMigrationSql(path.resolve(__dirname, '../migrations/0001_initial.sql'));
+const MIGRATION_SQL = loadAllMigrationsSql(path.resolve(__dirname, '../migrations'));
 
 const TEST_SIGNING_SECRET_B64 = Buffer.from('0123456789abcdef0123456789abcdef').toString('base64');
 const TEST_AGENT_TOKEN = 'gov_local_agent_test_token_123456';
@@ -577,4 +577,255 @@ test('5. Official @modelcontextprotocol/sdk@1.25.2 StreamableHTTPClientTransport
     await new Promise((resolve) => server.close(resolve));
     db.close();
   }
+});
+
+test('6. Stage A: Metadata sync provenance transitions (NEVER_SYNCED -> SYNC_FAILED -> SYNCED_EMPTY -> SYNCED) without wiping on read failure', async () => {
+  const db = createD1SqliteAdapter(':memory:', MIGRATION_SQL);
+  const worker = createCloudWorker();
+  const env = makeEnv(db);
+  const hostHdr = { Host: new URL(TEST_PUBLIC_ORIGIN).host, Origin: 'https://chatgpt.com' };
+  const { tokens } = await issueOAuthTokens(worker, env);
+  const access_token = tokens.access_token;
+
+  async function callMcpTool(name, args = {}) {
+    const res = await worker.fetch(
+      new Request(`${TEST_PUBLIC_ORIGIN}/mcp`, {
+        method: 'POST',
+        headers: { ...hostHdr, Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    const rpc = await res.json();
+    return JSON.parse(rpc.result.content[0].text);
+  }
+
+  // 1. Fresh DB -> NEVER_SYNCED
+  const p0 = await callMcpTool('list_projects', {});
+  assert.equal(p0.ok, true);
+  assert.equal(p0.projects.length, 0);
+  assert.equal(p0.syncProvenance.status, 'NEVER_SYNCED');
+  assert.equal(p0.syncProvenance.lastSyncAtUtc, null);
+
+  const t0 = await callMcpTool('list_tasks', {});
+  assert.equal(t0.syncProvenance.status, 'NEVER_SYNCED');
+
+  // 2. Unverified empty sync -> 400 UNVERIFIED_EMPTY_SYNC + SYNC_FAILED
+  const unverifiedRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projects: [], tasks: [], fullSync: true }),
+    }),
+    env
+  );
+  assert.equal(unverifiedRes.status, 400);
+  const unverifiedBody = await unverifiedRes.json();
+  assert.equal(unverifiedBody.code, 'UNVERIFIED_EMPTY_SYNC');
+  assert.equal(unverifiedBody.syncStatus, 'SYNC_FAILED');
+
+  // 3. Verified empty sync -> SYNCED_EMPTY
+  const emptyVerifiedRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projects: [], tasks: [], fullSync: true, sourceReadVerified: true }),
+    }),
+    env
+  );
+  assert.equal(emptyVerifiedRes.status, 200);
+  const pEmpty = await callMcpTool('list_projects', {});
+  assert.equal(pEmpty.syncProvenance.status, 'SYNCED_EMPTY');
+  assert.equal(pEmpty.syncProvenance.sourceAgentId, 'win-local-1');
+  assert.ok(pEmpty.syncProvenance.lastSuccessAtUtc);
+
+  // 4. Verified non-empty sync -> SYNCED
+  const validSyncRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projects: [{ projectId: 'gov-core', name: 'Governance Core', status: 'ACTIVE', activePhase: 'P1' }],
+        tasks: [{ projectId: 'gov-core', taskId: 'GOV-P1-1', phase: 'P1', title: 'Core', status: 'DONE' }],
+        fullSync: true,
+        sourceReadVerified: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(validSyncRes.status, 200);
+  const pSynced = await callMcpTool('list_projects', {});
+  assert.equal(pSynced.projects.length, 1);
+  assert.equal(pSynced.syncProvenance.status, 'SYNCED');
+  assert.equal(pSynced.syncProvenance.sourceProjectsCount, 1);
+  assert.equal(pSynced.syncProvenance.sourceTasksCount, 1);
+  const savedSuccessAt = pSynced.syncProvenance.lastSuccessAtUtc;
+
+  // 5. Subsequent local read failure -> SYNC_FAILED without wiping projects_metadata
+  const failSyncRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projects: [],
+        tasks: [],
+        fullSync: false,
+        sourceReadVerified: false,
+        syncError: { code: 'LOCAL_METADATA_READ_FAILED', message: 'Simulated EACCES' },
+      }),
+    }),
+    env
+  );
+  assert.equal(failSyncRes.status, 200);
+  const pAfterFail = await callMcpTool('list_projects', {});
+  assert.equal(pAfterFail.projects.length, 1, 'SYNC_FAILED must not wipe existing projects_metadata');
+  assert.equal(pAfterFail.syncProvenance.status, 'SYNC_FAILED');
+  assert.equal(pAfterFail.syncProvenance.lastErrorCode, 'LOCAL_METADATA_READ_FAILED');
+  assert.equal(pAfterFail.syncProvenance.lastSuccessAtUtc, savedSuccessAt);
+
+  db.close();
+});
+
+test('7. Stage A: Deterministic worst-case timing (+5,000ms margin), correlationId/lifecycle timestamps, stale-claim requeue, and timeout lifecycle', async () => {
+  const db = createD1SqliteAdapter(':memory:', MIGRATION_SQL);
+  let simNow = Date.now();
+  const t0 = simNow;
+  let claimedDone = false;
+  let resultDone = false;
+  let activeRequestId = null;
+
+  const worker = createCloudWorker({
+    nowMsFn: () => simNow,
+    sleepFn: async (ms) => {
+      simNow += ms;
+      const elapsed = simNow - t0;
+      if (!claimedDone && elapsed >= 8_000) {
+        claimedDone = true;
+        const claim = await claimNextLocalRequest(db, { agentId: 'win-local-agent-1', nowMs: simNow });
+        assert.ok(claim.claimed, 'Expected local request to be claimed at 8,000ms worst-case idle poll');
+        activeRequestId = claim.claimed.requestId;
+      }
+      if (claimedDone && !resultDone && elapsed >= 23_000) {
+        resultDone = true;
+        await worker.fetch(
+          new Request(`${TEST_PUBLIC_ORIGIN}/agent/requests/${encodeURIComponent(activeRequestId)}/result`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-agent-1', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ok: true, result: { ok: true, records: [{ id: 'ev-1' }] } }),
+          }),
+          env
+        );
+      }
+    },
+  });
+
+  // Use production defaults: LOCAL_WAIT_TIMEOUT_MS=28000, LOCAL_REQUEST_TTL_MS=45000, LOCAL_POLL_INTERVAL_MS=500, LOCAL_AGENT_HEARTBEAT_TTL_MS=150000
+  const env = {
+    DB: db,
+    PUBLIC_ORIGIN: TEST_PUBLIC_ORIGIN,
+    TRUSTED_ORIGINS: 'https://chatgpt.com',
+    OAUTH_SIGNING_SECRET: TEST_SIGNING_SECRET_B64,
+    LOCAL_AGENT_TOKEN_HASH: TEST_AGENT_TOKEN_HASH,
+    MAX_DAILY_REQUESTS_GUARD: '80000',
+    MAX_DAILY_WRITES_GUARD: '80000',
+  };
+
+  const { tokens } = await issueOAuthTokens(worker, env);
+  const access_token = tokens.access_token;
+  // Seed recent Local Agent heartbeat
+  await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-agent-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentVersion: '1.0.0' }),
+    }),
+    env
+  );
+
+  db.resetMetrics();
+  const res = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/mcp`, {
+      method: 'POST',
+      headers: {
+        Host: new URL(TEST_PUBLIC_ORIGIN).host,
+        Origin: 'https://chatgpt.com',
+        Authorization: `Bearer ${access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'get_local_evidence', arguments: { limit: 5 } },
+      }),
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const rpc = await res.json();
+  const payload = JSON.parse(rpc.result.content[0].text);
+  assert.equal(payload.ok, true);
+  assert.ok(payload.correlationId);
+  assert.equal(payload.lifecycle.correlationId, payload.correlationId);
+  assert.ok(payload.lifecycle.enqueuedAtUtc);
+  assert.ok(payload.lifecycle.claimedAtUtc);
+  assert.ok(payload.lifecycle.completedAtUtc);
+  assert.ok(payload.lifecycle.respondedAtUtc);
+  const totalElapsedMs = Date.parse(payload.lifecycle.respondedAtUtc) - Date.parse(payload.lifecycle.enqueuedAtUtc);
+  assert.equal(totalElapsedMs, 23_000, '8,000ms idle poll + 15,000ms execution = 23,000ms (5,000ms margin under 28,000ms waiter)');
+  const waitMetrics = db.getMetrics();
+  assert.ok(waitMetrics.readStatements >= 45 && waitMetrics.readStatements <= 60, `Expected ~47-55 D1 reads during 23s wait, got ${waitMetrics.readStatements}`);
+
+  // Stale-claim requeue within 45,000ms TTL after 20,000ms claim lease
+  const enq2 = await enqueueLocalRequest(db, { toolName: 'get_local_evidence', args: {}, ttlMs: 45_000, nowMs: simNow });
+  const c1 = await claimNextLocalRequest(db, { agentId: 'agent-1', nowMs: simNow, claimLeaseMs: 20_000 });
+  assert.equal(c1.claimed.attemptCount, 1);
+  simNow += 20_000;
+  const c2 = await claimNextLocalRequest(db, { agentId: 'agent-2', nowMs: simNow, claimLeaseMs: 20_000 });
+  assert.ok(c2.claimed, 'Stale claim must requeue at 20,000ms before 45,000ms TTL');
+  assert.equal(c2.claimed.requestId, enq2.request.request_id);
+  assert.equal(c2.claimed.attemptCount, 2);
+
+  // Timeout lifecycle when never claimed
+  const timeoutWorker = createCloudWorker({
+    nowMsFn: () => simNow,
+    sleepFn: async (ms) => { simNow += ms; },
+  });
+  await timeoutWorker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-agent-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentVersion: '1.0.0' }),
+    }),
+    env
+  );
+  const timeoutRes = await timeoutWorker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/mcp`, {
+      method: 'POST',
+      headers: {
+        Host: new URL(TEST_PUBLIC_ORIGIN).host,
+        Origin: 'https://chatgpt.com',
+        Authorization: `Bearer ${access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'get_local_evidence', arguments: { limit: 1 } },
+      }),
+    }),
+    env
+  );
+  const timeoutPayload = JSON.parse((await timeoutRes.json()).result.content[0].text);
+  assert.equal(timeoutPayload.ok, false);
+  assert.equal(timeoutPayload.code, 'LOCAL_AGENT_TIMEOUT');
+  assert.ok(timeoutPayload.correlationId);
+  assert.ok(timeoutPayload.lifecycle.enqueuedAtUtc);
+  assert.equal(timeoutPayload.lifecycle.claimedAtUtc, null);
+  assert.equal(timeoutPayload.lifecycle.completedAtUtc, null);
+  assert.ok(timeoutPayload.lifecycle.respondedAtUtc);
+
+  db.close();
 });

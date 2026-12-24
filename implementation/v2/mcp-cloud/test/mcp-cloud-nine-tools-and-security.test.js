@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { createD1SqliteAdapter, loadMigrationSql } from './d1-sqlite-adapter.js';
+import { createD1SqliteAdapter, loadAllMigrationsSql } from './d1-sqlite-adapter.js';
 import { createCloudWorker } from '../src/worker.js';
 import { sha256Hex } from '../src/crypto-web.js';
 
@@ -28,7 +28,7 @@ const { createWorkspaceTracker } = require('../../test-helpers/controlled-worksp
 
 const workspace = createWorkspaceTracker();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MIGRATION_SQL = loadMigrationSql(path.resolve(__dirname, '../migrations/0001_initial.sql'));
+const MIGRATION_SQL = loadAllMigrationsSql(path.resolve(__dirname, '../migrations'));
 
 function makeSecurityOps(ownerSid = 'S-1-5-21-TEST-OWNER') {
   return {

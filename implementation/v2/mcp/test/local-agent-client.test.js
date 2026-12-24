@@ -25,10 +25,10 @@ const { createWorkspaceTracker } = require('../../test-helpers/controlled-worksp
 const workspace = createWorkspaceTracker();
 
 async function loadCloudModules() {
-  const { createD1SqliteAdapter, loadMigrationSql } = await import('../../mcp-cloud/test/d1-sqlite-adapter.js');
+  const { createD1SqliteAdapter, loadAllMigrationsSql } = await import('../../mcp-cloud/test/d1-sqlite-adapter.js');
   const { createCloudWorker } = await import('../../mcp-cloud/src/worker.js');
   const { sha256Hex } = await import('../../mcp-cloud/src/crypto-web.js');
-  return { createD1SqliteAdapter, loadMigrationSql, createCloudWorker, sha256Hex };
+  return { createD1SqliteAdapter, loadAllMigrationsSql, createCloudWorker, sha256Hex };
 }
 
 function makeTestCore(tmpRoot) {
@@ -93,8 +93,8 @@ test('1. Enforces HTTPS cloudBaseUrl, zero inbound port, and DPAPI+ACL token pro
 });
 
 test('2. Local Agent syncs non-sensitive metadata only, serves local tools end-to-end, and redacts secrets', async (t) => {
-  const { createD1SqliteAdapter, loadMigrationSql, createCloudWorker, sha256Hex } = await loadCloudModules();
-  const migrationSql = loadMigrationSql(path.resolve(__dirname, '../../mcp-cloud/migrations/0001_initial.sql'));
+  const { createD1SqliteAdapter, loadAllMigrationsSql, createCloudWorker, sha256Hex } = await loadCloudModules();
+  const migrationSql = loadAllMigrationsSql(path.resolve(__dirname, '../../mcp-cloud/migrations'));
   const db = createD1SqliteAdapter(':memory:', migrationSql);
   const worker = createCloudWorker();
 

@@ -77,7 +77,7 @@ export async function recordAgentHeartbeat(db, { agentId, agentVersion = '1.0.0'
 
 export async function enqueueLocalRequest(
   db,
-  { toolName, args = {}, requestedBy = 'owner-oauth-approved', idempotencyKey = null, ttlMs = 30000, maxAttempts = 2, nowMs = Date.now() }
+  { toolName, args = {}, requestedBy = 'owner-oauth-approved', idempotencyKey = null, correlationId = null, ttlMs = 45000, maxAttempts = 2, nowMs = Date.now() }
 ) {
   if (!ALLOWED_LOCAL_TOOLS.includes(toolName)) {
     return { ok: false, code: 'UNAUTHORIZED_LOCAL_TOOL', message: `Tool '${toolName}' cannot be dispatched to Local Agent.` };
@@ -91,14 +91,16 @@ export async function enqueueLocalRequest(
   }
 
   const requestId = `lreq_${crypto.randomUUID()}`;
+  const resolvedCorrelationId = typeof correlationId === 'string' && correlationId.trim() ? correlationId.trim() : crypto.randomUUID();
+  const enqueuedAtUtc = new Date(nowMs).toISOString();
   const expiresAtMs = nowMs + ttlMs;
   await db
     .prepare(
       `INSERT INTO local_requests
-       (request_id, idempotency_key, tool_name, args_json, requested_by, status, attempt_count, max_attempts, expires_at_ms, created_at_ms, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?)`
+       (request_id, idempotency_key, correlation_id, tool_name, args_json, requested_by, status, attempt_count, max_attempts, expires_at_ms, enqueued_at_utc, created_at_ms, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?, ?)`
     )
-    .bind(requestId, idempotencyKey, toolName, JSON.stringify(args || {}), requestedBy, maxAttempts, expiresAtMs, nowMs, nowMs)
+    .bind(requestId, idempotencyKey, resolvedCorrelationId, toolName, JSON.stringify(args || {}), requestedBy, maxAttempts, expiresAtMs, enqueuedAtUtc, nowMs, nowMs)
     .run();
 
   const created = await db.prepare('SELECT * FROM local_requests WHERE request_id = ?').bind(requestId).first();
@@ -122,7 +124,7 @@ export async function claimNextLocalRequest(db, { agentId, nowMs = Date.now(), c
 
   // Requeue claimed requests whose lease expired before completion (if attempts remain)
   await db
-    .prepare("UPDATE local_requests SET status = 'PENDING', claimed_by = NULL, claimed_at_ms = NULL, updated_at_ms = ? WHERE status = 'CLAIMED' AND claimed_at_ms <= ? AND attempt_count < max_attempts AND expires_at_ms > ?")
+    .prepare("UPDATE local_requests SET status = 'PENDING', claimed_by = NULL, claimed_at_ms = NULL, claimed_at_utc = NULL, updated_at_ms = ? WHERE status = 'CLAIMED' AND claimed_at_ms <= ? AND attempt_count < max_attempts AND expires_at_ms > ?")
     .bind(nowMs, nowMs - claimLeaseMs, nowMs)
     .run();
 
@@ -132,14 +134,15 @@ export async function claimNextLocalRequest(db, { agentId, nowMs = Date.now(), c
     .bind(nowMs)
     .all();
 
+  const claimedAtUtc = new Date(nowMs).toISOString();
   for (const row of candidates.results || []) {
     const upd = await db
       .prepare(
         `UPDATE local_requests
-         SET status = 'CLAIMED', claimed_by = ?, claimed_at_ms = ?, attempt_count = attempt_count + 1, updated_at_ms = ?
+         SET status = 'CLAIMED', claimed_by = ?, claimed_at_ms = ?, claimed_at_utc = ?, attempt_count = attempt_count + 1, updated_at_ms = ?
          WHERE request_id = ? AND status = 'PENDING' AND expires_at_ms > ? AND attempt_count < max_attempts`
       )
-      .bind(agentId, nowMs, nowMs, row.request_id, nowMs)
+      .bind(agentId, nowMs, claimedAtUtc, nowMs, row.request_id, nowMs)
       .run();
 
     if (upd.meta && upd.meta.changes === 1) {
@@ -149,11 +152,14 @@ export async function claimNextLocalRequest(db, { agentId, nowMs = Date.now(), c
         hasPendingInbox,
         claimed: {
           requestId: claimed.request_id,
+          correlationId: claimed.correlation_id || null,
           toolName: claimed.tool_name,
           args: JSON.parse(claimed.args_json),
           requestedBy: claimed.requested_by,
           attemptCount: claimed.attempt_count,
           expiresAtMs: claimed.expires_at_ms,
+          enqueuedAtUtc: claimed.enqueued_at_utc || null,
+          claimedAtUtc: claimed.claimed_at_utc || null,
         },
       };
     }
@@ -186,16 +192,17 @@ export async function submitLocalRequestResult(db, { requestId, agentId, ok, res
 
   const nextStatus = ok ? 'COMPLETED' : 'FAILED';
   const resultJson = ok ? JSON.stringify(result) : null;
+  const completedAtUtc = new Date(nowMs).toISOString();
   await db
     .prepare(
       `UPDATE local_requests
-       SET status = ?, result_json = ?, error_code = ?, error_message = ?, updated_at_ms = ?
+       SET status = ?, result_json = ?, error_code = ?, error_message = ?, completed_at_utc = ?, updated_at_ms = ?
        WHERE request_id = ? AND status = 'CLAIMED' AND claimed_by = ?`
     )
-    .bind(nextStatus, resultJson, ok ? null : String(errorCode || 'LOCAL_EXECUTION_ERROR'), ok ? null : String(errorMessage || ''), nowMs, requestId, agentId)
+    .bind(nextStatus, resultJson, ok ? null : String(errorCode || 'LOCAL_EXECUTION_ERROR'), ok ? null : String(errorMessage || ''), completedAtUtc, nowMs, requestId, agentId)
     .run();
 
-  return { ok: true, idempotent: false, status: nextStatus };
+  return { ok: true, idempotent: false, status: nextStatus, completedAtUtc };
 }
 
 export async function getLocalRequestStatus(db, requestId) {
@@ -203,17 +210,121 @@ export async function getLocalRequestStatus(db, requestId) {
   if (!row) return null;
   return {
     requestId: row.request_id,
+    correlationId: row.correlation_id || null,
     status: row.status,
     result: row.result_json ? JSON.parse(row.result_json) : null,
     errorCode: row.error_code,
     errorMessage: row.error_message,
+    enqueuedAtUtc: row.enqueued_at_utc || null,
+    claimedAtUtc: row.claimed_at_utc || null,
+    completedAtUtc: row.completed_at_utc || null,
   };
 }
 
-export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now()) {
+async function upsertSyncState(
+  db,
+  { status, nowIso, lastSuccessAtUtc = null, agentId = null, projectsCount = 0, tasksCount = 0, errorCode = null, errorMessage = null }
+) {
+  await db
+    .prepare(
+      `INSERT INTO metadata_sync_state
+       (singleton_id, last_sync_status, last_sync_at_utc, last_success_at_utc, source_agent_id, source_projects_count, source_tasks_count, last_error_code, last_error_message)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(singleton_id) DO UPDATE SET
+         last_sync_status = excluded.last_sync_status,
+         last_sync_at_utc = excluded.last_sync_at_utc,
+         last_success_at_utc = COALESCE(excluded.last_success_at_utc, metadata_sync_state.last_success_at_utc),
+         source_agent_id = COALESCE(excluded.source_agent_id, metadata_sync_state.source_agent_id),
+         source_projects_count = excluded.source_projects_count,
+         source_tasks_count = excluded.source_tasks_count,
+         last_error_code = excluded.last_error_code,
+         last_error_message = excluded.last_error_message`
+    )
+    .bind(
+      status,
+      nowIso,
+      lastSuccessAtUtc,
+      agentId ? String(agentId).slice(0, 64) : null,
+      Number(projectsCount || 0),
+      Number(tasksCount || 0),
+      errorCode ? String(errorCode).slice(0, 64) : null,
+      errorMessage ? String(errorMessage).slice(0, 500) : null
+    )
+    .run();
+}
+
+export async function getMetadataSyncProvenance(db) {
+  const row = await db.prepare('SELECT * FROM metadata_sync_state WHERE singleton_id = 1').first();
+  if (!row) {
+    return {
+      status: 'NEVER_SYNCED',
+      lastSyncAtUtc: null,
+      lastSuccessAtUtc: null,
+      sourceAgentId: null,
+      sourceProjectsCount: null,
+      sourceTasksCount: null,
+      lastErrorCode: null,
+      lastErrorMessage: null,
+    };
+  }
+  return {
+    status: row.last_sync_status,
+    lastSyncAtUtc: row.last_sync_at_utc,
+    lastSuccessAtUtc: row.last_success_at_utc || null,
+    sourceAgentId: row.source_agent_id || null,
+    sourceProjectsCount: Number(row.source_projects_count || 0),
+    sourceTasksCount: Number(row.source_tasks_count || 0),
+    lastErrorCode: row.last_error_code || null,
+    lastErrorMessage: row.last_error_message || null,
+  };
+}
+
+export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now(), { agentId = null } = {}) {
   const updatedAtUtc = new Date(nowMs).toISOString();
+  if (body && (body.syncError || body.sourceReadVerified === false)) {
+    const errCode = (body.syncError && body.syncError.code) || 'LOCAL_METADATA_READ_FAILED';
+    const errMsg = (body.syncError && body.syncError.message) || 'Local metadata source read failed or was unverified.';
+    await upsertSyncState(db, {
+      status: 'SYNC_FAILED',
+      nowIso: updatedAtUtc,
+      lastSuccessAtUtc: null,
+      agentId,
+      projectsCount: 0,
+      tasksCount: 0,
+      errorCode: errCode,
+      errorMessage: errMsg,
+    });
+    return {
+      ok: true,
+      syncStatus: 'SYNC_FAILED',
+      recordedFailure: true,
+      errorCode: errCode,
+      updatedAtUtc,
+    };
+  }
+
   const projects = Array.isArray(body.projects) ? body.projects : [];
   const tasks = Array.isArray(body.tasks) ? body.tasks : [];
+
+  if (projects.length === 0 && tasks.length === 0 && body.sourceReadVerified !== true) {
+    await upsertSyncState(db, {
+      status: 'SYNC_FAILED',
+      nowIso: updatedAtUtc,
+      lastSuccessAtUtc: null,
+      agentId,
+      projectsCount: 0,
+      tasksCount: 0,
+      errorCode: 'UNVERIFIED_EMPTY_SYNC',
+      errorMessage: 'Empty metadata sync requires sourceReadVerified=true.',
+    });
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'UNVERIFIED_EMPTY_SYNC',
+      syncStatus: 'SYNC_FAILED',
+      message: 'Empty metadata sync requires sourceReadVerified=true.',
+    };
+  }
 
   for (const p of projects) {
     if (!p || typeof p.projectId !== 'string' || !p.projectId.trim()) continue;
@@ -307,8 +418,21 @@ export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now()) {
     }
   }
 
+  const syncStatus = projects.length === 0 && tasks.length === 0 ? 'SYNCED_EMPTY' : 'SYNCED';
+  await upsertSyncState(db, {
+    status: syncStatus,
+    nowIso: updatedAtUtc,
+    lastSuccessAtUtc: updatedAtUtc,
+    agentId,
+    projectsCount: projects.length,
+    tasksCount: tasks.length,
+    errorCode: null,
+    errorMessage: null,
+  });
+
   return {
     ok: true,
+    syncStatus,
     syncedProjects: projects.length,
     syncedTasks: tasks.length,
     prunedProjects,

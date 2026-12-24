@@ -27,7 +27,7 @@ const ALLOWED_LOCAL_TOOLS = Object.freeze([
 
 const MAX_COMPLETED_CACHE = 500;
 const DEFAULT_ACTIVE_POLL_MS = 3_000;
-const DEFAULT_MAX_IDLE_POLL_MS = 30_000;
+const DEFAULT_MAX_IDLE_POLL_MS = 8_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 const DEFAULT_METADATA_SYNC_INTERVAL_MS = 300_000; // 5 minutes
 const DEFAULT_METADATA_FORCE_REFRESH_MS = 3_600_000; // 1 hour
@@ -679,7 +679,26 @@ function createLocalAgentClient(core, options = {}) {
   async function syncPermittedMetadata({ force = false, fullSync = true } = {}) {
     const now = nowMsFn();
     lastMetadataCheckMs = now;
-    const snap = buildSanitizedMetadataSnapshot();
+    let snap;
+    try {
+      snap = buildSanitizedMetadataSnapshot();
+    } catch (readErr) {
+      const errCode = (readErr && readErr.code) ? String(readErr.code) : 'LOCAL_METADATA_READ_FAILED';
+      const errMsg = (readErr && readErr.message) ? String(readErr.message) : 'Failed to read local Core metadata.';
+      try {
+        await postCloudJson('/agent/sync-metadata', {
+          projects: [],
+          tasks: [],
+          fullSync: false,
+          sourceReadVerified: false,
+          syncError: { code: errCode, message: errMsg },
+        });
+      } catch {
+        // Ignore secondary failure when reporting read error; throw original read error below
+      }
+      throw readErr;
+    }
+
     const forceDue = now - lastMetadataUploadMs >= metadataForceRefreshMs;
     if (!force && lastMetadataHash === snap.hash && !forceDue) {
       return { ok: true, skippedUnchanged: true, syncedProjects: snap.projects.length, syncedTasks: snap.tasks.length };
@@ -688,6 +707,7 @@ function createLocalAgentClient(core, options = {}) {
       projects: snap.projects,
       tasks: snap.tasks,
       fullSync,
+      sourceReadVerified: true,
     });
     lastMetadataHash = snap.hash;
     lastMetadataUploadMs = now;
@@ -747,17 +767,18 @@ function createLocalAgentClient(core, options = {}) {
   }
 
   async function executeClaimedRequest(claimed) {
-    const { requestId, toolName, args, expiresAtMs } = claimed;
+    const { requestId, correlationId = null, toolName, args, expiresAtMs } = claimed;
 
     if (completedCache.has(requestId)) {
       const cached = completedCache.get(requestId);
-      await postCloudJson(`/agent/requests/${encodeURIComponent(requestId)}/result`, cached);
+      await postCloudJson(`/agent/requests/${encodeURIComponent(requestId)}/result`, { ...cached, correlationId });
       return { deduplicated: true, ...cached };
     }
 
     if (typeof expiresAtMs === 'number' && nowMsFn() >= expiresAtMs) {
       const expiredOutcome = {
         ok: false,
+        correlationId,
         errorCode: 'TASK_EXPIRED',
         errorMessage: 'Claimed local request is already expired.',
       };
@@ -769,6 +790,7 @@ function createLocalAgentClient(core, options = {}) {
     if (!ALLOWED_LOCAL_TOOLS.includes(toolName)) {
       const unauthorizedOutcome = {
         ok: false,
+        correlationId,
         errorCode: 'UNAUTHORIZED_LOCAL_TOOL',
         errorMessage: `Local Agent refused non-allowlisted tool '${String(toolName)}'.`,
       };
@@ -778,7 +800,7 @@ function createLocalAgentClient(core, options = {}) {
     }
 
     const result = await gateway.callToolWithTimeout(toolName, args || {});
-    const outcome = { ok: true, result };
+    const outcome = { ok: true, correlationId, result };
     await postCloudJson(`/agent/requests/${encodeURIComponent(requestId)}/result`, outcome);
     rememberCompleted(requestId, outcome);
     return outcome;

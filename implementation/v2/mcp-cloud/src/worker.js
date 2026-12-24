@@ -11,6 +11,7 @@ import {
   claimNextLocalRequest,
   enqueueLocalRequest,
   getLocalRequestStatus,
+  getMetadataSyncProvenance,
   isLocalAgentOnline,
   recordAgentHeartbeat,
   submitLocalRequestResult,
@@ -348,18 +349,20 @@ export function createCloudWorker(options = {}) {
     return { ok: true, dayUtc, requestCount: reqCount + 1, writeCount: writeCount + (isWrite ? 1 : 0) };
   }
 
-  async function executeLocalDependentTool(db, env, toolName, args, actor) {
-    const ttlMs = Number(env.LOCAL_AGENT_HEARTBEAT_TTL_MS || 45000);
-    const reqTtlMs = Number(env.LOCAL_REQUEST_TTL_MS || 30000);
-    const waitTimeoutMs = Number(env.LOCAL_WAIT_TIMEOUT_MS || 10000);
-    const pollIntervalMs = Number(env.LOCAL_POLL_INTERVAL_MS || 200);
+  async function executeLocalDependentTool(db, env, toolName, args, actor, { correlationId = null } = {}) {
+    const ttlMs = Number(env.LOCAL_AGENT_HEARTBEAT_TTL_MS || 150000);
+    const reqTtlMs = Number(env.LOCAL_REQUEST_TTL_MS || 45000);
+    const waitTimeoutMs = Number(env.LOCAL_WAIT_TIMEOUT_MS || 28000);
+    const pollIntervalMs = Number(env.LOCAL_POLL_INTERVAL_MS || 500);
     const now = nowMsFn();
+    const corrId = correlationId || crypto.randomUUID();
 
     const agentState = await isLocalAgentOnline(db, now, ttlMs);
     if (!agentState.online) {
       return {
         ok: false,
         code: 'LOCAL_AGENT_OFFLINE',
+        correlationId: corrId,
         localAgentStatus: 'LOCAL_AGENT_OFFLINE',
         message: `Local Agent is offline; '${toolName}' requires an online Owner Windows Local Agent.`,
       };
@@ -369,6 +372,7 @@ export function createCloudWorker(options = {}) {
       toolName,
       args,
       requestedBy: actor || 'owner-oauth-approved',
+      correlationId: corrId,
       ttlMs: reqTtlMs,
       nowMs: now,
     });
@@ -379,30 +383,63 @@ export function createCloudWorker(options = {}) {
     while (nowMsFn() <= deadline) {
       const st = await getLocalRequestStatus(db, requestId);
       if (!st) {
-        return { ok: false, code: 'REQUEST_NOT_FOUND', message: 'Local request record missing.' };
+        return { ok: false, code: 'REQUEST_NOT_FOUND', correlationId: corrId, message: 'Local request record missing.' };
       }
       if (st.status === 'COMPLETED') {
-        return st.result || { ok: true };
+        const respondedAtUtc = new Date(nowMsFn()).toISOString();
+        return {
+          ...(st.result || { ok: true }),
+          correlationId: corrId,
+          lifecycle: {
+            correlationId: corrId,
+            requestId,
+            enqueuedAtUtc: st.enqueuedAtUtc,
+            claimedAtUtc: st.claimedAtUtc,
+            completedAtUtc: st.completedAtUtc,
+            respondedAtUtc,
+          },
+        };
       }
       if (st.status === 'FAILED' || st.status === 'EXPIRED') {
+        const respondedAtUtc = new Date(nowMsFn()).toISOString();
         return {
           ok: false,
           code: st.errorCode || st.status,
+          correlationId: corrId,
+          lifecycle: {
+            correlationId: corrId,
+            requestId,
+            enqueuedAtUtc: st.enqueuedAtUtc,
+            claimedAtUtc: st.claimedAtUtc,
+            completedAtUtc: st.completedAtUtc,
+            respondedAtUtc,
+          },
           message: st.errorMessage || `Local tool '${toolName}' ${st.status.toLowerCase()}.`,
         };
       }
       await sleepFn(pollIntervalMs);
     }
 
+    const lastSt = await getLocalRequestStatus(db, requestId);
+    const respondedAtUtc = new Date(nowMsFn()).toISOString();
     return {
       ok: false,
       code: 'LOCAL_AGENT_TIMEOUT',
       requestId,
+      correlationId: corrId,
+      lifecycle: {
+        correlationId: corrId,
+        requestId,
+        enqueuedAtUtc: (lastSt && lastSt.enqueuedAtUtc) || enq.request.enqueued_at_utc || null,
+        claimedAtUtc: (lastSt && lastSt.claimedAtUtc) || null,
+        completedAtUtc: (lastSt && lastSt.completedAtUtc) || null,
+        respondedAtUtc,
+      },
       message: `Timed out waiting for Local Agent to complete '${toolName}'.`,
     };
   }
 
-  async function executeTool(db, env, toolName, rawArgs, { actor = 'owner-oauth-approved', submissionSource = 'chatgpt-web-oauth' } = {}) {
+  async function executeTool(db, env, toolName, rawArgs, { actor = 'owner-oauth-approved', submissionSource = 'chatgpt-web-oauth', correlationId = null } = {}) {
     const args = rawArgs === undefined ? {} : rawArgs;
     const cloudInbox = createCloudInbox(db, { nowMsFn });
 
@@ -414,9 +451,15 @@ export function createCloudWorker(options = {}) {
       const rows = args.status
         ? await db.prepare('SELECT * FROM projects_metadata WHERE status = ? ORDER BY project_id ASC LIMIT ?').bind(args.status, limit).all()
         : await db.prepare('SELECT * FROM projects_metadata ORDER BY project_id ASC LIMIT ?').bind(limit).all();
+      const syncProvenance = await getMetadataSyncProvenance(db);
+      const agentState = await isLocalAgentOnline(db, nowMsFn(), Number(env.LOCAL_AGENT_HEARTBEAT_TTL_MS || 150000));
       return {
         ok: true,
         classification: TOOL_CLASSIFICATION.list_projects,
+        syncProvenance: {
+          ...syncProvenance,
+          localAgentStatus: agentState.status,
+        },
         projects: (rows.results || []).map((r) => ({
           projectId: r.project_id,
           name: r.name,
@@ -463,9 +506,15 @@ export function createCloudWorker(options = {}) {
         const inboxRes = await db.prepare(inboxSql).bind(...taskBinds, limit).all();
         inbox = (inboxRes.results || []).map((r) => cloudInbox.formatRow(r));
       }
+      const syncProvenance = await getMetadataSyncProvenance(db);
+      const agentState = await isLocalAgentOnline(db, nowMsFn(), Number(env.LOCAL_AGENT_HEARTBEAT_TTL_MS || 150000));
       return {
         ok: true,
         classification: TOOL_CLASSIFICATION.list_tasks,
+        syncProvenance: {
+          ...syncProvenance,
+          localAgentStatus: agentState.status,
+        },
         tasks,
         inbox,
       };
@@ -545,11 +594,13 @@ export function createCloudWorker(options = {}) {
         },
       };
 
-      const localResult = await executeLocalDependentTool(db, env, 'get_project_context', args, actor);
+      const localResult = await executeLocalDependentTool(db, env, 'get_project_context', args, actor, { correlationId });
       if (localResult && localResult.ok === true) {
         return {
           ...baseContext,
           localAgentStatus: 'LOCAL_AGENT_ONLINE',
+          correlationId: localResult.correlationId || correlationId || null,
+          lifecycle: localResult.lifecycle || null,
           docsReadme: localResult.docsReadme || null,
           phasePlan: localResult.phasePlan || null,
         };
@@ -557,6 +608,8 @@ export function createCloudWorker(options = {}) {
       return {
         ...baseContext,
         localAgentStatus: (localResult && localResult.code) || 'LOCAL_AGENT_OFFLINE',
+        correlationId: (localResult && localResult.correlationId) || correlationId || null,
+        lifecycle: (localResult && localResult.lifecycle) || null,
         localNote: (localResult && localResult.message) || 'Local Agent offline; returning cloud-cached metadata only.',
       };
     }
@@ -564,25 +617,25 @@ export function createCloudWorker(options = {}) {
     if (toolName === 'list_project_docs') {
       const check = validateAllowedArgs(args, ['projectId', 'limit'], ['projectId']);
       if (!check.ok) return check;
-      return executeLocalDependentTool(db, env, toolName, args, actor);
+      return executeLocalDependentTool(db, env, toolName, args, actor, { correlationId });
     }
 
     if (toolName === 'read_project_file') {
       const check = validateAllowedArgs(args, ['projectId', 'relativePath'], ['projectId', 'relativePath']);
       if (!check.ok) return check;
-      return executeLocalDependentTool(db, env, toolName, args, actor);
+      return executeLocalDependentTool(db, env, toolName, args, actor, { correlationId });
     }
 
     if (toolName === 'list_reports') {
       const check = validateAllowedArgs(args, ['projectId', 'limit'], ['projectId']);
       if (!check.ok) return check;
-      return executeLocalDependentTool(db, env, toolName, args, actor);
+      return executeLocalDependentTool(db, env, toolName, args, actor, { correlationId });
     }
 
     if (toolName === 'get_local_evidence') {
       const check = validateAllowedArgs(args, ['evidenceType', 'scope', 'target', 'includeRuntimeState', 'limit']);
       if (!check.ok) return check;
-      return executeLocalDependentTool(db, env, toolName, args, actor);
+      return executeLocalDependentTool(db, env, toolName, args, actor, { correlationId });
     }
 
     return { ok: false, code: 'TOOL_NOT_FOUND', message: `Unknown tool: ${toolName}` };
@@ -840,6 +893,7 @@ export function createCloudWorker(options = {}) {
       const payload = await executeTool(db, env, toolName, params ? params.arguments : undefined, {
         actor: tokenResult.sub,
         submissionSource: 'chatgpt-web-oauth',
+        correlationId,
       });
       await recordAudit(db, 'mcp_tool_call', {
         correlationId,
@@ -961,7 +1015,7 @@ export function createCloudWorker(options = {}) {
         }
         if (method === 'POST' && pathname === '/agent/sync-metadata') {
           const body = await request.json().catch(() => ({}));
-          const res = await syncPermittedMetadata(db, body, nowMsFn());
+          const res = await syncPermittedMetadata(db, body, nowMsFn(), { agentId: auth.agentId });
           return jsonResponse(res, res.statusCode || (res.ok ? 200 : 400));
         }
         if (method === 'GET' && pathname === '/agent/inbox') {

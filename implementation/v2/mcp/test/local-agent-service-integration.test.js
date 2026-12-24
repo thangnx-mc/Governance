@@ -9,16 +9,21 @@ const path = require('node:path');
 const { createGovernanceCore } = require('../../core/src');
 const { createMcpServiceRunner } = require('../src/mcp-service-runner');
 const { readMcpHealth } = require('../src/mcp-health');
-const { saveDpapiAgentToken, createLocalAgentClient } = require('../src/local-agent-client');
+const {
+  saveDpapiAgentToken,
+  createLocalAgentClient,
+  DEFAULT_MAX_IDLE_POLL_MS,
+} = require('../src/local-agent-client');
+const { registerGovernanceProject } = require('../packaging/register-governance-project');
 const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
 
 const workspace = createWorkspaceTracker();
 
 async function loadCloudModules() {
-  const { createD1SqliteAdapter, loadMigrationSql } = await import('../../mcp-cloud/test/d1-sqlite-adapter.js');
+  const { createD1SqliteAdapter, loadAllMigrationsSql } = await import('../../mcp-cloud/test/d1-sqlite-adapter.js');
   const { createCloudWorker } = await import('../../mcp-cloud/src/worker.js');
   const { sha256Hex } = await import('../../mcp-cloud/src/crypto-web.js');
-  return { createD1SqliteAdapter, loadMigrationSql, createCloudWorker, sha256Hex };
+  return { createD1SqliteAdapter, loadAllMigrationsSql, createCloudWorker, sha256Hex };
 }
 
 function makeSecurityOps(ownerSid = 'S-1-5-21-TEST-OWNER') {
@@ -57,8 +62,8 @@ function setupIsolatedCore(tmpRoot, secOps) {
 }
 
 async function createTestCloud(overrides = {}) {
-  const { createD1SqliteAdapter, loadMigrationSql, createCloudWorker, sha256Hex } = await loadCloudModules();
-  const migrationSql = loadMigrationSql(path.resolve(__dirname, '../../mcp-cloud/migrations/0001_initial.sql'));
+  const { createD1SqliteAdapter, loadAllMigrationsSql, createCloudWorker, sha256Hex } = await loadCloudModules();
+  const migrationSql = loadAllMigrationsSql(path.resolve(__dirname, '../../mcp-cloud/migrations'));
   const db = createD1SqliteAdapter(':memory:', migrationSql);
   const worker = createCloudWorker({ nowMsFn: overrides.nowMsFn });
   const agentToken = 'gov_service_agent_token_001';
@@ -360,6 +365,8 @@ test('10–14: 24-hour simulated request budgets (Idle, Busy, Network Outage) st
   const secOps = makeSecurityOps();
   const { core, dataDir } = setupIsolatedCore(tmpRoot, secOps);
 
+  assert.equal(DEFAULT_MAX_IDLE_POLL_MS, 8_000);
+
   // Scenario A: 24-hour Idle simulation (simulated clock advancing by nextPollDelayMs)
   let simNow = 1_700_000_000_000;
   const idleCloud = await createTestCloud({ nowMsFn: () => simNow });
@@ -371,13 +378,18 @@ test('10–14: 24-hour simulated request budgets (Idle, Busy, Network Outage) st
   });
   await idleAgent.start();
   idleAgent.stop(); // prevent real timer; drive deterministically via runOnce()
+  idleCloud.db.resetMetrics();
   const dayEnd = simNow + 24 * 60 * 60 * 1000;
   while (simNow < dayEnd) {
     const r = await idleAgent.runOnce();
     simNow += r.nextPollDelayMs;
   }
   const idleCounts = idleAgent.getStatus().counters;
-  assert.ok(idleCounts.totalRequests < 5000, `Expected 24h idle < 5,000 req/day, got ${idleCounts.totalRequests}`);
+  const idleD1 = idleCloud.db.getMetrics();
+  t.diagnostic(`24h Idle (8s max idle poll): totalRequests=${idleCounts.totalRequests}, D1 readStmts=${idleD1.readStatements}, writeStmts=${idleD1.writeStatements}, rowsRead=${idleD1.rowsRead}, rowsWritten=${idleD1.rowsWritten}`);
+  assert.ok(idleCounts.totalRequests < 15_000, `Expected 24h idle < 15,000 req/day, got ${idleCounts.totalRequests}`);
+  assert.ok(idleD1.rowsRead < 50_000, `Expected 24h idle D1 rowsRead < 50,000/day, got ${idleD1.rowsRead}`);
+  assert.ok(idleD1.rowsWritten < 30_000, `Expected 24h idle D1 rowsWritten < 30,000/day, got ${idleD1.rowsWritten}`);
   idleCloud.db.close();
 
   // Scenario B: 24-hour Busy simulation (200 local tool executions + 50 inbox submissions)
@@ -398,7 +410,7 @@ test('10–14: 24-hour simulated request budgets (Idle, Busy, Network Outage) st
             requestId: `busy-${pendingWorkRemaining}`,
             toolName: 'list_project_docs',
             args: { projectId: 'gov-core' },
-            expiresAtMs: simNow + 30000,
+            expiresAtMs: simNow + 45000,
           },
         }), { status: 200 });
       }
@@ -410,13 +422,18 @@ test('10–14: 24-hour simulated request budgets (Idle, Busy, Network Outage) st
   });
   await busyAgent.start();
   busyAgent.stop();
+  busyCloud.db.resetMetrics();
   const busyEnd = simNow + 24 * 60 * 60 * 1000;
   while (simNow < busyEnd) {
     const r = await busyAgent.runOnce();
     simNow += r.nextPollDelayMs;
   }
   const busyCounts = busyAgent.getStatus().counters;
-  assert.ok(busyCounts.totalRequests < 10000, `Expected 24h busy < 10,000 req/day (target <= 60,000), got ${busyCounts.totalRequests}`);
+  const busyD1 = busyCloud.db.getMetrics();
+  t.diagnostic(`24h Busy (200 tools + 50 inbox): totalRequests=${busyCounts.totalRequests}, D1 readStmts=${busyD1.readStatements}, writeStmts=${busyD1.writeStatements}, rowsRead=${busyD1.rowsRead}, rowsWritten=${busyD1.rowsWritten}`);
+  assert.ok(busyCounts.totalRequests < 20_000, `Expected 24h busy < 20,000 req/day (target <= 60,000), got ${busyCounts.totalRequests}`);
+  assert.ok(busyD1.rowsRead < 100_000, `Expected 24h busy D1 rowsRead < 100,000/day, got ${busyD1.rowsRead}`);
+  assert.ok(busyD1.rowsWritten < 40_000, `Expected 24h busy D1 rowsWritten < 40,000/day, got ${busyD1.rowsWritten}`);
   busyCloud.db.close();
 
   // Scenario C: 24-hour Network Outage / Retry simulation (no retry storm)
@@ -459,4 +476,78 @@ test('10–14: 24-hour simulated request budgets (Idle, Busy, Network Outage) st
     await runner.stop('done');
     quotaCloud.db.close();
   }
+});
+
+test('15. Stage A: registerGovernanceProject() registers gov-core idempotently in isolated fixture, syncs SYNCED provenance, and unblocks submit_task_inbox', async (t) => {
+  const tmpRoot = workspace.makeTmpDir('reg-proj-', t);
+  const secOps = makeSecurityOps();
+  const dataDir = path.join(tmpRoot, 'isolated-core-data');
+  const projRoot = path.join(tmpRoot, 'isolated-gov-repo');
+  fs.mkdirSync(path.join(projRoot, 'docs'), { recursive: true });
+  fs.mkdirSync(path.join(projRoot, 'reports'), { recursive: true });
+  fs.writeFileSync(path.join(projRoot, 'docs', 'README.md'), '# Isolated Governance\n', 'utf8');
+
+  const preVerify = registerGovernanceProject({ dataDir, rootPath: projRoot, verifyOnly: true, ownerSidOps: secOps.aclOps });
+  assert.equal(preVerify.ok, false);
+  assert.equal(preVerify.registered, false);
+
+  const reg1 = registerGovernanceProject({ dataDir, rootPath: projRoot, ownerSidOps: secOps.aclOps });
+  assert.equal(reg1.ok, true);
+  assert.equal(reg1.mode, 'registered');
+  assert.equal(reg1.project.projectId, 'gov-core');
+
+  const reg2 = registerGovernanceProject({ dataDir, rootPath: projRoot, ownerSidOps: secOps.aclOps });
+  assert.equal(reg2.ok, true);
+  assert.equal(reg2.mode, 'already_registered');
+  assert.equal(reg2.alreadyRegistered, true);
+
+  const core = createGovernanceCore({ dataDir, ownerSidOps: secOps.aclOps });
+  const cloud = await createTestCloud();
+  const agent = createLocalAgentClient(core, {
+    cloudBaseUrl: cloud.publicOrigin,
+    tokenProvider: () => cloud.agentToken,
+    fetchFn: cloud.cloudFetch,
+  });
+  await agent.syncPermittedMetadata({ force: true, fullSync: true });
+
+  const accessToken = await issueCloudAccessToken(cloud.worker, cloud.env, cloud.publicOrigin);
+  const listRes = await cloud.worker.fetch(new Request(`${cloud.publicOrigin}/mcp`, {
+    method: 'POST',
+    headers: { Host: new URL(cloud.publicOrigin).host, Origin: 'https://chatgpt.com', Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_projects', arguments: {} } }),
+  }), cloud.env);
+  const listPayload = JSON.parse((await listRes.json()).result.content[0].text);
+  assert.equal(listPayload.ok, true);
+  assert.equal(listPayload.projects.length, 1);
+  assert.equal(listPayload.projects[0].projectId, 'gov-core');
+  assert.equal(listPayload.syncProvenance.status, 'SYNCED');
+
+  const submitRes = await cloud.worker.fetch(new Request(`${cloud.publicOrigin}/mcp`, {
+    method: 'POST',
+    headers: { Host: new URL(cloud.publicOrigin).host, Origin: 'https://chatgpt.com', Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'submit_task_inbox',
+        arguments: {
+          taskId: 'GOV-STAGE-A-TEST-1',
+          projectId: 'gov-core',
+          phase: 'P1',
+          title: 'Isolated Registration Verification',
+          scope: 'Verify active project registration unblocks inbox submission.',
+          nonGoals: ['No auto-approval'],
+          dependencies: [],
+          deliverables: ['Inbox item'],
+          acceptanceCriteria: ['INBOX_PENDING_OWNER_APPROVAL'],
+        },
+      },
+    }),
+  }), cloud.env);
+  const submitPayload = JSON.parse((await submitRes.json()).result.content[0].text);
+  assert.equal(submitPayload.ok, true);
+  assert.equal(submitPayload.submission.status, 'INBOX_PENDING_OWNER_APPROVAL');
+
+  cloud.db.close();
 });
