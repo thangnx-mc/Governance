@@ -829,3 +829,133 @@ test('7. Stage A: Deterministic worst-case timing (+5,000ms margin), correlation
 
   db.close();
 });
+
+test('8. Stage A Finding A: Atomic metadata sync validates full payload pre-write and rolls back mid-batch D1 failures', async () => {
+  const db = createD1SqliteAdapter(':memory:', MIGRATION_SQL);
+  const worker = createCloudWorker();
+  const env = makeEnv(db);
+  const hostHdr = { Host: new URL(TEST_PUBLIC_ORIGIN).host, Origin: 'https://chatgpt.com' };
+  const { tokens } = await issueOAuthTokens(worker, env);
+  const access_token = tokens.access_token;
+
+  async function callMcpTool(name, args = {}) {
+    const res = await worker.fetch(
+      new Request(`${TEST_PUBLIC_ORIGIN}/mcp`, {
+        method: 'POST',
+        headers: { ...hostHdr, Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    return JSON.parse((await res.json()).result.content[0].text);
+  }
+
+  // Seed initial verified project & task
+  const initSync = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projects: [{ projectId: 'gov-initial', name: 'Initial Project', status: 'ACTIVE', activePhase: 'P1' }],
+        tasks: [{ projectId: 'gov-initial', taskId: 'GOV-INIT-1', phase: 'P1', title: 'Init Task', status: 'DONE' }],
+        fullSync: true,
+        sourceReadVerified: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(initSync.status, 200);
+  const pInit = await callMcpTool('list_projects', {});
+  const savedSuccessAt = pInit.syncProvenance.lastSuccessAtUtc;
+  assert.equal(pInit.syncProvenance.status, 'SYNCED');
+  assert.ok(savedSuccessAt);
+
+  // 8A: Valid project #1 followed by forbidden project #2 -> pre-write validation rejects with ZERO partial writes
+  const partialForbiddenRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projects: [
+          { projectId: 'gov-partial', name: 'Should Never Persist', status: 'ACTIVE' },
+          { projectId: 'gov-bad', name: 'Forbidden', status: 'ACTIVE', rootPath: 'C:\\secret' },
+        ],
+        tasks: [{ projectId: 'gov-partial', taskId: 'GOV-PART-1', title: 'Should Never Persist', status: 'OPEN' }],
+        fullSync: true,
+        sourceReadVerified: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(partialForbiddenRes.status, 400);
+  const partialForbiddenBody = await partialForbiddenRes.json();
+  assert.equal(partialForbiddenBody.code, 'FORBIDDEN_PRIVATE_FIELD');
+  assert.equal(partialForbiddenBody.syncStatus, 'SYNC_FAILED');
+
+  const pAfter8A = await callMcpTool('list_projects', {});
+  assert.deepEqual(pAfter8A.projects.map((p) => p.projectId), ['gov-initial']);
+  assert.equal(pAfter8A.syncProvenance.status, 'SYNC_FAILED');
+  assert.equal(pAfter8A.syncProvenance.lastErrorCode, 'FORBIDDEN_PRIVATE_FIELD');
+  assert.equal(pAfter8A.syncProvenance.lastSuccessAtUtc, savedSuccessAt);
+
+  // 8B: Mid-batch D1 failure after upserts/prunes -> SQLite transaction rolls back completely
+  db.exec(`
+    CREATE TRIGGER trg_fail_sync_state
+    BEFORE UPDATE ON metadata_sync_state
+    WHEN NEW.last_sync_status = 'SYNCED'
+    BEGIN
+      SELECT RAISE(ABORT, 'SIMULATED_D1_WRITE_FAILURE');
+    END;
+  `);
+
+  db.resetMetrics();
+  const midBatchFailRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projects: [{ projectId: 'gov-rolled-back', name: 'Rolled Back', status: 'ACTIVE' }],
+        tasks: [{ projectId: 'gov-rolled-back', taskId: 'GOV-RB-1', title: 'Rolled Back Task', status: 'OPEN' }],
+        fullSync: true,
+        sourceReadVerified: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(midBatchFailRes.status, 500);
+  const midBatchFailBody = await midBatchFailRes.json();
+  assert.equal(midBatchFailBody.code, 'D1_SYNC_BATCH_FAILED');
+  assert.equal(midBatchFailBody.syncStatus, 'SYNC_FAILED');
+  assert.equal(db.getMetrics().batchRollbacks, 1, 'D1 batch must roll back on mid-batch failure');
+
+  const pAfter8B = await callMcpTool('list_projects', {});
+  assert.deepEqual(pAfter8B.projects.map((p) => p.projectId), ['gov-initial'], 'Neither new upsert nor fullSync prune may survive rollback');
+  const tAfter8B = await callMcpTool('list_tasks', { includeInbox: false });
+  assert.deepEqual(tAfter8B.tasks.map((t) => t.taskId), ['GOV-INIT-1']);
+  assert.equal(pAfter8B.syncProvenance.status, 'SYNC_FAILED');
+  assert.equal(pAfter8B.syncProvenance.lastErrorCode, 'D1_SYNC_BATCH_FAILED');
+  assert.equal(pAfter8B.syncProvenance.lastSuccessAtUtc, savedSuccessAt);
+
+  // 8C: Clean recovery once D1 fault clears
+  db.exec('DROP TRIGGER trg_fail_sync_state;');
+  const recoverRes = await worker.fetch(
+    new Request(`${TEST_PUBLIC_ORIGIN}/agent/sync-metadata`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TEST_AGENT_TOKEN}`, 'X-Governance-Agent-Id': 'win-local-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        projects: [{ projectId: 'gov-recovered', name: 'Recovered Project', status: 'ACTIVE' }],
+        tasks: [],
+        fullSync: true,
+        sourceReadVerified: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(recoverRes.status, 200);
+  const pRecovered = await callMcpTool('list_projects', {});
+  assert.deepEqual(pRecovered.projects.map((p) => p.projectId), ['gov-recovered']);
+  assert.equal(pRecovered.syncProvenance.status, 'SYNCED');
+
+  db.close();
+});

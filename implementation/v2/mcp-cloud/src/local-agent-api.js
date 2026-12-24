@@ -221,11 +221,11 @@ export async function getLocalRequestStatus(db, requestId) {
   };
 }
 
-async function upsertSyncState(
+function buildUpsertSyncStateStatement(
   db,
   { status, nowIso, lastSuccessAtUtc = null, agentId = null, projectsCount = 0, tasksCount = 0, errorCode = null, errorMessage = null }
 ) {
-  await db
+  return db
     .prepare(
       `INSERT INTO metadata_sync_state
        (singleton_id, last_sync_status, last_sync_at_utc, last_success_at_utc, source_agent_id, source_projects_count, source_tasks_count, last_error_code, last_error_message)
@@ -249,8 +249,11 @@ async function upsertSyncState(
       Number(tasksCount || 0),
       errorCode ? String(errorCode).slice(0, 64) : null,
       errorMessage ? String(errorMessage).slice(0, 500) : null
-    )
-    .run();
+    );
+}
+
+async function upsertSyncState(db, params) {
+  await buildUpsertSyncStateStatement(db, params).run();
 }
 
 export async function getMetadataSyncProvenance(db) {
@@ -303,10 +306,59 @@ export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now(), {
     };
   }
 
-  const projects = Array.isArray(body.projects) ? body.projects : [];
-  const tasks = Array.isArray(body.tasks) ? body.tasks : [];
+  const rawProjects = Array.isArray(body.projects) ? body.projects : [];
+  const rawTasks = Array.isArray(body.tasks) ? body.tasks : [];
 
-  if (projects.length === 0 && tasks.length === 0 && body.sourceReadVerified !== true) {
+  // Pre-write validation across the entire payload before any DB writes occur
+  const validProjects = [];
+  for (const p of rawProjects) {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
+    for (const k of Object.keys(p)) {
+      if (FORBIDDEN_METADATA_KEYS.has(k)) {
+        const errMsg = `Field '${k}' is prohibited in cloud metadata.`;
+        await upsertSyncState(db, {
+          status: 'SYNC_FAILED',
+          nowIso: updatedAtUtc,
+          lastSuccessAtUtc: null,
+          agentId,
+          projectsCount: 0,
+          tasksCount: 0,
+          errorCode: 'FORBIDDEN_PRIVATE_FIELD',
+          errorMessage: errMsg,
+        });
+        return { ok: false, statusCode: 400, code: 'FORBIDDEN_PRIVATE_FIELD', syncStatus: 'SYNC_FAILED', message: errMsg };
+      }
+    }
+    if (typeof p.projectId === 'string' && p.projectId.trim()) {
+      validProjects.push(p);
+    }
+  }
+
+  const validTasks = [];
+  for (const t of rawTasks) {
+    if (!t || typeof t !== 'object' || Array.isArray(t)) continue;
+    for (const k of Object.keys(t)) {
+      if (FORBIDDEN_METADATA_KEYS.has(k)) {
+        const errMsg = `Field '${k}' is prohibited in cloud metadata.`;
+        await upsertSyncState(db, {
+          status: 'SYNC_FAILED',
+          nowIso: updatedAtUtc,
+          lastSuccessAtUtc: null,
+          agentId,
+          projectsCount: 0,
+          tasksCount: 0,
+          errorCode: 'FORBIDDEN_PRIVATE_FIELD',
+          errorMessage: errMsg,
+        });
+        return { ok: false, statusCode: 400, code: 'FORBIDDEN_PRIVATE_FIELD', syncStatus: 'SYNC_FAILED', message: errMsg };
+      }
+    }
+    if (typeof t.projectId === 'string' && t.projectId.trim() && typeof t.taskId === 'string' && t.taskId.trim()) {
+      validTasks.push(t);
+    }
+  }
+
+  if (validProjects.length === 0 && validTasks.length === 0 && body.sourceReadVerified !== true) {
     await upsertSyncState(db, {
       status: 'SYNC_FAILED',
       nowIso: updatedAtUtc,
@@ -326,115 +378,164 @@ export async function syncPermittedMetadata(db, body = {}, nowMs = Date.now(), {
     };
   }
 
-  for (const p of projects) {
-    if (!p || typeof p.projectId !== 'string' || !p.projectId.trim()) continue;
-    for (const k of Object.keys(p)) {
-      if (FORBIDDEN_METADATA_KEYS.has(k)) {
-        return { ok: false, statusCode: 400, code: 'FORBIDDEN_PRIVATE_FIELD', message: `Field '${k}' is prohibited in cloud metadata.` };
-      }
-    }
-    await db
-      .prepare(
-        `INSERT INTO projects_metadata (project_id, name, status, active_phase, description, updated_at_utc)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(project_id) DO UPDATE SET
-           name = excluded.name,
-           status = excluded.status,
-           active_phase = excluded.active_phase,
-           description = excluded.description,
-           updated_at_utc = excluded.updated_at_utc`
-      )
-      .bind(
-        p.projectId.trim(),
-        String(p.name || p.projectId).slice(0, 120),
-        p.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE',
-        p.activePhase ? String(p.activePhase).slice(0, 40) : null,
-        p.description ? String(p.description).slice(0, 1000) : null,
-        updatedAtUtc
-      )
-      .run();
+  // Build one atomic batch of upserts + optional fullSync pruning + metadata_sync_state update
+  const statements = [];
+  for (const p of validProjects) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO projects_metadata (project_id, name, status, active_phase, description, updated_at_utc)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(project_id) DO UPDATE SET
+             name = excluded.name,
+             status = excluded.status,
+             active_phase = excluded.active_phase,
+             description = excluded.description,
+             updated_at_utc = excluded.updated_at_utc`
+        )
+        .bind(
+          p.projectId.trim(),
+          String(p.name || p.projectId).slice(0, 120),
+          p.status === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE',
+          p.activePhase ? String(p.activePhase).slice(0, 40) : null,
+          p.description ? String(p.description).slice(0, 1000) : null,
+          updatedAtUtc
+        )
+    );
   }
 
-  for (const t of tasks) {
-    if (!t || typeof t.projectId !== 'string' || typeof t.taskId !== 'string') continue;
-    await db
-      .prepare(
-        `INSERT INTO tasks_metadata
-         (project_id, task_id, phase, title, status, scope, dependencies_json, deliverables_json, acceptance_criteria_json, updated_at_utc)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(project_id, task_id) DO UPDATE SET
-           phase = excluded.phase,
-           title = excluded.title,
-           status = excluded.status,
-           scope = excluded.scope,
-           dependencies_json = excluded.dependencies_json,
-           deliverables_json = excluded.deliverables_json,
-           acceptance_criteria_json = excluded.acceptance_criteria_json,
-           updated_at_utc = excluded.updated_at_utc`
-      )
-      .bind(
-        t.projectId.trim(),
-        t.taskId.trim(),
-        t.phase ? String(t.phase).slice(0, 40) : null,
-        String(t.title || '').slice(0, 140),
-        String(t.status || 'UNKNOWN').slice(0, 64),
-        t.scope ? String(t.scope).slice(0, 4000) : null,
-        JSON.stringify(Array.isArray(t.dependencies) ? t.dependencies : []),
-        JSON.stringify(Array.isArray(t.deliverables) ? t.deliverables : []),
-        JSON.stringify(Array.isArray(t.acceptanceCriteria) ? t.acceptanceCriteria : []),
-        updatedAtUtc
-      )
-      .run();
+  for (const t of validTasks) {
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO tasks_metadata
+           (project_id, task_id, phase, title, status, scope, dependencies_json, deliverables_json, acceptance_criteria_json, updated_at_utc)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(project_id, task_id) DO UPDATE SET
+             phase = excluded.phase,
+             title = excluded.title,
+             status = excluded.status,
+             scope = excluded.scope,
+             dependencies_json = excluded.dependencies_json,
+             deliverables_json = excluded.deliverables_json,
+             acceptance_criteria_json = excluded.acceptance_criteria_json,
+             updated_at_utc = excluded.updated_at_utc`
+        )
+        .bind(
+          t.projectId.trim(),
+          t.taskId.trim(),
+          t.phase ? String(t.phase).slice(0, 40) : null,
+          String(t.title || '').slice(0, 140),
+          String(t.status || 'UNKNOWN').slice(0, 64),
+          t.scope ? String(t.scope).slice(0, 4000) : null,
+          JSON.stringify(Array.isArray(t.dependencies) ? t.dependencies : []),
+          JSON.stringify(Array.isArray(t.deliverables) ? t.deliverables : []),
+          JSON.stringify(Array.isArray(t.acceptanceCriteria) ? t.acceptanceCriteria : []),
+          updatedAtUtc
+        )
+    );
+  }
+
+  const pruneProjectsIndices = [];
+  const pruneTasksIndices = [];
+  if (body.fullSync === true) {
+    const activeProjectIds = [...new Set(validProjects.map((p) => p.projectId.trim()))];
+    if (activeProjectIds.length === 0) {
+      pruneProjectsIndices.push(statements.length);
+      statements.push(db.prepare('DELETE FROM projects_metadata'));
+    } else if (activeProjectIds.length <= 500) {
+      const placeholders = activeProjectIds.map(() => '?').join(', ');
+      pruneProjectsIndices.push(statements.length);
+      statements.push(db.prepare(`DELETE FROM projects_metadata WHERE project_id NOT IN (${placeholders})`).bind(...activeProjectIds));
+    } else {
+      const activeSet = new Set(activeProjectIds);
+      const existingProjects = await db.prepare('SELECT project_id FROM projects_metadata').all();
+      for (const row of existingProjects.results || []) {
+        if (!activeSet.has(row.project_id)) {
+          pruneProjectsIndices.push(statements.length);
+          statements.push(db.prepare('DELETE FROM projects_metadata WHERE project_id = ?').bind(row.project_id));
+        }
+      }
+    }
+
+    const activeTaskKeys = [...new Set(validTasks.map((t) => `${t.projectId.trim()}::${t.taskId.trim()}`))];
+    if (activeTaskKeys.length === 0) {
+      pruneTasksIndices.push(statements.length);
+      statements.push(db.prepare('DELETE FROM tasks_metadata'));
+    } else if (activeTaskKeys.length <= 500) {
+      const placeholders = activeTaskKeys.map(() => '?').join(', ');
+      pruneTasksIndices.push(statements.length);
+      statements.push(db.prepare(`DELETE FROM tasks_metadata WHERE (project_id || '::' || task_id) NOT IN (${placeholders})`).bind(...activeTaskKeys));
+    } else {
+      const activeTaskSet = new Set(activeTaskKeys);
+      const existingTasks = await db.prepare('SELECT project_id, task_id FROM tasks_metadata').all();
+      for (const row of existingTasks.results || []) {
+        if (!activeTaskSet.has(`${row.project_id}::${row.task_id}`)) {
+          pruneTasksIndices.push(statements.length);
+          statements.push(
+            db.prepare('DELETE FROM tasks_metadata WHERE project_id = ? AND task_id = ?').bind(row.project_id, row.task_id)
+          );
+        }
+      }
+    }
+  }
+
+  const syncStatus = validProjects.length === 0 && validTasks.length === 0 ? 'SYNCED_EMPTY' : 'SYNCED';
+  statements.push(
+    buildUpsertSyncStateStatement(db, {
+      status: syncStatus,
+      nowIso: updatedAtUtc,
+      lastSuccessAtUtc: updatedAtUtc,
+      agentId,
+      projectsCount: validProjects.length,
+      tasksCount: validTasks.length,
+      errorCode: null,
+      errorMessage: null,
+    })
+  );
+
+  let batchResults;
+  try {
+    batchResults = await db.batch(statements);
+  } catch (batchErr) {
+    const errMsg = batchErr && batchErr.message ? String(batchErr.message) : 'Atomic D1 batch sync failed.';
+    try {
+      await upsertSyncState(db, {
+        status: 'SYNC_FAILED',
+        nowIso: updatedAtUtc,
+        lastSuccessAtUtc: null,
+        agentId,
+        projectsCount: 0,
+        tasksCount: 0,
+        errorCode: 'D1_SYNC_BATCH_FAILED',
+        errorMessage: errMsg,
+      });
+    } catch {
+      // Best-effort provenance update when DB itself is failing
+    }
+    return {
+      ok: false,
+      statusCode: 500,
+      code: 'D1_SYNC_BATCH_FAILED',
+      syncStatus: 'SYNC_FAILED',
+      message: 'Atomic metadata sync failed; no partial metadata changes were applied.',
+    };
   }
 
   let prunedProjects = 0;
-  let prunedTasks = 0;
-  if (body.fullSync === true) {
-    const activeProjectIds = new Set(
-      projects.filter((p) => p && typeof p.projectId === 'string' && p.projectId.trim()).map((p) => p.projectId.trim())
-    );
-    const existingProjects = await db.prepare('SELECT project_id FROM projects_metadata').all();
-    for (const row of existingProjects.results || []) {
-      if (!activeProjectIds.has(row.project_id)) {
-        await db.prepare('DELETE FROM projects_metadata WHERE project_id = ?').bind(row.project_id).run();
-        prunedProjects += 1;
-      }
-    }
-
-    const activeTaskKeys = new Set(
-      tasks
-        .filter((t) => t && typeof t.projectId === 'string' && typeof t.taskId === 'string')
-        .map((t) => `${t.projectId.trim()}::${t.taskId.trim()}`)
-    );
-    const existingTasks = await db.prepare('SELECT project_id, task_id FROM tasks_metadata').all();
-    for (const row of existingTasks.results || []) {
-      if (!activeTaskKeys.has(`${row.project_id}::${row.task_id}`)) {
-        await db
-          .prepare('DELETE FROM tasks_metadata WHERE project_id = ? AND task_id = ?')
-          .bind(row.project_id, row.task_id)
-          .run();
-        prunedTasks += 1;
-      }
-    }
+  for (const idx of pruneProjectsIndices) {
+    prunedProjects += Number((batchResults[idx] && batchResults[idx].meta && batchResults[idx].meta.changes) || 0);
   }
-
-  const syncStatus = projects.length === 0 && tasks.length === 0 ? 'SYNCED_EMPTY' : 'SYNCED';
-  await upsertSyncState(db, {
-    status: syncStatus,
-    nowIso: updatedAtUtc,
-    lastSuccessAtUtc: updatedAtUtc,
-    agentId,
-    projectsCount: projects.length,
-    tasksCount: tasks.length,
-    errorCode: null,
-    errorMessage: null,
-  });
+  let prunedTasks = 0;
+  for (const idx of pruneTasksIndices) {
+    prunedTasks += Number((batchResults[idx] && batchResults[idx].meta && batchResults[idx].meta.changes) || 0);
+  }
 
   return {
     ok: true,
     syncStatus,
-    syncedProjects: projects.length,
-    syncedTasks: tasks.length,
+    syncedProjects: validProjects.length,
+    syncedTasks: validTasks.length,
     prunedProjects,
     prunedTasks,
     updatedAtUtc,

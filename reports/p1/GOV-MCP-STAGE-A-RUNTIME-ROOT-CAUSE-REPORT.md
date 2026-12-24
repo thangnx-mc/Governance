@@ -42,7 +42,9 @@ To satisfy the Architect's zero-margin requirement (`10s` idle poll + `15s` exec
 2. [`implementation/v2/mcp-cloud/migrations/0002_lifecycle_and_sync_state.sql`](file:///C:/PROJECT/Governance/implementation/v2/mcp-cloud/migrations/0002_lifecycle_and_sync_state.sql): Added `metadata_sync_state` singleton table and `correlation_id`, `enqueued_at_utc`, `claimed_at_utc`, `completed_at_utc` columns on `local_requests`.
 3. [`implementation/v2/mcp-cloud/src/local-agent-api.js`](file:///C:/PROJECT/Governance/implementation/v2/mcp-cloud/src/local-agent-api.js):
    - Added `correlationId` & stage timestamps (`enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`) across enqueue/claim/result/status and stale-claim requeue.
-   - Added `getMetadataSyncProvenance(db)` and fail-closed `syncPermittedMetadata()` distinguishing `NEVER_SYNCED`, `SYNC_FAILED`, `SYNCED_EMPTY` (requires `sourceReadVerified: true`), and `SYNCED`, without wiping `projects_metadata`/`tasks_metadata` on read failure.
+   - Added `getMetadataSyncProvenance(db)` and fail-closed, **atomic** `syncPermittedMetadata()` (`NEVER_SYNCED`, `SYNC_FAILED`, `SYNCED_EMPTY` requiring `sourceReadVerified: true`, `SYNCED`):
+     - Validates the entire `projects` and `tasks` payload before any DB writes occur.
+     - Executes project upserts, task upserts, optional `fullSync` pruning, and `metadata_sync_state` updates in a single atomic `db.batch()` transaction, rolling back all writes on failure and recording `SYNC_FAILED` without wiping existing metadata or `last_success_at_utc`.
 4. [`implementation/v2/mcp-cloud/src/worker.js`](file:///C:/PROJECT/Governance/implementation/v2/mcp-cloud/src/worker.js):
    - Updated defaults (`LOCAL_WAIT_TIMEOUT_MS=28000`, `LOCAL_REQUEST_TTL_MS=45000`, `LOCAL_POLL_INTERVAL_MS=500`, `LOCAL_AGENT_HEARTBEAT_TTL_MS=150000`).
    - Attached `correlationId` and `lifecycle` (`enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`, `respondedAtUtc`) to local-dependent tool responses and timeouts.
@@ -55,20 +57,38 @@ To satisfy the Architect's zero-margin requirement (`10s` idle poll + `15s` exec
 6. [`implementation/v2/mcp/packaging/register-governance-project.js`](file:///C:/PROJECT/Governance/implementation/v2/mcp/packaging/register-governance-project.js):
    - Added auditable CLI for registering/verifying `gov-core` via `core.registry.registerProject()` (`--data-dir`, `--project-id`, `--root-path`, `--verify-only`, idempotent check). **Tested ONLY against isolated temporary fixtures; NOT executed against live `%LOCALAPPDATA%\Governance\v2\projects.json`.**
 7. [`implementation/v2/mcp-cloud/test/d1-sqlite-adapter.js`](file:///C:/PROJECT/Governance/implementation/v2/mcp-cloud/test/d1-sqlite-adapter.js):
-   - Added `loadAllMigrationsSql()` and instrumented `readStatements`, `writeStatements`, `rowsRead`, `rowsWritten` (`getMetrics()`, `resetMetrics()`).
+   - Added `loadAllMigrationsSql()`, transactional `batch()` (`BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`), and SQLite metrics (`readStatements`, `writeStatements`, `rowsRead`/`rowsReturned`, `rowsWritten`, `batchCalls`, `batchRollbacks`).
 
 ---
 
-## 4. Measured 24-Hour Cloudflare Free-Tier Budget (From `d1-sqlite-adapter.js`)
+## 4. Local SQLite Measurements vs. Estimated Cloudflare D1 Consumption
 
-Measured deterministically in `local-agent-service-integration.test.js` Test 10–14 using `db.getMetrics()` with `DEFAULT_MAX_IDLE_POLL_MS = 8_000`:
+> **Measurement Boundary:** `d1-sqlite-adapter.js` `rowsRead` (`rowsReturned`) counts **rows returned by local `node:sqlite`**, NOT Cloudflare D1 billable rows scanned (which also includes index and table rows examined). Production Cloudflare D1 billing remains **unverified** until observed in Cloudflare D1 Analytics after deployment.
 
-| Scenario | Worker Requests / Day | Free Limit (100k/day) | Measured D1 `rowsRead` | Free Limit (5M/day) | Measured D1 `rowsWritten` | Free Limit (100k/day) |
-|---|---|---|---|---|---|---|
-| **24h Idle (8s max idle poll)** | **11,111** | 11.1% | **21,932** (`33,040` read stmts) | 0.44% | **21,956** (`54,665` write stmts) | 21.96% |
-| **24h Busy (200 tools + 50 inbox)** | **11,484** | 11.5% | **21,830** (`32,911` read stmts) | 0.44% | **21,854** (`54,386` write stmts) | 21.85% |
+### A. Measured Local SQLite Results (`d1-sqlite-adapter.js`)
 
-- `LOCAL_POLL_INTERVAL_MS` (500 ms) executes **0** D1 reads when idle and **47** D1 read statements during a simulated 23,000 ms worst-case waiter execution (`mcp-cloud.test.js` Test 7).
+Measured deterministically in `local-agent-service-integration.test.js` Test 10–14 with `DEFAULT_MAX_IDLE_POLL_MS = 8_000`:
+
+| Scenario | Worker Requests / Day | Free Limit (100k/day) | Measured SQLite `rowsReturned` (`rowsRead`) | Measured SQLite `rowsWritten` |
+|---|---|---|---|---|
+| **24h Idle (8s max idle poll)** | **11,111** | 11.1% | **21,932** (`33,040` read stmts) | **21,956** (`54,665` write stmts) |
+| **24h Busy (200 tools + 50 inbox)** | **11,484** | 11.5% | **21,830** (`32,911` read stmts) | **21,854** (`54,386` write stmts) |
+
+- `LOCAL_POLL_INTERVAL_MS` (500 ms) executes **0** SQLite reads when idle and **47** SQLite read statements during a simulated 23,000 ms worst-case waiter execution (`mcp-cloud.test.js` Test 7).
+
+### B. Conservative Upper-Bound Cloudflare D1 Scan Estimates (Estimated, Not Production Billing)
+
+For potentially scanning queries on Cloudflare D1 under a full backlog (assuming 50 pending `task_inbox` items + 50 active `local_requests` rows per claim poll):
+
+| Query / Operation | Conservative Scan Bound / Call | Est. Daily Calls (24h Idle) | Est. Upper-Bound D1 Rows Scanned / Day |
+|---|---|---|---|
+| `daily_quota_counters` PK lookup | 1 row | ~11,111 | ~11,111 |
+| `task_inbox` pending count (`idx_task_inbox_status`) | up to 50 rows | ~10,800 | ~540,000 |
+| `local_requests` expiry + lease + candidate scans (`idx_local_req_status_exp`) | up to 110 rows | ~10,800 | ~1,188,000 |
+| `metadata_sync` / `inbox` periodic checks | 10–50 rows | ~312 | ~15,840 |
+| **Total Conservative Upper-Bound Estimate** | — | **~11,111 reqs** | **~1,754,951 rows/day (~35.1% of 5M Free limit)** |
+
+Normal small-queue operation (`0–5` active rows) scans ~10–20 rows/poll (`~110k–220k` rows/day, `2.2%–4.4%` of 5M Free limit). Actual Cloudflare D1 billable rows scanned must be verified post-deployment.
 
 ---
 

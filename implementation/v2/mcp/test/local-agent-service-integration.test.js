@@ -386,10 +386,15 @@ test('10–14: 24-hour simulated request budgets (Idle, Busy, Network Outage) st
   }
   const idleCounts = idleAgent.getStatus().counters;
   const idleD1 = idleCloud.db.getMetrics();
-  t.diagnostic(`24h Idle (8s max idle poll): totalRequests=${idleCounts.totalRequests}, D1 readStmts=${idleD1.readStatements}, writeStmts=${idleD1.writeStatements}, rowsRead=${idleD1.rowsRead}, rowsWritten=${idleD1.rowsWritten}`);
+  // Conservative upper-bound Cloudflare D1 scan estimate (NOT measured production billing):
+  // Assumes full 50-item inbox + 50-row local_requests backlog scanned per claim (~161 rows/claim),
+  // 10 rows/metadata check, 50 rows/inbox sync.
+  const idleEstUpperBoundScanned = (idleCounts.claimRequests * 161) + (idleCounts.metadataSyncRequests * 10) + (idleCounts.inboxSyncRequests * 50);
+  t.diagnostic(`24h Idle (8s max idle poll) [SQLite returned/written != CF D1 billing]: totalRequests=${idleCounts.totalRequests}, sqliteReadStmts=${idleD1.readStatements}, sqliteWriteStmts=${idleD1.writeStatements}, sqliteRowsReturned=${idleD1.rowsReturned}, sqliteRowsWritten=${idleD1.rowsWritten}, cfUpperBoundRowsScannedEst=${idleEstUpperBoundScanned}`);
   assert.ok(idleCounts.totalRequests < 15_000, `Expected 24h idle < 15,000 req/day, got ${idleCounts.totalRequests}`);
-  assert.ok(idleD1.rowsRead < 50_000, `Expected 24h idle D1 rowsRead < 50,000/day, got ${idleD1.rowsRead}`);
-  assert.ok(idleD1.rowsWritten < 30_000, `Expected 24h idle D1 rowsWritten < 30,000/day, got ${idleD1.rowsWritten}`);
+  assert.ok(idleD1.rowsReturned < 50_000, `Expected 24h idle SQLite rowsReturned < 50,000/day, got ${idleD1.rowsReturned}`);
+  assert.ok(idleD1.rowsWritten < 30_000, `Expected 24h idle SQLite rowsWritten < 30,000/day, got ${idleD1.rowsWritten}`);
+  assert.ok(idleEstUpperBoundScanned < 2_500_000, `Expected conservative CF D1 upper-bound scan < 2.5M/day (vs 5M limit), got ${idleEstUpperBoundScanned}`);
   idleCloud.db.close();
 
   // Scenario B: 24-hour Busy simulation (200 local tool executions + 50 inbox submissions)
@@ -430,10 +435,12 @@ test('10–14: 24-hour simulated request budgets (Idle, Busy, Network Outage) st
   }
   const busyCounts = busyAgent.getStatus().counters;
   const busyD1 = busyCloud.db.getMetrics();
-  t.diagnostic(`24h Busy (200 tools + 50 inbox): totalRequests=${busyCounts.totalRequests}, D1 readStmts=${busyD1.readStatements}, writeStmts=${busyD1.writeStatements}, rowsRead=${busyD1.rowsRead}, rowsWritten=${busyD1.rowsWritten}`);
+  const busyEstUpperBoundScanned = (busyCounts.claimRequests * 161) + (busyCounts.metadataSyncRequests * 10) + (busyCounts.inboxSyncRequests * 50);
+  t.diagnostic(`24h Busy (200 tools + 50 inbox) [SQLite returned/written != CF D1 billing]: totalRequests=${busyCounts.totalRequests}, sqliteReadStmts=${busyD1.readStatements}, sqliteWriteStmts=${busyD1.writeStatements}, sqliteRowsReturned=${busyD1.rowsReturned}, sqliteRowsWritten=${busyD1.rowsWritten}, cfUpperBoundRowsScannedEst=${busyEstUpperBoundScanned}`);
   assert.ok(busyCounts.totalRequests < 20_000, `Expected 24h busy < 20,000 req/day (target <= 60,000), got ${busyCounts.totalRequests}`);
-  assert.ok(busyD1.rowsRead < 100_000, `Expected 24h busy D1 rowsRead < 100,000/day, got ${busyD1.rowsRead}`);
-  assert.ok(busyD1.rowsWritten < 40_000, `Expected 24h busy D1 rowsWritten < 40,000/day, got ${busyD1.rowsWritten}`);
+  assert.ok(busyD1.rowsReturned < 100_000, `Expected 24h busy SQLite rowsReturned < 100,000/day, got ${busyD1.rowsReturned}`);
+  assert.ok(busyD1.rowsWritten < 40_000, `Expected 24h busy SQLite rowsWritten < 40,000/day, got ${busyD1.rowsWritten}`);
+  assert.ok(busyEstUpperBoundScanned < 2_500_000, `Expected conservative CF D1 upper-bound scan < 2.5M/day (vs 5M limit), got ${busyEstUpperBoundScanned}`);
   busyCloud.db.close();
 
   // Scenario C: 24-hour Network Outage / Retry simulation (no retry storm)
