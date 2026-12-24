@@ -76,11 +76,12 @@ All eight numbered design decisions (`ODD-01`–`ODD-08`) have been resolved (`O
     - **Swarm / Agent Teams:** Workspace ownership plus an explicit integration gate.
     - **Agent Crash:** Preserve uncommitted and unprotected changes; **never** automatically delete potentially valuable work.
   - **File Ownership Lock Mechanism:**
-    - Exclusive ownership of files or paths for concurrent writers.
-    - Prevent simultaneous conflicting writes.
-    - Require isolation whenever independent write ownership cannot be established.
-    - Release ownership safely after task completion, failure, or cancellation.
-    - Preserve recoverable changes when an Agent terminates unexpectedly.
+    - **Lock Metadata:** `agentId`, `sessionId`, `workspaceId`, `canonicalPath`, `acquiredAtUtc`, `heartbeatAtUtc`, `leaseMs`, and `status` (`ACTIVE` | `RELEASED` | `RECOVERED_STALE`).
+    - **Atomic Acquisition & Release:** Transactional SQLite acquisition/release keyed on `(workspaceId, canonicalPath)` with `UNIQUE` active-lock enforcement.
+    - **Active-Owner Protection:** Release requires matching `(agentId, sessionId)` (or explicit Owner administrative override); prevents releasing another active Agent's lock.
+    - **Crash Detection & Stale-Lock Recovery:** **Never use timeout alone as proof that a lock is stale.** Stale-lock recovery requires corroborated liveness failure (expired lease / missed heartbeat **plus** confirmed dead/exited owner process or terminated/crashed session state).
+    - **Uncommitted Change Preservation:** When recovering a stale lock after a crash, preserve all uncommitted/unprotected changes for inspection/recovery — never auto-delete.
+    - **Isolation Fallback:** Whenever independent write ownership cannot be established safely (e.g., overlapping paths or active lock held by another writer), fall back to isolated Git worktree execution.
   - **Integration & Verification:**
     - Every Agent's changes must be reviewed and verified before integration.
     - Integration must not silently overwrite another Agent's changes.
@@ -115,10 +116,14 @@ All eight numbered design decisions (`ODD-01`–`ODD-08`) have been resolved (`O
     6. Once ready, the application presents a `Restart to Update` action.
     7. Update is applied during a controlled restart using staging (avoiding modification of actively in-use executables).
     8. If installation or startup validation fails, the updater restores the previous working version.
-  - **Reliability, Security & Technology Boundary:**
-    - User data, workspace files, configuration, and credentials remain strictly outside replaceable application binaries and protected from update replacement or deletion.
-    - Safe update transaction and recovery handling for interrupted downloads, process termination, and restart failures.
-    - Concrete installer and updater technology depends on the unresolved `ODD-01` `Electron vs. Tauri` host selection; framework compatibility must be evaluated before choosing a specific updater implementation.
+  - **Installation Scope, Privileges & Directory Separation:**
+    - **Per-User Default Installation:** Per-user installation under `%LOCALAPPDATA%\Programs\Governance\` is the preferred V1 default, avoiding unnecessary UAC / Administrator privilege elevation during normal install and user-controlled updates (machine-wide `Program Files` install is not required for V1 and would require explicit admin elevation).
+    - **Directory Separation:** Application binaries live in `%LOCALAPPDATA%\Programs\Governance\`; writable update staging lives in `%LOCALAPPDATA%\Governance\updates\staging\`; user data, workspace files, `settings.json`, `governance.db`, and DPAPI credentials (`secrets/*.dpapi.json`) remain strictly outside replaceable binaries under `%LOCALAPPDATA%\Governance\`.
+  - **Cryptographic Authenticity, Key Lifecycle, Interrupted Update & Recovery:**
+    - **Publisher Authenticity (Not Hash Alone):** Update package authenticity MUST be verified using a trusted cryptographic signing mechanism (Authenticode code signing and/or pinned Ed25519/RSA publisher signing key). **SHA-256 hash verification alone MUST NOT be treated as proof of publisher authenticity.**
+    - **Key Rotation, Expiry/Revocation & Recovery:** Support pinned-key rotation via overlapping trusted key rings, reject expired or revoked certificates/keys fail-closed, and provide a manual signed-installer recovery path (`Governance-Setup.exe`) if auto-update trust fails.
+    - **Interrupted Update, Failed Restart & Rollback:** Maintain an atomic staged update transaction log, clean up partial downloads safely, never modify actively in-use binaries, run post-restart startup health validation, and automatically roll back to the previous working version on install or startup validation failure.
+    - **Technology Boundary:** Concrete installer and updater technology depends on the unresolved `ODD-01` `Electron vs. Tauri` host selection; framework compatibility must be evaluated before choosing a specific updater implementation.
 
 ### `ODD-07` — Validation Profile Execution
 - **Status:** `ARCHITECT DELEGATED (Immutable Hash-Verified Validation Profiles)`

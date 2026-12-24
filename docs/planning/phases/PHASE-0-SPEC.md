@@ -7,7 +7,7 @@
 Execute complete source-code replacement cleanup and establish the single **Node.js / TypeScript Core Runtime** (`ODD-02`, with explicitly scoped Windows native boundaries/helpers and no .NET Core runtime or .NET/Node IPC in V1) for Application Core (`2`), Workspace Management (`3`), Persistence & Recovery (`19`), Configuration & Secrets (`18`), Permission System (`16`), Execution Gateway (`9`), File & Worktree Management (`15`), Bounded Profile Runner (`10` core primitive), and Evidence & Audit System (`17`) — providing the shared contracts required by MCP (Phase 1) and Desktop App (Phase 3–4).
 
 ## 2. Scope
-- **Complete Source-Code Replacement Cleanup:** Remove obsolete application source code, obsolete MCP source code, obsolete old-architecture tests, and obsolete runtime/packaging implementations (no compatibility layers unless explicitly approved by the Owner).
+- **Complete Source-Code Replacement Cleanup:** Remove all tracked obsolete pre-greenfield files under `implementation/` (while preserving any Owner-protected pre-existing local uncommitted/ignored files untouched on disk) and establish the clean greenfield source root under `packages/core/` (plus root `package.json`, `tsconfig.json`, and `scripts/validate-docs.mjs`).
 - SQLite WAL operational schema + migrations + crash recovery reconciliation.
 - Workspace registration with canonical path confinement, traversal/symlink/junction blocking, atomic writes, diff generation, and pre-mutation backup snapshots.
 - DPAPI (`CurrentUser`) + owner-only NTFS ACL secret store + deterministic secret redaction.
@@ -17,8 +17,8 @@ Execute complete source-code replacement cleanup and establish the single **Node
 - Architect/Owner baseline acceptance of the greenfield specifications (`ODD-02` resolved).
 
 ## 4. Deliverables
-- Clean repository free of obsolete pre-greenfield code/tests.
-- Core shared modules (`2`, `3`, `9`, `15`, `16`, `17`, `18`, `19`, `20`).
+- Clean repository free of tracked obsolete pre-greenfield code/tests (`packages/core/` established).
+- Core shared modules (`2`, `3`, `9`, `15`, `16`, `17`, `18`, `19`, `20`) and Phase 0 validation profiles (`core-unit-tests`, `core-security-tests`, `doc-link-check`).
 - Automated unit, concurrency, crash-recovery, atomic-backup, and security negative tests.
 
 ## 5. Acceptance Criteria

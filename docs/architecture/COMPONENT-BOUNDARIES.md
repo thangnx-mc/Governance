@@ -34,8 +34,6 @@ MCP Gateway (11)
 
 This documentation task does **not** modify or delete source code. However, the next implementation stage is a **complete source-code replacement** rather than an incremental patch over prior code:
 
-1. **Remove Obsolete Application Source Code:** Remove prior desktop UI, prior core store/registry/inbox implementations, and prior assistant runtime prototypes.
-2. **Remove Obsolete MCP Source Code:** Remove prior MCP server, tunnel, and cloud-sync implementations.
-3. **Remove Obsolete Tests & Packaging:** Remove automated tests and packaging/installer scripts that only validate obsolete architecture.
+1. **Remove Tracked Obsolete Source Code & Tests:** Remove all tracked obsolete pre-greenfield files under `implementation/` (preserving any Owner-protected local uncommitted/ignored files untouched on disk) and establish the greenfield Node.js/TypeScript workspace under `packages/core/` (with root `package.json` and `tsconfig.json`).
 4. **Rebuild from New Specifications:** Build the new Desktop Application, Application Core, Provider Integration Layer, Orchestrator/Executor engine, Terminal Supervision, and Hybrid MCP (Mode A + Mode B) cleanly from the greenfield specifications.
 5. **No Default Compatibility Layers:** Do not preserve prior implementations through compatibility shims unless the Owner explicitly approves a specific exception.

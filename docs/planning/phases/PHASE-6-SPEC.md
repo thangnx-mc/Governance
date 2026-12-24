@@ -9,7 +9,7 @@ Complete comprehensive end-to-end security hardening, full-platform integration 
 ## 2. Scope
 - Full security audit and negative matrix (prompt injection, path/symlink escape, OAuth bypass, process tree containment, secret redaction).
 - Full-stack E2E acceptance suite covering `REQ-PRD-001`–`REQ-PRD-038` and `REQ-NFR-001`–`REQ-NFR-012`.
-- Windows `Governance-Setup.exe` installer + user-controlled in-app auto-update (`ODD-06`, superseding Portable ZIP/PowerShell and MSIX/WinGet for V1; WinGet future channel only): double-click install with shortcuts, manual/background update checks, user authorize/postpone/skip, integrity & authenticity verification, `Restart to Update`, staged replacement (never modifying in-use binaries), rollback on install/startup failure, and externalized user data/workspaces/config/credentials.
+- Windows `Governance-Setup.exe` per-user default installer (`%LOCALAPPDATA%\Programs\Governance\`, no unnecessary admin elevation) + user-controlled in-app auto-update (`ODD-06`, superseding Portable ZIP/PowerShell and MSIX/WinGet for V1; WinGet future channel only): double-click install with shortcuts, manual/background update checks, user authorize/postpone/skip, cryptographic publisher authenticity verification (Authenticode / pinned signing key — never hash alone), key rotation & expiry/revocation fail-closed checks, `Restart to Update`, staged replacement in `%LOCALAPPDATA%\Governance\updates\staging\` (never modifying in-use binaries), rollback on install/startup failure, and externalized user data/workspaces/config/credentials under `%LOCALAPPDATA%\Governance\`.
 - Framework-agnostic packaging/update contracts evaluated against the final `Electron vs. Tauri` host decision (`ODD-01`).
 
 ## 3. Dependencies

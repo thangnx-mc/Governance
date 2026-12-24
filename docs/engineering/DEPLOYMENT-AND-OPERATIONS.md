@@ -23,9 +23,13 @@
   6. Once ready, the UI presents a **`Restart to Update`** action.
   7. The update is applied via staging during a controlled restart (never modifying actively in-use executable files).
   8. If installation or startup validation fails, the updater rolls back to the previous working version.
-- **Reliability, Data Protection & Recovery:**
-  - Safe update transaction and recovery handling for interrupted downloads, process termination, and restart failures.
-  - **Local State Directory Outside Replaceable Binaries:** All user data, workspace files, `governance.db` (SQLite WAL), `settings.json`, `secrets/*.dpapi.json`, `audit/*.jsonl`, `evidence/`, and `backups/` live under `%LOCALAPPDATA%\Governance\` strictly outside replaceable application binaries and protected from update replacement or deletion.
+- **Installation Scope, Privileges & Directory Separation:**
+  - **Per-User Default:** Installs per-user under `%LOCALAPPDATA%\Programs\Governance\` by default, avoiding unnecessary Administrator/UAC elevation for normal installation and user-controlled updates (machine-wide install is not required for V1).
+  - **Writable Staging & External User Data:** Update staging lives in `%LOCALAPPDATA%\Governance\updates\staging\`. All user data, workspace files, `governance.db` (SQLite WAL), `settings.json`, `secrets/*.dpapi.json`, `audit/*.jsonl`, `evidence/`, and `backups/` live under `%LOCALAPPDATA%\Governance\` strictly outside replaceable application binaries and protected from update replacement or deletion.
+- **Cryptographic Authenticity, Key Lifecycle & Rollback Recovery:**
+  - **Authenticity (Not Hash Alone):** Verify downloaded packages using a trusted cryptographic signing mechanism (Authenticode code signing and/or pinned Ed25519/RSA publisher signing key); **SHA-256 hash verification alone is never treated as proof of publisher authenticity**.
+  - **Key Rotation, Expiry & Revocation:** Support overlapping trusted key rings for rotation, fail closed on expired or revoked certificates/keys, and support manual recovery via a freshly signed `Governance-Setup.exe`.
+  - **Interrupted Updates & Failed Restarts:** Use an atomic staged update transaction log, safely discard interrupted partial downloads, never modify in-use executables, validate startup health after restart, and automatically roll back to the previous working version on failure.
 - **Direct Launch:** Opens directly into the chat-centric Workspace shell; provider health checks and optional MCP channels initialize asynchronously.
 
 ## 2. Local MCP + On-Demand Tunnel Operations (`ODD-03` Decided)
