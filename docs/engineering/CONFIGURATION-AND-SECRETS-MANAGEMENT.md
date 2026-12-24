@@ -7,7 +7,7 @@
 
 ## 1. Configuration Separation
 
-- **Non-Sensitive Settings (`settings.json`):** UI layout preferences, active workspace ID, provider adapter bindings, role assignments (`Orchestrator`, `Executor`), default command timeouts, Owner-configured `allowedDocRoots`, immutable validation profile manifests (`manifestHash`), and permission policy profiles. Configured exclusively via **Settings** or contextual drawers (or Owner-authorized config) — never fixed cards on the primary chat screen.
+- **Non-Sensitive Settings (`settings.json`):** UI layout preferences, active workspace ID, provider adapter bindings, role assignments (`Orchestrator`, `Executor`), default command timeouts, Owner-configured `allowedDocRoots`, immutable validation profile manifests (`manifestHash`), `globalDefaultPermissionMode` (`Auto` on first install; applies only to newly created chats), and permission policy profiles. Configured exclusively via **Settings** or contextual drawers (or Owner-authorized config) — never fixed cards on the primary chat screen. Per-chat permission modes (`REVIEW` | `AUTO` | `TURBO`) are persisted separately per session in `governance.db` (never a single shared mutable permission-mode variable).
 - **Sensitive Secrets (`secrets/*.dpapi.json`):** Provider API keys, OAuth signing secrets, refresh tokens, and any Owner-managed tunnel credentials/tokens (e.g., Cloudflare Tunnel token if used).
 
 ## 2. Secret Protection Invariants

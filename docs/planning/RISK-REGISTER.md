@@ -6,7 +6,7 @@
 
 | Risk ID | Risk Description | Severity | Likelihood | Mitigation | Owner |
 |---|---|---|---|---|---|
-| `RSK-01` | **Unresolved `ODD-01`/`ODD-02` (UI/Core stack) delays Phase 0/2** | High | Medium | Surface clear trade-offs in Decision Log; resolve before Phase 0 authorization | Owner |
+| `RSK-01` | **Open `Electron vs. Tauri` host selection (`ODD-01` sub-decision) & scoped Windows native helper boundary (`ODD-02`)** | High | Medium | Keep `React + TypeScript` UI and `Node.js/TS` Core decoupled; resolve Electron vs. Tauri before Phase 3 host integration and test native boundaries in Phase 0 | Owner / Phase 3 |
 | `RSK-02` | **Prompt injection via untrusted repo files or provider outputs triggers unauthorized tools** | Critical | Medium | Execution Gateway (`9`) validates schemas, canonical paths, allowlists, and Owner approval gates; untrusted text never bypasses policy | Security / Phase 0 & 3 |
 | `RSK-03` | **Orphaned child processes or runaway CLI agents on crash/cancel** | High | Medium | Mandatory Windows Job Objects (`KILL_ON_JOB_CLOSE`), bounded timeouts, startup reconciliation | Phase 3 |
 | `RSK-04` | **Parallel Executors collide on shared files** | High | Medium | Support isolated Git worktrees per Executor group (`15`) and worktree-confined paths | Phase 3 |

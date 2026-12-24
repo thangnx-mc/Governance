@@ -7,7 +7,7 @@
 
 ## 1. Design Philosophy
 
-Governance delivers a **clean, modern, minimal, chat-centric desktop workspace** inspired by contemporary AI coding applications and IDEs — focused on clarity, high signal-to-noise ratio, and real-time operational visibility.
+Governance delivers a **clean, modern, minimal, chat-centric desktop workspace** built with **React + TypeScript** (`ODD-01`; Electron vs. Tauri host container open) inspired by contemporary AI coding applications and IDEs — focused on clarity, high signal-to-noise ratio, and real-time operational visibility.
 
 ## 2. Primary Workspace Layout
 
@@ -33,7 +33,7 @@ Governance delivers a **clean, modern, minimal, chat-centric desktop workspace**
 
 1. **No Fixed Provider/Model Cards on Primary Chat Screen:**
    - The main chat view must **never** display static provider or model selection cards, marketing tiles, or configuration forms.
-   - Provider selection, model selection, API keys, runtime paths, role assignments, and permissions belong in **Settings** (or compact contextual popovers/badges when needed).
+   - Provider selection, model selection, API keys, runtime paths, role assignments, and the **Global Default permission mode** (`Auto` on first install) belong in **Settings** (while each chat displays a compact **Per-Chat permission mode selector** for `Review` | `Auto` | `Turbo` with reset-to-Global-Default inheritance).
 2. **Chat-Centric Primary Focus:**
    - Opening Governance lands directly in the active workspace and chat composer — zero login, zero onboarding wall, zero mandatory startup scan.
 3. **Real Split View (Not Simulated Dual Chat):**

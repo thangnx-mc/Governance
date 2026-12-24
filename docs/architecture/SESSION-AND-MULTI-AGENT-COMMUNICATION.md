@@ -12,6 +12,7 @@ Governance models all conversations and agent work as a **directed tree of persi
 - **Nested Session:** Child session spawned by an Orchestrator for a specific `TaskAssignment` (e.g., Executor session), linked via `parentSessionId` and `rootSessionId`.
 - **Forked / Branched Session:** Branch created from any historical turn (`forkedFromSessionId`, `forkedFromTurnId`) to explore alternatives without mutating the parent timeline.
 - **Worktree / Group Organization:** Sessions can be grouped by project, feature group (`groupId`), or bound to an isolated Git worktree (`worktreeId`).
+- **Independent Per-Chat Permission Mode (`ODD-04`):** Each chat/session persists its own `permissionMode` (`REVIEW` | `AUTO` | `TURBO`) and `permissionModeSource` (`INHERITED_DEFAULT` | `EXPLICIT_OVERRIDE`) initialized from the current Global Default (`Auto` on first install) at creation time. Changing Chat A never affects Chat B, changing Global Default never modifies existing chats, and an explicit action resets a chat back to Global Default inheritance.
 
 ---
 

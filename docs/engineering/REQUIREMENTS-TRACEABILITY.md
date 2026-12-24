@@ -32,7 +32,7 @@
 | `REQ-PRD-024` | MCP Mode A — App-backed execution via Broker (contract Phase 1, live E2E Phase 4) | `11`, `12`, `9` | Phase 1 / Phase 4 | Broker contract + live Mode A E2E test |
 | `REQ-PRD-025` | MCP Mode B — Direct read/search/git-state/evidence tools | `11`, `13`, `16` | Phase 1 | Direct MCP tool suite & offline test |
 | `REQ-PRD-036` | Direct MCP policy-auto-approved doc create/update/patch (`allowedDocRoots`, confinement, atomic, backup, pre/post hashes, diff) | `11`, `13`, `15`, `16`, `17` | Phase 1 | Doc mutation, backup, hash & negative matrix |
-| `REQ-PRD-037` | Direct MCP policy-auto-approved immutable validation profiles (`manifestHash`, commit SHA + worktree evidence) | `11`, `13`, `10`, `16`, `17` | Phase 1 | Profile manifest-hash, tamper, timeout & SHA evidence test |
+| `REQ-PRD-037` | Direct MCP policy-auto-approved immutable validation profiles (`profileId` input only; server verifies `manifestHash`, SHA + worktree evidence) | `11`, `13`, `10`, `16`, `17` | Phase 1 | Profile manifest-hash, tamper, timeout & SHA evidence test |
 | `REQ-PRD-038` | Shared policy, correlation, audit & evidence contract across Direct & Mode A | `9`, `11`, `12`, `13`, `16`, `17` | Phase 0 / Phase 1 | Cross-path policy & evidence schema test |
 | `REQ-PRD-026` | Clear Direct / Mode A boundary (no general source edit or open shell in Direct) | `11`, `12`, `13` | Phase 1 | Tool classification & boundary negative test |
 | `REQ-PRD-027` | OAuth 2.1 PKCE & server-side scope authorization | `11`, `16` | Phase 1 | OAuth & scope negative matrix |
@@ -41,7 +41,7 @@
 | `REQ-PRD-030` | Zero-cost / no hidden billing default (local + on-demand tunnel, verified limits) | `11`, `12` | Phase 1 | Budget, local-only & tunnel audit |
 | `REQ-PRD-031` | DPAPI `CurrentUser` secrets + NTFS ACLs + redaction | `17`, `18` | Phase 0 | DPAPI/ACL & log redaction test |
 | `REQ-PRD-032` | Append-only tamper-evident audit & evidence store | `17`, `19` | Phase 0 | Append-only audit & recovery test |
-| `REQ-PRD-033` | Owner approval gates vs policy auto-approval | `9`, `16`, `1` | Phase 0 / Phase 4 | Approval gate enforcement test |
+| `REQ-PRD-033` | Unified `Review`/`Auto`/`Turbo` modes, `Allow`/`Ask`/`Deny`, Kill Switch, `Turbo` boundary, two-level persistence | `9`, `16`, `1`, `18`, `19` | Phase 0 / Phase 4 | Permission matrix, `Turbo` boundary & inheritance tests |
 | `REQ-PRD-034` | Crash-safe SQLite WAL + atomic JSON + recovery | `19` | Phase 0 | Crash/restart reconciliation test |
 | `REQ-PRD-035` | Prompt-injection & tool-misuse defense | `5`, `9`, `16` | Phase 6 | Security negative matrix |
 | `REQ-NFR-001`–`012` | Startup, streaming, bounds, modularity, portability, Windows 11, zero lock-in, deferred assistant isolation | All | Phase 0–Phase 6 | Performance, architecture & E2E gates |

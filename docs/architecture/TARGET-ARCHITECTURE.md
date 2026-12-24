@@ -7,10 +7,10 @@
 
 ## 1. Architectural Philosophy
 
-Governance uses a **modular monolith + isolated execution/MCP boundary** architecture:
-- **In-Process Core Modules** inside the Desktop / Application Core for low-latency UI, session management, orchestration, state persistence, and event streaming (avoiding premature microservices).
+Governance uses a **modular monolith + isolated execution/MCP boundary** architecture on a **single Node.js / TypeScript Core Runtime (`ODD-02`)** paired with a **React + TypeScript Desktop UI (`ODD-01`; Electron vs. Tauri host container open)** — with no .NET Core runtime or .NET/Node IPC in V1:
+- **In-Process Core Modules** inside the Node.js/TypeScript Application Core for low-latency session management, orchestration, unified `Review`/`Auto`/`Turbo` permission evaluation (`ODD-04`), state persistence, and event streaming (avoiding premature microservices).
 - **Process-Isolated Boundaries** strictly where OS security or external connectivity requires them:
-  1. **Supervised Child Processes** (ConPTY / Windows Job Objects) for Executor terminals, build/test runners, and CLI-based AI agents.
+  1. **Supervised Child Processes & Scoped Windows Native Boundaries** (ConPTY / Windows Job Objects / DPAPI / NTFS ACL helpers) for Executor terminals, build/test runners, and CLI-based AI agents.
   2. **Local Hybrid MCP Gateway & Server** for external AI clients (ChatGPT Web, external MCP clients) bound to loopback with OAuth 2.1 + PKCE, App-backed Request Broker, and an Owner-managed secure tunnel for remote ingress (`ODD-03`).
 
 ---

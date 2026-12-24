@@ -1,10 +1,10 @@
 # Phase 1 Specification — MCP Server, Direct Runtime, Direct Validation & Broker Contract
 
 **Status:** `PROPOSED — NOT AUTHORIZED`  
-**Blocking Owner Decisions:** None (`ODD-03`, `ODD-07`, `ODD-08` resolved; inherits Phase 0 dependency on `ODD-02`)
+**Blocking Owner Decisions:** None (`ODD-02`, `ODD-03`, `ODD-07`, `ODD-08` resolved)
 
 ## 1. Objective
-Rebuild Governance MCP **first** as an independently testable, locally hosted subsystem (`11`, `12`, `13A`, `13B`) bound strictly to loopback (`127.0.0.1`) and reachable remotely on demand via an Owner-managed secure tunnel (Cloudflare Tunnel preferred, transport-only, with zero Cloudflare Workers, D1, Durable Objects, or persistent cloud state). Verify external AI connectivity (ChatGPT Web) with OAuth 2.1 + PKCE, bounded Direct documentation editing (`ODD-08`), immutable hash-verified validation profiles (`ODD-07`), and Mode A `APP_OFFLINE` fail-closed behavior before the Desktop App exists.
+Rebuild Governance MCP **first** as an independently testable, locally hosted **Node.js / TypeScript** subsystem (`11`, `12`, `13A`, `13B`) bound strictly to loopback (`127.0.0.1`) and reachable remotely on demand via an Owner-managed secure tunnel (Cloudflare Tunnel preferred, transport-only). Direct MCP has **no cloud-hosted compute, Gateway, database, queue, or persistent application state** (remote access depends on Internet connectivity and the selected tunnel provider's transport infrastructure; local-only operation requires no tunnel). Verify external AI connectivity (ChatGPT Web) with OAuth 2.1 + PKCE, bounded Direct documentation editing (`ODD-08`), immutable hash-verified validation profiles (`ODD-07`), and Mode A `APP_OFFLINE` fail-closed behavior before the Desktop App exists.
 
 ## 2. Scope
 - **Local Loopback MCP + On-Demand Tunnel Transport (`ODD-03`):**
@@ -15,15 +15,15 @@ Rebuild Governance MCP **first** as an independently testable, locally hosted su
   - Read/query tools: `list_workspaces`, `list_project_docs`, `read_project_file`, `search_project_docs`, `inspect_git_state`, `get_evidence`.
   - Policy-auto-approved bounded doc mutation tools: `create_doc_file`, `update_doc_file`, `patch_doc_file` strictly within Owner-configured `allowedDocRoots` and approved doc types; canonical path validation, symlink/junction/traversal/protected-file blocking, atomic writes, `dryRun` preview, `diffSummary`, pre-mutation `backupRef`, `preMutationSha256`/`postMutationSha256`, and append-only audit/evidence. Policy/root changes require Owner authorization.
 - **`13B` Direct Validation Runtime (`ODD-07` Resolved):**
-  - Policy-auto-approved `run_validation_profile` accepting `profileId` only (never arbitrary shell), bound to Owner-configured, versioned, immutable `manifestHash` (fixed exe, args, cwd, env, timeout, resource limits, output handling).
+  - Policy-auto-approved `run_validation_profile` accepting `profileId` only (never arbitrary shell or caller-supplied `manifestHash`). The server resolves the Owner-approved, versioned manifest and verifies its `manifestHash` internally (fixing exe, args, cwd, env, timeout, resource limits, and output handling).
   - Prohibit modifying and executing a profile in the same authorization context; reject unknown/modified/unverified/unauthorized profiles fail-closed.
   - Execute under Windows Job Object (`KILL_ON_JOB_CLOSE`), returning `profileId`, `profileVersion`, `manifestHash`, `commitSha`, `worktreePath`, `exitCode`, `durationMs`, `timedOut`, `cancelled`, and `evidenceId`.
 - **`12` Mode A Request Broker Contract:**
   - `submit_work_request`, `apply_app_code_change`, `get_execution_status`: queue, `correlationId`, `idempotencyKey`, stage timestamps, and fail-closed `APP_OFFLINE` when Desktop App Execution Gateway (`9`) is offline.
-- **Explicit Boundary:** Do **not** claim live App-backed E2E completion in Phase 1 (deferred to Phase 4 when Desktop App Execution Gateway exists). Zero Cloudflare Workers, D1, or Durable Objects.
+- **Explicit Boundary:** Do **not** claim live App-backed E2E completion in Phase 1 (deferred to Phase 4 when Desktop App Execution Gateway exists). Direct MCP has zero cloud-hosted compute, Gateway, database, queue, or persistent application state.
 
 ## 3. Dependencies
-- Phase 0 (`2`, `3`, `15`, `16`, `17`, `18`, `19`) completion (`ODD-02` resolved in Phase 0).
+- Phase 0 (`2`, `3`, `15`, `16`, `17`, `18`, `19`) completion (`ODD-02` resolved: Node.js / TypeScript Core Runtime).
 
 ## 4. Deliverables
 - Local Loopback MCP Gateway (`11`), Direct MCP Runtime (`13A`), Direct Validation Runtime (`13B`), Mode A Request Broker (`12`), and Owner-managed tunnel runbook/config validation.

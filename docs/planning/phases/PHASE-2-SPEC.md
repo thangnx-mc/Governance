@@ -1,10 +1,10 @@
 # Phase 2 Specification — Provider Integration Layer & Runtime Adapters
 
 **Status:** `PROPOSED — NOT AUTHORIZED`  
-**Blocking Owner Decisions:** `ODD-02`
+**Blocking Owner Decisions:** None (`ODD-02` resolved: Node.js / TypeScript Core Runtime)
 
 ## 1. Objective
-Implement the provider-agnostic Provider Integration Layer (`5`) and concrete Agent Runtime Adapters (`6`) supporting CLI-based agents, API-based model providers, MCP-compatible agents/services, and extensible custom adapters with capability discovery.
+Implement the provider-agnostic Provider Integration Layer (`5`) and concrete Agent Runtime Adapters (`6`) on the **Node.js / TypeScript Core Runtime** (`ODD-02`) supporting CLI-based agents, API-based model providers, MCP-compatible agents/services, and extensible custom adapters with capability discovery.
 
 ## 2. Scope
 - `IProviderAdapter` contract, Capability Manifest schema, and Adapter Registry.

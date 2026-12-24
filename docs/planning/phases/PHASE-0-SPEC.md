@@ -1,10 +1,10 @@
 # Phase 0 Specification — Foundation, Source Replacement & Shared Contracts
 
 **Status:** `PROPOSED — NOT AUTHORIZED`  
-**Blocking Owner Decisions:** `ODD-02` (Core runtime language)
+**Blocking Owner Decisions:** None (`ODD-02` resolved: single Node.js / TypeScript Core Runtime for V1)
 
 ## 1. Objective
-Execute complete source-code replacement cleanup and establish the shared Application Core (`2`), Workspace Management (`3`), Persistence & Recovery (`19`), Configuration & Secrets (`18`), Permission System (`16`), Execution Gateway (`9`), File & Worktree Management (`15`), Bounded Profile Runner (`10` core primitive), and Evidence & Audit System (`17`) — providing the shared contracts required by MCP (Phase 1) and Desktop App (Phase 3–4).
+Execute complete source-code replacement cleanup and establish the single **Node.js / TypeScript Core Runtime** (`ODD-02`, with explicitly scoped Windows native boundaries/helpers and no .NET Core runtime or .NET/Node IPC in V1) for Application Core (`2`), Workspace Management (`3`), Persistence & Recovery (`19`), Configuration & Secrets (`18`), Permission System (`16`), Execution Gateway (`9`), File & Worktree Management (`15`), Bounded Profile Runner (`10` core primitive), and Evidence & Audit System (`17`) — providing the shared contracts required by MCP (Phase 1) and Desktop App (Phase 3–4).
 
 ## 2. Scope
 - **Complete Source-Code Replacement Cleanup:** Remove obsolete application source code, obsolete MCP source code, obsolete old-architecture tests, and obsolete runtime/packaging implementations (no compatibility layers unless explicitly approved by the Owner).
@@ -14,7 +14,7 @@ Execute complete source-code replacement cleanup and establish the shared Applic
 - Shared Permission Engine (`16`), bounded Windows Job Object profile runner, and append-only JSONL audit/evidence store (`17`).
 
 ## 3. Dependencies
-- Owner resolution of `ODD-02` and Architect approval of greenfield baseline.
+- Architect/Owner baseline acceptance of the greenfield specifications (`ODD-02` resolved).
 
 ## 4. Deliverables
 - Clean repository free of obsolete pre-greenfield code/tests.

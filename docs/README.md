@@ -35,8 +35,8 @@
 ## Planning (`docs/planning/`)
 - [Product Roadmap](planning/ROADMAP.md) — Greenfield milestones `M0`–`M6`.
 - [Phase Plan](planning/PHASE-PLAN.md) — Greenfield `Phase 0`–`Phase 6` dependency graph & `ODD` gates.
-- [Proposed Architecture Decision Records](planning/ARCHITECTURE-DECISION-RECORDS.md) — `ADR-01`–`ADR-17` (`PROPOSED` / `ODD-03`, `ODD-07`, `ODD-08` incorporated).
-- [Design Decisions](planning/UNRESOLVED-DESIGN-DECISIONS.md) — `ODD-01`/`02`/`04`/`05`/`06` (`PENDING OWNER DECISION`); `ODD-03`, `ODD-07`, `ODD-08` (`RESOLVED`).
+- [Architecture Decision Records](planning/ARCHITECTURE-DECISION-RECORDS.md) — `ADR-01`–`ADR-20` (`OWNER DECIDED`: `ADR-15`, `ADR-18`–`20`; `ARCHITECT DELEGATED`: `ADR-16`–`17`; `PROPOSED`: `ADR-01`–`14`).
+- [Design Decisions](planning/UNRESOLVED-DESIGN-DECISIONS.md) — `ODD-01`/`02`/`03`/`04` (`OWNER DECIDED`); `ODD-07`/`08` (`ARCHITECT DELEGATED`); `ODD-05`/`06` (`PENDING OWNER DECISION`; `Electron vs. Tauri` host open).
 - [Risk Register](planning/RISK-REGISTER.md) — Architectural/security risks & mitigations.
 - **Phase Specifications (`docs/planning/phases/` — MCP-First Sequence):**
   - [Phase 0: Foundation, Source Replacement & Shared Contracts](planning/phases/PHASE-0-SPEC.md)

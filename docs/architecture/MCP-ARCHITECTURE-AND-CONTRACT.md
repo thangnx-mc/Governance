@@ -17,8 +17,8 @@ Governance MCP executes **locally on the Owner's Windows PC** (`11`, `12`, `13A`
 5. MCP requests execute locally against the Owner's workspace.
 6. Owner stops the MCP Server and secure tunnel when finished.
 
-### 1.2 Zero Cloud Platform Dependencies
-Direct MCP and the Local Runtime have **zero cloud platform dependencies**: no Cloudflare Workers Gateway, no Cloudflare D1, no Durable Objects, no cloud-hosted request queue, and no persistent cloud application state. Source code, documentation, build/test execution, and evidence remain strictly local. No mandatory paid cloud infrastructure is required; Cloudflare Tunnel availability, account requirements, auth compatibility, and free-plan limits must be verified rather than assumed.
+### 1.2 No Cloud-Hosted Platform Dependencies (Tunnel Transport Clarification)
+Direct MCP and the Local Runtime have **no cloud-hosted compute, Gateway, database, queue, or persistent application state** (zero Cloudflare Workers Gateway, zero Cloudflare D1, zero Durable Objects). Source code, documentation, build/test execution, and evidence remain strictly local. Remote access still depends on Internet connectivity and the selected tunnel provider's transport infrastructure; local-only operation does not require a tunnel. No mandatory paid cloud infrastructure is required; Cloudflare Tunnel availability, account requirements, auth compatibility, and free-plan limits must be verified rather than assumed.
 
 ### 1.3 Explicit Offline Behavior
 - **PC Off / Sleeping / Disconnected, or Local MCP / Tunnel Stopped:** ChatGPT Web cannot reach the local MCP Server and receives an explicit unavailable/connection error. Governance never fabricates results and never assumes remote or background execution while the PC or server is offline.
@@ -51,7 +51,7 @@ Governance MCP is independently testable in **Phase 1** (before the Desktop App 
 | `create_doc_file` | `13A` Direct | `mcp:docs:write` | Policy-auto-approved creation of a documentation file strictly inside `allowedDocRoots` (refuses overwrite). |
 | `update_doc_file` | `13A` Direct | `mcp:docs:write` | Policy-auto-approved replacement/update of an existing documentation file inside `allowedDocRoots` with atomic write, backup, pre/post SHA-256 hashes, and diff. |
 | `patch_doc_file` | `13A` Direct | `mcp:docs:write` | Policy-auto-approved scoped search/replace or unified patch inside `allowedDocRoots` with preview/diff, backup, and pre/post SHA-256 hashes. |
-| `run_validation_profile` | `13B` Direct | `mcp:validate` | Policy-auto-approved execution of an immutable, Owner-configured validation profile (`profileId` + `manifestHash` verified; no arbitrary shell). |
+| `run_validation_profile` | `13B` Direct | `mcp:validate` | Policy-auto-approved execution of an immutable, Owner-configured validation profile (caller supplies `profileId` only; server resolves approved manifest & verifies `manifestHash` internally; no arbitrary shell). |
 | `submit_work_request` | `12` Mode A | `mcp:app:write` | Enqueue structured work/implementation request for Desktop App Orchestrator/Executor (`correlationId`, `idempotencyKey`, TTL). |
 | `apply_app_code_change` | `12` Mode A | `mcp:app:write` | Request general source-code changes routed through Desktop App Execution Gateway (`9`). |
 | `get_execution_status` | `12` Mode A | `mcp:read` | Retrieve status, `correlationId`, and stage timestamps (`enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`, `respondedAtUtc`). |
@@ -77,7 +77,7 @@ sequenceDiagram
     Doc->>Doc: Canonicalize -> Pre-Hash -> Backup -> Atomic write -> Post-Hash -> Diff + Audit/Evidence
     Doc-->>AI: { ok, path, preMutationSha256, postMutationSha256, diffSummary, backupRef, evidenceId }
   else Direct Validation (run_validation_profile)
-    MCP->>Val: Check mcp:validate + immutable manifestHash (ODD-07)
+    MCP->>Val: Check mcp:validate + resolve profileId -> verify manifestHash internally (ODD-07)
     Val->>Val: Spawn Job Object (no arbitrary shell) -> Capture exitCode/stdout/stderr
     Val-->>AI: { ok, profileId, profileVersion, manifestHash, exitCode, durationMs, commitSha, worktreePath, evidenceId }
   else Mode A App-Backed (submit_work_request / apply_app_code_change)
@@ -124,20 +124,21 @@ sequenceDiagram
 
 ---
 
-## 7. Direct Validation Profile Contract (`ODD-07` Resolved)
+## 7. Direct Validation Profile Contract (`ODD-07` Architect Delegated)
 
 1. **Policy-Auto-Approved Immutable Profiles:** `run_validation_profile` is **policy-auto-approved** solely for immutable, explicitly Owner-configured validation profiles.
 2. **Profile Integrity & Anti-Escalation:**
-   - Accepts **only** `profileId` (+ optional bounded `worktreeId`) — **never** arbitrary shell or raw command strings.
-   - Each profile is predefined, versioned, and bound to an immutable, integrity-verified manifest hash (`manifestHash`) fixing executable, arguments, `cwd`, environment policy, timeout, resource limits, and output handling.
+   - The caller supplies **only** `profileId` (+ optional bounded `worktreeId`) — **never** arbitrary shell, raw command strings, or a caller-supplied `manifestHash`.
+   - The server resolves the Owner-approved, versioned manifest internally and verifies its `manifestHash` before execution (fixing executable, arguments, `cwd`, environment policy, timeout, resource limits, and output handling).
    - Profile registration/modification requires explicit Owner authorization; an AI caller **cannot** modify a profile and execute it in the same authorization context.
-   - Unknown, modified, unverified, or unauthorized profiles are rejected fail-closed.
-3. **Execution & Evidence:** Runs inside a Windows Job Object (`KILL_ON_JOB_CLOSE`) with explicit timeout and cancellation, recording `profileId`, `profileVersion`, `manifestHash`, `commitSha`, `worktreePath`, `exitCode`, bounded `stdout`/`stderr`, `durationMs`, `timedOut`, `cancelled`, and `evidenceId`.
+   - Unknown, modified, unverified, or unauthorized profiles fail closed.
+3. **Execution & Evidence:** Runs inside a Windows Job Object (`KILL_ON_JOB_CLOSE`) with explicit timeout and cancellation, recording `profileId`, `profileVersion`, server-verified `manifestHash`, `commitSha`, `worktreePath`, `exitCode`, bounded `stdout`/`stderr`, `durationMs`, `timedOut`, `cancelled`, and `evidenceId`.
 
 ---
 
 ## 8. Architectural Decisions Reference
 
 See [Design Decisions](../planning/UNRESOLVED-DESIGN-DECISIONS.md):
-- **Resolved:** `ODD-03` (Local MCP + Owner-Managed Tunnel), `ODD-07` (Immutable Hash-Verified Validation Profiles), `ODD-08` (Policy-Auto-Approved Bounded Doc Mutations).
-- **Pending Owner Decision:** `ODD-04` (Default Executor Policy for General Source Edits in Phase 4).
+- **Owner Decided:** `ODD-01` (React + TS UI; Electron vs. Tauri open), `ODD-02` (Node.js/TS Core Runtime), `ODD-03` (Local MCP + Owner-Managed Tunnel), `ODD-04` (Unified `Review`/`Auto`/`Turbo` permission model + two-level persistence).
+- **Architect Delegated:** `ODD-07` (Immutable Hash-Verified Validation Profiles), `ODD-08` (Policy-Auto-Approved Bounded Doc Mutations).
+- **Pending Owner Decision:** `ODD-05` (Git Worktree Isolation Default), `ODD-06` (Desktop Packaging & Update Mechanism).
