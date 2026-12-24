@@ -20,9 +20,18 @@
 
 ---
 
-## 2. Multi-Executor & Multi-Provider Support
+## 2. Multi-Executor, Subagents, Progressive Roadmap & Architectural Boundaries (`ODD-05`)
 
-- An Orchestrator session may spawn **1..N** nested Executor sessions concurrently (e.g., `Executor-1` on Provider A for backend code, `Executor-2` on Provider B for tests/docs), each bound to its own session ID, optional isolated Git worktree, and explicit permission profile.
+- **Agent Instances vs. Role Configurations:** Multiple Agent instances may share the same role configuration (e.g., `Executor-1` and `Executor-2` both using the `Executor` role) while maintaining **independent task context and resource budgets**. Multiple configured roles do **not** guarantee additional provider capacity or free API usage.
+- **Workspace Isolation Separation:** `ODD-05` governs workspace and Git isolation (Shared Workspace for Single Executor, Inherit for Read-only Subagents, File Ownership Lock or isolation for write Subagents, isolated Git worktrees by default for Parallel Executors, crash preservation), which is a separate architectural concern from Multi-Agent Orchestration (`7`).
+- **Integration & Verification Gate:** Every Agent's changes must be reviewed and verified before integration and must never silently overwrite another Agent's changes.
+- **Progressive Multi-Agent Roadmap:**
+  1. Single Executor + Subagents *(V1 foundation)*.
+  2. Parallel Executors *(V1 foundation)*.
+  3. Swarm / Agent Teams *(future roadmap — contracts/foundations only in V1)*.
+  4. Advanced Orchestration *(future roadmap — not implemented in V1)*.
+- **Reference Boundaries:** Antigravity serves as reference for orchestration patterns, Subagents, Swarm, Teamwork, and task delegation; Claude Code serves as reference for workspace isolation and worktree-based execution; OrcaRouter serves as reference for model routing, cost control, observability, API-key management, and replay — **never** as a replacement for Governance's Orchestrator (`7`) or workspace manager (`15`).
+- **Future Agent Resource Manager (Roadmap Capability):** Concurrency and per-Agent/session resource budgets, token and monetary budgets, context budgets and delegation depth, timeouts and cancellation propagation, and model/provider routing with rate-limit awareness.
 - Role-to-Provider/Model bindings are configured in **Settings**, never hardcoded.
 
 ---

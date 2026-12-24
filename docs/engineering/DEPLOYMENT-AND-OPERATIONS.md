@@ -4,10 +4,28 @@
 
 ---
 
-## 1. Local-First Desktop Packaging & Lifecycle
+## 1. Windows Installation & User-Controlled Auto-Update (`ODD-06` Owner Decided)
 
-- **Installation & Upgrade:** Packaged Windows desktop distribution with pre-finalize smoke verification and automatic rollback on failure (`ODD-06`).
-- **Local State Directory:** `%LOCALAPPDATA%\Governance\` (`governance.db` SQLite WAL, `settings.json`, `secrets/*.dpapi.json`, `audit/*.jsonl`, `evidence/`, `backups/`).
+*(Supersedes Portable ZIP + PowerShell Installer and MSIX / WinGet Package for V1. WinGet may be considered only as a future distribution channel. Concrete installer/updater tooling depends on the unresolved `ODD-01` `Electron vs. Tauri` host selection.)*
+
+- **Installation Experience (`Governance-Setup.exe`):**
+  1. User downloads `Governance-Setup.exe`.
+  2. User double-clicks the installer.
+  3. Installer automatically installs and configures the application.
+  4. Installer creates required shortcuts and application entries.
+  5. User launches and uses Governance without manually extracting ZIP archives or executing PowerShell scripts.
+- **User-Controlled In-App Auto-Update Experience:**
+  1. Governance checks for available application updates (supporting manual update checks as well).
+  2. When a newer version is available, the UI informs the user.
+  3. The user decides whether to **update**, **postpone**, or **skip** the update (no forced updates without an explicitly approved policy).
+  4. After user authorization, Governance downloads the update in the background.
+  5. The downloaded package is verified for integrity and authenticity before installation (never trust an unverified update package).
+  6. Once ready, the UI presents a **`Restart to Update`** action.
+  7. The update is applied via staging during a controlled restart (never modifying actively in-use executable files).
+  8. If installation or startup validation fails, the updater rolls back to the previous working version.
+- **Reliability, Data Protection & Recovery:**
+  - Safe update transaction and recovery handling for interrupted downloads, process termination, and restart failures.
+  - **Local State Directory Outside Replaceable Binaries:** All user data, workspace files, `governance.db` (SQLite WAL), `settings.json`, `secrets/*.dpapi.json`, `audit/*.jsonl`, `evidence/`, and `backups/` live under `%LOCALAPPDATA%\Governance\` strictly outside replaceable application binaries and protected from update replacement or deletion.
 - **Direct Launch:** Opens directly into the chat-centric Workspace shell; provider health checks and optional MCP channels initialize asynchronously.
 
 ## 2. Local MCP + On-Demand Tunnel Operations (`ODD-03` Decided)

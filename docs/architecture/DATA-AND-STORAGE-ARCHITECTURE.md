@@ -7,7 +7,7 @@
 
 ## 1. Local-First Storage Strategy
 
-All Governance state lives strictly locally on the Owner's Windows machine under `%LOCALAPPDATA%\Governance\`. Direct MCP has **no cloud-hosted compute, Gateway, database, queue, or persistent application state** (remote access still depends on Internet connectivity and the selected tunnel provider's transport infrastructure; local-only operation requires no tunnel):
+All Governance state lives strictly locally on the Owner's Windows machine under `%LOCALAPPDATA%\Governance\` — kept **strictly outside replaceable application binaries** so `Governance-Setup.exe` upgrades and rollbacks never overwrite or delete user data, workspaces, settings, or credentials (`ODD-06`). Direct MCP has **no cloud-hosted compute, Gateway, database, queue, or persistent application state** (remote access still depends on Internet connectivity and the selected tunnel provider's transport infrastructure; local-only operation requires no tunnel):
 - **Relational Operational Store (`governance.db`, SQLite WAL):** Stores workspaces, sessions, nested/forked session links, turn messages, `Orchestrator <-> Executor` protocol messages, worktree bindings, command execution records, and Mode A broker request states.
 - **Append-Only Audit & Evidence Logs (`audit/*.jsonl`, `evidence/*.json`):** Immutable, human-inspectable execution evidence and security audit events.
 - **Configuration & Secrets:** Non-sensitive settings in atomic JSON (`settings.json`); sensitive provider API keys and OAuth tokens in DPAPI-encrypted envelopes (`secrets/*.dpapi.json`) with owner-only NTFS ACLs.
@@ -30,4 +30,8 @@ All Governance state lives strictly locally on the Owner's Windows machine under
 1. **SQLite WAL + `busy_timeout`:** Ensures atomic multi-row updates (e.g., creating a nested session + recording delegation message in one transaction).
 2. **Atomic JSON, Pre/Post Hashes & Pre-Mutation Backups:** Write to `.tmp` in same directory, flush, atomic rename. Direct MCP documentation updates/patches (`13A`) snapshot pre-mutation file contents under `%LOCALAPPDATA%\Governance\backups\<workspaceId>\<correlationId>\`, record `preMutationSha256` and `postMutationSha256`, and return `backupRef` for recovery.
 3. **Startup Reconciliation:** On launch, any `CommandExecution` or `Session` left in `RUNNING` state from an ungraceful exit is reconciled to `INTERRUPTED_BY_CRASH`, and Job Object cleanup guarantees no lingering child processes.
-4. **Git Worktree Management (`15`):** Creates/lists/cleans isolated Git worktrees per parallel Executor session when worktree isolation is enabled, preventing concurrent file-edit collisions.
+4. **Adaptive Workspace Isolation, File Ownership Lock & Git Worktree Management (`15`, `ODD-05`):**
+   - **Workspace Policy:** Single Executor uses the Shared Workspace; Read-only Subagents inherit the workspace; Write Subagents require File Ownership or an isolated workspace; Parallel Executors use isolated Git worktrees by default; Swarm / Agent Teams (future stage) require workspace ownership plus an integration gate.
+   - **File Ownership Lock:** Grants exclusive ownership of files/paths for concurrent writers, prevents simultaneous conflicting writes, requires isolation whenever independent write ownership cannot be established, and releases ownership safely on task completion, failure, or cancellation.
+   - **Crash Preservation:** Uncommitted and unprotected changes from an unexpectedly terminated Agent are **always preserved** for recovery — never automatically deleted.
+   - **Integration Gate:** Workspace isolation is distinct from Multi-Agent Orchestration; every Agent's changes must be reviewed and verified before integration and must never silently overwrite another Agent's changes.

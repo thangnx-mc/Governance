@@ -139,6 +139,6 @@ sequenceDiagram
 ## 8. Architectural Decisions Reference
 
 See [Design Decisions](../planning/UNRESOLVED-DESIGN-DECISIONS.md):
-- **Owner Decided:** `ODD-01` (React + TS UI; Electron vs. Tauri open), `ODD-02` (Node.js/TS Core Runtime), `ODD-03` (Local MCP + Owner-Managed Tunnel), `ODD-04` (Unified `Review`/`Auto`/`Turbo` permission model + two-level persistence).
+- **Owner Decided:** `ODD-01` (React + TS UI; `Electron vs. Tauri` host container open), `ODD-02` (Node.js/TS Core Runtime), `ODD-03` (Local MCP + Owner-Managed Tunnel), `ODD-04` (Unified `Review`/`Auto`/`Turbo` permission model + two-level persistence), `ODD-05` (Adaptive Workspace Isolation B+), `ODD-06` (`Governance-Setup.exe` + User-Controlled In-App Auto Update).
 - **Architect Delegated:** `ODD-07` (Immutable Hash-Verified Validation Profiles), `ODD-08` (Policy-Auto-Approved Bounded Doc Mutations).
-- **Pending Owner Decision:** `ODD-05` (Git Worktree Isolation Default), `ODD-06` (Desktop Packaging & Update Mechanism).
+- **Pending Technical Selection:** Desktop Host Container (`Electron vs. Tauri` under `ODD-01`).

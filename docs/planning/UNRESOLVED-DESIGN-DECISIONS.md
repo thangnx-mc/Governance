@@ -1,24 +1,20 @@
 # Governance — Design Decisions (`ODD-01` – `ODD-08`)
 
-**Status:** `ODD-01/02/03/04 OWNER DECIDED; ODD-07/08 ARCHITECT DELEGATED; ODD-05/06 PENDING OWNER DECISION (Electron vs. Tauri Host Selection Open)`
+**Status:** `ODD-01/02/03/04/05/06 OWNER DECIDED; ODD-07/08 ARCHITECT DELEGATED (Electron vs. Tauri Host Selection Open)`
 
 ---
 
-## 1. Unresolved Owner Design Decisions (`PENDING OWNER DECISION`)
+## 1. Remaining Unresolved Technical Selection (`PENDING DECISION`)
 
-These consequential architectural choices remain explicitly open and must be resolved by the Owner before the corresponding implementation Phases are authorized.
+All eight numbered design decisions (`ODD-01`–`ODD-08`) have been resolved (`ODD-01`–`ODD-06` `OWNER DECIDED`; `ODD-07`–`ODD-08` `ARCHITECT DELEGATED`). The following technical sub-selection remains explicitly open and must not be silently decided:
 
-| ID | Decision Topic | Blocking Phase | Status | Options & Trade-Offs |
+| Topic | Parent Decision | Blocking Phase | Status | Scope & Dependency |
 |---|---|---|---|---|
-| `ODD-05` | **Git Worktree Isolation Default** | Phase 4 | `PENDING OWNER DECISION` | **A) Auto-create isolated worktree** per Executor task (zero parallel file collisions, higher disk/branch cleanup overhead).<br>**B) Shared workspace by default**, opt-in worktree for parallel Executors. |
-| `ODD-06` | **Desktop Packaging & Update Mechanism** | Phase 6 | `PENDING OWNER DECISION` | **A) Portable Zip + Two-Phase PowerShell Installer** (zero code-signing cert required, atomic swap + rollback).<br>**B) MSIX / WinGet Package** (native Windows install/update UX, requires signing cert). |
-
-> [!NOTE]
-> **Separate Open Technical Sub-Selection (`ODD-01` Host Container):** Under `ODD-01`, the Owner selected **React + TypeScript** as the Desktop UI framework/language, while **Electron vs. Tauri** remains a separate unresolved technical selection prior to Phase 3 host integration.
+| **Desktop Host Container (`Electron vs. Tauri`)** | `ODD-01` (`React + TypeScript`) | Phase 3 (host integration) & Phase 6 (concrete installer/updater) | `PENDING TECHNICAL SELECTION` | Concrete desktop host shell, native bridge integration, and specific `Governance-Setup.exe` / updater technology depend on evaluating and selecting Electron vs. Tauri. |
 
 ---
 
-## 2. Resolved Design Decisions (`ODD-01`, `ODD-02`, `ODD-03`, `ODD-04`, `ODD-07`, `ODD-08`)
+## 2. Resolved Design Decisions (`ODD-01` – `ODD-08`)
 
 ### `ODD-01` — Desktop UI Stack
 - **Status:** `OWNER DECIDED (Option B: React + TypeScript)`
@@ -67,6 +63,62 @@ These consequential architectural choices remain explicitly open and must be res
   - **Mandatory Two-Level Persistence Model:**
     - **Global Default:** First installation defaults to **`Auto`**. Owner can change Global Default in Settings. New chats inherit the current Global Default. Changing Global Default **never** modifies existing chats.
     - **Per-Chat Override:** Every chat has an independent permission mode. Changing Chat A must not affect Chat B. Per-chat selection persists across application restarts. Changing Global Default affects only subsequently created chats. An explicit action is provided to reset a chat back to Global Default inheritance. Global configuration (`settings.json`) and session configuration (`governance.db`) are stored separately — **never** as a single shared mutable permission-mode variable.
+
+### `ODD-05` — Adaptive Workspace Isolation
+- **Status:** `OWNER DECIDED (Approved — Adaptive Workspace Isolation (B+))`
+- **Target Phase:** Phase 4 (foundations & contracts in V1; progressive stages beyond V1)
+- **Decision Statement:**
+  - **Workspace Policy:**
+    - **Single Executor:** Shared Workspace.
+    - **Read-only Subagent:** Inherit Workspace.
+    - **Subagent with Write Access:** File Ownership or isolated workspace.
+    - **Parallel Executors:** Isolated Git worktree by default.
+    - **Swarm / Agent Teams:** Workspace ownership plus an explicit integration gate.
+    - **Agent Crash:** Preserve uncommitted and unprotected changes; **never** automatically delete potentially valuable work.
+  - **File Ownership Lock Mechanism:**
+    - Exclusive ownership of files or paths for concurrent writers.
+    - Prevent simultaneous conflicting writes.
+    - Require isolation whenever independent write ownership cannot be established.
+    - Release ownership safely after task completion, failure, or cancellation.
+    - Preserve recoverable changes when an Agent terminates unexpectedly.
+  - **Integration & Verification:**
+    - Every Agent's changes must be reviewed and verified before integration.
+    - Integration must not silently overwrite another Agent's changes.
+    - Workspace isolation and Multi-Agent Orchestration are separate architectural concerns (`ODD-05` governs workspace and Git isolation, not the complete orchestration design).
+  - **Progressive Roadmap:**
+    1. Single Executor + Subagents *(V1 foundation)*.
+    2. Parallel Executors *(V1 foundation)*.
+    3. Swarm / Agent Teams *(future roadmap — contracts/foundations only in V1)*.
+    4. Advanced Orchestration *(future roadmap — not implemented in V1)*.
+  - **Architectural Boundaries & Future Capabilities:**
+    - **Reference Models:** Antigravity (orchestration patterns, Subagents, Swarm, Teamwork, task delegation); Claude Code (workspace isolation and worktree-based execution); OrcaRouter (model routing, cost control, observability, API-key management, replay — never a replacement for Governance's Orchestrator or workspace manager).
+    - **Future Agent Resource Manager (Roadmap Capability):** Concurrency and per-Agent/session resource budgets, token and monetary budgets, context budgets and delegation depth, timeouts and cancellation propagation, model/provider routing and rate-limit awareness.
+    - **Agent Instances vs. Role Configurations:** Multiple Agent instances may use the same role configuration while maintaining independent task context and resource budgets. Multiple configured roles do **not** guarantee additional provider capacity or free API usage.
+
+### `ODD-06` — Desktop Packaging & Update Mechanism
+- **Status:** `OWNER DECIDED (Approved — EXE Installer + User-Controlled In-App Auto Update)`
+- **Target Phase:** Phase 6
+- **Supersedes:** Portable ZIP + PowerShell Installer and MSIX / WinGet Package (neither is retained as the selected V1 approach; WinGet may be considered only as a future distribution channel).
+- **Decision Statement:**
+  - **Installation Experience:**
+    1. User downloads `Governance-Setup.exe`.
+    2. User double-clicks the installer.
+    3. Installer automatically installs and configures the application.
+    4. Installer creates required shortcuts and application entries.
+    5. User launches and uses Governance without manually extracting ZIP archives or executing PowerShell scripts.
+  - **User-Controlled Update Experience:**
+    1. Governance checks for available application updates (including manual update checks).
+    2. When a newer version is available, the UI informs the user.
+    3. User decides whether to update, postpone, or skip the update (no forced updates without an explicitly approved policy).
+    4. Application downloads the update in the background after user authorization.
+    5. Downloaded package is verified for integrity and authenticity before installation (never trust an unverified package).
+    6. Once ready, the application presents a `Restart to Update` action.
+    7. Update is applied during a controlled restart using staging (avoiding modification of actively in-use executables).
+    8. If installation or startup validation fails, the updater restores the previous working version.
+  - **Reliability, Security & Technology Boundary:**
+    - User data, workspace files, configuration, and credentials remain strictly outside replaceable application binaries and protected from update replacement or deletion.
+    - Safe update transaction and recovery handling for interrupted downloads, process termination, and restart failures.
+    - Concrete installer and updater technology depends on the unresolved `ODD-01` `Electron vs. Tauri` host selection; framework compatibility must be evaluated before choosing a specific updater implementation.
 
 ### `ODD-07` — Validation Profile Execution
 - **Status:** `ARCHITECT DELEGATED (Immutable Hash-Verified Validation Profiles)`
