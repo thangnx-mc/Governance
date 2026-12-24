@@ -1,30 +1,33 @@
-# Data and Storage Architecture
+# Governance — Data Model, Persistence & Worktree Architecture
 
-**Owner:** Project Owner  
-**Purpose:** Define authoritative storage locations, local-first persistence rules, and Git vs. local-only boundaries.  
-**Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-19`
+**Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`  
+**Components Covered:** `15. File & Worktree Management`, `18. Configuration & Secrets Management`, `19. Persistence & Recovery`
 
 ---
 
-## 1. Storage Classification
+## 1. Local-First Storage Strategy
 
-| Data Category | Canonical Location | Tracked in Git? | Protection / Rules |
-|---|---|---|---|
-| **Canonical Docs & ADRs** | `C:\PROJECT\Governance\docs\` | **Yes** | Updated in place per Owner approval |
-| **Task Reports & Reset Records** | `C:\PROJECT\Governance\reports\` | **Yes** | Immutable after review/acceptance |
-| **Source Code & Tests** | `C:\PROJECT\Governance\` | **Yes** | Legacy `implementation/` frozen; new modules added per approved plan |
-| **DPAPI Credentials & Secrets** | `%LOCALAPPDATA%\Governance\credentials\` (or local protected store) | **Never** | Windows DPAPI CurrentUser + restrictive NTFS ACLs; excluded by `.gitignore` |
-| **Runtime State, Locks & Logs** | `%LOCALAPPDATA%\Governance\Desktop\implementation\broker\state\`, `implementation/broker/state/`, `%LOCALAPPDATA%\Governance\v2\` (incl. `owner-policy.json` and isolated `assistant-prototype/` venv/hermes-src) | **Never** | Excluded by `.gitignore`; `v2` Core store (`projects.json`, `tasks.json`, `inbox.json`, `evidence.json`, `audit.jsonl`, `owner-policy.json`) isolated from frozen `v1` |
-| **Build Outputs & Installer Backups** | `**/bin/`, `**/obj/`, `packaging/dist/`, `.install-backups/`, `.pending-updates/` | **Never** | Reproducible build artifacts; excluded by `.gitignore` |
+All Governance state lives locally on the Owner's machine under `%LOCALAPPDATA%\Governance\` (with optional remote metadata/queue sync only for Mode A/B remote MCP):
+- **Relational Operational Store (`governance.db`, SQLite WAL):** Stores workspaces, sessions, nested/forked session links, turn messages, `Orchestrator <-> Executor` protocol messages, worktree bindings, command execution records, and Mode A broker request states.
+- **Append-Only Audit & Evidence Logs (`audit/*.jsonl`, `evidence/*.json`):** Immutable, human-inspectable execution evidence and security audit events.
+- **Configuration & Secrets:** Non-sensitive settings in atomic JSON (`settings.json`); sensitive provider API keys and OAuth tokens in DPAPI-encrypted envelopes (`secrets/*.dpapi.json`) with owner-only NTFS ACLs.
 
-## 2. Project Registry & External Workspace Boundaries
-Governance distinguishes four workspace scopes and **never** automatically copies or moves external project source:
+---
 
-1. **Governance Core Root (`C:\PROJECT\Governance`) & Local Runtime (`%LOCALAPPDATA%\Governance`):** Stores Governance's own source, canonical docs, task records, DPAPI credentials, and internal runtime state.
-2. **Managed Projects (Registered by Canonical Absolute Path):** The **Project Registry** (`GOV-P1-1`, Owner-approved) records canonical absolute paths and project metadata (e.g., project ID, doc paths, status) only; it must **not** duplicate project source trees.
-3. **Optional Centrally Managed Workspaces:** Only when the Owner explicitly chooses to create a new project inside a Governance-managed workspace root does Governance own that workspace directory.
-4. **External Project Repositories:** Remain untouched at their existing filesystem paths (e.g., `C:\PROJECT\agentloop-test\AgentLoop`).
+## 2. Core Data Entities
 
-## 3. Chat vs. Project State
-Chat conversations are **never** the authoritative project-state store. All binding decisions, requirements, plans, and task outcomes must be persisted in Git-tracked canonical documents or reports.
+- `Workspace`: `workspaceId`, `name`, `canonicalRootPath`, `allowedReadRoots[]`, `defaultWorktreeRoot`, `activePolicyProfileId`, `createdAtUtc`.
+- `WorktreeGroup`: `worktreeId`, `workspaceId`, `branchName`, `worktreePath`, `status` (`ACTIVE` | `MERGED` | `REMOVED`).
+- `Session`: `sessionId`, `workspaceId`, `parentSessionId`, `rootSessionId`, `forkedFromSessionId`, `forkedFromTurnId`, `worktreeId`, `role` (`ORCHESTRATOR` | `EXECUTOR`), `providerId`, `modelId`, `state`, `createdAtUtc`, `updatedAtUtc`.
+- `Message`: `messageId`, `sessionId`, `seq`, `senderRole`, `content`, `structuredPayloadJson`, `correlationId`, `createdAtUtc`.
+- `CommandExecution`: `executionId`, `sessionId`, `correlationId`, `shell`, `command`, `cwd`, `pid`, `status`, `exitCode`, `durationMs`, `startedAtUtc`, `endedAtUtc`.
+- `McpRequest`: `requestId`, `idempotencyKey`, `correlationId`, `mode` (`DIRECT` | `APP_BACKED`), `toolName`, `status`, `enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`, `respondedAtUtc`.
+
+---
+
+## 3. Atomic Writes & Crash Recovery
+
+1. **SQLite WAL + `busy_timeout`:** Ensures atomic multi-row updates (e.g., creating a nested session + recording delegation message in one transaction).
+2. **Atomic JSON Writes:** Write to `.tmp` in same directory, flush, atomic rename.
+3. **Startup Reconciliation:** On launch, any `CommandExecution` or `Session` left in `RUNNING` state from an ungraceful exit is reconciled to `INTERRUPTED_BY_CRASH`, and Job Object cleanup guarantees no lingering child processes.
+4. **Git Worktree Management (`15`):** Creates/lists/cleans isolated Git worktrees per parallel Executor session when worktree isolation is enabled, preventing concurrent file-edit collisions.

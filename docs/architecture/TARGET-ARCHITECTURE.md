@@ -1,67 +1,191 @@
-# Target Architecture
+# Governance — Target Architecture
 
-**Owner:** Project Owner  
-**Purpose:** Target architecture for the `GOV-P1` MVP vertical slice and proposed post-MVP platform evolution (`GOV-P1-R6` approved; `P1-1`–`P1-3`, `GOV-CUA-INTEGRATION-01`, & `P1-5` Owner-accepted; `GOV-P1-0` `FEASIBILITY APPROVED — OWNER ACCEPTED` via `DEC-020`; `P2` prototype Phase A Owner-approved, Phase B reviewed PASS pending Owner approval).  
-**Status:** `AUTHORITATIVE — GOV-P1-R6 APPROVED; ADR-018`  
-**Last Updated:** `2026-12-23`
+**Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`  
+**Scope:** Complete 20-Component Modular Architecture for Governance Multi-Provider AI Agent Workspace
 
 ---
 
-> [!IMPORTANT]
-> `GOV-P1-1` (Core), `GOV-P1-2` (Local Evidence), `GOV-P1-3` (Minimal MCP Gateway), `GOV-CUA-INTEGRATION-01` (`04e0a5b`), `GOV-P1-5` (`ac48638`, `DEC-016`), and `GOV-P1-0` (`FEASIBILITY APPROVED — OWNER ACCEPTED`, `DEC-020`) are **Owner-approved / accepted**. `GOV-P1-4` (HTTPS custom MCP connectivity, consolidated into `Phase 1`) remains **not verified / not authorized**. The frozen v1 runtime remains isolated in [Legacy Architecture Map](../reset/LEGACY-ARCHITECTURE-MAP.md). Detailed contracts are in [MVP Contracts & Connectivity](MVP-CONTRACTS-AND-CONNECTIVITY.md).
+## 1. Architectural Philosophy
 
-## 1. MVP Vertical Slice Topology (`P1`)
+Governance uses a **modular monolith + isolated execution/MCP boundary** architecture:
+- **In-Process Core Modules** inside the Desktop / Application Core for low-latency UI, session management, orchestration, state persistence, and event streaming (avoiding premature microservices).
+- **Process-Isolated Boundaries** strictly where OS security or external connectivity requires them:
+  1. **Supervised Child Processes** (ConPTY / Windows Job Objects) for Executor terminals, build/test runners, and CLI-based AI agents.
+  2. **Hybrid MCP Gateway & Edge/Local Server** for external AI clients (ChatGPT Web, external MCP clients) with OAuth 2.1 + PKCE and App-backed Request Broker.
 
-```text
-+-------------------------------------------------------------------+
-| Governance V2 Desktop MVP (.NET 10 WPF — Direct Launch, No Login) |
-|  - Dashboard | Projects | Docs | Tasks/Inbox | Evidence | MCP | Act|
-+---------------------------------+---------------------------------+
-                                  | Private Local Stdio Core Bridge
-+---------------------------------v---------------------------------+
-| Governance Core (`%LOCALAPPDATA%\Governance\v2\`)                 |
-|  - Project Registry (canonical paths) & Task Inbox Validator      |
-|  - Local Evidence Collector (PRESENT/ABSENT/UNKNOWN/STALE/ERROR)  |
-|  - Minimal MCP Gateway (`GOV-P1-3` stdio; `GOV-P1-4` HTTPS `/mcp` |
-|    preferred via Cloudflare/Tailscale; OpenAI Tunnel optional)     |
-+----------------+---------------------------------+----------------+
-                 |                                 |
-    Owner Approves Task               Preferred: HTTPS Custom MCP
-                 |                    (Cloudflare / Tailscale / equiv.)
-                 v                    [Optional: openai/tunnel-client]
-    Antigravity Desktop Agent                      |
-      (Sole Authorized Executor)                   v
-                                          ChatGPT Web (Remote)
+---
+
+## 2. System Topology (All 20 Components)
+
+```mermaid
+flowchart TB
+  subgraph UI["1. Desktop Application (Windows UI Shell)"]
+    Chat["Primary Chat & Split View"]
+    TermUI["Integrated Terminal & Log Viewer"]
+    DiffUI["File & Change Inspector"]
+    Settings["Settings (Providers, Models, Roles, Policies)"]
+  end
+
+  subgraph Core["2. Application Core"]
+    WS["3. Workspace & Project Management"]
+    Sess["4. Session & Nested Session Management"]
+    Orch["7. Orchestrator"]
+    Exec["8. Executor"]
+    Router["14. Event Streaming & Message Routing"]
+    Perm["16. Permission & Authorization System"]
+    Evid["17. Evidence & Audit System"]
+    Cfg["18. Configuration & Secrets Management"]
+    Persist["19. Persistence & Recovery"]
+    Diag["20. Logging, Diagnostics & Observability"]
+  end
+
+  subgraph Providers["Provider & Runtime Layer"]
+    PIL["5. Provider Integration Layer (Capability Discovery)"]
+    Adapters["6. Agent Runtime Adapters (CLI | API | MCP | Custom)"]
+  end
+
+  subgraph ExecLayer["Execution & Isolation Layer"]
+    GW["9. Execution Gateway"]
+    Term["10. Terminal & Process Supervision (ConPTY + Job Objects)"]
+    FW["15. File & Worktree Management"]
+  end
+
+  subgraph MCPLayer["11. MCP Gateway & Server"]
+    Broker["12. App-Backed MCP Request Broker (Mode A)"]
+    Direct["13. Direct MCP Tool Runtime (Mode B)"]
+  end
+
+  ExtAI["External AI Clients (ChatGPT Web / MCP Clients)"]
+
+  UI <--> Router
+  Orch <--> Sess
+  Exec <--> Sess
+  Orch <--> Exec
+  Orch --> PIL
+  Exec --> PIL
+  PIL --> Adapters
+  Exec --> GW
+  GW --> Perm
+  GW --> Term
+  GW --> FW
+  GW --> Evid
+  Core --> Persist
+  Core --> Cfg
+  Core --> Diag
+
+  ExtAI <-->|"OAuth 2.1 + PKCE / Streamable HTTP"| MCPLayer
+  Broker <-->|"Authenticated App Channel"| GW
+  Direct --> Perm
+  Direct --> FW
+  Direct --> Evid
 ```
 
-### 1.1 Direct-Launch & Fast Workspace Startup Sequence
+---
 
-1. Launch `GovernanceV2Desktop.exe` directly into `MainWindow` with no Governance account, login, default lock/unlock screen, or startup machine scan (`ADR-007`, `ADR-015`).
-2. Display the main application window and usable navigation shell immediately (`window.Show()`), before nonessential module initialization completes.
-3. Load essential local Workspace state asynchronously (Dashboard summary + minimal local status) without blocking UI rendering.
-4. Initialize nonessential modules (`Projects`, `Documents`, `Tasks / Kanban`, `Local Evidence`, `MCP Status`, `Activity`) lazily when opened or needed; if any module is unavailable (including RPC failure or timeout), surface its status without blocking unrelated modules or treating module unavailability as proof that the entire application failed to launch.
-5. Start Assistant/model runtime (`P2`, `ON HOLD`) only when the Owner explicitly uses or enables it, running Resource Admission (`ADR-013`) immediately before launching resource-intensive AI/model processes (never as an app-startup gate).
+## 3. Complete 20-Component Ownership & Responsibility Matrix
 
-Startup MUST NOT wait for: AI model loading or inference runtime, MCP Gateway connection, Telegram connection, resource telemetry or hardware scanning, external network access, or project-wide indexing / full document scanning.
-
-## 2. Trust Boundary & Migration Boundary
-- **Local Trust Boundary (`ADR-007`):** Governance Desktop and Core operate inside the enrolled Windows account's trusted local boundary (`owner-desktop` channel + explicit Owner confirmation, no mandatory login screen; same-account processes share the OS SID).
-- **Background-Only CUA Adapter (`GOV-CUA-INTEGRATION-01`):** Antigravity Desktop Agent may observe and test `GovernanceV2Desktop.exe` via an independent, policy-enforced stdio MCP proxy (`governance-cua-mcp-proxy.js --mode background-only` + `cua-driver`), with zero dependencies inside Governance Core or `GovernanceV2Desktop.exe`, foreground activation forbidden, and Owner approval controls blocked.
-- Legacy v1 (`implementation/`) remains **frozen** and isolated from `v2` Core/Desktop modules.
-- Post-MVP capabilities (Local Personal Assistant, multi-provider chat, role orchestration, usage telemetry, policy scheduler, optional wakeup-only extension) attach cleanly to `Governance Core` in `P2`–`P4` only upon explicit Owner authorization.
-
-## 3. Proposed `P2` Personal Assistant & Resource Supervision Layer (`NOT YET PRODUCTION-WIRED`)
-- **Governance Core Authority:** Governance Core remains the sole authority for policies, permissions, Task Inbox approvals, task execution, evidence, and audit. Assistant outputs are untrusted input routed through versioned `Command Contract v1`.
-- **Resource Admission & Job Object Supervision (`GOV-P2-3 Phase A`, `74f8317`, `OWNER APPROVED`):** Implemented in `implementation/v2/assistant-prototype/` (`resource-telemetry.js`, `resource-admission.js`, `runtime-supervisor.js`) with strict physical RAM / commit headroom / pagefile and dedicated / shared VRAM separation, fail-closed `UNKNOWN`/`ERROR`, hysteresis, and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` cleanup (provisional `[ESTIMATE]` thresholds pending calibration).
-- **Sidecar Prototype vs. Native Loop (`GOV-P2-3 Phase B`, `497c232`, `INDEPENDENT REVIEW PASS — PENDING OWNER APPROVAL`):** Evaluated Strategy B locked-down Hermes sidecar against an isolated `mock-core-bridge.js` (`0` live `llama.cpp` inference, `0` GGUF downloads). Because Hermes exceeded the `200 MiB` RSS budget (`211.8`/`215.9 MiB`) and required `5` fragile import/plugin workarounds, the Phase B report recommends pivoting to a minimal Governance-native OpenAI-compatible tool loop (`PROPOSED — NOT APPROVED`).
+| # | Component | Owner / Boundary | Primary Responsibilities | Detailed Spec |
+|---|---|---|---|---|
+| 1 | **Desktop Application** | UI Process | Chat-centric shell, Split View, session tree, terminal/diff panels, Settings UI (no provider cards on main chat) | [UX Principles](../product/USER-EXPERIENCE-PRINCIPLES.md) |
+| 2 | **Application Core** | Core Host | Composition root, lifecycle management, startup/shutdown orchestration, health aggregation | [Component Boundaries](COMPONENT-BOUNDARIES.md) |
+| 3 | **Workspace & Project Management** | Core Module | Project registration, canonical root resolution, workspace metadata, active workspace switching | [Component Boundaries](COMPONENT-BOUNDARIES.md) |
+| 4 | **Session & Nested Session Management** | Core Module | Root/nested/forked sessions, turn history, parent-child links, worktree group binding | [Session & Comm](SESSION-AND-MULTI-AGENT-COMMUNICATION.md) |
+| 5 | **Provider Integration Layer** | Core Module | Provider registry, capability discovery (`IProviderAdapter`), normalized request/stream translation | [Provider Integration](PROVIDER-AND-RUNTIME-INTEGRATION.md) |
+| 6 | **Agent Runtime Adapters** | Adapter Modules | Concrete adapters for CLI agents, API model providers, MCP agents, and custom runtimes | [Provider Integration](PROVIDER-AND-RUNTIME-INTEGRATION.md) |
+| 7 | **Orchestrator** | Core Role Engine | User intent analysis, planning, task delegation, multi-session coordination, evidence evaluation | [Orchestrator-Executor](ORCHESTRATOR-EXECUTOR-CONTRACT.md) |
+| 8 | **Executor** | Core Role Engine | Task execution, approved command/file actions, build/test execution, evidence reporting | [Orchestrator-Executor](ORCHESTRATOR-EXECUTOR-CONTRACT.md) |
+| 9 | **Execution Gateway** | Core Security Gate | Single choke point for all file mutations, commands, and Mode A MCP dispatches | [Security Model](SECURITY-AND-PERMISSION-MODEL.md) |
+| 10 | **Terminal & Process Supervision** | OS Isolation Layer | ConPTY/pipes, Windows Job Objects (`KILL_ON_JOB_CLOSE`), stdout/stderr streaming, timeout/cancel | [Terminal Supervision](TERMINAL-AND-PROCESS-SUPERVISION.md) |
+| 11 | **MCP Gateway & Server** | External Interface | Streamable HTTP / stdio MCP transport, OAuth 2.1 + PKCE, Origin/Host guard, tool routing | [MCP Architecture](MCP-ARCHITECTURE-AND-CONTRACT.md) |
+| 12 | **App-Backed MCP Request Broker** | MCP Mode A | Enqueues, correlates, and routes Mode A requests to Desktop App Execution Gateway | [MCP Architecture](MCP-ARCHITECTURE-AND-CONTRACT.md) |
+| 13 | **Direct MCP Tool Runtime** | MCP Mode B | Independent, narrowly scoped read/search/metadata/git-status/evidence tools | [MCP Architecture](MCP-ARCHITECTURE-AND-CONTRACT.md) |
+| 14 | **Event Streaming & Message Routing** | Core Event Bus | Typed pub/sub for `Orchestrator <-> Executor` messages, terminal chunks, and UI updates | [Session & Comm](SESSION-AND-MULTI-AGENT-COMMUNICATION.md) |
+| 15 | **File & Worktree Management** | Core + Git Layer | Path confinement, symlink/junction blocking, atomic writes, diff generation, Git worktrees | [Data & Storage](DATA-AND-STORAGE-ARCHITECTURE.md) |
+| 16 | **Permission & Authorization System** | Core Security Engine | Policy evaluation, command allowlists, Owner approval gates, server-side scope checks | [Security Model](SECURITY-AND-PERMISSION-MODEL.md) |
+| 17 | **Evidence & Audit System** | Core Integrity Layer | Append-only audit log, structured build/test/runtime evidence, secret redaction | [Event & Evidence](EVENT-AND-EVIDENCE-SPECIFICATION.md) |
+| 18 | **Configuration & Secrets Management** | Core Config Layer | Settings schema, DPAPI (`CurrentUser`) secret encryption, restrictive NTFS ACLs | [Data & Storage](DATA-AND-STORAGE-ARCHITECTURE.md) |
+| 19 | **Persistence & Recovery** | Core Storage Layer | SQLite (WAL) for sessions/messages/tasks, atomic JSON, crash recovery, startup reconciliation | [Data & Storage](DATA-AND-STORAGE-ARCHITECTURE.md) |
+| 20 | **Logging, Diagnostics & Observability** | Core Diagnostics | Structured JSONL logs, correlation IDs, stage timestamps, latency/error health metrics | [Event & Evidence](EVENT-AND-EVIDENCE-SPECIFICATION.md) |
 
 ---
 
-## 4. Future Multi-Agent Runtime Architecture (`Orchestrator + Executor`, `ADR-017` — `P2+`)
+## 4. Core End-to-End Flows
 
-| Dimension | Development-Time Workflow (Current) | Future Governance Runtime Architecture (`P2+`, Not Yet Authorized) |
-|---|---|---|
-| **Environment / Host** | Antigravity Desktop Agent (`Plan/Execute` + `invoke_subagent`) operating on `C:\PROJECT\Governance` via Git (`ADR-002`, `DEC-019`). | Governance Desktop + **Governance Core** running on the Owner's Windows machine. |
-| **Control Plane Authority** | Project Owner + Git/Canonical Docs + Antigravity Plan/Execute gates. | **Governance Core** is the sole authoritative control plane: owns task lifecycle, authorization, Owner approvals, execution policy, evidence collection, and immutable audit. |
-| **Orchestrator & Executor Roles** | Antigravity planning/delegation (Orchestrator) and execution (Executor) per [Development Workflow](../operations/DEVELOPMENT-WORKFLOW.md). | Configurable Governance runtime `Orchestrator` (decomposes, routes, verifies) and `Executor` (executes bounded tasks); **neither** role can independently grant permissions or bypass Governance Core. |
-| **Model / Provider / Agent Coupling** | Bound to Antigravity environment until official Governance release. | **Replaceable adapters:** model runtimes (`llama.cpp`, `Ollama`, APIs), providers, and agent implementations remain swappable behind Core contracts. |
+### 4.1 Orchestrator ↔ Executor Split View Flow
+
+```mermaid
+sequenceDiagram
+  participant User
+  participant Orch as 7. Orchestrator
+  participant Sess as 4. Session Manager
+  participant Bus as 14. Event Bus
+  participant Exec as 8. Executor
+  participant GW as 9. Execution Gateway
+  participant Term as 10. Terminal Supervisor
+
+  User->>Orch: Submit goal in Primary Chat
+  Orch->>Sess: Create nested Executor session (parentSessionId)
+  Orch->>Bus: Emit DELEGATION_SENT (correlationId)
+  Bus-->>User: Split View renders Orchestrator -> Executor message
+  Orch->>Exec: Dispatch TaskAssignment
+  Exec->>GW: Request build/test or file edit (policy-checked)
+  GW->>Term: Spawn supervised process (Job Object)
+  Term-->>Bus: Stream STDOUT/STDERR + EXITED (exitCode, durationMs)
+  Bus-->>User: Terminal panel + Split View update live
+  Exec->>Orch: Return ExecutionReport + EvidenceBundle
+  Orch-->>User: Synthesized review & final response
+```
+
+### 4.2 Hybrid MCP Flows (Mode A vs. Mode B)
+
+```mermaid
+sequenceDiagram
+  participant Client as External AI (ChatGPT Web)
+  participant MCP as 11. MCP Gateway
+  participant Direct as 13. Mode B Direct Runtime
+  participant Broker as 12. Mode A Broker
+  participant App as Desktop App / 9. Execution Gateway
+
+  Client->>MCP: POST /mcp tools/call (OAuth Bearer + correlationId)
+  alt Mode B: Direct Tool (e.g. read_project_file, inspect_git_state)
+    MCP->>Direct: Validate scope + path policy
+    Direct-->>Client: Return bounded result directly
+  else Mode A: App-Backed Tool (e.g. run_build_test, submit_work_request)
+    MCP->>Broker: Enqueue request (idempotencyKey, TTL, correlationId)
+    Broker->>App: Deliver to online Desktop App
+    App->>App: Permission check / Owner approval (if required) -> Execute
+    App-->>Broker: Return structured result + evidence + stage timestamps
+    Broker-->>Client: Return result (or fail-closed APP_OFFLINE / TIMEOUT)
+  end
+```
+
+---
+
+## 5. Session & Execution State Machines
+
+### 5.1 Agent Session Lifecycle
+`CREATED` → `IDLE` → `RUNNING` (`THINKING` | `DELEGATING` | `EXECUTING_TOOL` | `WAITING_APPROVAL`) → `COMPLETED` | `FAILED` | `CANCELLED` | `ARCHIVED`.
+- Any `RUNNING` session can transition to `CANCELLED` on user abort or shutdown.
+- `WAITING_APPROVAL` blocks only the pending gated action; non-blocked parallel sessions continue unaffected.
+
+### 5.2 Mode A App-Backed Request Lifecycle
+`ENQUEUED` → `CLAIMED` → `EXECUTING` → `COMPLETED` | `FAILED` | `TIMED_OUT` | `EXPIRED` | `REJECTED_POLICY`.
+- Every transition records UTC stage timestamps (`enqueuedAtUtc`, `claimedAtUtc`, `completedAtUtc`, `respondedAtUtc`) and `correlationId`.
+
+---
+
+## 6. Local-Only vs. Remote-Access Operating Scenarios
+
+| Scenario | Desktop App | MCP Mode B | MCP Mode A | Network Exposure |
+|---|---|---|---|---|
+| **Local-Only Workspace** | Active | Optional loopback stdio/HTTP | Loopback or disabled | Zero Internet exposure |
+| **Remote AI Client (ChatGPT Web)** | Active | Online (Cloud/Edge or Tunnel) | Online via authenticated outbound App channel | HTTPS + OAuth 2.1 PKCE only |
+| **Remote AI Client (Desktop App Offline)** | Offline | Online (for cloud-synced/permitted read metadata) | **Fail-closed** (`APP_OFFLINE`) | Zero unauthenticated local access |
+
+---
+
+## 7. Error Handling, Retry, Timeout & Crash Recovery
+
+- **Bounded Timeouts:** Every provider turn, terminal command, and Mode A MCP request has an explicit timeout and positive safety margin (`pollDelay + executionTimeout < waiterTimeout < requestTTL`).
+- **Idempotent Retries:** Transient network/adapter errors retry with exponential backoff + jitter; mutating/dispatched operations require `idempotencyKey` to prevent duplicate execution.
+- **Crash Recovery:** On startup, Persistence & Recovery (`19`) reconciles SQLite WAL, marks any orphaned `RUNNING` sessions or processes from a prior crash as `INTERRUPTED_BY_CRASH`, and verifies Windows Job Objects left zero orphan processes.

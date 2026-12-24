@@ -1,22 +1,39 @@
-# Security and Permission Model
+# Governance — Security & Permission Model
 
-**Owner:** Project Owner  
-**Purpose:** Define trust boundaries, credential protection, authentication layers, and fail-closed authorization rules for Governance.  
-**Status:** `AUTHORITATIVE — P1-R6 / CUA / P2-3A / ADR-018`  
-**Last Updated:** `2026-12-23`
+**Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`  
+**Components Covered:** `16. Permission & Authorization System`, `9. Execution Gateway`, `18. Configuration & Secrets Management`
 
 ---
 
-## 1. Core Security Principles
-1. **Loopback & Local-Only:** All local services bind strictly to loopback (`127.0.0.1`) or DACL-protected Windows Named Pipes (`CurrentUser + SYSTEM`).
-2. **DPAPI Secret Protection & Limitation:** Role, tunnel (`CONTROL_PLANE_API_KEY`), and signing secrets are encrypted at rest with Windows DPAPI (`CurrentUser`) and `CurrentUser + SYSTEM` NTFS ACLs; never passed in CLI args, URLs, logs, or Git. *Limitation:* DPAPI protects against other Windows users and offline disk theft, not malicious processes running under the same Windows user account.
-3. **Fail-Closed Verification:** Process identity, path-jail containment, schema validation, and policy checks must fail closed whenever evidence is missing or `UNKNOWN`.
-4. **Least-Privilege MCP Gateway Authentication (`ADR-018`, `DEC-020`):**
-   - **Preferred Path (HTTPS Custom MCP):** Loopback Streamable HTTP on `127.0.0.1:<port>/mcp` exposed via evaluated HTTPS infrastructure (Cloudflare, Tailscale, or equivalent) with Governance Core-enforced authentication/authorization (`OAuth 2.1 + PKCE` or approved Core auth). Independent of ChatGPT subscription tier; public MCP implementations are references only, never security authorities.
-   - **Optional Path (OpenAI Secure MCP Tunnel):** Governance Core may optionally supervise `tunnel-client-runtime.exe` (`run --mcp.command`, `--mcp.stdio-failure-policy=exit`) over private OS stdio pipes with DPAPI-loaded env vars scrubbed from the MCP child env.
-   - **Path Jail, Timeouts & Tool Scope:** Read-only tools (`8`) and write-only `submit_task_inbox` (`32 KB` max, `10/min`, `50` pending cap) are separate permission categories; zero unrestricted filesystem, terminal, process, or arbitrary execution access; every write-capable tool is validated and authorized by Governance Core. Per-tool execution is capped at `25 s`/`30 s`.
-5. **Local Approval Trust Boundary & Server-Derived Audit Fields:** The enrolled Windows account (`ownerWindowsSid` in `%LOCALAPPDATA%\Governance\v2\owner-policy.json`) is the local Owner security principal. Every process under that account shares its SID and `CurrentUser + SYSTEM` ACL access; **SID matching does NOT prove a request originated from Governance Desktop and does NOT prove verified human identity.** Core requires explicit Owner confirmation in Governance Desktop (constrained approval operation, never exposed to MCP), but same-account processes remain inside the trusted boundary (no defense against same-user malware; `CurrentUser + SYSTEM` ACLs protect against *other* OS users only). First-run enrollment requires explicit Owner confirmation (never silent auto-enrollment or silent replacement); missing/corrupt/ACL-invalid/mismatched state fails closed (`OWNER_SID_UNVERIFIED` / `OWNER_POLICY_INVALID` / `OWNER_SID_MISMATCH`). Audit fields `submissionSource` / `approvalSource` (channel, e.g., `owner-desktop`), `submittedBy` / `approvedBy` (`UNKNOWN_ACTOR` when human identity is unverified), `approvedPrincipal` (`windows-sid:<SID>`, OS account only), `submittedAtUtc` / `approvedAtUtc`, and `status` are strictly server-owned (`FORBIDDEN_SERVER_OWNED_FIELD` on caller override).
-6. **Bounded Local Evidence:** Collectors inspect only allowlisted Governance PIDs, loopback health, and redacted Governance logs (`<= 64 KB`).
-7. **Direct-Launch Local Trust:** Governance Desktop launches directly without a mandatory login/unlock screen (`ADR-007`); an optional app lock may be added later as an Owner-controlled setting.
-8. **Background-Only CUA Adapter Boundary (`GOV-CUA-INTEGRATION-01`, `04e0a5b`, `OWNER APPROVED`):** `governance-cua-mcp-proxy.js --mode background-only` enforces fail-closed OS process identity (`Win32_Process` `processName`, `executablePath`, `creationDate`), blocks foreground activation (`bring_to_front`, `SetForegroundWindow`, foreground delivery), blocks Owner approval/rejection UI controls, validates nested `run_steps` independently, and enforces crash-safe `fsyncSync` audit/recovery (`AUDIT_DEGRADED_*`).
-9. **Prototype Process & OS Isolation Boundaries (`GOV-P2-3`):** Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) enforce process lifecycle and child-tree cleanup only — **not** an OS security sandbox. Windows Low-Integrity (`S-1-16-4096`) + `NO_WRITE_UP` verification does **not** prove network egress isolation. Python `sys.addaudithook` is defense-in-depth only. Per-launch RPC auth directories/files require verified Owner + `SYSTEM` (`S-1-5-18`) FullControl NTFS ACLs and fail closed on `UNKNOWN` or `FAILED` (`497c232`).
+## 1. Threat Model & Core Security Principles
+
+1. **Least Privilege & Fail-Closed Defaults:** Every tool, path, command, and network endpoint defaults to `DENY` unless explicitly permitted by verified policy.
+2. **Server-Side Authorization:** MCP scopes, project roots, role permissions, and command policies are evaluated strictly server-side / inside Execution Gateway (`9`) — never trusting client-supplied role claims or LLM-generated arguments.
+3. **Role Separation:** Executors cannot approve their own work, alter policies, or access Orchestrator-only/Owner-only controls.
+4. **Untrusted Agent Output & Prompt-Injection Defense:**
+   - External files, web content, MCP inputs, and raw provider outputs are treated as **untrusted data**, never control-plane instructions.
+   - Tool calls require strict JSON schema validation, canonical path checks, and allowlisted command profiles — indirect prompt injection inside a repository file cannot escalate into arbitrary shell execution.
+
+---
+
+## 2. Owner Approval vs. Policy-Auto-Approved Matrix
+
+| Operation Category | Default Policy | Notes |
+|---|---|---|
+| Read permitted project files / docs / Git status | **Auto-Approved (Policy)** | Confined to workspace roots; secrets redacted |
+| Read-only MCP Mode B queries (authenticated) | **Auto-Approved (Policy)** | Requires `mcp:read` scope |
+| Run pre-defined build/test profile (`dotnet test`, `node --test`) | **Configurable (Auto or Approval)** | Governed by project profile allowlist (`ODD-04`) |
+| Edit files inside assigned workspace / worktree | **Configurable (Auto or Approval)** | Never `.git/`, `.env`, `*.dpapi.json`, or outside root |
+| Arbitrary / non-allowlisted shell commands | **Owner Approval Required** | Explicit inline approval prompt with exact command & cwd |
+| Destructive Git mutations (`push`, `reset --hard`, `rebase`) | **Owner Approval Required** | Never auto-executed by Executor or MCP |
+| External network calls / cloud deploy / secret changes | **Owner Approval Required** | Disabled for Executors by default |
+
+---
+
+## 3. Controls Across All Required Security Domains
+
+- **Process Isolation:** Windows Job Objects (`KILL_ON_JOB_CLOSE`), sanitized env vars, bounded runtime/memory/timeouts.
+- **Path Restrictions:** Canonical `realpath` resolution, `..` traversal rejection, symlink/junction/dangling-link blocking, protected segment blocklist (`.git`, `.env*`, `*.dpapi.json`, `state`).
+- **Secret Protection:** Windows DPAPI (`CurrentUser`) + owner-only NTFS ACLs (`Owner + SYSTEM FullControl`); automatic secret redaction in logs, evidence, and MCP responses.
+- **Network Access Restrictions:** Loopback binding for local services; strict `Origin` + `Host` DNS-rebinding protection; HTTPS + OAuth 2.1 PKCE for remote MCP.
+- **Audit Integrity:** Append-only JSONL audit trail with `correlationId`, actor, role, decision, and outcome.

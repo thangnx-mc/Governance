@@ -1,19 +1,15 @@
-# Task Contract
+# Governance — Task & Phase Execution Contract
 
-**Owner:** Project Owner  
-**Purpose:** Standard contract required for every authorized Governance task before execution.  
-**Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-22`
+**Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`
 
 ---
 
-Under [Development Workflow](DEVELOPMENT-WORKFLOW.md) (`DEC-019`), **major Phase specifications** are the Owner-approved and independently reviewed unit; within an approved Phase, Orchestrator and Executor autonomously manage internal task contracts using these mandatory fields:
+## 1. Mandatory Contract Fields
 
-1. **Task / Phase ID & Title** (e.g., `GOV-PROCESS-REFORM-01`).
-2. **Project & Phase** (referencing [Phase Plan](../planning/PHASE-PLAN.md)).
-3. **Baseline** (`HEAD` / `origin/main` commit SHA).
-4. **Approved Scope & Explicit Non-Goals** (no silent scope expansion).
-5. **Dependencies** (prerequisite tasks, documents, or runtime invariants).
-6. **Deliverables** (exact files, reports, or artifacts).
-7. **Acceptance Criteria & Required Verification** (exact tests, checks, and evidence classification).
-8. **Completion Status Semantics:** Use explicit, non-interchangeable statuses: `IMPLEMENTATION COMPLETE`, `AUTOMATED VERIFICATION PASSED`, `INDEPENDENT REVIEW PASSED`, `DEPLOYMENT VERIFIED`, `RUNTIME VERIFIED`, `OWNER ACCEPTED`, `PHASE COMPLETE`, `OPEN / NOT COMPLETE`, `UNKNOWN`, `BLOCKED`, or `PARTIAL` (never self-approved; never equate implementation, automated tests, or deployment with live `RUNTIME VERIFIED` or `OWNER ACCEPTED`).
+Every Phase specification (`PHASE-0`–`PHASE-6`) and runtime `TaskAssignment` must explicitly define:
+1. **Objective:** Clear, measurable outcome.
+2. **Scope & Non-Goals:** Exact included work and explicit exclusions.
+3. **Dependencies:** Prerequisite Phases or `ODD-*` Owner decisions.
+4. **Deliverables:** Concrete code, schema, test, and documentation artifacts.
+5. **Acceptance Criteria & Security Gates:** Verifiable pass/fail conditions.
+6. **Test Strategy & Exit Criteria:** Required automated + runtime verification before closure.

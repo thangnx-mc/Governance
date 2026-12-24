@@ -1,15 +1,50 @@
-# User Experience Principles
+# Governance — UX & UI Design Principles
 
-**Owner:** Project Owner  
-**Purpose:** Define UX standards for the future Governance Desktop application.  
-**Status:** `AUTHORITATIVE`  
-**Last Updated:** `2026-12-17`
+**Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW & OWNER ACCEPTANCE`  
+**Source of Truth:** [Product Constitution](PRODUCT-CONSTITUTION.md)
 
 ---
 
-1. **Consumer Clarity First:** Present clear workflows, plain-language statuses, and direct controls (ON/OFF toggles, Start/Stop/Approve) rather than raw infrastructure telemetry.
-2. **Progressive Disclosure:** Keep internal logs, PIDs, Named Pipe paths, and protocol diagnostics tucked inside explicit Diagnostics/Advanced views.
-3. **Honest Status Representation:** Never display `READY`, `CONNECTED`, or `COMPLETE` when a component is paused, unverified, or `UNKNOWN`.
-4. **Actionable Error Recovery:** Every failure state must explain what failed and provide a safe, guided recovery action without requiring terminal commands.
-5. **Responsive & Non-Blocking:** Long-running agent or probe operations must never freeze the Desktop UI thread.
-6. **Direct-Launch Modular Workspace (`ADR-007`, `GOV-P1-5`):** The V2 Desktop MVP uses a dark-first visual theme and 7 focused modules (`Dashboard`, `Projects`, `Documents`, `Tasks / Kanban`, `Local Evidence`, `MCP Status`, `Activity`) without a mandatory login screen, while keeping explicit Owner confirmation gates for Task Inbox approval/rejection and Owner SID enrollment.
+## 1. Design Philosophy
+
+Governance delivers a **clean, modern, minimal, chat-centric desktop workspace** inspired by contemporary AI coding applications and IDEs — focused on clarity, high signal-to-noise ratio, and real-time operational visibility.
+
+## 2. Primary Workspace Layout
+
+```text
++----------------------------------------------------------------------------------+
+| [Project / Worktree Switcher]   [Layout: Single | Split | Focus]   [Settings]    |
++--------------------+-------------------------------------+-----------------------+
+|                    |                                     |                       |
+|  SESSION TREE      |  PRIMARY CHAT / ORCHESTRATOR        |  SPLIT VIEW /         |
+|  - Project A       |  - User <-> Orchestrator stream     |  EXECUTOR / INSPECTOR |
+|    - Root Session  |  - Plan & delegation cards          |  - Live Executor      |
+|      - Nested Exec |  - Inline approval prompts          |    session or forked  |
+|      - Forked Br.  |                                     |    branch             |
+|                    |  [Composer: message, @file, /cmd]   |  - Real-time role     |
+|                    +-------------------------------------+    messages & state   |
+|  ACTIVE AGENTS     |  BOTTOM DRAWER (Collapsible)                                |
+|  - Orch: Planning  |  [Terminal]  [Execution Logs]  [Changed Files / Diff]       |
+|  - Exec-1: Testing |  > dotnet test ...  [exit 0 | 2.1s | Cancel]                |
++--------------------+-------------------------------------------------------------+
+```
+
+## 3. Non-Negotiable UX Rules
+
+1. **No Fixed Provider/Model Cards on Primary Chat Screen:**
+   - The main chat view must **never** display static provider or model selection cards, marketing tiles, or configuration forms.
+   - Provider selection, model selection, API keys, runtime paths, role assignments, and permissions belong in **Settings** (or compact contextual popovers/badges when needed).
+2. **Chat-Centric Primary Focus:**
+   - Opening Governance lands directly in the active workspace and chat composer — zero login, zero onboarding wall, zero mandatory startup scan.
+3. **Real Split View (Not Simulated Dual Chat):**
+   - Split View renders live, persisted sessions side by side: e.g., **Orchestrator** on the left and **Executor** (or a forked/nested session) on the right.
+   - Users can follow the exact delegation prompt sent from Orchestrator → Executor, watch Executor's live tool/terminal actions, and see the structured report returned to Orchestrator.
+4. **Progressive Disclosure of Complexity:**
+   - Nested sessions, forked branches, and worktree groups appear cleanly in the left session tree.
+   - Terminal output, file diffs, and execution logs live in collapsible inspector/drawer panels so the conversation remains uncluttered while full runtime detail is one click away.
+5. **Clear Role & Status Indicators:**
+   - Every session clearly shows its role (`Orchestrator`, `Executor`), active provider/adapter badge (subtle, non-intrusive), current state (`IDLE`, `THINKING`, `EXECUTING_TOOL`, `RUNNING_COMMAND`, `WAITING_APPROVAL`, `COMPLETED`, `FAILED`), and elapsed duration.
+6. **Human-in-the-Loop Clarity:**
+   - Pending Owner approvals (e.g., destructive command, outside-policy edit, Mode A MCP request requiring confirmation) render as crisp, inline action cards showing exact scope, command/path, and risk — never buried in modal storms.
+7. **Responsive, Non-Blocking UI:**
+   - All provider I/O, terminal streaming, file diffing, and MCP traffic run asynchronously off the UI thread with bounded scrollback buffers.
