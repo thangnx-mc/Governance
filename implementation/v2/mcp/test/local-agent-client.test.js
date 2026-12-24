@@ -19,6 +19,7 @@ const {
 const { createMcpServiceRunner } = require('../src/mcp-service-runner');
 const { readMcpHealth } = require('../src/mcp-health');
 const { writeJsonAtomic } = require('../../core/src/core-store');
+const { bootstrapLocalAgentToken } = require('../packaging/bootstrap-local-agent-token');
 const { createWorkspaceTracker } = require('../../test-helpers/controlled-workspace');
 
 const workspace = createWorkspaceTracker();
@@ -1345,4 +1346,54 @@ test('13. Reentrancy Scenario G: Normal polling after recovery hitting 429 + per
   assert.equal(counts.inbox, 1);
   agent.stop();
   assert.equal(scheduler.activeCount(), 0);
+});
+
+test('14. Owner Runbook Bootstrap: bootstrapLocalAgentToken() provisions DPAPI+ACL token, verifies without leaking plaintext, and refuses overwrite without force', (t) => {
+  const tmpRoot = workspace.makeTmpDir('bootstrap-tok-', t);
+  const tokenPath = path.join(tmpRoot, 'local-agent-token.dpapi.json');
+  const dpapiOps = {
+    protect: (plain) => `DPAPI:${Buffer.from(plain, 'utf8').toString('base64')}`,
+    unprotect: (cipher) => Buffer.from(cipher.replace(/^DPAPI:/, ''), 'base64').toString('utf8'),
+  };
+  const aclOps = {
+    getPrincipal: () => ({ sid: 'S-1-5-21-TEST-OWNER', account: 'TEST\\Owner' }),
+    applyAndVerify: () => ({ ok: true }),
+    verify: () => ({ ok: true }),
+  };
+
+  assert.throws(
+    () => bootstrapLocalAgentToken({ tokenFilePath: 'relative/path.json', dpapiOps, aclOps }),
+    /INVALID_TOKEN_PATH/
+  );
+
+  const prov = bootstrapLocalAgentToken({ tokenFilePath: tokenPath, dpapiOps, aclOps });
+  assert.equal(prov.ok, true);
+  assert.equal(prov.mode, 'provision');
+  assert.equal(prov.verified, true);
+  assert.match(prov.sha256Hex, /^[a-f0-9]{64}$/);
+  assert.equal('plainToken' in prov, false);
+  assert.equal('token' in prov, false);
+
+  const loaded1 = loadDpapiAgentToken(tokenPath, { dpapiOps, aclOps });
+  const expectedHash1 = crypto.createHash('sha256').update(loaded1, 'utf8').digest('hex');
+  assert.equal(prov.sha256Hex, expectedHash1);
+  assert.ok(!fs.readFileSync(tokenPath, 'utf8').includes(loaded1), 'Disk envelope must never contain plaintext token');
+
+  // Refuses overwrite without force
+  assert.throws(
+    () => bootstrapLocalAgentToken({ tokenFilePath: tokenPath, dpapiOps, aclOps }),
+    /TOKEN_FILE_EXISTS/
+  );
+
+  // verifyOnly returns same hash without rotating token
+  const verified = bootstrapLocalAgentToken({ tokenFilePath: tokenPath, verifyOnly: true, dpapiOps, aclOps });
+  assert.equal(verified.ok, true);
+  assert.equal(verified.mode, 'verify');
+  assert.equal(verified.sha256Hex, prov.sha256Hex);
+
+  // force: true rotates token cleanly
+  const rotated = bootstrapLocalAgentToken({ tokenFilePath: tokenPath, force: true, dpapiOps, aclOps });
+  assert.equal(rotated.ok, true);
+  assert.equal(rotated.mode, 'provision');
+  assert.notEqual(rotated.sha256Hex, prov.sha256Hex);
 });
