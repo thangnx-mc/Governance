@@ -80,7 +80,7 @@ export class ValidationProfileRegistry {
 export function runBoundedValidationProfile(
   registry: ValidationProfileRegistry,
   profileId: string,
-  options?: { _testFailMode?: 'CREATE_FAILED' | 'ASSIGN_FAILED' },
+  options?: { _testFailMode?: 'CREATE_FAILED' | 'SET_INFO_FAILED' | 'ASSIGN_FAILED' },
 ): JobRunResult {
   const manifest = registry.resolveAndVerify(profileId);
   const sanitizedEnv: Record<string, string> = {};
@@ -133,13 +133,17 @@ export function runBoundedValidationProfile(
         public UIntPtr PeakProcessMemoryUsed;
         public UIntPtr PeakJobMemoryUsed;
       }
-      public static IntPtr CreateKillOnCloseJob() {
+      public static IntPtr CreateKillOnCloseJob(bool simulateSetInfoFailure) {
         IntPtr h = CreateJobObject(IntPtr.Zero, null);
         if (h == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
         info.BasicLimitInformation.LimitFlags = 0x00002000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
-        if (!SetInformationJobObject(h, 9, ref info, (uint)size)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (simulateSetInfoFailure || !SetInformationJobObject(h, 9, ref info, (uint)size)) {
+          int err = simulateSetInfoFailure ? 5 : Marshal.GetLastWin32Error();
+          bool closed = CloseHandle(h);
+          throw new InvalidOperationException("JOB_OBJECT_SET_INFO_FAILED: err=" + err + " HANDLE_CLOSED=" + closed);
+        }
         return h;
       }
     }
@@ -152,7 +156,8 @@ export function runBoundedValidationProfile(
       if ($cfg.testFailMode -eq 'CREATE_FAILED') {
         throw 'JOB_OBJECT_CREATE_FAILED: simulated creation failure'
       }
-      $job = [GovJobRunner]::CreateKillOnCloseJob()
+      $simSetInfo = ($cfg.testFailMode -eq 'SET_INFO_FAILED')
+      $job = [GovJobRunner]::CreateKillOnCloseJob($simSetInfo)
       if ($job -eq [IntPtr]::Zero) {
         throw 'JOB_OBJECT_CREATE_FAILED: null handle'
       }
@@ -189,7 +194,9 @@ export function runBoundedValidationProfile(
       if (-not $exited) {
         $timedOut = $true
         if (-not [GovJobRunner]::TerminateJobObject($job, 124)) {
+          $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
           try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+          throw "JOB_OBJECT_TERMINATE_FAILED: Win32 error $err"
         }
         $proc.WaitForExit(2000) | Out-Null
       }
@@ -213,7 +220,9 @@ export function runBoundedValidationProfile(
         try { $proc.Dispose() } catch {}
       }
       if ($job -ne [IntPtr]::Zero) {
-        [void][GovJobRunner]::CloseHandle($job)
+        if (-not [GovJobRunner]::CloseHandle($job)) {
+          throw 'JOB_OBJECT_CLOSE_HANDLE_FAILED'
+        }
       }
     }
   `;

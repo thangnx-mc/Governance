@@ -89,6 +89,12 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     /JOB_OBJECT_CREATE_FAILED/,
   );
 
+  // Fail-closed Win32 SetInformationJobObject failure closes newly created handle
+  assert.throws(
+    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'SET_INFO_FAILED' }),
+    (err: Error) => /JOB_OBJECT_SET_INFO_FAILED/.test(err.message) && /HANDLE_CLOSED=True/.test(err.message),
+  );
+
   // Fail-closed Win32 Job Object assignment failure terminates child and does not leave marker file
   const markerPath = path.join(dir, 'should-not-exist.txt');
   const fs = await import('node:fs');

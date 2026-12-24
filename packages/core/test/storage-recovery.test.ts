@@ -7,7 +7,10 @@ import { pathToFileURL } from 'node:url';
 import {
   FileOwnershipLockManager,
   GovernanceCoreHost,
+  defaultLivenessProbe,
   resetSessionToGlobalDefault,
+  type ProcessLivenessState,
+  type SessionLivenessState,
 } from '../src/index.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
@@ -184,11 +187,11 @@ test('ODD-05 File Ownership Lock: atomic, active-owner protected, non-timeout-al
     createdAtUtc: '2026-12-25T00:00:00.000Z',
   });
 
-  let pidAlive = true;
-  let sessionTerminal = false;
+  let procState: ProcessLivenessState = 'ALIVE';
+  let sessState: SessionLivenessState = 'ACTIVE';
   const lockMgr = new FileOwnershipLockManager(host.storage, {
-    isProcessAlive: () => pidAlive,
-    isSessionTerminal: () => sessionTerminal,
+    getProcessLiveness: () => procState,
+    getSessionLiveness: () => sessState,
   });
 
   const target = path.join(wsRoot, 'src', 'index.ts');
@@ -229,8 +232,8 @@ test('ODD-05 File Ownership Lock: atomic, active-owner protected, non-timeout-al
   assert.match(timeoutOnly.reason, /TIMEOUT_ALONE_INSUFFICIENT/);
 
   // Corroborated crash (dead PID / terminal session) recovers lock while preserving uncommitted changes
-  pidAlive = false;
-  sessionTerminal = true;
+  procState = 'DEAD';
+  sessState = 'TERMINAL';
   const crashed = lockMgr.recoverStaleLock({
     workspaceId: 'ws-1',
     canonicalPath: target,
@@ -238,6 +241,76 @@ test('ODD-05 File Ownership Lock: atomic, active-owner protected, non-timeout-al
   });
   assert.equal(crashed.recovered, true);
   assert.equal(crashed.uncommittedChangesPreserved, true);
+
+  host.shutdown();
+});
+
+test('ODD-05 File Ownership Lock: P1.1 safe stale-lock recovery matrix (missing session, live/dead PID, unknown liveness)', (t) => {
+  const dir = createIsolatedTestDir(t, 'lock-liveness-matrix');
+  const wsRoot = path.join(dir, 'repo');
+  fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
+  const host = new GovernanceCoreHost(path.join(dir, 'data'));
+
+  host.storage.registerWorkspace({
+    workspaceId: 'ws-1',
+    name: 'TestRepo',
+    canonicalRootPath: wsRoot,
+    allowedReadRoots: ['.'],
+    allowedDocRoots: ['docs'],
+    defaultWorktreeRoot: path.join(dir, 'worktrees'),
+    activePolicyProfileId: 'default',
+    createdAtUtc: '2026-12-25T00:00:00.000Z',
+  });
+
+  // Verify defaultLivenessProbe returns UNKNOWN (never TERMINAL) for a missing session
+  const probe = defaultLivenessProbe(host.storage);
+  assert.equal(probe.getSessionLiveness('non-existent-session'), 'UNKNOWN');
+  assert.equal(probe.getProcessLiveness(null), 'UNKNOWN');
+
+  // Helper to acquire a lock on a distinct file and test recovery under explicit liveness states
+  const testCase = (
+    fileName: string,
+    procState: ProcessLivenessState,
+    sessState: SessionLivenessState,
+    expectRecovered: boolean,
+    expectedReasonPattern: RegExp,
+  ) => {
+    const mgr = new FileOwnershipLockManager(host.storage, {
+      getProcessLiveness: () => procState,
+      getSessionLiveness: () => sessState,
+    });
+    const acq = mgr.acquire({
+      workspaceId: 'ws-1',
+      canonicalPath: `src/${fileName}`,
+      agentId: 'agent-1',
+      sessionId: 'sess-missing-or-test',
+      ownerPid: procState === 'UNKNOWN' ? null : 424242,
+      leaseMs: 1000,
+      nowUtc: '2026-12-25T00:00:00.000Z',
+    });
+    assert.equal(acq.acquired, true);
+
+    const rec = mgr.recoverStaleLock({
+      workspaceId: 'ws-1',
+      canonicalPath: `src/${fileName}`,
+      nowMs: Date.parse('2026-12-25T01:00:00.000Z'),
+    });
+    assert.equal(rec.recovered, expectRecovered, `${fileName}: expected recovered=${expectRecovered}, got ${rec.reason}`);
+    assert.match(rec.reason, expectedReasonPattern);
+    assert.equal(rec.uncommittedChangesPreserved, true);
+  };
+
+  // 1. Missing session (UNKNOWN) + live PID (ALIVE) -> recovery rejected
+  testCase('c1.ts', 'ALIVE', 'UNKNOWN', false, /TIMEOUT_ALONE_INSUFFICIENT/);
+  // 2. Missing session (UNKNOWN) + dead PID (DEAD) -> recovered (dead owner corroborated)
+  testCase('c2.ts', 'DEAD', 'UNKNOWN', true, /OWNER_PROCESS_DEAD_CORROBORATED/);
+  // 3. Terminal session (TERMINAL) + live PID (ALIVE) -> recovered (terminal session corroborated)
+  testCase('c3.ts', 'ALIVE', 'TERMINAL', true, /SESSION_TERMINAL_CORROBORATED/);
+  // 4. Active session (ACTIVE) + dead PID (DEAD) -> recovered (dead owner corroborated)
+  testCase('c4.ts', 'DEAD', 'ACTIVE', true, /OWNER_PROCESS_DEAD_CORROBORATED/);
+  // 5. Unknown liveness (UNKNOWN + UNKNOWN, and ACTIVE + UNKNOWN) -> fail closed
+  testCase('c5a.ts', 'UNKNOWN', 'UNKNOWN', false, /UNKNOWN_LIVENESS_FAIL_CLOSED/);
+  testCase('c5b.ts', 'UNKNOWN', 'ACTIVE', false, /UNKNOWN_LIVENESS_FAIL_CLOSED/);
 
   host.shutdown();
 });

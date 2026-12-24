@@ -19,24 +19,35 @@ export interface AcquireLockResult {
   reason: string;
 }
 
+export type SessionLivenessState = 'ACTIVE' | 'TERMINAL' | 'UNKNOWN';
+export type ProcessLivenessState = 'ALIVE' | 'DEAD' | 'UNKNOWN';
+
 export interface LivenessProbe {
-  isProcessAlive(pid: number): boolean;
-  isSessionTerminal(sessionId: string): boolean;
+  getProcessLiveness(pid: number | null): ProcessLivenessState;
+  getSessionLiveness(sessionId: string): SessionLivenessState;
 }
 
 export const defaultLivenessProbe = (storage: GovernanceStorage): LivenessProbe => ({
-  isProcessAlive(pid: number): boolean {
+  getProcessLiveness(pid: number | null): ProcessLivenessState {
+    if (pid === null) return 'UNKNOWN';
     try {
       process.kill(pid, 0);
-      return true;
+      return 'ALIVE';
     } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'EPERM';
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EPERM') return 'ALIVE';
+      if (code === 'ESRCH') return 'DEAD';
+      return 'UNKNOWN';
     }
   },
-  isSessionTerminal(sessionId: string): boolean {
+  getSessionLiveness(sessionId: string): SessionLivenessState {
     const sess = storage.getSession(sessionId);
-    if (!sess) return true;
-    return ['COMPLETED', 'FAILED', 'CANCELLED', 'ARCHIVED', 'INTERRUPTED_BY_CRASH'].includes(sess.state);
+    // Missing session record MUST return UNKNOWN, never TERMINAL.
+    if (!sess) return 'UNKNOWN';
+    if (['COMPLETED', 'FAILED', 'CANCELLED', 'ARCHIVED', 'INTERRUPTED_BY_CRASH'].includes(sess.state)) {
+      return 'TERMINAL';
+    }
+    return 'ACTIVE';
   },
 });
 
@@ -189,16 +200,34 @@ export class FileOwnershipLockManager {
 
       const heartbeatMs = Date.parse(existing.heartbeatAtUtc);
       const leaseExpired = nowMs - heartbeatMs > existing.leaseMs;
-      const pidDead = existing.ownerPid !== null ? !this.liveness.isProcessAlive(existing.ownerPid) : false;
-      const sessionTerminal = this.liveness.isSessionTerminal(existing.sessionId);
-      const corroboratedCrash = pidDead || sessionTerminal;
-
-      // Never use timeout alone as proof that a lock is stale.
-      if (!leaseExpired || !corroboratedCrash) {
+      if (!leaseExpired) {
         this.storage.db.exec('ROLLBACK;');
         return {
           recovered: false,
-          reason: leaseExpired ? 'TIMEOUT_ALONE_INSUFFICIENT_OWNER_STILL_LIVE' : 'LEASE_NOT_EXPIRED',
+          reason: 'LEASE_NOT_EXPIRED',
+          uncommittedChangesPreserved: true,
+        };
+      }
+
+      const procState = this.liveness.getProcessLiveness(existing.ownerPid);
+      const sessState = this.liveness.getSessionLiveness(existing.sessionId);
+
+      // Never use timeout alone; never recover when session is UNKNOWN and owner is ALIVE;
+      // fail closed when both process and session liveness are UNKNOWN (or ACTIVE + UNKNOWN).
+      let recoverReason: string | null = null;
+      if (sessState === 'TERMINAL') {
+        recoverReason = 'SESSION_TERMINAL_CORROBORATED';
+      } else if (procState === 'DEAD') {
+        recoverReason = 'OWNER_PROCESS_DEAD_CORROBORATED';
+      } else {
+        this.storage.db.exec('ROLLBACK;');
+        const reason =
+          procState === 'ALIVE'
+            ? 'TIMEOUT_ALONE_INSUFFICIENT_OWNER_STILL_LIVE'
+            : 'UNKNOWN_LIVENESS_FAIL_CLOSED';
+        return {
+          recovered: false,
+          reason,
           uncommittedChangesPreserved: true,
         };
       }
@@ -212,7 +241,7 @@ export class FileOwnershipLockManager {
 
       return {
         recovered: true,
-        reason: 'CORROBORATED_CRASH_RECOVERED_CHANGES_PRESERVED',
+        reason: `${recoverReason}_CHANGES_PRESERVED`,
         uncommittedChangesPreserved: true,
       };
     } catch (err) {
