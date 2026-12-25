@@ -1861,7 +1861,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     };
     registry.registerApprovedManifest({ ...p118Base, manifestHash: computeManifestHash(p118Base) });
 
-    for (const mode of ['START_STDOUT_INIT_FAILED', 'START_STDERR_INIT_FAILED', 'START_PIPE_CLOSE_FAILED'] as const) {
+    for (const mode of ['START_STDOUT_INIT_FAILED', 'START_STDERR_INIT_FAILED'] as const) {
       let pid118 = 0;
       assert.throws(
         () =>
@@ -1871,7 +1871,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
           }),
         (err: Error) => {
           const msg = err.message.replace(/\s+/g, ' ');
-          const m = /START_INIT_CLEANUP_CONFIRMED\(pid=(\d+), procDead=True, handlesClosed=True\)/.exec(msg);
+          const m = /START_INIT_CLEANUP_CONFIRMED\(pid=(\d+), procDead=True, procHandlesConfirmed=True, pipeHandlesConfirmed=True, streamsConfirmed=True/.exec(msg);
           if (m) pid118 = Number(m[1]);
           return Boolean(m) && msg.includes(mode);
         },
@@ -1934,6 +1934,159 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     sup.trackPid(p118dPid);
   });
   assert.equal(isPidAlive(p118dPid), false);
+
+  // 6j. P1.19 Pipe Handle & Managed Stream Ownership and Cleanup Integrity
+  await withProcessSupervisor(t, async (sup) => {
+    // P1.19a Each parent-side pipe handle close fails -> FATAL_START_INIT_CLEANUP_FAILED, pipeHandlesConfirmed=False, exact unresolved handle
+    for (const [mode, handleName] of [
+      ['START_PIPE_CLOSE_FAILED_IN_READ', 'hInRead'],
+      ['START_PIPE_CLOSE_FAILED_IN_WRITE', 'hInWrite'],
+      ['START_PIPE_CLOSE_FAILED_OUT_WRITE', 'hOutWrite'],
+      ['START_PIPE_CLOSE_FAILED_ERR_WRITE', 'hErrWrite'],
+    ] as const) {
+      let pid119a = 0;
+      assert.throws(
+        () =>
+          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+            failMode: mode,
+            pidLogPath: sup.runnerPidLogPath,
+          }),
+        (err: Error) => {
+          const msg = err.message.replace(/\s+/g, ' ');
+          const m = /FATAL_START_INIT_CLEANUP_FAILED\(pid=(\d+), termOk=True, waitOk=True, osAlive=False, procDead=True, procHandlesConfirmed=True, pipeHandlesConfirmed=False, streamsConfirmed=True,/.exec(msg);
+          if (m) pid119a = Number(m[1]);
+          return (
+            Boolean(m) &&
+            /START_PIPE_CLOSE_FAILED/.test(msg) &&
+            !/START_INIT_CLEANUP_CONFIRMED/.test(msg) &&
+            msg.includes(`${handleName}(err=6, retryErr=6, retryFailed=True)`)
+          );
+        },
+      );
+      assert.ok(pid119a > 0);
+      assert.equal(isPidAlive(pid119a), false);
+    }
+
+    // P1.19b Stdout/stderr read handle close fails -> FATAL_START_INIT_CLEANUP_FAILED, pipeHandlesConfirmed=False
+    for (const [mode, handleName] of [
+      ['START_PIPE_CLOSE_FAILED_OUT_READ', 'hOutRead'],
+      ['START_PIPE_CLOSE_FAILED_ERR_READ', 'hErrRead'],
+    ] as const) {
+      let pid119b = 0;
+      assert.throws(
+        () =>
+          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+            failMode: mode,
+            pidLogPath: sup.runnerPidLogPath,
+          }),
+        (err: Error) => {
+          const msg = err.message.replace(/\s+/g, ' ');
+          const m = /FATAL_START_INIT_CLEANUP_FAILED\(pid=(\d+), termOk=True, waitOk=True, osAlive=False, procDead=True, procHandlesConfirmed=True, pipeHandlesConfirmed=False, streamsConfirmed=True,/.exec(msg);
+          if (m) pid119b = Number(m[1]);
+          return (
+            Boolean(m) &&
+            /START_STDOUT_INIT_FAILED/.test(msg) &&
+            !/START_INIT_CLEANUP_CONFIRMED/.test(msg) &&
+            msg.includes(`${handleName}(err=6, retryErr=6, retryFailed=True)`)
+          );
+        },
+      );
+      assert.ok(pid119b > 0);
+      assert.equal(isPidAlive(pid119b), false);
+    }
+
+    // P1.19c SafeFileHandle.Dispose() failure and StreamReader.Dispose() failure -> streamsConfirmed=False
+    for (const [mode, expectedDiag] of [
+      ['START_SAFEHANDLE_DISPOSE_FAILED', 'STDOUT_SAFEHANDLE_DISPOSE(SIMULATED_STDOUT_SAFEHANDLE_DISPOSE_FAILED)'],
+      ['START_STREAM_DISPOSE_FAILED', 'STDOUT_STREAM_DISPOSE(SIMULATED_STDOUT_STREAM_DISPOSE_FAILED)'],
+    ] as const) {
+      let pid119c = 0;
+      assert.throws(
+        () =>
+          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+            failMode: mode,
+            pidLogPath: sup.runnerPidLogPath,
+          }),
+        (err: Error) => {
+          const msg = err.message.replace(/\s+/g, ' ');
+          const m = /FATAL_START_INIT_CLEANUP_FAILED\(pid=(\d+), termOk=True, waitOk=True, osAlive=False, procDead=True, procHandlesConfirmed=True, pipeHandlesConfirmed=True, streamsConfirmed=False,/.exec(msg);
+          if (m) pid119c = Number(m[1]);
+          return (
+            Boolean(m) &&
+            !/START_INIT_CLEANUP_CONFIRMED/.test(msg) &&
+            msg.includes(expectedDiag)
+          );
+        },
+      );
+      assert.ok(pid119c > 0);
+      assert.equal(isPidAlive(pid119c), false);
+    }
+
+    // P1.19d Multiple simultaneous cleanup failures (hProcess + hOutRead + hErrRead) -> all preserved
+    let pid119d = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          failMode: 'START_MULTI_CLEANUP_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const m = /FATAL_START_INIT_CLEANUP_FAILED\(pid=(\d+), termOk=True, waitOk=True, osAlive=False, procDead=True, procHandlesConfirmed=False, pipeHandlesConfirmed=False, streamsConfirmed=True,/.exec(msg);
+        if (m) pid119d = Number(m[1]);
+        return (
+          Boolean(m) &&
+          /START_STDOUT_INIT_FAILED/.test(msg) &&
+          !/START_INIT_CLEANUP_CONFIRMED/.test(msg) &&
+          /hProcess\(err=6\)/.test(msg) &&
+          /hOutRead\(err=6, retryErr=6, retryFailed=True\)/.test(msg) &&
+          /hErrRead\(err=6, retryErr=6, retryFailed=True\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(pid119d > 0);
+    assert.equal(isPidAlive(pid119d), false);
+
+    // P1.19e Cleanup retry success vs retry failure
+    let pid119eOk = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          failMode: 'START_PIPE_RETRY_SUCCESS',
+          pidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const m = /START_INIT_CLEANUP_CONFIRMED\(pid=(\d+), procDead=True, procHandlesConfirmed=True, pipeHandlesConfirmed=True, streamsConfirmed=True,/.exec(msg);
+        if (m) pid119eOk = Number(m[1]);
+        return Boolean(m) && /START_STDOUT_INIT_FAILED/.test(msg) && /hInWrite\(retryOk\)/.test(msg);
+      },
+    );
+    assert.ok(pid119eOk > 0);
+    assert.equal(isPidAlive(pid119eOk), false);
+
+    let pid119eFail = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          failMode: 'START_PIPE_RETRY_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const m = /FATAL_START_INIT_CLEANUP_FAILED\(pid=(\d+), termOk=True, waitOk=True, osAlive=False, procDead=True, procHandlesConfirmed=True, pipeHandlesConfirmed=False, streamsConfirmed=True,/.exec(msg);
+        if (m) pid119eFail = Number(m[1]);
+        return (
+          Boolean(m) &&
+          /START_PIPE_CLOSE_FAILED/.test(msg) &&
+          !/START_INIT_CLEANUP_CONFIRMED/.test(msg) &&
+          /hInWrite\(err=6, retryErr=6, retryFailed=True\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(pid119eFail > 0);
+    assert.equal(isPidAlive(pid119eFail), false);
+  });
 
   // 7. P1.9 Deliberate assertion-failure cleanup tests for runner-created processes (no error-message PID parsing)
   // 7a. Runner-created parent + descendant

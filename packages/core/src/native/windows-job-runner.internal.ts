@@ -13,6 +13,17 @@ export type JobRunnerTestFailMode =
   | 'START_STDOUT_INIT_FAILED'
   | 'START_STDERR_INIT_FAILED'
   | 'START_PIPE_CLOSE_FAILED'
+  | 'START_PIPE_CLOSE_FAILED_IN_READ'
+  | 'START_PIPE_CLOSE_FAILED_IN_WRITE'
+  | 'START_PIPE_CLOSE_FAILED_OUT_WRITE'
+  | 'START_PIPE_CLOSE_FAILED_ERR_WRITE'
+  | 'START_PIPE_CLOSE_FAILED_OUT_READ'
+  | 'START_PIPE_CLOSE_FAILED_ERR_READ'
+  | 'START_PIPE_RETRY_SUCCESS'
+  | 'START_PIPE_RETRY_FAILED'
+  | 'START_SAFEHANDLE_DISPOSE_FAILED'
+  | 'START_STREAM_DISPOSE_FAILED'
+  | 'START_MULTI_CLEANUP_FAILED'
   | 'START_CLEANUP_TERM_FAILED'
   | 'START_CLEANUP_PROC_CLOSE_FAILED'
   | 'START_CLEANUP_THREAD_CLOSE_FAILED'
@@ -287,6 +298,74 @@ export function executeBoundedValidationProfileInternal(
         }
       }
 
+      private static bool ShouldSimulatePipePersistentFail(string name, string failMode) {
+        if (string.IsNullOrEmpty(failMode)) return false;
+        if (failMode == "START_PIPE_CLOSE_FAILED" && name == "hInWrite") return true;
+        if (failMode == "START_PIPE_CLOSE_FAILED_IN_READ" && name == "hInRead") return true;
+        if (failMode == "START_PIPE_CLOSE_FAILED_IN_WRITE" && name == "hInWrite") return true;
+        if (failMode == "START_PIPE_CLOSE_FAILED_OUT_WRITE" && name == "hOutWrite") return true;
+        if (failMode == "START_PIPE_CLOSE_FAILED_ERR_WRITE" && name == "hErrWrite") return true;
+        if (failMode == "START_PIPE_CLOSE_FAILED_OUT_READ" && name == "hOutRead") return true;
+        if (failMode == "START_PIPE_CLOSE_FAILED_ERR_READ" && name == "hErrRead") return true;
+        if (failMode == "START_PIPE_RETRY_FAILED" && name == "hInWrite") return true;
+        if (failMode == "START_MULTI_CLEANUP_FAILED" && (name == "hOutRead" || name == "hErrRead")) return true;
+        return false;
+      }
+
+      private static bool CloseOwnedPipeWithRetry(ref IntPtr handle, string name, string failMode, List<string> released, List<string> unresolved) {
+        if (handle == IntPtr.Zero) return true;
+        bool simPersist = ShouldSimulatePipePersistentFail(name, failMode);
+        bool simTransient = (failMode == "START_PIPE_RETRY_SUCCESS" && name == "hInWrite");
+
+        bool ok1 = false;
+        int err1 = 0;
+        if (simPersist || simTransient) {
+          ok1 = false;
+          err1 = 6;
+        } else {
+          ok1 = CloseHandle(handle);
+          err1 = ok1 ? 0 : Marshal.GetLastWin32Error();
+        }
+        if (ok1) {
+          handle = IntPtr.Zero;
+          released.Add(name);
+          return true;
+        }
+
+        // Bounded 1-time retry on preserved handle reference
+        bool ok2 = false;
+        int err2 = 0;
+        if (simPersist) {
+          ok2 = false;
+          err2 = 6;
+        } else {
+          ok2 = CloseHandle(handle);
+          err2 = ok2 ? 0 : Marshal.GetLastWin32Error();
+        }
+        if (ok2) {
+          handle = IntPtr.Zero;
+          released.Add(name + "(retryOk)");
+          return true;
+        }
+
+        unresolved.Add(name + "(err=" + err1 + ", retryErr=" + err2 + ", retryFailed=True)");
+        return false;
+      }
+
+      private static void DisposeStreamResource(IDisposable res, string name, bool simFail, List<string> released, List<string> unresolved, ref int failCount) {
+        if (res == null) return;
+        try {
+          res.Dispose();
+          if (simFail) {
+            throw new InvalidOperationException("SIMULATED_" + name + "_FAILED");
+          }
+          released.Add(name);
+        } catch (Exception ex) {
+          failCount++;
+          unresolved.Add(name + "(" + ex.Message + ")");
+        }
+      }
+
       public static GovSuspendedProcess StartSuspended(string executable, string argumentsLine, string cwd, IDictionary envDict, string startFailMode, string pidLogPath) {
         if (startFailMode == "CREATE_PROCESS_FAILED") {
           throw new InvalidOperationException("CREATE_PROCESS_FAILED: err=5");
@@ -307,10 +386,15 @@ export function executeBoundedValidationProfileInternal(
         IntPtr hThread = IntPtr.Zero;
         int childPid = 0;
         bool transferred = false;
+        bool ranCatchCleanup = false;
         SafeFileHandle safeOut = null;
         SafeFileHandle safeErr = null;
+        FileStream outStream = null;
+        FileStream errStream = null;
         StreamReader outReader = null;
         StreamReader errReader = null;
+        var released = new List<string>();
+        var unresolved = new List<string>();
 
         try {
           if (!CreatePipe(out hInRead, out hInWrite, ref sa, 0)) throw new InvalidOperationException("CREATE_PIPE_IN_FAILED: err=" + Marshal.GetLastWin32Error());
@@ -382,46 +466,44 @@ export function executeBoundedValidationProfileInternal(
             } catch {}
           }
 
-          var pipeErrs = new List<string>();
-          if (hInRead != IntPtr.Zero) {
-            bool ok = CloseHandle(hInRead); int e = ok ? 0 : Marshal.GetLastWin32Error(); hInRead = IntPtr.Zero;
-            if (!ok) pipeErrs.Add("hInRead(err=" + e + ")");
-          }
-          if (hInWrite != IntPtr.Zero) {
-            bool ok = CloseHandle(hInWrite); int e = ok ? 0 : Marshal.GetLastWin32Error(); hInWrite = IntPtr.Zero;
-            if (startFailMode == "START_PIPE_CLOSE_FAILED") pipeErrs.Add("hInWrite(err=6)");
-            else if (!ok) pipeErrs.Add("hInWrite(err=" + e + ")");
-          }
-          if (hOutWrite != IntPtr.Zero) {
-            bool ok = CloseHandle(hOutWrite); int e = ok ? 0 : Marshal.GetLastWin32Error(); hOutWrite = IntPtr.Zero;
-            if (!ok) pipeErrs.Add("hOutWrite(err=" + e + ")");
-          }
-          if (hErrWrite != IntPtr.Zero) {
-            bool ok = CloseHandle(hErrWrite); int e = ok ? 0 : Marshal.GetLastWin32Error(); hErrWrite = IntPtr.Zero;
-            if (!ok) pipeErrs.Add("hErrWrite(err=" + e + ")");
-          }
-          if (pipeErrs.Count > 0) {
-            throw new InvalidOperationException("START_PIPE_CLOSE_FAILED(" + string.Join(", ", pipeErrs.ToArray()) + ")");
+          bool pInR = CloseOwnedPipeWithRetry(ref hInRead, "hInRead", startFailMode, released, unresolved);
+          bool pInW = CloseOwnedPipeWithRetry(ref hInWrite, "hInWrite", startFailMode, released, unresolved);
+          bool pOutW = CloseOwnedPipeWithRetry(ref hOutWrite, "hOutWrite", startFailMode, released, unresolved);
+          bool pErrW = CloseOwnedPipeWithRetry(ref hErrWrite, "hErrWrite", startFailMode, released, unresolved);
+          if (!(pInR && pInW && pOutW && pErrW)) {
+            throw new InvalidOperationException("START_PIPE_CLOSE_FAILED(" + string.Join("; ", unresolved.ToArray()) + ")");
           }
 
           if (startFailMode == "START_STDOUT_INIT_FAILED" ||
+              startFailMode == "START_PIPE_CLOSE_FAILED_OUT_READ" ||
+              startFailMode == "START_PIPE_CLOSE_FAILED_ERR_READ" ||
+              startFailMode == "START_PIPE_RETRY_SUCCESS" ||
+              startFailMode == "START_MULTI_CLEANUP_FAILED" ||
               startFailMode == "START_CLEANUP_TERM_FAILED" ||
               startFailMode == "START_CLEANUP_PROC_CLOSE_FAILED" ||
               startFailMode == "START_CLEANUP_THREAD_CLOSE_FAILED") {
             throw new InvalidOperationException("START_STDOUT_INIT_FAILED");
           }
+
           safeOut = new SafeFileHandle(hOutRead, true);
           hOutRead = IntPtr.Zero;
-          outReader = new StreamReader(new FileStream(safeOut, FileAccess.Read, 4096, false), Encoding.UTF8);
+          if (startFailMode == "START_SAFEHANDLE_DISPOSE_FAILED") {
+            throw new InvalidOperationException("START_STDOUT_INIT_FAILED");
+          }
+          outStream = new FileStream(safeOut, FileAccess.Read, 4096, false);
           safeOut = null;
+          outReader = new StreamReader(outStream, Encoding.UTF8);
+          outStream = null;
 
-          if (startFailMode == "START_STDERR_INIT_FAILED") {
+          if (startFailMode == "START_STDERR_INIT_FAILED" || startFailMode == "START_STREAM_DISPOSE_FAILED") {
             throw new InvalidOperationException("START_STDERR_INIT_FAILED");
           }
           safeErr = new SafeFileHandle(hErrRead, true);
           hErrRead = IntPtr.Zero;
-          errReader = new StreamReader(new FileStream(safeErr, FileAccess.Read, 4096, false), Encoding.UTF8);
+          errStream = new FileStream(safeErr, FileAccess.Read, 4096, false);
           safeErr = null;
+          errReader = new StreamReader(errStream, Encoding.UTF8);
+          errStream = null;
 
           var proc = new GovSuspendedProcess();
           proc.ProcessHandle = hProcess;
@@ -437,6 +519,7 @@ export function executeBoundedValidationProfileInternal(
           return proc;
         } catch (Exception initEx) {
           if (!transferred && hProcess != IntPtr.Zero) {
+            ranCatchCleanup = true;
             bool termOk = false;
             int termErr = 0;
             if (startFailMode == "START_CLEANUP_TERM_FAILED") {
@@ -447,13 +530,14 @@ export function executeBoundedValidationProfileInternal(
             }
             bool waitOk = (WaitForSingleObject(hProcess, 2000) == 0);
             bool osAlive = IsOsPidAlive(childPid);
+            bool procDead = (termOk && waitOk && !osAlive);
 
-            bool threadClosed = true;
             var cleanupErrs = new List<string>();
             if (!termOk) cleanupErrs.Add("TERM_FAILED(err=" + termErr + ")");
             if (!waitOk) cleanupErrs.Add("WAIT_TIMED_OUT");
             if (osAlive) cleanupErrs.Add("OS_PID_STILL_ALIVE");
 
+            bool threadClosed = true;
             if (hThread != IntPtr.Zero) {
               bool realTClosed = CloseHandle(hThread);
               int tErr = realTClosed ? 0 : Marshal.GetLastWin32Error();
@@ -461,9 +545,13 @@ export function executeBoundedValidationProfileInternal(
               if (startFailMode == "START_CLEANUP_THREAD_CLOSE_FAILED") {
                 threadClosed = false;
                 cleanupErrs.Add("THREAD_CLOSE_HANDLE_FAILED(err=6)");
+                unresolved.Add("hThread(err=6)");
               } else if (!realTClosed) {
                 threadClosed = false;
                 cleanupErrs.Add("THREAD_CLOSE_HANDLE_FAILED(err=" + tErr + ")");
+                unresolved.Add("hThread(err=" + tErr + ")");
+              } else {
+                released.Add("hThread");
               }
             }
 
@@ -471,19 +559,63 @@ export function executeBoundedValidationProfileInternal(
             bool realPClosed = CloseHandle(hProcess);
             int pErr = realPClosed ? 0 : Marshal.GetLastWin32Error();
             hProcess = IntPtr.Zero;
-            if (startFailMode == "START_CLEANUP_PROC_CLOSE_FAILED") {
+            if (startFailMode == "START_CLEANUP_PROC_CLOSE_FAILED" || startFailMode == "START_MULTI_CLEANUP_FAILED") {
               procClosed = false;
               cleanupErrs.Add("PROCESS_HANDLE_CLOSE_FAILED(err=6)");
+              unresolved.Add("hProcess(err=6)");
             } else if (!realPClosed) {
               procClosed = false;
               cleanupErrs.Add("PROCESS_HANDLE_CLOSE_FAILED(err=" + pErr + ")");
-            }
-
-            string diag;
-            if (termOk && waitOk && !osAlive && threadClosed && procClosed) {
-              diag = "START_INIT_CLEANUP_CONFIRMED(pid=" + childPid + ", procDead=True, handlesClosed=True)";
+              unresolved.Add("hProcess(err=" + pErr + ")");
             } else {
-              diag = "FATAL_START_INIT_CLEANUP_FAILED(pid=" + childPid + ", termOk=" + termOk + ", waitOk=" + waitOk + ", osAlive=" + osAlive + ", threadClosed=" + threadClosed + ", procClosed=" + procClosed + ", errors=" + string.Join("; ", cleanupErrs.ToArray()) + ")";
+              released.Add("hProcess");
+            }
+            bool procHandlesConfirmed = (threadClosed && procClosed);
+
+            // Clean up any owned managed stream layer without double-close
+            int streamFails = 0;
+            bool simSafeFail = (startFailMode == "START_SAFEHANDLE_DISPOSE_FAILED");
+            bool simStreamFail = (startFailMode == "START_STREAM_DISPOSE_FAILED");
+            if (outReader != null) {
+              DisposeStreamResource(outReader, "STDOUT_STREAM_DISPOSE", simStreamFail, released, unresolved, ref streamFails);
+              outReader = null;
+            } else if (outStream != null) {
+              DisposeStreamResource(outStream, "STDOUT_FILESTREAM_DISPOSE", false, released, unresolved, ref streamFails);
+              outStream = null;
+            } else if (safeOut != null) {
+              DisposeStreamResource(safeOut, "STDOUT_SAFEHANDLE_DISPOSE", simSafeFail, released, unresolved, ref streamFails);
+              safeOut = null;
+            }
+            if (errReader != null) {
+              DisposeStreamResource(errReader, "STDERR_STREAM_DISPOSE", false, released, unresolved, ref streamFails);
+              errReader = null;
+            } else if (errStream != null) {
+              DisposeStreamResource(errStream, "STDERR_FILESTREAM_DISPOSE", false, released, unresolved, ref streamFails);
+              errStream = null;
+            } else if (safeErr != null) {
+              DisposeStreamResource(safeErr, "STDERR_SAFEHANDLE_DISPOSE", false, released, unresolved, ref streamFails);
+              safeErr = null;
+            }
+            bool streamsConfirmed = (streamFails == 0);
+
+            // Close any remaining un-transferred pipe handles with bounded retry
+            int pipeFails = 0;
+            if (!CloseOwnedPipeWithRetry(ref hInRead, "hInRead", startFailMode, released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hInWrite, "hInWrite", startFailMode, released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hOutRead, "hOutRead", startFailMode, released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hOutWrite, "hOutWrite", startFailMode, released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hErrRead, "hErrRead", startFailMode, released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hErrWrite, "hErrWrite", startFailMode, released, unresolved)) pipeFails++;
+            // Note: if an earlier pipe close failed before catch, unresolved already recorded it
+            bool pipeHandlesConfirmed = (pipeFails == 0 && !initEx.Message.StartsWith("START_PIPE_CLOSE_FAILED"));
+
+            string releasedStr = "[" + string.Join(", ", released.ToArray()) + "]";
+            string unresolvedStr = "[" + string.Join(", ", unresolved.ToArray()) + "]";
+            string diag;
+            if (procDead && procHandlesConfirmed && pipeHandlesConfirmed && streamsConfirmed) {
+              diag = "START_INIT_CLEANUP_CONFIRMED(pid=" + childPid + ", procDead=True, procHandlesConfirmed=True, pipeHandlesConfirmed=True, streamsConfirmed=True, released=" + releasedStr + ")";
+            } else {
+              diag = "FATAL_START_INIT_CLEANUP_FAILED(pid=" + childPid + ", termOk=" + termOk + ", waitOk=" + waitOk + ", osAlive=" + osAlive + ", procDead=" + procDead + ", procHandlesConfirmed=" + procHandlesConfirmed + ", pipeHandlesConfirmed=" + pipeHandlesConfirmed + ", streamsConfirmed=" + streamsConfirmed + ", released=" + releasedStr + ", unresolved=" + unresolvedStr + ", errors=" + string.Join("; ", cleanupErrs.ToArray()) + ")";
             }
             throw new InvalidOperationException(initEx.Message + " | " + diag, initEx);
           }
@@ -495,14 +627,20 @@ export function executeBoundedValidationProfileInternal(
           if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
           try { if (outReader != null) outReader.Dispose(); } catch {}
           try { if (errReader != null) errReader.Dispose(); } catch {}
+          try { if (outStream != null) outStream.Dispose(); } catch {}
+          try { if (errStream != null) errStream.Dispose(); } catch {}
           try { if (safeOut != null) safeOut.Dispose(); } catch {}
           try { if (safeErr != null) safeErr.Dispose(); } catch {}
-          if (hInRead != IntPtr.Zero) { CloseHandle(hInRead); hInRead = IntPtr.Zero; }
-          if (hInWrite != IntPtr.Zero) { CloseHandle(hInWrite); hInWrite = IntPtr.Zero; }
-          if (hOutRead != IntPtr.Zero) { CloseHandle(hOutRead); hOutRead = IntPtr.Zero; }
-          if (hOutWrite != IntPtr.Zero) { CloseHandle(hOutWrite); hOutWrite = IntPtr.Zero; }
-          if (hErrRead != IntPtr.Zero) { CloseHandle(hErrRead); hErrRead = IntPtr.Zero; }
-          if (hErrWrite != IntPtr.Zero) { CloseHandle(hErrWrite); hErrWrite = IntPtr.Zero; }
+          var finallyPipeErrs = new List<string>();
+          if (hInRead != IntPtr.Zero) { if (!CloseHandle(hInRead)) finallyPipeErrs.Add("hInRead"); hInRead = IntPtr.Zero; }
+          if (hInWrite != IntPtr.Zero) { if (!CloseHandle(hInWrite)) finallyPipeErrs.Add("hInWrite"); hInWrite = IntPtr.Zero; }
+          if (hOutRead != IntPtr.Zero) { if (!CloseHandle(hOutRead)) finallyPipeErrs.Add("hOutRead"); hOutRead = IntPtr.Zero; }
+          if (hOutWrite != IntPtr.Zero) { if (!CloseHandle(hOutWrite)) finallyPipeErrs.Add("hOutWrite"); hOutWrite = IntPtr.Zero; }
+          if (hErrRead != IntPtr.Zero) { if (!CloseHandle(hErrRead)) finallyPipeErrs.Add("hErrRead"); hErrRead = IntPtr.Zero; }
+          if (hErrWrite != IntPtr.Zero) { if (!CloseHandle(hErrWrite)) finallyPipeErrs.Add("hErrWrite"); hErrWrite = IntPtr.Zero; }
+          if (!ranCatchCleanup && !transferred && finallyPipeErrs.Count > 0) {
+            throw new InvalidOperationException("FINALLY_PIPE_CLOSE_FAILED(" + string.Join(", ", finallyPipeErrs.ToArray()) + ")");
+          }
         }
       }
 
