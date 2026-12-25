@@ -1,11 +1,11 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `09`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `10`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1–R9 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9 Baseline)  
-**Status:** `P1.13 IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT RE-REVIEW AND OWNER ACCEPTANCE`  
+**R1–R10 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9) → `49fcca66` (R10 Baseline)  
+**Status:** `P1.14 IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT RE-REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -116,12 +116,22 @@
 
 ---
 
-## 10. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+## 10. Tenth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-10`, P1.14)
+
+- **P1.14a–e — Secondary Fallback Taskkill Lifecycle & Win32 Handle Integrity ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - Extracted `Invoke-FallbackTreeKill` to capture `fallbackPid` immediately after `Process::Start`, register it via `Record-TestPid` (`kind='fallback_helper'`) without allowing observer errors to interrupt cleanup, enforce a bounded deadline (`1500ms` default), and on timeout run a two-stage bounded termination sequence: Stage 1 (`$fbProc.Kill()` + `WaitForExit` + `Test-OsPidAlive`) followed by Stage 2 (non-spawning Win32 `GovJobRunner.ForceTerminatePidDetailed`, checking `OpenProcess`, `TerminateProcess`, and `CloseHandle` return values and Win32 error codes in `finally`), plus `WaitForExit(1500)` and `Test-OsPidAlive` (never assuming `TerminateProcess` or `Dispose` proves OS exit).
+  - Distinguished `FALLBACK_COMPLETED`, `FALLBACK_EXITED_NONZERO`, `FALLBACK_TERMINATED_INITIAL`, `FALLBACK_TERMINATED_WIN32`, `FALLBACK_EXITED_DURING_TERMINATION_RACE`, `FALLBACK_STILL_ALIVE`, `FALLBACK_TERMINATION_UNCONFIRMED`, `FALLBACK_DISPOSE_FAILED`, and `FALLBACK_NOT_STARTED`.
+  - Updated `Invoke-SecondaryHelperTreeKill` and `Terminate-HelperBounded` so a confirmed secondary exit with an unconfirmed/alive/dispose-failed fallback returns `SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED` and `HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED` (never `HELPER_CLEANUP_SECONDARY_CONFIRMED` and never `PROCESS_TREE_TERMINATED`), retaining all PIDs and diagnostics.
+  - Added 8 new P1.14 test cases (`P1.14a`–`P1.14h`, plus `P1.13b` fallback PID verification) in [windows-native.test.ts](../packages/core/test/windows-native.test.ts) verifying `isPidAlive(fallbackPid) === false` (alongside `parentPid`, `helperPid`, `secondaryPid`) immediately after runner return before supervisor cleanup on all successful cleanup paths, and preserving fatal diagnostics + supervisor cleanup on intentionally unconfirmed paths.
+
+---
+
+## 11. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `945.03ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `183409.62ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=183 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `971.59ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `234723.13ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=186 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
