@@ -81,8 +81,8 @@ export type JobRunnerTestFailMode =
   | 'CREATE_FAILED'
   | 'SET_INFO_FAILED'
   | 'ASSIGN_FAILED'
-  | 'ASSIGN_FAILED_KILL_FAILED'
-  | 'ASSIGN_FAILED_STILL_ALIVE'
+  | 'ASSIGN_FAILED_TASKKILL_FAILED'
+  | 'ASSIGN_FAILED_UNCONFIRMED'
   | 'TERMINATE_JOB_FAILED'
   | 'TERMINATE_JOB_FAILED_FALLBACK_FAILED';
 
@@ -161,23 +161,33 @@ export function runBoundedValidationProfile(
 
     function Terminate-ChildFailClosed {
       param($Proc, [string]$Mode)
-      $method = 'NONE'
-      $cleanupError = $null
+      $childPid = $Proc.Id
+      $outcome = 'TERMINATION_UNCONFIRMED'
+      $taskkillError = $null
+      $fallbackError = $null
       $confirmed = $false
-      $exited = $false
-      try {
-        if ($Mode -eq 'ASSIGN_FAILED_KILL_FAILED' -or $Mode -eq 'TERMINATE_JOB_FAILED_FALLBACK_FAILED') {
-          try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
-          throw 'SIMULATED_PROCESS_TERMINATION_ERROR'
+      $parentExited = $false
+
+      $simTaskkillFail = ($Mode -eq 'ASSIGN_FAILED_TASKKILL_FAILED' -or $Mode -eq 'ASSIGN_FAILED_UNCONFIRMED' -or $Mode -eq 'TERMINATE_JOB_FAILED_FALLBACK_FAILED')
+      $simKillFail = ($Mode -eq 'ASSIGN_FAILED_UNCONFIRMED' -or $Mode -eq 'TERMINATE_JOB_FAILED_FALLBACK_FAILED')
+
+      if ($Proc.HasExited) {
+        # Parent already exited; without Job Object or taskkill tree confirmation, descendant state is unconfirmed.
+        return @{
+          confirmed = $false; outcome = 'PROCESS_ONLY_TERMINATED'; pid = $childPid
+          parentExited = $true; taskkillError = 'PARENT_ALREADY_EXITED_DESCENDANTS_UNCONFIRMED'; fallbackError = $null
         }
-        if ($Mode -eq 'ASSIGN_FAILED_STILL_ALIVE') {
-          try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
-          return @{ confirmed = $false; method = 'TASKKILL_TREE'; exited = $false; cleanupError = 'CHILD_STILL_ALIVE_AFTER_BOUNDED_WAIT' }
-        }
-        if (-not $Proc.HasExited) {
+      }
+
+      # 1. Attempt Windows process-tree termination via taskkill.exe /PID <pid> /T /F
+      $tkOk = $false
+      if ($simTaskkillFail) {
+        $taskkillError = 'SIMULATED_TASKKILL_FAILURE'
+      } else {
+        try {
           $tk = New-Object System.Diagnostics.ProcessStartInfo
           $tk.FileName = 'taskkill.exe'
-          $tk.Arguments = "/PID $($Proc.Id) /T /F"
+          $tk.Arguments = "/PID $childPid /T /F"
           $tk.UseShellExecute = $false
           $tk.RedirectStandardOutput = $true
           $tk.RedirectStandardError = $true
@@ -185,28 +195,55 @@ export function runBoundedValidationProfile(
           $tkProc = [System.Diagnostics.Process]::Start($tk)
           $tkExited = $tkProc.WaitForExit(3000)
           $tkCode = if ($tkExited) { $tkProc.ExitCode } else { -1 }
+          $tkErrText = $tkProc.StandardError.ReadToEnd().Trim()
           $tkProc.Dispose()
           if ($tkExited -and $tkCode -eq 0) {
-            $method = 'TASKKILL_TREE'
+            $tkOk = $true
           } else {
-            $method = 'PROCESS_KILL_ONLY'
-            if (-not $Proc.HasExited) { $Proc.Kill() }
+            $taskkillError = "TASKKILL_EXIT_$tkCode($tkErrText)"
           }
-        } else {
-          $method = 'ALREADY_EXITED'
+        } catch {
+          $taskkillError = $_.Exception.Message
         }
-        $waitOk = $Proc.WaitForExit(2000)
-        $exited = [bool]$Proc.HasExited
-        $confirmed = ($waitOk -and $exited)
-        if (-not $confirmed) {
-          $cleanupError = 'CHILD_STILL_ALIVE_AFTER_BOUNDED_WAIT'
-        }
-      } catch {
-        $cleanupError = $_.Exception.Message
-        $confirmed = $false
-        try { $exited = [bool]$Proc.HasExited } catch { $exited = $false }
       }
-      return @{ confirmed = $confirmed; method = $method; exited = $exited; cleanupError = $cleanupError }
+
+      $waitOk = $Proc.WaitForExit(2000)
+      $parentExited = [bool]$Proc.HasExited
+
+      if ($tkOk -and $waitOk -and $parentExited) {
+        return @{
+          confirmed = $true; outcome = 'PROCESS_TREE_TERMINATED'; pid = $childPid
+          parentExited = $true; taskkillError = $null; fallbackError = $null
+        }
+      }
+
+      # 2. Best-effort parent-only containment when tree termination failed or could not be confirmed
+      if ($simKillFail) {
+        $fallbackError = 'SIMULATED_PARENT_KILL_FAILURE'
+      } else {
+        try {
+          if (-not $Proc.HasExited) {
+            $Proc.Kill()
+          }
+          $Proc.WaitForExit(2000) | Out-Null
+          $parentExited = [bool]$Proc.HasExited
+        } catch {
+          $fallbackError = $_.Exception.Message
+          try { $parentExited = [bool]$Proc.HasExited } catch { $parentExited = $false }
+        }
+      }
+
+      if ($parentExited) {
+        # Parent exited via best-effort kill, but descendants cannot be proven terminated -> fail closed!
+        $outcome = 'PROCESS_ONLY_TERMINATED'
+      } else {
+        $outcome = 'TERMINATION_UNCONFIRMED'
+      }
+
+      return @{
+        confirmed = $false; outcome = $outcome; pid = $childPid
+        parentExited = $parentExited; taskkillError = $taskkillError; fallbackError = $fallbackError
+      }
     }
 
     $cfg = $env:GOV_JOB_CFG | ConvertFrom-Json
@@ -239,14 +276,14 @@ export function runBoundedValidationProfile(
       if ($null -eq $proc) {
         throw 'PROCESS_START_FAILED'
       }
-      $isSimAssignFail = ($cfg.testFailMode -eq 'ASSIGN_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_KILL_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_STILL_ALIVE')
+      $isSimAssignFail = ($cfg.testFailMode -eq 'ASSIGN_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_TASKKILL_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_UNCONFIRMED')
       if ($isSimAssignFail -or (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle))) {
         $err = if ($isSimAssignFail) { 5 } else { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
         $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode)
         if ($term.confirmed) {
-          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | CLEANUP_CONFIRMED(method=$($term.method), exited=$($term.exited))"
+          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | CLEANUP_CONFIRMED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited))"
         } else {
-          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | FATAL_CLEANUP_FAILED(method=$($term.method), exited=$($term.exited), error=$($term.cleanupError))"
+          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | FATAL_CLEANUP_FAILED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
         }
       }
       $outTask = $proc.StandardOutput.ReadToEndAsync()
@@ -260,9 +297,9 @@ export function runBoundedValidationProfile(
           $err = if ($isSimTermFail) { 5 } else { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
           $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode)
           if ($term.confirmed) {
-            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FALLBACK_CONFIRMED(method=$($term.method), exited=$($term.exited))"
+            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FALLBACK_CONFIRMED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited))"
           } else {
-            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FATAL_CLEANUP_FAILED(method=$($term.method), exited=$($term.exited), error=$($term.cleanupError))"
+            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FATAL_CLEANUP_FAILED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
           }
         }
         $proc.WaitForExit(2000) | Out-Null

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
@@ -95,9 +97,49 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     (err: Error) => /JOB_OBJECT_SET_INFO_FAILED/.test(err.message) && /HANDLE_CLOSED=True/.test(err.message),
   );
 
-  // Fail-closed Win32 Job Object assignment failure terminates child and does not leave marker file
+  // Helper: verify real OS process liveness and guarantee t.after() cleanup
+  const isPidAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  };
+  const forceKillTree = (pid: number): void => {
+    if (!Number.isFinite(pid) || pid <= 0 || !isPidAlive(pid)) return;
+    try {
+      execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } catch { /* best-effort test cleanup */ }
+  };
+  const trackedPids: number[] = [];
+  t.after(() => {
+    for (const p of trackedPids) forceKillTree(p);
+  });
+
+  const registerTreeProfile = (profileId: string, pidFile: string, timeoutMs: number) => {
+    const script = [
+      `const fs = require('fs');`,
+      `const { spawn } = require('child_process');`,
+      `const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore', windowsHide: true });`,
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ parentPid: process.pid, childPid: child.pid }));`,
+      `setTimeout(() => {}, 15000);`,
+    ].join(' ');
+    const base = {
+      profileId,
+      profileVersion: '1.0.0',
+      executable: process.execPath,
+      args: ['-e', script],
+      cwd: dir,
+      envAllowlist: ['SystemRoot'],
+      timeoutMs,
+      maxOutputBytes: 1024,
+    };
+    registry.registerApprovedManifest({ ...base, manifestHash: computeManifestHash(base) });
+  };
+
+  // 1. Assignment failure + successful real Windows tree termination
   const markerPath = path.join(dir, 'should-not-exist.txt');
-  const fs = await import('node:fs');
   const markerBase = {
     profileId: 'node-marker',
     profileVersion: '1.0.0',
@@ -112,44 +154,81 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     ...markerBase,
     manifestHash: computeManifestHash(markerBase),
   });
-  // 1. Assignment failure + successful real Windows child process-tree termination
+  let assignErrMsg = '';
   assert.throws(
     () => runBoundedValidationProfile(registry, 'node-marker', { _testFailMode: 'ASSIGN_FAILED' }),
-    (err: Error) => /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /CLEANUP_CONFIRMED/.test(err.message),
+    (err: Error) => {
+      assignErrMsg = err.message;
+      return /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /CLEANUP_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(err.message);
+    },
   );
+  const assignPid = Number(assignErrMsg.match(/pid=(\d+)/)?.[1]);
+  trackedPids.push(assignPid);
+  assert.equal(isPidAlive(assignPid), false);
   await new Promise((r) => setTimeout(r, 700));
   assert.equal(fs.existsSync(markerPath), false);
 
-  // 2. Assignment failure + simulated termination error (cleanup failure observable)
+  // 2. Assignment failure + simulated taskkill failure + real parent-only fallback -> MUST fail closed (PROCESS_ONLY_TERMINATED)
+  let parentOnlyMsg = '';
   assert.throws(
-    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'ASSIGN_FAILED_KILL_FAILED' }),
-    (err: Error) =>
-      /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
-      /FATAL_CLEANUP_FAILED/.test(err.message) &&
-      /SIMULATED_PROCESS_TERMINATION_ERROR/.test(err.message),
+    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'ASSIGN_FAILED_TASKKILL_FAILED' }),
+    (err: Error) => {
+      parentOnlyMsg = err.message;
+      return (
+        /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+        /FATAL_CLEANUP_FAILED\(outcome=PROCESS_ONLY_TERMINATED/.test(err.message) &&
+        /parentExited=True/.test(err.message) &&
+        /SIMULATED_TASKKILL_FAILURE/.test(err.message)
+      );
+    },
   );
+  const parentOnlyPid = Number(parentOnlyMsg.match(/pid=(\d+)/)?.[1]);
+  trackedPids.push(parentOnlyPid);
+  assert.equal(isPidAlive(parentOnlyPid), false);
 
-  // 3. Assignment failure + simulated child still alive after bounded wait
+  // 3. Assignment failure + unconfirmed termination -> real parent stays alive (parentExited=False), then cleaned up
+  let unconfMsg = '';
   assert.throws(
-    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'ASSIGN_FAILED_STILL_ALIVE' }),
-    (err: Error) =>
-      /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
-      /FATAL_CLEANUP_FAILED/.test(err.message) &&
-      /CHILD_STILL_ALIVE_AFTER_BOUNDED_WAIT/.test(err.message),
+    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'ASSIGN_FAILED_UNCONFIRMED' }),
+    (err: Error) => {
+      unconfMsg = err.message;
+      return (
+        /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+        /FATAL_CLEANUP_FAILED\(outcome=TERMINATION_UNCONFIRMED/.test(err.message) &&
+        /parentExited=False/.test(err.message)
+      );
+    },
   );
+  const alivePid = Number(unconfMsg.match(/pid=(\d+)/)?.[1]);
+  trackedPids.push(alivePid);
+  // Real process was genuinely alive at the end of Terminate-ChildFailClosed (parentExited=False);
+  // execFileSync waits for inherited pipe EOF until the child exits naturally, and t.after() ensures cleanup.
+  forceKillTree(alivePid);
 
-  // 4. Job termination failure on real timeout + successful real Windows process-tree fallback
+  // 4. Job termination failure on real timeout + real Windows tree fallback kills BOTH parent AND descendant
+  const treeOkPids = path.join(dir, 'tree-ok-pids.json');
+  registerTreeProfile('node-tree-ok', treeOkPids, 600);
   assert.throws(
-    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'TERMINATE_JOB_FAILED' }),
-    (err: Error) => /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) && /FALLBACK_CONFIRMED/.test(err.message),
+    () => runBoundedValidationProfile(registry, 'node-tree-ok', { _testFailMode: 'TERMINATE_JOB_FAILED' }),
+    (err: Error) => /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) && /FALLBACK_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(err.message),
   );
+  const okIds = JSON.parse(fs.readFileSync(treeOkPids, 'utf8')) as { parentPid: number; childPid: number };
+  trackedPids.push(okIds.parentPid, okIds.childPid);
+  assert.equal(isPidAlive(okIds.parentPid), false, 'Expected parent PID dead after taskkill /T');
+  assert.equal(isPidAlive(okIds.childPid), false, 'Expected descendant PID dead after taskkill /T');
 
-  // 5. Job termination failure + simulated unsuccessful fallback
+  // 5. Job termination failure on real timeout + unsuccessful fallback -> real parent & descendant stay alive, then cleaned up
+  const treeFailPids = path.join(dir, 'tree-fail-pids.json');
+  registerTreeProfile('node-tree-fail', treeFailPids, 600);
   assert.throws(
-    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED' }),
+    () => runBoundedValidationProfile(registry, 'node-tree-fail', { _testFailMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED' }),
     (err: Error) =>
       /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) &&
-      /FATAL_CLEANUP_FAILED/.test(err.message) &&
-      /SIMULATED_PROCESS_TERMINATION_ERROR/.test(err.message),
+      /FATAL_CLEANUP_FAILED\(outcome=TERMINATION_UNCONFIRMED/.test(err.message) &&
+      /parentExited=False/.test(err.message),
   );
+  const failIds = JSON.parse(fs.readFileSync(treeFailPids, 'utf8')) as { parentPid: number; childPid: number };
+  trackedPids.push(failIds.parentPid, failIds.childPid);
+  forceKillTree(failIds.parentPid);
+  forceKillTree(failIds.childPid);
 });
