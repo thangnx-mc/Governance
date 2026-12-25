@@ -1,11 +1,11 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `06`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `07`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1–R6 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6 Baseline)  
-**Status:** `PHASE 0 FINAL REMEDIATION COMPLETE — PENDING INDEPENDENT RE-REVIEW AND OWNER ACCEPTANCE`  
+**R1–R7 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7 Baseline)  
+**Status:** `PHASE 0 REMEDIATION 07 COMPLETE — PENDING INDEPENDENT RE-REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -79,12 +79,26 @@
 
 ---
 
-## 7. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+## 7. Seventh Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-07`, P1.10 & P1.11)
+
+- **P1.10 — Remove Test Hooks from Production API ([windows-job-runner.ts](../packages/core/src/native/windows-job-runner.ts), [windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts)):**
+  - Moved the internal execution engine, `JobRunnerTestFailMode`, `TaskkillHelperTestOverride`, `JobRunnerTestOptions`, and `runBoundedValidationProfileForTest` into [windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts) (NOT exported from [index.ts](../packages/core/src/index.ts)).
+  - Production `runBoundedValidationProfile(registry, profileId)` accepts strictly `(registry, profileId)` with zero options, zero test fail modes, zero helper overrides, and zero PID-log filesystem writes (fixed `taskkill.exe /PID <pid> /T /F` in production).
+  - Verified in [windows-native.test.ts](../packages/core/test/windows-native.test.ts) (`runBoundedValidationProfile.length === 2`, zero test exports in `index.ts`, and passing extra runtime override arguments cannot trigger failure injection, arbitrary helper execution, or PID log writes).
+- **P1.11 — PID Observation Must Not Break Process Cleanup ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - `Record-TestPid` now catches all errors and returns a `PID_OBSERVER_FAILED(...)` diagnostic string instead of throwing, so parent and helper PID observation failures can never bypass Job Object assignment, bounded helper wait/kill, or `Terminate-ChildFailClosed`.
+  - Added pre-assignment unexpected-error defense in `catch` (calling `Terminate-ChildFailClosed` before `finally { $proc.Dispose() }`) and helper `catch` kill-if-running defense before `finally { $tkProc.Dispose() }`.
+  - Preserved all observer diagnostics alongside primary and cleanup errors (never silently swallowing failures or falsely claiming `PROCESS_TREE_TERMINATED` on cleanup failure).
+  - Added 4 P1.11 tests distinguishing simulated observer failures (`simulateParentObserverFailure`, `simulateHelperObserverFailure`) and real unwritable PID-log path failures from actual OS process state (`isPidAlive(pid) === false` verified for all parent and helper PIDs).
+
+---
+
+## 8. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `902.49ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `91011.23ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=170 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `963.62ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `117156.62ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=173 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 

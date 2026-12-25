@@ -3,6 +3,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import * as coreExports from '../src/index.ts';
 import {
   ValidationProfileRegistry,
   computeManifestHash,
@@ -11,6 +12,7 @@ import {
   verifyOwnerOnlyNtfsAcl,
   writeSecretDpapiFile,
 } from '../src/index.ts';
+import { runBoundedValidationProfileForTest } from '../src/native/windows-job-runner.internal.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
 test('Windows DPAPI CurrentUser + Owner-only NTFS ACL roundtrip and verification', (t) => {
@@ -53,6 +55,40 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   assert.equal(res.timedOut, false);
   assert.match(res.stdout, /OK:CLEAN/);
 
+  // P1.10 Production API boundary: no test hooks, no override options, arity === 2
+  assert.equal(runBoundedValidationProfile.length, 2);
+  assert.equal('runBoundedValidationProfileForTest' in coreExports, false);
+  assert.equal('executeBoundedValidationProfileInternal' in coreExports, false);
+  for (const exportName of Object.keys(coreExports)) {
+    assert.equal(exportName.startsWith('_test'), false, `Unexpected test export: ${exportName}`);
+  }
+  const prodBoundaryMarker = path.join(dir, 'p110-prod-override-should-not-run.txt');
+  const prodBoundaryPidLog = path.join(dir, 'p110-prod-pids-should-not-exist.jsonl');
+  const prodOverrideAttempt = (
+    runBoundedValidationProfile as unknown as (
+      r: ValidationProfileRegistry,
+      p: string,
+      extra: Record<string, unknown>,
+    ) => ReturnType<typeof runBoundedValidationProfile>
+  )(registry, 'node-echo', {
+    _testFailMode: 'ASSIGN_FAILED',
+    failMode: 'ASSIGN_FAILED',
+    _testTaskkillOverride: {
+      executable: process.execPath,
+      args: ['-e', `require('fs').writeFileSync(${JSON.stringify(prodBoundaryMarker)}, 'RAN')`],
+    },
+    taskkillOverride: {
+      executable: process.execPath,
+      args: ['-e', `require('fs').writeFileSync(${JSON.stringify(prodBoundaryMarker)}, 'RAN')`],
+    },
+    _testPidLogPath: prodBoundaryPidLog,
+    pidLogPath: prodBoundaryPidLog,
+  });
+  assert.equal(prodOverrideAttempt.exitCode, 0);
+  assert.match(prodOverrideAttempt.stdout, /OK:CLEAN/);
+  assert.equal(fs.existsSync(prodBoundaryMarker), false);
+  assert.equal(fs.existsSync(prodBoundaryPidLog), false);
+
   // Unknown profile fails closed
   assert.throws(
     () => runBoundedValidationProfile(registry, 'unknown-profile'),
@@ -87,13 +123,13 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
 
   // Fail-closed Win32 Job Object creation failure
   assert.throws(
-    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'CREATE_FAILED' }),
+    () => runBoundedValidationProfileForTest(registry, 'node-timeout', { failMode: 'CREATE_FAILED' }),
     /JOB_OBJECT_CREATE_FAILED/,
   );
 
   // Fail-closed Win32 SetInformationJobObject failure closes newly created handle
   assert.throws(
-    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'SET_INFO_FAILED' }),
+    () => runBoundedValidationProfileForTest(registry, 'node-timeout', { failMode: 'SET_INFO_FAILED' }),
     (err: Error) => /JOB_OBJECT_SET_INFO_FAILED/.test(err.message) && /HANDLE_CLOSED=True/.test(err.message),
   );
 
@@ -219,9 +255,9 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
 
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-marker', {
-          _testFailMode: 'ASSIGN_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
+        runBoundedValidationProfileForTest(registry, 'node-marker', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
         }),
       (err: Error) =>
         /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /CLEANUP_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(err.message),
@@ -236,9 +272,9 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // 2. Assignment failure + simulated taskkill failure + real parent-only fallback -> MUST fail closed (PROCESS_ONLY_TERMINATED)
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-timeout', {
-          _testFailMode: 'ASSIGN_FAILED_TASKKILL_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED_TASKKILL_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
         }),
       (err: Error) =>
         /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
@@ -250,9 +286,9 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // 3. Assignment failure + unconfirmed termination
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-timeout', {
-          _testFailMode: 'ASSIGN_FAILED_UNCONFIRMED',
-          _testPidLogPath: sup.runnerPidLogPath,
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED_UNCONFIRMED',
+          pidLogPath: sup.runnerPidLogPath,
         }),
       (err: Error) =>
         /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
@@ -266,9 +302,9 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     registerTreeProfile('node-tree-ok', treeOkPids, 600);
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-tree-ok', {
-          _testFailMode: 'TERMINATE_JOB_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
+        runBoundedValidationProfileForTest(registry, 'node-tree-ok', {
+          failMode: 'TERMINATE_JOB_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
         }),
       (err: Error) => /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) && /FALLBACK_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(err.message),
     );
@@ -282,9 +318,9 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     registerTreeProfile('node-tree-fail', treeFailPids, 600);
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-tree-fail', {
-          _testFailMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
+        runBoundedValidationProfileForTest(registry, 'node-tree-fail', {
+          failMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
         }),
       (err: Error) =>
         /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) &&
@@ -295,30 +331,30 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // 6. P1.6 & P1.8 Bounded taskkill helper: nonzero exit, timeout, helper termination failure, large output, and disposal failure
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-timeout', {
-          _testFailMode: 'ASSIGN_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
-          _testTaskkillOverride: { executable: process.execPath, args: ['-e', 'process.exit(2)'], timeoutMs: 2000 },
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: { executable: process.execPath, args: ['-e', 'process.exit(2)'], timeoutMs: 2000 },
         }),
       (err: Error) => /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /PROCESS_ONLY_TERMINATED/.test(err.message) && /TASKKILL_EXIT_2/.test(err.message),
     );
 
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-timeout', {
-          _testFailMode: 'ASSIGN_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
-          _testTaskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
         }),
       (err: Error) => /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /HELPER_TIMED_OUT\(250ms\)_HELPER_KILLED_EXITED=True/.test(err.message),
     );
 
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-timeout', {
-          _testFailMode: 'ASSIGN_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
-          _testTaskkillOverride: {
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
             executable: process.execPath,
             args: ['-e', 'setTimeout(() => {}, 15000)'],
             timeoutMs: 250,
@@ -331,10 +367,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // P1.8 Disposal failure on exit-0 helper MUST force ok=false and NEVER report PROCESS_TREE_TERMINATED
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-timeout', {
-          _testFailMode: 'ASSIGN_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
-          _testTaskkillOverride: {
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
             executable: process.execPath,
             args: ['-e', 'process.exit(0)'],
             timeoutMs: 2000,
@@ -351,10 +387,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // P1.8 Disposal failure on nonzero-exit helper preserves BOTH TASKKILL_EXIT_2 and HELPER_DISPOSE_FAILED
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-timeout', {
-          _testFailMode: 'ASSIGN_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
-          _testTaskkillOverride: {
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
             executable: process.execPath,
             args: ['-e', 'process.exit(2)'],
             timeoutMs: 2000,
@@ -368,10 +404,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // Large stdout + stderr (200 KB each) drained asynchronously without deadlock
     assert.throws(
       () =>
-        runBoundedValidationProfile(registry, 'node-timeout', {
-          _testFailMode: 'ASSIGN_FAILED',
-          _testPidLogPath: sup.runnerPidLogPath,
-          _testTaskkillOverride: {
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
             executable: process.execPath,
             args: ['-e', 'process.stdout.write("A".repeat(200000)); process.stderr.write("B".repeat(200000)); process.exit(2);'],
             timeoutMs: 3000,
@@ -379,6 +415,106 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
         }),
       (err: Error) => /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /TASKKILL_EXIT_2/.test(err.message),
     );
+
+    // 6b. P1.11 PID observer failures MUST NOT prevent containment, termination, or cleanup
+    // P1.11a Real unwritable PID log path (existing directory) on timeout profile: parent still contained & terminated by Job Object
+    const unwritableDir = path.join(dir, 'unwritable-pidlog-dir');
+    fs.mkdirSync(unwritableDir, { recursive: true });
+    let capturedParentPid = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          pidLogPath: unwritableDir,
+        }),
+      (err: Error) => {
+        const m = /PID_OBSERVER_FAILED\(kind=parent, pid=(\d+),/.exec(err.message);
+        if (m) capturedParentPid = Number(m[1]);
+        return Boolean(m) && /PROCESS_CONTAINED_AND_EXITED\(pid=\d+, timedOut=True, hasExited=True\)/.test(err.message);
+      },
+    );
+    assert.ok(capturedParentPid > 0);
+    sup.trackPid(capturedParentPid);
+    assert.equal(isPidAlive(capturedParentPid), false);
+
+    // P1.11b Simulated parent PID observer failure during ASSIGN_FAILED: parent still terminated via taskkill tree kill
+    let simParentFailPid = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          simulateParentObserverFailure: true,
+        }),
+      (err: Error) => {
+        const m = /PID_OBSERVER_FAILED\(kind=parent, pid=(\d+), error=SIMULATED_PID_OBSERVER_FAILURE\)/.exec(err.message);
+        if (m) simParentFailPid = Number(m[1]);
+        return (
+          Boolean(m) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+          /CLEANUP_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(err.message)
+        );
+      },
+    );
+    assert.ok(simParentFailPid > 0);
+    sup.trackPid(simParentFailPid);
+    assert.equal(isPidAlive(simParentFailPid), false);
+
+    // P1.11c Simulated helper PID observer failure on timed-out helper: helper still boundedly killed & disposed
+    let simHelperFailPid = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          simulateHelperObserverFailure: true,
+          taskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
+        }),
+      (err: Error) => {
+        const m = /PID_OBSERVER_FAILED\(kind=helper, pid=(\d+), error=SIMULATED_PID_OBSERVER_FAILURE\)/.exec(err.message);
+        if (m) simHelperFailPid = Number(m[1]);
+        return (
+          Boolean(m) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+          /FATAL_CLEANUP_FAILED\(outcome=PROCESS_ONLY_TERMINATED/.test(err.message) &&
+          /HELPER_TIMED_OUT\(250ms\)_HELPER_KILLED_EXITED=True/.test(err.message)
+        );
+      },
+    );
+    assert.ok(simHelperFailPid > 0);
+    sup.trackPid(simHelperFailPid);
+    assert.equal(isPidAlive(simHelperFailPid), false);
+
+    // P1.11d Simulated helper PID observer failure + helper kill failure: explicit failure reported, never claims PROCESS_TREE_TERMINATED
+    let simHelperLeakFailPid = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          simulateHelperObserverFailure: true,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 15000)'],
+            timeoutMs: 250,
+            simulateHelperKillFailure: true,
+          },
+        }),
+      (err: Error) => {
+        const m = /PID_OBSERVER_FAILED\(kind=helper, pid=(\d+), error=SIMULATED_PID_OBSERVER_FAILURE\)/.exec(err.message);
+        if (m) simHelperLeakFailPid = Number(m[1]);
+        return (
+          Boolean(m) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+          /FATAL_CLEANUP_FAILED\(outcome=PROCESS_ONLY_TERMINATED/.test(err.message) &&
+          !/PROCESS_TREE_TERMINATED/.test(err.message) &&
+          /HELPER_TERMINATION_FAILED/.test(err.message)
+        );
+      },
+    );
+    assert.ok(simHelperLeakFailPid > 0);
+    sup.trackPid(simHelperLeakFailPid);
+    forceKillTreeStrict(simHelperLeakFailPid);
+    assert.equal(isPidAlive(simHelperLeakFailPid), false);
   });
 
   // 7. P1.9 Deliberate assertion-failure cleanup tests for runner-created processes (no error-message PID parsing)
@@ -392,9 +528,9 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
         p19TreeLog = sup.runnerPidLogPath;
         sup.trackPidFile(runnerTreePidFile);
         try {
-          runBoundedValidationProfile(registry, 'node-p19-tree', {
-            _testFailMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED',
-            _testPidLogPath: sup.runnerPidLogPath,
+          runBoundedValidationProfileForTest(registry, 'node-p19-tree', {
+            failMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED',
+            pidLogPath: sup.runnerPidLogPath,
           });
         } catch {
           // Deliberate assertion failure after runner spawned parent & descendant
@@ -417,10 +553,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       await withProcessSupervisor(t, async (sup) => {
         p19TimeoutHelperLog = sup.runnerPidLogPath;
         try {
-          runBoundedValidationProfile(registry, 'node-timeout', {
-            _testFailMode: 'ASSIGN_FAILED',
-            _testPidLogPath: sup.runnerPidLogPath,
-            _testTaskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
+          runBoundedValidationProfileForTest(registry, 'node-timeout', {
+            failMode: 'ASSIGN_FAILED',
+            pidLogPath: sup.runnerPidLogPath,
+            taskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
           });
         } catch {
           assert.fail('DELIBERATE_ASSERTION_FAILURE_HELPER_TIMEOUT');
@@ -440,10 +576,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       await withProcessSupervisor(t, async (sup) => {
         p19LeakHelperLog = sup.runnerPidLogPath;
         try {
-          runBoundedValidationProfile(registry, 'node-timeout', {
-            _testFailMode: 'ASSIGN_FAILED',
-            _testPidLogPath: sup.runnerPidLogPath,
-            _testTaskkillOverride: {
+          runBoundedValidationProfileForTest(registry, 'node-timeout', {
+            failMode: 'ASSIGN_FAILED',
+            pidLogPath: sup.runnerPidLogPath,
+            taskkillOverride: {
               executable: process.execPath,
               args: ['-e', 'setTimeout(() => {}, 15000)'],
               timeoutMs: 250,
