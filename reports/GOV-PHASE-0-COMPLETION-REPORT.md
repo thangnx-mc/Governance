@@ -1,11 +1,11 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `11`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `12`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1–R11 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9) → `49fcca66` (R10) → `b35c0fe5` (R11 Baseline)  
-**Status:** `P1.15 IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT RE-REVIEW AND OWNER ACCEPTANCE`  
+**R1–R12 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9) → `49fcca66` (R10) → `b35c0fe5` (R11) → `3b81c3b3` (R12 Baseline)  
+**Status:** `HOLISTIC PROCESS-CONTAINMENT REMEDIATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -136,12 +136,44 @@
 
 ---
 
-## 12. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+## 12. Twelfth Independent Review Remediation (`GOV-PHASE-0-HOLISTIC-REVIEW-REMEDIATION-12`, P1.16 & P1.17)
+
+- **P1.16 — Eliminate Pre-Assignment Job Object Race ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - Replaced `System.Diagnostics.Process.Start()` with native Win32 `GovJobRunner.StartSuspended()` (`CreateProcessW` with `CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT` and `STARTUPINFOEX` `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` restricting inherited handles exclusively to the 3 explicit stdio pipes).
+  - Enforced the deterministic sequence: `CreateKillOnCloseJob` -> `StartSuspended` -> `Record-TestPid` -> `AssignProcessToJobObject($job, $proc.ProcessHandle)` -> `ResumeThread` (`$proc.Resume()`).
+  - If `AssignProcessToJobObject` fails, `ResumeThread` is **never** called; `Terminate-ChildFailClosed` terminates the suspended child and cleans up handles. If `ResumeThread` fails, `TerminateJobObject($job, 124)` (with `Terminate-ChildFailClosed` fallback) terminates the child and verifies OS exit.
+  - Added `GovSuspendedProcess.CloseHandlesDetailed()` in `finally` to dispose `StandardOutput`/`StandardError` streams and close both `ThreadHandle` and `ProcessHandle` via `CloseHandle`, preserving any primary error alongside handle-close errors.
+  - Verified with `P1.16a` (immediate descendant spawn + `ASSIGN_FAILED`: marker/PID file never created, parent dead), `P1.16b` (parent exits immediately while descendant remains: `CloseHandle($job)` kills remaining descendant before return), and `P1.16c` (`CREATE_PROCESS_FAILED`, `RESUME_FAILED`, `PROCESS_HANDLE_CLOSE_FAILED`).
+- **P1.17 — Secondary Helper Disposal Failure Integrity ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - Separated `secondaryExited`, `secondaryHandleCleanupConfirmed`, and `secondaryCleanupConfirmed` in `Invoke-SecondaryHelperTreeKill` so a secondary `Dispose()` failure can never be masked by `SECONDARY_TERMINATED_FALLBACK` or any other termination outcome.
+  - Updated `Terminate-HelperBounded` to require `$sec.secondaryCleanupConfirmed` (which requires both `secondaryExited` and `secondaryHandleCleanupConfirmed`) before emitting `HELPER_CLEANUP_SECONDARY_CONFIRMED`.
+  - Verified with `P1.12b`, `P1.13b`, `P1.17a` (`SECONDARY_TERMINATED_FALLBACK` + `SECONDARY_DISPOSE_FAILED` -> `HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED`), and `P1.17b` (termination + dispose both fail).
+
+---
+
+## 13. Holistic Process & Handle Lifecycle Matrix
+
+| Process / Handle | Creation / Acquisition | Ownership | Termination Mechanism | Bounded Wait | Independent OS Verification | Handle Disposal | Error Propagation & Final Cleanup State |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Job Object (`$job`)** | `CreateKillOnCloseJob` (`CreateJobObject` + `SetInformationJobObject(KILL_ON_JOB_CLOSE)`) | PowerShell runner `finally` | `TerminateJobObject($job, 124)` on timeout/resume-fail; `CloseHandle($job)` kills all members | `WaitForExit(2000)` after `TerminateJobObject` | `Test-OsPidAlive` on resume-fail; `isPidAlive` in tests | `CloseHandle($job)` checked in `finally` | Throws `JOB_OBJECT_CLOSE_HANDLE_FAILED` without overwriting `$primaryError` |
+| **Primary Child (`$proc`)** | `GovJobRunner.StartSuspended` (`CreateProcessW` + `CREATE_SUSPENDED` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`) | Job Object + `$proc` in `finally` | Job Object (`TerminateJobObject` / `CloseHandle`); pre-assign `Terminate-ChildFailClosed` | `manifest.timeoutMs` + `2000ms` exit wait | `HasExited` (`WaitForSingleObject`) + `Test-OsPidAlive` | `CloseHandlesDetailed` closes pipes, `ThreadHandle`, `ProcessHandle` | Distinguishes `PROCESS_TREE_TERMINATED`, `PROCESS_ONLY_TERMINATED`, `TERMINATION_UNCONFIRMED`, `PROCESS_HANDLE_CLOSE_FAILED` |
+| **Primary Helper (`$tkProc`)** | `Invoke-BoundedTreeKillHelper` (`taskkill.exe /PID <pid> /T /F` in prod) | `Invoke-BoundedTreeKillHelper` | Natural exit -> `Terminate-HelperBounded` (`Kill()` -> `Invoke-SecondaryHelperTreeKill`) | `3000ms` exec + `1500ms` Stage 1 + `1500ms` Stage 2 | `$tkProc.HasExited` + `Test-OsPidAlive` | `$tkProc.Dispose()` in `finally` | `Dispose()` failure forces `ok=$false` and appends `HELPER_DISPOSE_FAILED` |
+| **Secondary Helper (`$secProc`)** | `Invoke-SecondaryHelperTreeKill` (`taskkill.exe /PID <helperPid> /T /F` in prod) | `Invoke-SecondaryHelperTreeKill` | Natural exit -> `$secProc.Kill()` -> `Invoke-FallbackTreeKill` | `1500ms` exec + `1500ms` Stage 1 + `1500ms` Stage 2 | `$secProc.HasExited` + `Test-OsPidAlive` | `$secProc.Dispose()` in `finally` | `secondaryHandleCleanupConfirmed` + `secondaryCleanupConfirmed` prevent `HELPER_CLEANUP_SECONDARY_CONFIRMED` on `Dispose()` failure |
+| **Fallback Helper (`$fbProc`)** | `Invoke-FallbackTreeKill` (`taskkill.exe /PID <secPid> /T /F` in prod) | `Invoke-FallbackTreeKill` | Natural exit -> `$fbProc.Kill()` -> `GovJobRunner.ForceTerminatePidDetailed` | `1500ms` exec + `1500ms` Stage 1 + `1500ms` Stage 2 | `$fbProc.HasExited` + `Test-OsPidAlive` | `$fbProc.Dispose()` in `finally` | `fallbackHandleCleanupConfirmed` + `fallbackCleanupConfirmed` prevent confirmed cleanup on `Dispose()` or `CloseHandle` failure |
+| **Win32 Fallback Handle (`h`)** | `OpenProcess(PROCESS_TERMINATE)` in `ForceTerminatePidDetailed` | `ForceTerminatePidDetailed` `finally` | `TerminateProcess(h, 1)` | Caller `WaitForExit(1500)` | `Test-OsPidAlive` after `WaitForExit` | `CloseHandle(h)` in `finally` | Checked return + `GetLastWin32Error()`; `!HandleClosed` forces `FALLBACK_TERMINATED_WIN32_HANDLE_CLEANUP_FAILED` |
+
+**Verified Guarantees vs. Known Limitations:**
+- **Verified:** Zero pre-assignment child execution (`CREATE_SUSPENDED` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`); Job Object `KILL_ON_JOB_CLOSE` terminates descendants even if parent exits first; every helper and native handle has bounded waits, independent OS PID checks, and fail-closed disposal propagation; production API `runBoundedValidationProfile(registry, profileId)` (`length === 2`) exposes zero test hooks or overrides.
+- **Known Limitations:** If `AssignProcessToJobObject` fails *and* both `taskkill.exe` and `TerminateProcess` fail, or if the runner host `powershell.exe` itself is killed externally via `TerminateProcess`, uncontained pre-assignment processes cannot be terminated by the Job Object (`TERMINATION_UNCONFIRMED` is reported fail-closed). Helper processes (`taskkill.exe`) are not nested inside a separate Job Object to avoid Win32 handle duplication complexity; instead, they rely on bounded waits, two-stage termination, and non-spawning Win32 `ForceTerminatePidDetailed`. Windows PID reuse between process exit and `Test-OsPidAlive` is theoretically possible over long delays, though mitigated by immediate post-`WaitForExit` checks.
+
+---
+
+## 14. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `898.67ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `289864.55ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=189 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `944.61ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `310439.28ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=192 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 

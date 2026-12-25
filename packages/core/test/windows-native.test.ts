@@ -578,7 +578,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
-        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_COMPLETED, secondaryExited=True/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_COMPLETED, secondaryExited=True, secondaryHandleCleanupConfirmed=True, secondaryCleanupConfirmed=True/.exec(msg);
         if (pm) {
           p112bParentPid = Number(pm[1]);
           p112bHelperPid = Number(pm[2]);
@@ -788,7 +788,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
-        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True, secondaryHandleCleanupConfirmed=True, secondaryCleanupConfirmed=True/.exec(msg);
         const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_COMPLETED, fallbackExited=True/.exec(msg);
         if (pm) { p113bParent = Number(pm[1]); p113bHelper = Number(pm[2]); }
         if (sm) { p113bSec = Number(sm[1]); }
@@ -870,7 +870,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
-        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True, secondaryHandleCleanupConfirmed=True, secondaryCleanupConfirmed=True/.exec(msg);
         if (pm) { p113eParent = Number(pm[1]); p113eHelper = Number(pm[2]); }
         if (sm) { p113eSec = Number(sm[1]); }
         return (
@@ -1057,7 +1057,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
-        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True, secondaryHandleCleanupConfirmed=True, secondaryCleanupConfirmed=True/.exec(msg);
         const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_INITIAL, fallbackExited=True/.exec(msg);
         if (pm) { p114aP = Number(pm[1]); p114aH = Number(pm[2]); }
         if (sm) { p114aS = Number(sm[1]); }
@@ -1104,7 +1104,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
-        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True, secondaryHandleCleanupConfirmed=True, secondaryCleanupConfirmed=True/.exec(msg);
         const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_WIN32, fallbackExited=True, fallbackHandleCleanupConfirmed=True, fallbackCleanupConfirmed=True/.exec(msg);
         if (pm) { p114bP = Number(pm[1]); p114bH = Number(pm[2]); }
         if (sm) { p114bS = Number(sm[1]); }
@@ -1151,7 +1151,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
-        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True, secondaryHandleCleanupConfirmed=True, secondaryCleanupConfirmed=True/.exec(msg);
         const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_EXITED_DURING_TERMINATION_RACE, fallbackExited=True/.exec(msg);
         if (pm) { p114dP = Number(pm[1]); p114dH = Number(pm[2]); }
         if (sm) { p114dS = Number(sm[1]); }
@@ -1198,7 +1198,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
-        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True, secondaryHandleCleanupConfirmed=True, secondaryCleanupConfirmed=True/.exec(msg);
         const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_WIN32, fallbackExited=True, fallbackHandleCleanupConfirmed=True, fallbackCleanupConfirmed=True/.exec(msg);
         if (pm) { p114eP = Number(pm[1]); p114eH = Number(pm[2]); }
         if (sm) { p114eS = Number(sm[1]); }
@@ -1293,7 +1293,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
-        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True, secondaryHandleCleanupConfirmed=True, secondaryCleanupConfirmed=True/.exec(msg);
         const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_INITIAL, fallbackExited=True/.exec(msg);
         if (pm) { p114gP = Number(pm[1]); p114gH = Number(pm[2]); }
         if (sm) { p114gS = Number(sm[1]); }
@@ -1650,6 +1650,200 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     sup.trackPid(p115dF);
   });
   assert.equal(isPidAlive(p115dF), false);
+
+  // 6g. P1.16 Eliminate Pre-Assignment Job Object Race (CREATE_SUSPENDED -> AssignProcessToJobObject -> ResumeThread)
+  // P1.16a Immediate descendant-spawn on startup + ASSIGN_FAILED: child cannot execute before Job Object assignment (marker/PID file never created)
+  const p116aPidFile = path.join(dir, 'p116a-must-not-exist.json');
+  registerTreeProfile('node-p116a-immediate-spawn', p116aPidFile, 3000);
+  let p116aParentPid = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-p116a-immediate-spawn', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+),/.exec(msg);
+        if (pm) p116aParentPid = Number(pm[1]);
+        return (
+          Boolean(pm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          /CLEANUP_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(msg)
+        );
+      },
+    );
+    assert.ok(p116aParentPid > 0);
+    assert.equal(isPidAlive(p116aParentPid), false);
+    assert.equal(fs.existsSync(p116aPidFile), false);
+  });
+
+  // P1.16b Parent spawns descendant and exits immediately while descendant remains alive -> Job Object CloseHandle terminates remaining descendant
+  const p116bPidFile = path.join(dir, 'p116b-parent-exits-first.json');
+  const p116bScript = [
+    `const fs = require('fs');`,
+    `const { spawn } = require('child_process');`,
+    `const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore', windowsHide: true });`,
+    `fs.writeFileSync(${JSON.stringify(p116bPidFile)}, JSON.stringify({ parentPid: process.pid, childPid: child.pid }));`,
+    `process.exit(0);`,
+  ].join(' ');
+  const p116bBase = {
+    profileId: 'node-p116b-parent-exits',
+    profileVersion: '1.0.0',
+    executable: process.execPath,
+    args: ['-e', p116bScript],
+    cwd: dir,
+    envAllowlist: ['SystemRoot'],
+    timeoutMs: 5000,
+    maxOutputBytes: 1024,
+  };
+  registry.registerApprovedManifest({ ...p116bBase, manifestHash: computeManifestHash(p116bBase) });
+
+  await withProcessSupervisor(t, async (sup) => {
+    sup.trackPidFile(p116bPidFile);
+    const res116b = runBoundedValidationProfile(registry, 'node-p116b-parent-exits');
+    assert.equal(res116b.exitCode, 0);
+    assert.equal(res116b.timedOut, false);
+    const ids116b = JSON.parse(fs.readFileSync(p116bPidFile, 'utf8')) as { parentPid: number; childPid: number };
+    assert.ok(ids116b.parentPid > 0 && ids116b.childPid > 0);
+    assert.equal(isPidAlive(ids116b.parentPid), false);
+    assert.equal(isPidAlive(ids116b.childPid), false);
+  });
+
+  // P1.16c CREATE_PROCESS_FAILED, RESUME_FAILED (with Job Object termination & OS dead check), and PROCESS_HANDLE_CLOSE_FAILED
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () => runBoundedValidationProfileForTest(registry, 'node-timeout', { failMode: 'CREATE_PROCESS_FAILED' }),
+      /CREATE_PROCESS_FAILED/,
+    );
+
+    let p116cResumePid = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'RESUME_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+)/.exec(msg);
+        if (pm) p116cResumePid = Number(pm[1]);
+        return (
+          Boolean(pm) &&
+          /PROCESS_RESUME_FAILED/.test(msg) &&
+          /RESUME_FAILURE_CLEANUP_CONFIRMED\(jobTermOk=True/.test(msg) &&
+          /osAlive=False/.test(msg)
+        );
+      },
+    );
+    assert.ok(p116cResumePid > 0);
+    assert.equal(isPidAlive(p116cResumePid), false);
+
+    assert.throws(
+      () => runBoundedValidationProfileForTest(registry, 'node-p116b-parent-exits', { failMode: 'PROCESS_HANDLE_CLOSE_FAILED' }),
+      /PROCESS_HANDLE_CLOSE_FAILED\(err=6\)/,
+    );
+  });
+
+  // 6h. P1.17 Secondary Helper Disposal Failure Integrity
+  // P1.17a Secondary terminates through fallback (SECONDARY_TERMINATED_FALLBACK) but Dispose fails -> NEVER emits HELPER_CLEANUP_SECONDARY_CONFIRMED
+  let p117aP = 0, p117aH = 0, p117aS = 0, p117aF = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 15000)'],
+              timeoutMs: 200,
+              simulateKillFailure: true,
+              simulateDisposeFailure: true,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True, secondaryHandleCleanupConfirmed=False, secondaryCleanupConfirmed=False/.exec(msg);
+        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_COMPLETED, fallbackExited=True/.exec(msg);
+        if (pm) { p117aP = Number(pm[1]); p117aH = Number(pm[2]); }
+        if (sm) { p117aS = Number(sm[1]); }
+        if (fm) { p117aF = Number(fm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          Boolean(fm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED/.test(msg) &&
+          /SECONDARY_DISPOSE_FAILED\(SIMULATED_SECONDARY_DISPOSE_FAILURE\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(p117aP > 0 && p117aH > 0 && p117aS > 0 && p117aF > 0);
+    assert.equal(isPidAlive(p117aP), false);
+    assert.equal(isPidAlive(p117aH), false);
+    assert.equal(isPidAlive(p117aS), false);
+    assert.equal(isPidAlive(p117aF), false);
+  });
+
+  // P1.17b Secondary termination AND Dispose both fail -> preserves both failures, never claims successful cleanup
+  let p117bP = 0, p117bH = 0, p117bS = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 5000)'],
+              timeoutMs: 200,
+              simulateKillFailure: true,
+              simulateFallbackKillFailure: true,
+              simulateDisposeFailure: true,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_STILL_ALIVE, secondaryExited=False, secondaryHandleCleanupConfirmed=False, secondaryCleanupConfirmed=False/.exec(msg);
+        if (pm) { p117bP = Number(pm[1]); p117bH = Number(pm[2]); }
+        if (sm) { p117bS = Number(sm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED/.test(msg) &&
+          /SIMULATED_SECONDARY_INITIAL_KILL_FAILURE/.test(msg) &&
+          /SIMULATED_SECONDARY_FALLBACK_KILL_FAILURE/.test(msg) &&
+          /SECONDARY_DISPOSE_FAILED\(SIMULATED_SECONDARY_DISPOSE_FAILURE\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(p117bP > 0 && p117bH > 0 && p117bS > 0);
+    assert.equal(isPidAlive(p117bP), false);
+    assert.equal(isPidAlive(p117bH), false);
+    sup.trackPid(p117bS);
+  });
+  assert.equal(isPidAlive(p117bS), false);
 
   // 7. P1.9 Deliberate assertion-failure cleanup tests for runner-created processes (no error-message PID parsing)
   // 7a. Runner-created parent + descendant

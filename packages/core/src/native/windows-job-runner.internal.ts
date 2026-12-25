@@ -9,11 +9,14 @@ import type { JobRunResult, ValidationProfileRegistry } from './windows-job-runn
 export type JobRunnerTestFailMode =
   | 'CREATE_FAILED'
   | 'SET_INFO_FAILED'
+  | 'CREATE_PROCESS_FAILED'
   | 'ASSIGN_FAILED'
   | 'ASSIGN_FAILED_TASKKILL_FAILED'
   | 'ASSIGN_FAILED_UNCONFIRMED'
+  | 'RESUME_FAILED'
   | 'TERMINATE_JOB_FAILED'
-  | 'TERMINATE_JOB_FAILED_FALLBACK_FAILED';
+  | 'TERMINATE_JOB_FAILED_FALLBACK_FAILED'
+  | 'PROCESS_HANDLE_CLOSE_FAILED';
 
 export interface FallbackHelperTestOverride {
   executable: string;
@@ -87,9 +90,93 @@ export function executeBoundedValidationProfileInternal(
   const psScript = `
     $code = @'
     using System;
+    using System.Collections;
+    using System.Collections.Generic;
     using System.ComponentModel;
     using System.Diagnostics;
+    using System.IO;
     using System.Runtime.InteropServices;
+    using System.Text;
+    using Microsoft.Win32.SafeHandles;
+
+    public sealed class GovSuspendedProcess {
+      public IntPtr ProcessHandle;
+      public IntPtr ThreadHandle;
+      public int Id;
+      public StreamReader StandardOutput;
+      public StreamReader StandardError;
+      private bool _handlesClosed;
+
+      public bool HasExited {
+        get {
+          if (ProcessHandle == IntPtr.Zero || _handlesClosed) return true;
+          return GovJobRunner.WaitForSingleObject(ProcessHandle, 0) == 0;
+        }
+      }
+
+      public int ExitCode {
+        get {
+          uint code = 0;
+          if (!GovJobRunner.GetExitCodeProcess(ProcessHandle, out code)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+          }
+          return unchecked((int)code);
+        }
+      }
+
+      public bool WaitForExit(int timeoutMs) {
+        if (ProcessHandle == IntPtr.Zero || _handlesClosed) return true;
+        uint waitMs = timeoutMs < 0 ? 0xFFFFFFFFu : (uint)timeoutMs;
+        return GovJobRunner.WaitForSingleObject(ProcessHandle, waitMs) == 0;
+      }
+
+      public void Kill() {
+        if (ProcessHandle == IntPtr.Zero || _handlesClosed) return;
+        if (!GovJobRunner.TerminateProcess(ProcessHandle, 1)) {
+          if (!HasExited) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+          }
+        }
+      }
+
+      public uint Resume(bool simulateResumeFailure) {
+        if (simulateResumeFailure) {
+          throw new InvalidOperationException("PROCESS_RESUME_FAILED: err=5");
+        }
+        uint prev = GovJobRunner.ResumeThread(ThreadHandle);
+        if (prev == 0xFFFFFFFFu) {
+          int err = Marshal.GetLastWin32Error();
+          throw new InvalidOperationException("PROCESS_RESUME_FAILED: err=" + err);
+        }
+        return prev;
+      }
+
+      public string CloseHandlesDetailed(bool simulateCloseFailure) {
+        if (_handlesClosed) return null;
+        _handlesClosed = true;
+        var errs = new List<string>();
+        try { if (StandardOutput != null) StandardOutput.Dispose(); } catch (Exception ex) { errs.Add("STDOUT_DISPOSE_FAILED(" + ex.Message + ")"); }
+        try { if (StandardError != null) StandardError.Dispose(); } catch (Exception ex) { errs.Add("STDERR_DISPOSE_FAILED(" + ex.Message + ")"); }
+        if (ThreadHandle != IntPtr.Zero) {
+          bool tClosed = GovJobRunner.CloseHandle(ThreadHandle);
+          int tErr = tClosed ? 0 : Marshal.GetLastWin32Error();
+          ThreadHandle = IntPtr.Zero;
+          if (!tClosed) errs.Add("THREAD_CLOSE_HANDLE_FAILED(err=" + tErr + ")");
+        }
+        if (ProcessHandle != IntPtr.Zero) {
+          bool pClosed = GovJobRunner.CloseHandle(ProcessHandle);
+          int pErr = pClosed ? 0 : Marshal.GetLastWin32Error();
+          ProcessHandle = IntPtr.Zero;
+          if (simulateCloseFailure) {
+            errs.Add("PROCESS_HANDLE_CLOSE_FAILED(err=6)");
+          } else if (!pClosed) {
+            errs.Add("PROCESS_HANDLE_CLOSE_FAILED(err=" + pErr + ")");
+          }
+        }
+        return errs.Count > 0 ? string.Join("; ", errs.ToArray()) : null;
+      }
+    }
+
     public static class GovJobRunner {
       [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
       public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
@@ -105,6 +192,182 @@ export function executeBoundedValidationProfileInternal(
       public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
       [DllImport("kernel32.dll", SetLastError = true)]
       public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+      [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+      public static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern uint ResumeThread(IntPtr hThread);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, uint nSize);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+      [StructLayout(LayoutKind.Sequential)]
+      public struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public bool bInheritHandle;
+      }
+
+      [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+      public struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+      }
+
+      [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+      public struct STARTUPINFOEX {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+      }
+
+      [StructLayout(LayoutKind.Sequential)]
+      public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+      }
+
+      public static GovSuspendedProcess StartSuspended(string executable, string argumentsLine, string cwd, IDictionary envDict, bool simulateCreateProcessFailure) {
+        if (simulateCreateProcessFailure) {
+          throw new InvalidOperationException("CREATE_PROCESS_FAILED: err=5");
+        }
+        var sa = new SECURITY_ATTRIBUTES();
+        sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+        sa.bInheritHandle = true;
+
+        IntPtr hInRead = IntPtr.Zero, hInWrite = IntPtr.Zero;
+        IntPtr hOutRead = IntPtr.Zero, hOutWrite = IntPtr.Zero;
+        IntPtr hErrRead = IntPtr.Zero, hErrWrite = IntPtr.Zero;
+        IntPtr envPtr = IntPtr.Zero;
+        IntPtr attrList = IntPtr.Zero;
+        IntPtr handleArrayPtr = IntPtr.Zero;
+        bool attrListInit = false;
+
+        try {
+          if (!CreatePipe(out hInRead, out hInWrite, ref sa, 0)) throw new InvalidOperationException("CREATE_PIPE_IN_FAILED: err=" + Marshal.GetLastWin32Error());
+          if (!SetHandleInformation(hInWrite, 1, 0)) throw new InvalidOperationException("SET_PIPE_IN_INFO_FAILED: err=" + Marshal.GetLastWin32Error());
+
+          if (!CreatePipe(out hOutRead, out hOutWrite, ref sa, 0)) throw new InvalidOperationException("CREATE_PIPE_OUT_FAILED: err=" + Marshal.GetLastWin32Error());
+          if (!SetHandleInformation(hOutRead, 1, 0)) throw new InvalidOperationException("SET_PIPE_OUT_INFO_FAILED: err=" + Marshal.GetLastWin32Error());
+
+          if (!CreatePipe(out hErrRead, out hErrWrite, ref sa, 0)) throw new InvalidOperationException("CREATE_PIPE_ERR_FAILED: err=" + Marshal.GetLastWin32Error());
+          if (!SetHandleInformation(hErrRead, 1, 0)) throw new InvalidOperationException("SET_PIPE_ERR_INFO_FAILED: err=" + Marshal.GetLastWin32Error());
+
+          var envSb = new StringBuilder();
+          if (envDict != null) {
+            var keys = new List<string>();
+            foreach (DictionaryEntry de in envDict) {
+              if (de.Key != null) keys.Add(de.Key.ToString());
+            }
+            keys.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (string k in keys) {
+              object val = envDict[k];
+              envSb.Append(k).Append('=').Append(val == null ? "" : val.ToString()).Append((char)0);
+            }
+          }
+          envSb.Append((char)0);
+          envPtr = Marshal.StringToHGlobalUni(envSb.ToString());
+
+          var siEx = new STARTUPINFOEX();
+          siEx.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+          siEx.StartupInfo.dwFlags = 0x00000100; // STARTF_USESTDHANDLES
+          siEx.StartupInfo.hStdInput = hInRead;
+          siEx.StartupInfo.hStdOutput = hOutWrite;
+          siEx.StartupInfo.hStdError = hErrWrite;
+
+          IntPtr[] inheritHandles = new IntPtr[] { hInRead, hOutWrite, hErrWrite };
+          handleArrayPtr = Marshal.AllocHGlobal(IntPtr.Size * inheritHandles.Length);
+          Marshal.Copy(inheritHandles, 0, handleArrayPtr, inheritHandles.Length);
+          IntPtr attrSize = IntPtr.Zero;
+          InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+          attrList = Marshal.AllocHGlobal(attrSize);
+          if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize)) {
+            throw new InvalidOperationException("INIT_PROC_THREAD_ATTR_FAILED: err=" + Marshal.GetLastWin32Error());
+          }
+          attrListInit = true;
+          if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)0x00020002, handleArrayPtr, (IntPtr)(IntPtr.Size * inheritHandles.Length), IntPtr.Zero, IntPtr.Zero)) {
+            throw new InvalidOperationException("UPDATE_PROC_THREAD_ATTR_FAILED: err=" + Marshal.GetLastWin32Error());
+          }
+          siEx.lpAttributeList = attrList;
+
+          string quotedExe = executable.IndexOf(' ') >= 0 ? (char)34 + executable + (char)34 : executable;
+          var cmdSb = new StringBuilder(string.IsNullOrEmpty(argumentsLine) ? quotedExe : (quotedExe + " " + argumentsLine));
+
+          PROCESS_INFORMATION pi;
+          // CREATE_SUSPENDED (0x4) | CREATE_NO_WINDOW (0x08000000) | CREATE_UNICODE_ENVIRONMENT (0x00000400) | EXTENDED_STARTUPINFO_PRESENT (0x00080000)
+          uint flags = 0x00000004u | 0x08000000u | 0x00000400u | 0x00080000u;
+          if (!CreateProcessW(executable, cmdSb, IntPtr.Zero, IntPtr.Zero, true, flags, envPtr, cwd, ref siEx, out pi)) {
+            int err = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException("CREATE_PROCESS_FAILED: err=" + err);
+          }
+
+          CloseHandle(hInRead); hInRead = IntPtr.Zero;
+          CloseHandle(hInWrite); hInWrite = IntPtr.Zero;
+          CloseHandle(hOutWrite); hOutWrite = IntPtr.Zero;
+          CloseHandle(hErrWrite); hErrWrite = IntPtr.Zero;
+
+          var safeOut = new SafeFileHandle(hOutRead, true);
+          hOutRead = IntPtr.Zero;
+          var safeErr = new SafeFileHandle(hErrRead, true);
+          hErrRead = IntPtr.Zero;
+
+          var proc = new GovSuspendedProcess();
+          proc.ProcessHandle = pi.hProcess;
+          proc.ThreadHandle = pi.hThread;
+          proc.Id = pi.dwProcessId;
+          proc.StandardOutput = new StreamReader(new FileStream(safeOut, FileAccess.Read, 4096, false), Encoding.UTF8);
+          proc.StandardError = new StreamReader(new FileStream(safeErr, FileAccess.Read, 4096, false), Encoding.UTF8);
+          return proc;
+        } finally {
+          if (attrListInit) DeleteProcThreadAttributeList(attrList);
+          if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
+          if (handleArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(handleArrayPtr);
+          if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
+          if (hInRead != IntPtr.Zero) CloseHandle(hInRead);
+          if (hInWrite != IntPtr.Zero) CloseHandle(hInWrite);
+          if (hOutRead != IntPtr.Zero) CloseHandle(hOutRead);
+          if (hOutWrite != IntPtr.Zero) CloseHandle(hOutWrite);
+          if (hErrRead != IntPtr.Zero) CloseHandle(hErrRead);
+          if (hErrWrite != IntPtr.Zero) CloseHandle(hErrWrite);
+        }
+      }
 
       public struct ForceTerminateResult {
         public bool Opened;
@@ -475,6 +738,8 @@ export function executeBoundedValidationProfileInternal(
         ok = $false
         secondaryPid = $null
         secondaryExited = $false
+        secondaryHandleCleanupConfirmed = $true
+        secondaryCleanupConfirmed = $false
         secondaryOutcome = 'SECONDARY_NOT_STARTED'
         exitCode = $null
         timedOut = $false
@@ -681,6 +946,7 @@ export function executeBoundedValidationProfileInternal(
             }
           } catch {
             $secRes.ok = $false
+            $secRes.secondaryHandleCleanupConfirmed = $false
             $dErr = "SECONDARY_DISPOSE_FAILED($($_.Exception.Message))"
             if ($secRes.cleanupError) { $secRes.cleanupError = "$($secRes.cleanupError); $dErr" } else { $secRes.cleanupError = $dErr }
             if ($secRes.secondaryOutcome -eq 'SECONDARY_COMPLETED') {
@@ -688,6 +954,8 @@ export function executeBoundedValidationProfileInternal(
             }
           }
         }
+        $badSecOutcomes = @('SECONDARY_DISPOSE_FAILED', 'SECONDARY_STILL_ALIVE', 'SECONDARY_TERMINATION_UNCONFIRMED', 'SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED', 'SECONDARY_NOT_STARTED')
+        $secRes.secondaryCleanupConfirmed = ([bool]$secRes.secondaryExited -and [bool]$secRes.secondaryHandleCleanupConfirmed -and ($badSecOutcomes -notcontains $secRes.secondaryOutcome))
       }
       return $secRes
     }
@@ -719,6 +987,8 @@ export function executeBoundedValidationProfileInternal(
           secondaryError = $null
           secondaryPid = $null
           secondaryExited = $null
+          secondaryHandleCleanupConfirmed = $null
+          secondaryCleanupConfirmed = $null
           secondaryOutcome = 'SECONDARY_NOT_STARTED'
           secondaryCleanupError = $null
           secondaryObserverError = $null
@@ -781,6 +1051,8 @@ export function executeBoundedValidationProfileInternal(
           secondaryError = $null
           secondaryPid = $null
           secondaryExited = $null
+          secondaryHandleCleanupConfirmed = $null
+          secondaryCleanupConfirmed = $null
           secondaryOutcome = 'SECONDARY_NOT_STARTED'
           secondaryCleanupError = $null
           secondaryObserverError = $null
@@ -800,8 +1072,7 @@ export function executeBoundedValidationProfileInternal(
       $stillAlive = Test-OsPidAlive -PidVal $HelperPid
 
       $primaryConfirmed = ($exitedNow -and (-not $stillAlive))
-      $badSecOutcomes = @('SECONDARY_DISPOSE_FAILED', 'SECONDARY_STILL_ALIVE', 'SECONDARY_TERMINATION_UNCONFIRMED', 'SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED', 'SECONDARY_NOT_STARTED')
-      $secondaryConfirmed = ([bool]$sec.secondaryExited -and ($badSecOutcomes -notcontains $sec.secondaryOutcome))
+      $secondaryConfirmed = [bool]$sec.secondaryCleanupConfirmed
 
       $combinedOutcome = 'HELPER_CLEANUP_UNCONFIRMED'
       if ($primaryConfirmed -and $secondaryConfirmed) {
@@ -818,6 +1089,8 @@ export function executeBoundedValidationProfileInternal(
         secondaryError = $secErrOut
         secondaryPid = $sec.secondaryPid
         secondaryExited = $sec.secondaryExited
+        secondaryHandleCleanupConfirmed = $sec.secondaryHandleCleanupConfirmed
+        secondaryCleanupConfirmed = $sec.secondaryCleanupConfirmed
         secondaryOutcome = $sec.secondaryOutcome
         secondaryCleanupError = $sec.cleanupError
         secondaryObserverError = $sec.observerError
@@ -895,7 +1168,7 @@ export function executeBoundedValidationProfileInternal(
             $result.timedOut = $true
             $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs $preKillDelayMs -SimInitialKillFail $simKillFail -SimInitialWaitTimeout $simInitialWaitTimeout -SimSecondaryFail $simSecondaryFail -SecondaryOverride $secOverride -PidLogPath $PidLogPath
             $result.helperExited = [bool]$hc.helperExited
-            $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), fallbackPid=$($hc.fallbackPid), fallbackOutcome=$($hc.fallbackOutcome), fallbackExited=$($hc.fallbackExited), fallbackHandleCleanupConfirmed=$($hc.fallbackHandleCleanupConfirmed), fallbackCleanupConfirmed=$($hc.fallbackCleanupConfirmed), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError), fallbackError=$($hc.fallbackError), fallbackCleanupError=$($hc.fallbackCleanupError))"
+            $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), secondaryHandleCleanupConfirmed=$($hc.secondaryHandleCleanupConfirmed), secondaryCleanupConfirmed=$($hc.secondaryCleanupConfirmed), fallbackPid=$($hc.fallbackPid), fallbackOutcome=$($hc.fallbackOutcome), fallbackExited=$($hc.fallbackExited), fallbackHandleCleanupConfirmed=$($hc.fallbackHandleCleanupConfirmed), fallbackCleanupConfirmed=$($hc.fallbackCleanupConfirmed), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError), fallbackError=$($hc.fallbackError), fallbackCleanupError=$($hc.fallbackCleanupError))"
             if ($hc.secondaryObserverError) {
               if ($result.observerError) { $result.observerError = "$($result.observerError) | $($hc.secondaryObserverError)" } else { $result.observerError = $hc.secondaryObserverError }
             }
@@ -923,7 +1196,7 @@ export function executeBoundedValidationProfileInternal(
             if (-not $tkProc.HasExited) {
               $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs 0 -SimInitialKillFail $false -SimInitialWaitTimeout $false -SimSecondaryFail $simSecondaryFail -SecondaryOverride $secOverride -PidLogPath $PidLogPath
               $result.helperExited = [bool]$hc.helperExited
-              $excMsg = "$excMsg; CATCH_CLEANUP_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), fallbackPid=$($hc.fallbackPid), fallbackOutcome=$($hc.fallbackOutcome), fallbackExited=$($hc.fallbackExited), fallbackHandleCleanupConfirmed=$($hc.fallbackHandleCleanupConfirmed), fallbackCleanupConfirmed=$($hc.fallbackCleanupConfirmed), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError), fallbackError=$($hc.fallbackError), fallbackCleanupError=$($hc.fallbackCleanupError))"
+              $excMsg = "$excMsg; CATCH_CLEANUP_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), secondaryHandleCleanupConfirmed=$($hc.secondaryHandleCleanupConfirmed), secondaryCleanupConfirmed=$($hc.secondaryCleanupConfirmed), fallbackPid=$($hc.fallbackPid), fallbackOutcome=$($hc.fallbackOutcome), fallbackExited=$($hc.fallbackExited), fallbackHandleCleanupConfirmed=$($hc.fallbackHandleCleanupConfirmed), fallbackCleanupConfirmed=$($hc.fallbackCleanupConfirmed), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError), fallbackError=$($hc.fallbackError), fallbackCleanupError=$($hc.fallbackCleanupError))"
               if ($hc.secondaryObserverError) {
                 if ($result.observerError) { $result.observerError = "$($result.observerError) | $($hc.secondaryObserverError)" } else { $result.observerError = $hc.secondaryObserverError }
               }
@@ -1051,27 +1324,14 @@ export function executeBoundedValidationProfileInternal(
         throw 'JOB_OBJECT_CREATE_FAILED: null handle'
       }
       $sw = [System.Diagnostics.Stopwatch]::StartNew()
-      $psi = New-Object System.Diagnostics.ProcessStartInfo
-      $psi.FileName = $cfg.executable
-      $psi.Arguments = [string]$cfg.argumentsLine
-      $psi.WorkingDirectory = $cfg.cwd
-      $psi.UseShellExecute = $false
-      $psi.RedirectStandardInput = $true
-      $psi.RedirectStandardOutput = $true
-      $psi.RedirectStandardError = $true
-      $psi.CreateNoWindow = $true
-      $psi.Environment.Clear()
+      $envTable = @{}
       foreach ($prop in $cfg.env.PSObject.Properties) {
-        $psi.Environment[$prop.Name] = [string]$prop.Value
+        $envTable[$prop.Name] = [string]$prop.Value
       }
-      $proc = [System.Diagnostics.Process]::Start($psi)
-      if ($null -eq $proc) {
-        throw 'PROCESS_START_FAILED'
-      }
-      try { $proc.StandardInput.Close() } catch {}
+      $proc = [GovJobRunner]::StartSuspended($cfg.executable, [string]$cfg.argumentsLine, $cfg.cwd, $envTable, ($cfg.testFailMode -eq 'CREATE_PROCESS_FAILED'))
       $parentObserverError = Record-TestPid -LogPath ([string]$cfg.pidLogPath) -Kind 'parent' -PidVal $proc.Id -SimulateFailure ([bool]$cfg.simulateParentObserverFailure)
       $isSimAssignFail = ($cfg.testFailMode -eq 'ASSIGN_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_TASKKILL_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_UNCONFIRMED')
-      if ($isSimAssignFail -or (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle))) {
+      if ($isSimAssignFail -or (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.ProcessHandle))) {
         $err = if ($isSimAssignFail) { 5 } else { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
         $cleanupAttempted = $true
         $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode) -HelperOverride $cfg.taskkillOverride -PidLogPath ([string]$cfg.pidLogPath) -SimHelperObsFail ([bool]$cfg.simulateHelperObserverFailure)
@@ -1085,6 +1345,20 @@ export function executeBoundedValidationProfileInternal(
         }
       }
       $assignedToJob = $true
+      try {
+        [void]$proc.Resume($cfg.testFailMode -eq 'RESUME_FAILED')
+      } catch {
+        $resumeErr = $_.Exception.Message
+        $cleanupAttempted = $true
+        $jobTermOk = [GovJobRunner]::TerminateJobObject($job, 124)
+        $waitAfterResumeFail = $proc.WaitForExit(2000)
+        $osAliveAfterResumeFail = Test-OsPidAlive -PidVal $proc.Id
+        if ((-not $jobTermOk) -or $osAliveAfterResumeFail) {
+          $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode) -HelperOverride $cfg.taskkillOverride -PidLogPath ([string]$cfg.pidLogPath) -SimHelperObsFail ([bool]$cfg.simulateHelperObserverFailure)
+          throw "$resumeErr | RESUME_FAILURE_CLEANUP(jobTermOk=$jobTermOk, confirmed=$($term.confirmed), outcome=$($term.outcome), pid=$($term.pid), osAlive=$(Test-OsPidAlive -PidVal $proc.Id))"
+        }
+        throw "$resumeErr | RESUME_FAILURE_CLEANUP_CONFIRMED(jobTermOk=$jobTermOk, waitOk=$waitAfterResumeFail, osAlive=$osAliveAfterResumeFail, pid=$($proc.Id))"
+      }
       $outTask = $proc.StandardOutput.ReadToEndAsync()
       $errTask = $proc.StandardError.ReadToEndAsync()
       $exited = $proc.WaitForExit([int]$cfg.timeoutMs)
@@ -1145,16 +1419,27 @@ export function executeBoundedValidationProfileInternal(
       }
       throw
     } finally {
+      $procCloseErr = $null
       if ($null -ne $proc) {
-        try { $proc.Dispose() } catch {}
-      }
-      if ($job -ne [IntPtr]::Zero) {
-        if (-not [GovJobRunner]::CloseHandle($job)) {
-          if ($primaryError) {
-            throw "$primaryError | JOB_OBJECT_CLOSE_HANDLE_FAILED"
-          }
-          throw 'JOB_OBJECT_CLOSE_HANDLE_FAILED'
+        try {
+          $procCloseErr = $proc.CloseHandlesDetailed($cfg.testFailMode -eq 'PROCESS_HANDLE_CLOSE_FAILED')
+        } catch {
+          $procCloseErr = "PROCESS_HANDLE_CLOSE_EXCEPTION($($_.Exception.Message))"
         }
+      }
+      $jobCloseOk = $true
+      if ($job -ne [IntPtr]::Zero) {
+        $jobCloseOk = [GovJobRunner]::CloseHandle($job)
+      }
+      $closeErrors = @()
+      if ($procCloseErr) { $closeErrors += $procCloseErr }
+      if (-not $jobCloseOk) { $closeErrors += 'JOB_OBJECT_CLOSE_HANDLE_FAILED' }
+      if ($closeErrors.Count -gt 0) {
+        $closeSummary = ($closeErrors -join ' | ')
+        if ($primaryError) {
+          throw "$primaryError | $closeSummary"
+        }
+        throw $closeSummary
       }
     }
   `;
