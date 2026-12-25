@@ -118,17 +118,33 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   };
 
   interface ProcessSupervisor {
+    runnerPidLogPath: string;
     trackPid(pid: number): void;
     trackPidFile(pidFile: string): void;
+    readRunnerPids(): Array<{ kind: string; pid: number }>;
   }
 
+  let supSeq = 0;
   const withProcessSupervisor = async (
     ctx: TestContext,
     fn: (sup: ProcessSupervisor) => Promise<void> | void,
   ): Promise<void> => {
+    supSeq++;
+    const runnerPidLogPath = path.join(dir, `runner-pids-${supSeq}.jsonl`);
     const pids = new Set<number>();
     const pidFiles = new Set<string>();
-    const collectFromFiles = () => {
+    const readRunnerPids = (): Array<{ kind: string; pid: number }> => {
+      if (!fs.existsSync(runnerPidLogPath)) return [];
+      return fs
+        .readFileSync(runnerPidLogPath, 'utf8')
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { kind: string; pid: number });
+    };
+    const collectAllPids = () => {
+      for (const entry of readRunnerPids()) {
+        if (typeof entry.pid === 'number') pids.add(entry.pid);
+      }
       for (const pf of pidFiles) {
         if (!fs.existsSync(pf)) continue;
         try {
@@ -139,7 +155,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       }
     };
     const cleanupAll = () => {
-      collectFromFiles();
+      collectAllPids();
       const errors: string[] = [];
       for (const p of pids) {
         try {
@@ -155,8 +171,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     ctx.after(cleanupAll);
     try {
       await fn({
+        runnerPidLogPath,
         trackPid: (p) => { if (Number.isFinite(p) && p > 0) pids.add(p); },
         trackPidFile: (pf) => { pidFiles.add(pf); },
+        readRunnerPids,
       });
     } finally {
       cleanupAll();
@@ -199,57 +217,59 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     };
     registry.registerApprovedManifest({ ...markerBase, manifestHash: computeManifestHash(markerBase) });
 
-    let assignErrMsg = '';
     assert.throws(
-      () => runBoundedValidationProfile(registry, 'node-marker', { _testFailMode: 'ASSIGN_FAILED' }),
-      (err: Error) => {
-        assignErrMsg = err.message;
-        return /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /CLEANUP_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(err.message);
-      },
+      () =>
+        runBoundedValidationProfile(registry, 'node-marker', {
+          _testFailMode: 'ASSIGN_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) =>
+        /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /CLEANUP_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(err.message),
     );
-    const assignPid = Number(assignErrMsg.match(/pid=(\d+)/)?.[1]);
-    sup.trackPid(assignPid);
-    assert.equal(isPidAlive(assignPid), false);
+    const assignPids = sup.readRunnerPids();
+    assert.ok(assignPids.some((e) => e.kind === 'parent'));
+    assert.ok(assignPids.some((e) => e.kind === 'helper'));
+    for (const e of assignPids) assert.equal(isPidAlive(e.pid), false);
     await new Promise((r) => setTimeout(r, 700));
     assert.equal(fs.existsSync(markerPath), false);
 
     // 2. Assignment failure + simulated taskkill failure + real parent-only fallback -> MUST fail closed (PROCESS_ONLY_TERMINATED)
-    let parentOnlyMsg = '';
     assert.throws(
-      () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'ASSIGN_FAILED_TASKKILL_FAILED' }),
-      (err: Error) => {
-        parentOnlyMsg = err.message;
-        return (
-          /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
-          /FATAL_CLEANUP_FAILED\(outcome=PROCESS_ONLY_TERMINATED/.test(err.message) &&
-          /parentExited=True/.test(err.message) &&
-          /SIMULATED_TASKKILL_FAILURE/.test(err.message)
-        );
-      },
+      () =>
+        runBoundedValidationProfile(registry, 'node-timeout', {
+          _testFailMode: 'ASSIGN_FAILED_TASKKILL_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) =>
+        /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+        /FATAL_CLEANUP_FAILED\(outcome=PROCESS_ONLY_TERMINATED/.test(err.message) &&
+        /parentExited=True/.test(err.message) &&
+        /SIMULATED_TASKKILL_FAILURE/.test(err.message),
     );
-    sup.trackPid(Number(parentOnlyMsg.match(/pid=(\d+)/)?.[1]));
 
     // 3. Assignment failure + unconfirmed termination
-    let unconfMsg = '';
     assert.throws(
-      () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'ASSIGN_FAILED_UNCONFIRMED' }),
-      (err: Error) => {
-        unconfMsg = err.message;
-        return (
-          /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
-          /FATAL_CLEANUP_FAILED\(outcome=TERMINATION_UNCONFIRMED/.test(err.message) &&
-          /parentExited=False/.test(err.message)
-        );
-      },
+      () =>
+        runBoundedValidationProfile(registry, 'node-timeout', {
+          _testFailMode: 'ASSIGN_FAILED_UNCONFIRMED',
+          _testPidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) =>
+        /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+        /FATAL_CLEANUP_FAILED\(outcome=TERMINATION_UNCONFIRMED/.test(err.message) &&
+        /parentExited=False/.test(err.message),
     );
-    sup.trackPid(Number(unconfMsg.match(/pid=(\d+)/)?.[1]));
 
     // 4. Job termination failure on real timeout + real Windows tree fallback kills BOTH parent AND descendant
     const treeOkPids = path.join(dir, 'tree-ok-pids.json');
     sup.trackPidFile(treeOkPids);
     registerTreeProfile('node-tree-ok', treeOkPids, 600);
     assert.throws(
-      () => runBoundedValidationProfile(registry, 'node-tree-ok', { _testFailMode: 'TERMINATE_JOB_FAILED' }),
+      () =>
+        runBoundedValidationProfile(registry, 'node-tree-ok', {
+          _testFailMode: 'TERMINATE_JOB_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
+        }),
       (err: Error) => /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) && /FALLBACK_CONFIRMED\(outcome=PROCESS_TREE_TERMINATED/.test(err.message),
     );
     const okIds = JSON.parse(fs.readFileSync(treeOkPids, 'utf8')) as { parentPid: number; childPid: number };
@@ -261,44 +281,43 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     sup.trackPidFile(treeFailPids);
     registerTreeProfile('node-tree-fail', treeFailPids, 600);
     assert.throws(
-      () => runBoundedValidationProfile(registry, 'node-tree-fail', { _testFailMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED' }),
+      () =>
+        runBoundedValidationProfile(registry, 'node-tree-fail', {
+          _testFailMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
+        }),
       (err: Error) =>
         /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) &&
         /FATAL_CLEANUP_FAILED\(outcome=TERMINATION_UNCONFIRMED/.test(err.message) &&
         /parentExited=False/.test(err.message),
     );
 
-    // 6. P1.6 Bounded taskkill helper: nonzero exit, timeout + helper killed, helper termination failure, large stdout/stderr without deadlock
+    // 6. P1.6 & P1.8 Bounded taskkill helper: nonzero exit, timeout, helper termination failure, large output, and disposal failure
     assert.throws(
       () =>
         runBoundedValidationProfile(registry, 'node-timeout', {
           _testFailMode: 'ASSIGN_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
           _testTaskkillOverride: { executable: process.execPath, args: ['-e', 'process.exit(2)'], timeoutMs: 2000 },
         }),
       (err: Error) => /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /PROCESS_ONLY_TERMINATED/.test(err.message) && /TASKKILL_EXIT_2/.test(err.message),
     );
 
-    let timeoutHelperMsg = '';
     assert.throws(
       () =>
         runBoundedValidationProfile(registry, 'node-timeout', {
           _testFailMode: 'ASSIGN_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
           _testTaskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
         }),
-      (err: Error) => {
-        timeoutHelperMsg = err.message;
-        return /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /HELPER_TIMED_OUT\(250ms\)_HELPER_KILLED_EXITED=True/.test(err.message);
-      },
+      (err: Error) => /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /HELPER_TIMED_OUT\(250ms\)_HELPER_KILLED_EXITED=True/.test(err.message),
     );
-    const timedHelperPid = Number(timeoutHelperMsg.match(/helperPid=(\d+)/)?.[1]);
-    sup.trackPid(timedHelperPid);
-    assert.equal(isPidAlive(timedHelperPid), false);
 
-    let failHelperMsg = '';
     assert.throws(
       () =>
         runBoundedValidationProfile(registry, 'node-timeout', {
           _testFailMode: 'ASSIGN_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
           _testTaskkillOverride: {
             executable: process.execPath,
             args: ['-e', 'setTimeout(() => {}, 15000)'],
@@ -306,20 +325,52 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
             simulateHelperKillFailure: true,
           },
         }),
-      (err: Error) => {
-        failHelperMsg = err.message;
-        return /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /HELPER_TERMINATION_FAILED/.test(err.message);
-      },
+      (err: Error) => /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /HELPER_TERMINATION_FAILED/.test(err.message),
     );
-    const leakedHelperPid = Number(failHelperMsg.match(/helperPid=(\d+)/)?.[1]);
-    sup.trackPid(leakedHelperPid);
-    forceKillTreeStrict(leakedHelperPid);
+
+    // P1.8 Disposal failure on exit-0 helper MUST force ok=false and NEVER report PROCESS_TREE_TERMINATED
+    assert.throws(
+      () =>
+        runBoundedValidationProfile(registry, 'node-timeout', {
+          _testFailMode: 'ASSIGN_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
+          _testTaskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'process.exit(0)'],
+            timeoutMs: 2000,
+            simulateHelperDisposeFailure: true,
+          },
+        }),
+      (err: Error) =>
+        /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+        /FATAL_CLEANUP_FAILED\(outcome=PROCESS_ONLY_TERMINATED/.test(err.message) &&
+        !/PROCESS_TREE_TERMINATED/.test(err.message) &&
+        /HELPER_DISPOSE_FAILED\(SIMULATED_HELPER_DISPOSE_FAILURE\)/.test(err.message),
+    );
+
+    // P1.8 Disposal failure on nonzero-exit helper preserves BOTH TASKKILL_EXIT_2 and HELPER_DISPOSE_FAILED
+    assert.throws(
+      () =>
+        runBoundedValidationProfile(registry, 'node-timeout', {
+          _testFailMode: 'ASSIGN_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
+          _testTaskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'process.exit(2)'],
+            timeoutMs: 2000,
+            simulateHelperDisposeFailure: true,
+          },
+        }),
+      (err: Error) =>
+        /TASKKILL_EXIT_2/.test(err.message) && /HELPER_DISPOSE_FAILED\(SIMULATED_HELPER_DISPOSE_FAILURE\)/.test(err.message),
+    );
 
     // Large stdout + stderr (200 KB each) drained asynchronously without deadlock
     assert.throws(
       () =>
         runBoundedValidationProfile(registry, 'node-timeout', {
           _testFailMode: 'ASSIGN_FAILED',
+          _testPidLogPath: sup.runnerPidLogPath,
           _testTaskkillOverride: {
             executable: process.execPath,
             args: ['-e', 'process.stdout.write("A".repeat(200000)); process.stderr.write("B".repeat(200000)); process.exit(2);'],
@@ -330,31 +381,83 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     );
   });
 
-  // 7. P1.7 Deliberate assertion-failure cleanup test: proves parent & descendant are killed even when an assertion fails
-  const delibPidFile = path.join(dir, 'delib-fail-pids.json');
+  // 7. P1.9 Deliberate assertion-failure cleanup tests for runner-created processes (no error-message PID parsing)
+  // 7a. Runner-created parent + descendant
+  const runnerTreePidFile = path.join(dir, 'p19-runner-tree.json');
+  registerTreeProfile('node-p19-tree', runnerTreePidFile, 600);
+  let p19TreeLog = '';
   await assert.rejects(
     async () => {
       await withProcessSupervisor(t, async (sup) => {
-        sup.trackPidFile(delibPidFile);
-        const child = spawn(
-          process.execPath,
-          [
-            '-e',
-            `const fs=require('fs'), {spawn}=require('child_process'); const c=spawn(process.execPath,['-e','setTimeout(()=>{},15000)'],{stdio:'ignore',windowsHide:true}); fs.writeFileSync(${JSON.stringify(delibPidFile)}, JSON.stringify({parentPid:process.pid, childPid:c.pid})); setTimeout(()=>{},15000);`,
-          ],
-          { stdio: 'ignore', windowsHide: true },
-        );
-        sup.trackPid(child.pid!);
-        for (let i = 0; i < 40 && !fs.existsSync(delibPidFile); i++) {
-          await new Promise((r) => setTimeout(r, 50));
+        p19TreeLog = sup.runnerPidLogPath;
+        sup.trackPidFile(runnerTreePidFile);
+        try {
+          runBoundedValidationProfile(registry, 'node-p19-tree', {
+            _testFailMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED',
+            _testPidLogPath: sup.runnerPidLogPath,
+          });
+        } catch {
+          // Deliberate assertion failure after runner spawned parent & descendant
+          assert.fail('DELIBERATE_ASSERTION_FAILURE_RUNNER_TREE');
         }
-        assert.equal(fs.existsSync(delibPidFile), true);
-        assert.fail('DELIBERATE_ASSERTION_FAILURE_FOR_CLEANUP_TEST');
       });
     },
-    /DELIBERATE_ASSERTION_FAILURE_FOR_CLEANUP_TEST/,
+    /DELIBERATE_ASSERTION_FAILURE_RUNNER_TREE/,
   );
-  const delibIds = JSON.parse(fs.readFileSync(delibPidFile, 'utf8')) as { parentPid: number; childPid: number };
-  assert.equal(isPidAlive(delibIds.parentPid), false, 'Parent PID must be dead after deliberate assertion failure');
-  assert.equal(isPidAlive(delibIds.childPid), false, 'Descendant PID must be dead after deliberate assertion failure');
+  const treeEntries = fs.readFileSync(p19TreeLog, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as { kind: string; pid: number });
+  const treeDesc = JSON.parse(fs.readFileSync(runnerTreePidFile, 'utf8')) as { parentPid: number; childPid: number };
+  assert.ok(treeEntries.some((e) => e.kind === 'parent' && e.pid === treeDesc.parentPid));
+  assert.equal(isPidAlive(treeDesc.parentPid), false);
+  assert.equal(isPidAlive(treeDesc.childPid), false);
+
+  // 7b. Runner-created timed-out helper + deliberate assertion failure
+  let p19TimeoutHelperLog = '';
+  await assert.rejects(
+    async () => {
+      await withProcessSupervisor(t, async (sup) => {
+        p19TimeoutHelperLog = sup.runnerPidLogPath;
+        try {
+          runBoundedValidationProfile(registry, 'node-timeout', {
+            _testFailMode: 'ASSIGN_FAILED',
+            _testPidLogPath: sup.runnerPidLogPath,
+            _testTaskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
+          });
+        } catch {
+          assert.fail('DELIBERATE_ASSERTION_FAILURE_HELPER_TIMEOUT');
+        }
+      });
+    },
+    /DELIBERATE_ASSERTION_FAILURE_HELPER_TIMEOUT/,
+  );
+  const thEntries = fs.readFileSync(p19TimeoutHelperLog, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as { kind: string; pid: number });
+  assert.ok(thEntries.some((e) => e.kind === 'helper'));
+  for (const e of thEntries) assert.equal(isPidAlive(e.pid), false);
+
+  // 7c. Runner-created helper termination failure + deliberate assertion failure
+  let p19LeakHelperLog = '';
+  await assert.rejects(
+    async () => {
+      await withProcessSupervisor(t, async (sup) => {
+        p19LeakHelperLog = sup.runnerPidLogPath;
+        try {
+          runBoundedValidationProfile(registry, 'node-timeout', {
+            _testFailMode: 'ASSIGN_FAILED',
+            _testPidLogPath: sup.runnerPidLogPath,
+            _testTaskkillOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 15000)'],
+              timeoutMs: 250,
+              simulateHelperKillFailure: true,
+            },
+          });
+        } catch {
+          assert.fail('DELIBERATE_ASSERTION_FAILURE_HELPER_KILL_FAIL');
+        }
+      });
+    },
+    /DELIBERATE_ASSERTION_FAILURE_HELPER_KILL_FAIL/,
+  );
+  const lhEntries = fs.readFileSync(p19LeakHelperLog, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as { kind: string; pid: number });
+  assert.ok(lhEntries.some((e) => e.kind === 'helper'));
+  for (const e of lhEntries) assert.equal(isPidAlive(e.pid), false);
 });

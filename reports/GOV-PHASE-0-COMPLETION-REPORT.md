@@ -1,10 +1,10 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `05`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `06`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1–R4 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5 Baseline)  
+**R1–R6 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6 Baseline)  
 **Status:** `PHASE 0 FINAL REMEDIATION COMPLETE — PENDING INDEPENDENT RE-REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
@@ -67,12 +67,24 @@
 
 ---
 
-## 6. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+## 6. Sixth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-06`, P1.8 & P1.9)
+
+- **P1.8 — Helper Disposal Result Integrity ([windows-job-runner.ts](../packages/core/src/native/windows-job-runner.ts)):**
+  - Refactored `Invoke-BoundedTreeKillHelper` to eliminate early `return`s inside `try`, constructing a pending `$result` hashtable, executing `$tkProc.Dispose()` in `finally`, forcing `$result.ok = $false` and appending `HELPER_DISPOSE_FAILED(...)` into `$result.error` without overwriting prior errors, and returning `$result` only after `finally`.
+  - Verified with deterministic `simulateHelperDisposeFailure: true` on both exit-`0` (never reports `PROCESS_TREE_TERMINATED`; fails closed with `PROCESS_ONLY_TERMINATED` + `HELPER_DISPOSE_FAILED`) and exit-`2` (preserves both `TASKKILL_EXIT_2` and `HELPER_DISPOSE_FAILED`).
+- **P1.9 — Runner PID Registration Before Assertions ([windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - Added test-only `_testPidLogPath` (`Record-TestPid`) in [windows-job-runner.ts](../packages/core/src/native/windows-job-runner.ts) recording parent and helper PIDs immediately at `Process.Start()`.
+  - Updated `withProcessSupervisor` to read `runnerPidLogPath` and descendant `pidFiles` in `finally`/`t.after()` without error-message PID parsing, throwing `TEST_CLEANUP_VERIFICATION_FAILED` if any process remains alive.
+  - Added 3 deliberate assertion-failure tests covering runner-created parent+descendant, timed-out helper, and helper-termination-failure, verifying all tracked PIDs are dead afterward.
+
+---
+
+## 7. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `911.87ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `61251.13ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=167 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `902.49ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `91011.23ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=170 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
