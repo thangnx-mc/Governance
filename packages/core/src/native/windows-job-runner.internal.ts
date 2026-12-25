@@ -20,6 +20,11 @@ export interface TaskkillHelperTestOverride {
   args: string[];
   timeoutMs?: number;
   simulateHelperKillFailure?: boolean;
+  simulateSecondaryHelperKillFailure?: boolean;
+  simulateInitialKillWaitTimeout?: boolean;
+  helperPreKillDelayMs?: number;
+  initialHelperKillWaitMs?: number;
+  secondaryHelperTimeoutMs?: number;
   simulateHelperDisposeFailure?: boolean;
 }
 
@@ -124,6 +129,165 @@ export function executeBoundedValidationProfileInternal(
       }
     }
 
+    function Test-OsPidAlive {
+      param([int]$PidVal)
+      if ($PidVal -le 0) { return $false }
+      $p = $null
+      try {
+        $p = [System.Diagnostics.Process]::GetProcessById($PidVal)
+        return (-not $p.HasExited)
+      } catch [System.ArgumentException] {
+        return $false
+      } catch {
+        return $true
+      } finally {
+        if ($null -ne $p) {
+          try { $p.Dispose() } catch {}
+        }
+      }
+    }
+
+    function Invoke-SecondaryHelperTreeKill {
+      param([int]$HelperPid, [int]$SecondaryTimeoutMs, [bool]$SimSecondaryFail)
+      $secRes = @{
+        ok = $false
+        error = $null
+      }
+      if ($SimSecondaryFail) {
+        $secRes.error = "SIMULATED_SECONDARY_HELPER_KILL_FAILURE(helperPid=$HelperPid)"
+        return $secRes
+      }
+      $secProc = $null
+      try {
+        $secPsi = New-Object System.Diagnostics.ProcessStartInfo
+        $secPsi.FileName = 'taskkill.exe'
+        $secPsi.Arguments = "/PID $HelperPid /T /F"
+        $secPsi.UseShellExecute = $false
+        $secPsi.RedirectStandardOutput = $false
+        $secPsi.RedirectStandardError = $false
+        $secPsi.CreateNoWindow = $true
+        $secProc = [System.Diagnostics.Process]::Start($secPsi)
+        if ($null -eq $secProc) {
+          $secRes.error = "SECONDARY_TASKKILL_START_FAILED(helperPid=$HelperPid)"
+        } else {
+          $secExited = $secProc.WaitForExit($SecondaryTimeoutMs)
+          if (-not $secExited) {
+            try { if (-not $secProc.HasExited) { $secProc.Kill() } } catch {}
+            try { [void]$secProc.WaitForExit(1000) } catch {}
+            $secRes.error = "SECONDARY_TASKKILL_TIMED_OUT($($SecondaryTimeoutMs)ms, helperPid=$HelperPid)"
+          } elseif ($secProc.ExitCode -eq 0) {
+            $secRes.ok = $true
+          } else {
+            $secRes.error = "SECONDARY_TASKKILL_EXIT_$($secProc.ExitCode)(helperPid=$HelperPid)"
+          }
+        }
+      } catch {
+        $secRes.error = "SECONDARY_TASKKILL_EXCEPTION(helperPid=$HelperPid, $($_.Exception.Message))"
+      } finally {
+        if ($null -ne $secProc) {
+          try { $secProc.Dispose() } catch {
+            $secRes.ok = $false
+            $dErr = "SECONDARY_TASKKILL_DISPOSE_FAILED($($_.Exception.Message))"
+            if ($secRes.error) { $secRes.error = "$($secRes.error); $dErr" } else { $secRes.error = $dErr }
+          }
+        }
+      }
+      return $secRes
+    }
+
+    function Terminate-HelperBounded {
+      param(
+        $TkProc,
+        [int]$HelperPid,
+        [int]$InitialWaitMs,
+        [int]$SecondaryTimeoutMs,
+        [int]$PreKillDelayMs,
+        [bool]$SimInitialKillFail,
+        [bool]$SimInitialWaitTimeout,
+        [bool]$SimSecondaryFail
+      )
+      if ($PreKillDelayMs -gt 0) {
+        Start-Sleep -Milliseconds $PreKillDelayMs
+      }
+
+      $alreadyExited = $false
+      try { $alreadyExited = [bool]$TkProc.HasExited } catch { $alreadyExited = $false }
+      if ($alreadyExited -and (-not (Test-OsPidAlive -PidVal $HelperPid))) {
+        return @{
+          helperExited = $true
+          outcome = 'HELPER_EXITED_DURING_TERMINATION_RACE'
+          initialError = $null
+          secondaryError = $null
+        }
+      }
+
+      # Stage 1: Initial bounded process kill
+      $initialErr = $null
+      $stage1Done = $false
+      if ($SimInitialKillFail) {
+        $initialErr = 'SIMULATED_INITIAL_HELPER_KILL_FAILURE'
+      } elseif ($SimInitialWaitTimeout) {
+        $initialErr = "INITIAL_HELPER_KILL_WAIT_TIMED_OUT($($InitialWaitMs)ms)"
+      } else {
+        try {
+          if (-not $TkProc.HasExited) { $TkProc.Kill() }
+          $waitOk = $TkProc.WaitForExit($InitialWaitMs)
+          $exitedAfter1 = [bool]$TkProc.HasExited
+          $aliveAfter1 = Test-OsPidAlive -PidVal $HelperPid
+          if ($waitOk -and $exitedAfter1 -and (-not $aliveAfter1)) {
+            $stage1Done = $true
+          } else {
+            $initialErr = "INITIAL_HELPER_KILL_UNCONFIRMED(waitOk=$waitOk, hasExited=$exitedAfter1, osAlive=$aliveAfter1)"
+          }
+        } catch {
+          $exitedCatch = $false
+          try { $exitedCatch = [bool]$TkProc.HasExited } catch { $exitedCatch = $false }
+          if ($exitedCatch -and (-not (Test-OsPidAlive -PidVal $HelperPid))) {
+            return @{
+              helperExited = $true
+              outcome = 'HELPER_EXITED_DURING_TERMINATION_RACE'
+              initialError = $null
+              secondaryError = $null
+            }
+          }
+          $initialErr = "INITIAL_HELPER_KILL_ERROR($($_.Exception.Message))"
+        }
+      }
+
+      if ($stage1Done) {
+        return @{
+          helperExited = $true
+          outcome = 'HELPER_TERMINATED_INITIAL'
+          initialError = $null
+          secondaryError = $null
+        }
+      }
+
+      # Stage 2: Secondary bounded process-tree termination via fixed taskkill.exe
+      $sec = Invoke-SecondaryHelperTreeKill -HelperPid $HelperPid -SecondaryTimeoutMs $SecondaryTimeoutMs -SimSecondaryFail $SimSecondaryFail
+      try { [void]$TkProc.WaitForExit(1500) } catch {}
+      $exitedNow = $false
+      try { $exitedNow = [bool]$TkProc.HasExited } catch { $exitedNow = $false }
+      $stillAlive = Test-OsPidAlive -PidVal $HelperPid
+
+      if ($exitedNow -and (-not $stillAlive)) {
+        return @{
+          helperExited = $true
+          outcome = 'HELPER_CLEANUP_SECONDARY_CONFIRMED'
+          initialError = $initialErr
+          secondaryError = $sec.error
+        }
+      }
+
+      $secErrOut = if ($sec.error) { $sec.error } else { "SECONDARY_WAIT_EXITED=$exitedNow, OS_ALIVE=$stillAlive" }
+      return @{
+        helperExited = $false
+        outcome = 'HELPER_CLEANUP_UNCONFIRMED'
+        initialError = $initialErr
+        secondaryError = $secErrOut
+      }
+    }
+
     function Invoke-BoundedTreeKillHelper {
       param([int]$TargetPid, $Override, [string]$PidLogPath, [bool]$SimHelperObsFail)
       $result = @{
@@ -139,7 +303,12 @@ export function executeBoundedValidationProfileInternal(
       $tkOutTask = $null
       $tkErrTask = $null
       $timeoutMs = 3000
+      $initialWaitMs = 1500
+      $secondaryTimeoutMs = 1500
+      $preKillDelayMs = 0
       $simKillFail = $false
+      $simInitialWaitTimeout = $false
+      $simSecondaryFail = $false
       $simDisposeFail = $false
 
       try {
@@ -148,13 +317,19 @@ export function executeBoundedValidationProfileInternal(
           $tk.FileName = [string]$Override.executable
           $tk.Arguments = [string]$Override.argumentsLine
           if ($null -ne $Override.timeoutMs) { $timeoutMs = [int]$Override.timeoutMs }
+          if ($null -ne $Override.initialHelperKillWaitMs) { $initialWaitMs = [int]$Override.initialHelperKillWaitMs }
+          if ($null -ne $Override.secondaryHelperTimeoutMs) { $secondaryTimeoutMs = [int]$Override.secondaryHelperTimeoutMs }
+          if ($null -ne $Override.helperPreKillDelayMs) { $preKillDelayMs = [int]$Override.helperPreKillDelayMs }
           $simKillFail = [bool]$Override.simulateHelperKillFailure
+          $simInitialWaitTimeout = [bool]$Override.simulateInitialKillWaitTimeout
+          $simSecondaryFail = [bool]$Override.simulateSecondaryHelperKillFailure
           $simDisposeFail = [bool]$Override.simulateHelperDisposeFailure
         } else {
           $tk.FileName = 'taskkill.exe'
           $tk.Arguments = "/PID $TargetPid /T /F"
         }
         $tk.UseShellExecute = $false
+        $tk.RedirectStandardInput = $true
         $tk.RedirectStandardOutput = $true
         $tk.RedirectStandardError = $true
         $tk.CreateNoWindow = $true
@@ -163,6 +338,7 @@ export function executeBoundedValidationProfileInternal(
         if ($null -eq $tkProc) {
           $result.error = 'HELPER_START_FAILED'
         } else {
+          try { $tkProc.StandardInput.Close() } catch {}
           $result.helperPid = $tkProc.Id
           $result.observerError = Record-TestPid -LogPath $PidLogPath -Kind 'helper' -PidVal $tkProc.Id -SimulateFailure $SimHelperObsFail
           # Drain stdout and stderr asynchronously immediately so large output cannot deadlock pipes
@@ -172,20 +348,9 @@ export function executeBoundedValidationProfileInternal(
           $tkExited = $tkProc.WaitForExit($timeoutMs)
           if (-not $tkExited) {
             $result.timedOut = $true
-            if ($simKillFail) {
-              $result.helperExited = [bool]$tkProc.HasExited
-              $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_AND_HELPER_TERMINATION_FAILED(helperPid=$($result.helperPid))"
-            } else {
-              try {
-                if (-not $tkProc.HasExited) { $tkProc.Kill() }
-                $killWait = $tkProc.WaitForExit(1500)
-                $result.helperExited = [bool]$tkProc.HasExited
-                $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_HELPER_KILLED_EXITED=$($result.helperExited)(helperPid=$($result.helperPid), waitOk=$killWait)"
-              } catch {
-                try { $result.helperExited = [bool]$tkProc.HasExited } catch { $result.helperExited = $false }
-                $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_HELPER_KILL_ERROR(helperPid=$($result.helperPid), $($_.Exception.Message))"
-              }
-            }
+            $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs $preKillDelayMs -SimInitialKillFail $simKillFail -SimInitialWaitTimeout $simInitialWaitTimeout -SimSecondaryFail $simSecondaryFail
+            $result.helperExited = [bool]$hc.helperExited
+            $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError))"
           } else {
             $result.helperExited = [bool]$tkProc.HasExited
             $result.exitCode = $tkProc.ExitCode
@@ -208,10 +373,12 @@ export function executeBoundedValidationProfileInternal(
         if ($null -ne $tkProc) {
           try {
             if (-not $tkProc.HasExited) {
-              $tkProc.Kill()
-              [void]$tkProc.WaitForExit(1500)
+              $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs 0 -SimInitialKillFail $false -SimInitialWaitTimeout $false -SimSecondaryFail $simSecondaryFail
+              $result.helperExited = [bool]$hc.helperExited
+              $excMsg = "$excMsg; CATCH_CLEANUP_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError))"
+            } else {
+              $result.helperExited = $true
             }
-            $result.helperExited = [bool]$tkProc.HasExited
           } catch {
             try { $result.helperExited = [bool]$tkProc.HasExited } catch { $result.helperExited = $false }
             $excMsg = "$excMsg; HELPER_CATCH_KILL_ERROR($($_.Exception.Message))"
@@ -338,6 +505,7 @@ export function executeBoundedValidationProfileInternal(
       $psi.Arguments = [string]$cfg.argumentsLine
       $psi.WorkingDirectory = $cfg.cwd
       $psi.UseShellExecute = $false
+      $psi.RedirectStandardInput = $true
       $psi.RedirectStandardOutput = $true
       $psi.RedirectStandardError = $true
       $psi.CreateNoWindow = $true
@@ -349,6 +517,7 @@ export function executeBoundedValidationProfileInternal(
       if ($null -eq $proc) {
         throw 'PROCESS_START_FAILED'
       }
+      try { $proc.StandardInput.Close() } catch {}
       $parentObserverError = Record-TestPid -LogPath ([string]$cfg.pidLogPath) -Kind 'parent' -PidVal $proc.Id -SimulateFailure ([bool]$cfg.simulateParentObserverFailure)
       $isSimAssignFail = ($cfg.testFailMode -eq 'ASSIGN_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_TASKKILL_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_UNCONFIRMED')
       if ($isSimAssignFail -or (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle))) {
@@ -444,7 +613,12 @@ export function executeBoundedValidationProfileInternal(
         executable: testOptions.taskkillOverride.executable,
         argumentsLine: testOptions.taskkillOverride.args.map(quoteWinArg).join(' '),
         timeoutMs: testOptions.taskkillOverride.timeoutMs ?? 3000,
+        initialHelperKillWaitMs: testOptions.taskkillOverride.initialHelperKillWaitMs ?? 1500,
+        secondaryHelperTimeoutMs: testOptions.taskkillOverride.secondaryHelperTimeoutMs ?? 1500,
+        helperPreKillDelayMs: testOptions.taskkillOverride.helperPreKillDelayMs ?? 0,
         simulateHelperKillFailure: testOptions.taskkillOverride.simulateHelperKillFailure ?? false,
+        simulateInitialKillWaitTimeout: testOptions.taskkillOverride.simulateInitialKillWaitTimeout ?? false,
+        simulateSecondaryHelperKillFailure: testOptions.taskkillOverride.simulateSecondaryHelperKillFailure ?? false,
         simulateHelperDisposeFailure: testOptions.taskkillOverride.simulateHelperDisposeFailure ?? false,
       }
     : null;

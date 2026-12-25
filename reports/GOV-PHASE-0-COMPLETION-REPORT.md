@@ -1,11 +1,11 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `07`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `08`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1–R7 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7 Baseline)  
-**Status:** `PHASE 0 REMEDIATION 07 COMPLETE — PENDING INDEPENDENT RE-REVIEW AND OWNER ACCEPTANCE`  
+**R1–R8 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8 Baseline)  
+**Status:** `PHASE 0 REMEDIATION 08 COMPLETE — PENDING INDEPENDENT RE-REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -93,12 +93,25 @@
 
 ---
 
-## 8. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+## 8. Eighth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-08`, P1.12)
+
+- **P1.12 — Two-Stage Bounded Helper Termination & Independent OS Verification ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - Replaced single-shot `$tkProc.Kill()` with `Terminate-HelperBounded`:
+    - **Race check:** Checks `$TkProc.HasExited` and `Test-OsPidAlive` (`Process.GetProcessById`) before Stage 1; if already exited, reports `HELPER_EXITED_DURING_TERMINATION_RACE`.
+    - **Stage 1 (Initial, `1500ms` default):** Calls `$TkProc.Kill()` + `$TkProc.WaitForExit($InitialWaitMs)` and verifies both `$TkProc.HasExited` and `!Test-OsPidAlive`.
+    - **Stage 2 (Secondary fallback, `1500ms` default):** When Stage 1 fails or times out, `Invoke-SecondaryHelperTreeKill` spawns fixed `taskkill.exe /PID <helperPid> /T /F` (with no stdout/stderr pipe redirection to avoid deadlock), waits bounded `SecondaryTimeoutMs` (`1500ms`), kills/disposes the secondary `taskkill` handle in `finally`, waits `$TkProc.WaitForExit(1500)`, and re-checks `Test-OsPidAlive`.
+    - **Architecture note (vs dedicated helper Job Object):** Fixed bounded `taskkill.exe /PID <helperPid> /T /F` was selected as the secondary strategy instead of nesting the helper in a second Job Object, avoiding Win32 Job Object handle duplication and keeping `AssignProcessToJobObject` failure containment deterministic while preserving full handle disposal in `finally` and zero pipe deadlocks.
+    - **Fail-closed diagnostics:** Preserves primary timeout error, initial kill error, secondary kill error, and `helperPid`/`helperExited`, and never treats `Process.Dispose()` as termination or reports `PROCESS_TREE_TERMINATED` when helper cleanup is triggered or unconfirmed.
+  - Added 5 P1.12 tests (`P1.12a`–`P1.12e`) in [windows-native.test.ts](../packages/core/test/windows-native.test.ts) verifying `isPidAlive(helperPid) === false` and `isPidAlive(parentPid) === false` immediately after the runner returns (before supervisor cleanup) for initial-kill success, secondary-fallback success, race exit, and first-wait-timeout escalation, plus explicit `HELPER_CLEANUP_UNCONFIRMED` (`helperExited=False`) verification when both initial and secondary kills fail.
+
+---
+
+## 9. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `963.62ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `117156.62ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=173 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1019.57ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `147119.43ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=180 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
