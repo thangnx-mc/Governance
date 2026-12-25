@@ -1,11 +1,12 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` / `GOV-PHASE-0-REVIEW-REMEDIATION-02`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` / `GOV-PHASE-0-REVIEW-REMEDIATION-02` / `GOV-PHASE-0-REVIEW-REMEDIATION-03`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
 **R1 Baseline SHA:** `0197b117302c6542162f3c799029cfa8491b72cc`  
 **R2 Baseline SHA:** `d3d2c542575db209458faa6a2ca84e5b9d1273b7`  
+**R3 Baseline SHA:** `8e3af372d6a49980b66985d4866cd63f28cdc898`  
 **Status:** `PHASE 0 FINAL REMEDIATION COMPLETE — PENDING INDEPENDENT RE-REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
@@ -36,12 +37,21 @@
 
 ---
 
-## 3. Actual Validation Profile Execution Results
+## 3. Third Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-03`, P1.3)
 
-1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`fail: 0`, `skipped: 0`, `905.88ms`) — includes P1.1 5-case liveness recovery matrix, canonical lock identity, 4-process concurrent SQLite WAL race, atomic temp-file cleanup & Windows replacement, SQLite WAL crash recovery, two-level permission persistence, path confinement & NTFS junction rejection, and `backupRef` rollback.
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`fail: 0`, `skipped: 0`, `13143.08ms`) — includes fail-closed `DENY` + `Turbo` non-bypass + Kill Switch, secret-redacted audit/evidence, real Windows DPAPI `CurrentUser` + Owner-only NTFS ACL, and real Win32 Job Object bounded profile + tamper fail-closed + `CREATE_FAILED` / `SET_INFO_FAILED` (`HANDLE_CLOSED=True`) / `ASSIGN_FAILED` fail-closed termination.
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`files=41 links=159 broken=0 phaseSpecs=7 missingSections=0`).
+- **Fail-Closed Child Process Termination ([windows-job-runner.ts](../packages/core/src/native/windows-job-runner.ts)):**
+  - Replaced silent `try { $proc.Kill() } catch {}` suppression with `Terminate-ChildFailClosed`.
+  - Uses `taskkill.exe /PID <pid> /T /F` for process-tree termination (falling back to `$proc.Kill()` recorded explicitly as `PROCESS_KILL_ONLY`, never claiming descendant termination for process-only kill), waits with a bounded 2s timeout, verifies `$proc.HasExited`, and preserves both primary error and cleanup status/error (and `CloseHandle` check in `finally`).
+  - Added all 5 P1.3 failure-path tests in [windows-native.test.ts](../packages/core/test/windows-native.test.ts) (`ASSIGN_FAILED`, `ASSIGN_FAILED_KILL_FAILED`, `ASSIGN_FAILED_STILL_ALIVE`, `TERMINATE_JOB_FAILED`, `TERMINATE_JOB_FAILED_FALLBACK_FAILED`).
+
+---
+
+## 4. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+
+1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `873.81ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `19688.72ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=163 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 

@@ -77,10 +77,19 @@ export class ValidationProfileRegistry {
   }
 }
 
+export type JobRunnerTestFailMode =
+  | 'CREATE_FAILED'
+  | 'SET_INFO_FAILED'
+  | 'ASSIGN_FAILED'
+  | 'ASSIGN_FAILED_KILL_FAILED'
+  | 'ASSIGN_FAILED_STILL_ALIVE'
+  | 'TERMINATE_JOB_FAILED'
+  | 'TERMINATE_JOB_FAILED_FALLBACK_FAILED';
+
 export function runBoundedValidationProfile(
   registry: ValidationProfileRegistry,
   profileId: string,
-  options?: { _testFailMode?: 'CREATE_FAILED' | 'SET_INFO_FAILED' | 'ASSIGN_FAILED' },
+  options?: { _testFailMode?: JobRunnerTestFailMode },
 ): JobRunResult {
   const manifest = registry.resolveAndVerify(profileId);
   const sanitizedEnv: Record<string, string> = {};
@@ -149,9 +158,61 @@ export function runBoundedValidationProfile(
     }
 '@
     Add-Type -TypeDefinition $code -Language CSharp
+
+    function Terminate-ChildFailClosed {
+      param($Proc, [string]$Mode)
+      $method = 'NONE'
+      $cleanupError = $null
+      $confirmed = $false
+      $exited = $false
+      try {
+        if ($Mode -eq 'ASSIGN_FAILED_KILL_FAILED' -or $Mode -eq 'TERMINATE_JOB_FAILED_FALLBACK_FAILED') {
+          try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
+          throw 'SIMULATED_PROCESS_TERMINATION_ERROR'
+        }
+        if ($Mode -eq 'ASSIGN_FAILED_STILL_ALIVE') {
+          try { if (-not $Proc.HasExited) { $Proc.Kill() } } catch {}
+          return @{ confirmed = $false; method = 'TASKKILL_TREE'; exited = $false; cleanupError = 'CHILD_STILL_ALIVE_AFTER_BOUNDED_WAIT' }
+        }
+        if (-not $Proc.HasExited) {
+          $tk = New-Object System.Diagnostics.ProcessStartInfo
+          $tk.FileName = 'taskkill.exe'
+          $tk.Arguments = "/PID $($Proc.Id) /T /F"
+          $tk.UseShellExecute = $false
+          $tk.RedirectStandardOutput = $true
+          $tk.RedirectStandardError = $true
+          $tk.CreateNoWindow = $true
+          $tkProc = [System.Diagnostics.Process]::Start($tk)
+          $tkExited = $tkProc.WaitForExit(3000)
+          $tkCode = if ($tkExited) { $tkProc.ExitCode } else { -1 }
+          $tkProc.Dispose()
+          if ($tkExited -and $tkCode -eq 0) {
+            $method = 'TASKKILL_TREE'
+          } else {
+            $method = 'PROCESS_KILL_ONLY'
+            if (-not $Proc.HasExited) { $Proc.Kill() }
+          }
+        } else {
+          $method = 'ALREADY_EXITED'
+        }
+        $waitOk = $Proc.WaitForExit(2000)
+        $exited = [bool]$Proc.HasExited
+        $confirmed = ($waitOk -and $exited)
+        if (-not $confirmed) {
+          $cleanupError = 'CHILD_STILL_ALIVE_AFTER_BOUNDED_WAIT'
+        }
+      } catch {
+        $cleanupError = $_.Exception.Message
+        $confirmed = $false
+        try { $exited = [bool]$Proc.HasExited } catch { $exited = $false }
+      }
+      return @{ confirmed = $confirmed; method = $method; exited = $exited; cleanupError = $cleanupError }
+    }
+
     $cfg = $env:GOV_JOB_CFG | ConvertFrom-Json
     $job = [IntPtr]::Zero
     $proc = $null
+    $primaryError = $null
     try {
       if ($cfg.testFailMode -eq 'CREATE_FAILED') {
         throw 'JOB_OBJECT_CREATE_FAILED: simulated creation failure'
@@ -178,14 +239,15 @@ export function runBoundedValidationProfile(
       if ($null -eq $proc) {
         throw 'PROCESS_START_FAILED'
       }
-      if ($cfg.testFailMode -eq 'ASSIGN_FAILED') {
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        throw 'JOB_OBJECT_ASSIGN_FAILED: simulated assignment failure'
-      }
-      if (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle)) {
-        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        throw "JOB_OBJECT_ASSIGN_FAILED: Win32 error $err"
+      $isSimAssignFail = ($cfg.testFailMode -eq 'ASSIGN_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_KILL_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_STILL_ALIVE')
+      if ($isSimAssignFail -or (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle))) {
+        $err = if ($isSimAssignFail) { 5 } else { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+        $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode)
+        if ($term.confirmed) {
+          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | CLEANUP_CONFIRMED(method=$($term.method), exited=$($term.exited))"
+        } else {
+          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | FATAL_CLEANUP_FAILED(method=$($term.method), exited=$($term.exited), error=$($term.cleanupError))"
+        }
       }
       $outTask = $proc.StandardOutput.ReadToEndAsync()
       $errTask = $proc.StandardError.ReadToEndAsync()
@@ -193,10 +255,15 @@ export function runBoundedValidationProfile(
       $timedOut = $false
       if (-not $exited) {
         $timedOut = $true
-        if (-not [GovJobRunner]::TerminateJobObject($job, 124)) {
-          $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-          try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-          throw "JOB_OBJECT_TERMINATE_FAILED: Win32 error $err"
+        $isSimTermFail = ($cfg.testFailMode -eq 'TERMINATE_JOB_FAILED' -or $cfg.testFailMode -eq 'TERMINATE_JOB_FAILED_FALLBACK_FAILED')
+        if ($isSimTermFail -or (-not [GovJobRunner]::TerminateJobObject($job, 124))) {
+          $err = if ($isSimTermFail) { 5 } else { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
+          $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode)
+          if ($term.confirmed) {
+            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FALLBACK_CONFIRMED(method=$($term.method), exited=$($term.exited))"
+          } else {
+            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FATAL_CLEANUP_FAILED(method=$($term.method), exited=$($term.exited), error=$($term.cleanupError))"
+          }
         }
         $proc.WaitForExit(2000) | Out-Null
       }
@@ -215,12 +282,18 @@ export function runBoundedValidationProfile(
         stderr = $stderr
         truncated = $trunc
       } | ConvertTo-Json -Compress
+    } catch {
+      $primaryError = $_.Exception.Message
+      throw
     } finally {
       if ($null -ne $proc) {
         try { $proc.Dispose() } catch {}
       }
       if ($job -ne [IntPtr]::Zero) {
         if (-not [GovJobRunner]::CloseHandle($job)) {
+          if ($primaryError) {
+            throw "$primaryError | JOB_OBJECT_CLOSE_HANDLE_FAILED"
+          }
           throw 'JOB_OBJECT_CLOSE_HANDLE_FAILED'
         }
       }

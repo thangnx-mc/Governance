@@ -112,10 +112,44 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     ...markerBase,
     manifestHash: computeManifestHash(markerBase),
   });
+  // 1. Assignment failure + successful real Windows child process-tree termination
   assert.throws(
     () => runBoundedValidationProfile(registry, 'node-marker', { _testFailMode: 'ASSIGN_FAILED' }),
-    /JOB_OBJECT_ASSIGN_FAILED/,
+    (err: Error) => /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) && /CLEANUP_CONFIRMED/.test(err.message),
   );
   await new Promise((r) => setTimeout(r, 700));
   assert.equal(fs.existsSync(markerPath), false);
+
+  // 2. Assignment failure + simulated termination error (cleanup failure observable)
+  assert.throws(
+    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'ASSIGN_FAILED_KILL_FAILED' }),
+    (err: Error) =>
+      /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+      /FATAL_CLEANUP_FAILED/.test(err.message) &&
+      /SIMULATED_PROCESS_TERMINATION_ERROR/.test(err.message),
+  );
+
+  // 3. Assignment failure + simulated child still alive after bounded wait
+  assert.throws(
+    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'ASSIGN_FAILED_STILL_ALIVE' }),
+    (err: Error) =>
+      /JOB_OBJECT_ASSIGN_FAILED/.test(err.message) &&
+      /FATAL_CLEANUP_FAILED/.test(err.message) &&
+      /CHILD_STILL_ALIVE_AFTER_BOUNDED_WAIT/.test(err.message),
+  );
+
+  // 4. Job termination failure on real timeout + successful real Windows process-tree fallback
+  assert.throws(
+    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'TERMINATE_JOB_FAILED' }),
+    (err: Error) => /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) && /FALLBACK_CONFIRMED/.test(err.message),
+  );
+
+  // 5. Job termination failure + simulated unsuccessful fallback
+  assert.throws(
+    () => runBoundedValidationProfile(registry, 'node-timeout', { _testFailMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED' }),
+    (err: Error) =>
+      /JOB_OBJECT_TERMINATE_FAILED/.test(err.message) &&
+      /FATAL_CLEANUP_FAILED/.test(err.message) &&
+      /SIMULATED_PROCESS_TERMINATION_ERROR/.test(err.message),
+  );
 });
