@@ -1845,6 +1845,96 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   });
   assert.equal(isPidAlive(p117bS), false);
 
+  // 6i. P1.18 Fail-Closed Cleanup After Successful CreateProcessW
+  // P1.18a, P1.18b, P1.18c: stdout init fails, stderr init fails, parent pipe close fails -> suspended child terminated & handles closed BEFORE supervisor cleanup
+  await withProcessSupervisor(t, async (sup) => {
+    const p118Marker = path.join(dir, 'p118-must-not-exist.txt');
+    const p118Base = {
+      profileId: 'node-p118-init',
+      profileVersion: '1.0.0',
+      executable: process.execPath,
+      args: ['-e', `require('fs').writeFileSync(${JSON.stringify(p118Marker)}, 'RAN'); setTimeout(() => {}, 15000);`],
+      cwd: dir,
+      envAllowlist: ['SystemRoot'],
+      timeoutMs: 3000,
+      maxOutputBytes: 1024,
+    };
+    registry.registerApprovedManifest({ ...p118Base, manifestHash: computeManifestHash(p118Base) });
+
+    for (const mode of ['START_STDOUT_INIT_FAILED', 'START_STDERR_INIT_FAILED', 'START_PIPE_CLOSE_FAILED'] as const) {
+      let pid118 = 0;
+      assert.throws(
+        () =>
+          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+            failMode: mode,
+            pidLogPath: sup.runnerPidLogPath,
+          }),
+        (err: Error) => {
+          const msg = err.message.replace(/\s+/g, ' ');
+          const m = /START_INIT_CLEANUP_CONFIRMED\(pid=(\d+), procDead=True, handlesClosed=True\)/.exec(msg);
+          if (m) pid118 = Number(m[1]);
+          return Boolean(m) && msg.includes(mode);
+        },
+      );
+      assert.ok(pid118 > 0);
+      assert.equal(isPidAlive(pid118), false);
+    }
+    assert.equal(fs.existsSync(p118Marker), false);
+
+    // P1.18e: Process terminated (osAlive=False) yet CloseHandle fails on process or thread handle -> FATAL_START_INIT_CLEANUP_FAILED
+    for (const closeMode of ['START_CLEANUP_PROC_CLOSE_FAILED', 'START_CLEANUP_THREAD_CLOSE_FAILED'] as const) {
+      let pidClose = 0;
+      const expectedErr = closeMode === 'START_CLEANUP_PROC_CLOSE_FAILED' ? 'PROCESS_HANDLE_CLOSE_FAILED(err=6)' : 'THREAD_CLOSE_HANDLE_FAILED(err=6)';
+      assert.throws(
+        () =>
+          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+            failMode: closeMode,
+            pidLogPath: sup.runnerPidLogPath,
+          }),
+        (err: Error) => {
+          const msg = err.message.replace(/\s+/g, ' ');
+          const m = /FATAL_START_INIT_CLEANUP_FAILED\(pid=(\d+), termOk=True, waitOk=True, osAlive=False,/.exec(msg);
+          if (m) pidClose = Number(m[1]);
+          return (
+            Boolean(m) &&
+            /START_STDOUT_INIT_FAILED/.test(msg) &&
+            !/START_INIT_CLEANUP_CONFIRMED/.test(msg) &&
+            msg.includes(expectedErr)
+          );
+        },
+      );
+      assert.ok(pidClose > 0);
+      assert.equal(isPidAlive(pidClose), false);
+    }
+  });
+
+  // P1.18d: Process termination fails during StartSuspended cleanup -> FATAL_START_INIT_CLEANUP_FAILED, supervisor cleans up afterward
+  let p118dPid = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          failMode: 'START_CLEANUP_TERM_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const m = /FATAL_START_INIT_CLEANUP_FAILED\(pid=(\d+), termOk=False,/.exec(msg);
+        if (m) p118dPid = Number(m[1]);
+        return (
+          Boolean(m) &&
+          /START_STDOUT_INIT_FAILED/.test(msg) &&
+          !/START_INIT_CLEANUP_CONFIRMED/.test(msg) &&
+          /osAlive=True/.test(msg) &&
+          /TERM_FAILED\(err=5\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(p118dPid > 0);
+    sup.trackPid(p118dPid);
+  });
+  assert.equal(isPidAlive(p118dPid), false);
+
   // 7. P1.9 Deliberate assertion-failure cleanup tests for runner-created processes (no error-message PID parsing)
   // 7a. Runner-created parent + descendant
   const runnerTreePidFile = path.join(dir, 'p19-runner-tree.json');

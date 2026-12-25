@@ -1,11 +1,11 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `12`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `13`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1–R12 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9) → `49fcca66` (R10) → `b35c0fe5` (R11) → `3b81c3b3` (R12 Baseline)  
-**Status:** `HOLISTIC PROCESS-CONTAINMENT REMEDIATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`  
+**R1–R13 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9) → `49fcca66` (R10) → `b35c0fe5` (R11) → `3b81c3b3` (R12) → `520e630f` (R13 Baseline)  
+**Status:** `P1.18 REMEDIATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -168,12 +168,22 @@
 
 ---
 
-## 14. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+## 14. Thirteenth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-13`, P1.18)
+
+- **P1.18 — Fail-Closed Cleanup After Successful `CreateProcessW` ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - Refactored `GovJobRunner.StartSuspended()` so `hProcess` (`pi.hProcess`), `hThread` (`pi.hThread`), and `childPid` (`pi.dwProcessId`) are captured and tracked immediately upon `CreateProcessW` returning `true`, with ownership transferred to `GovSuspendedProcess` only after all pipe closes and stream initializations succeed.
+  - Checked every `CloseHandle` return value for `hInRead`, `hInWrite`, `hOutWrite`, and `hErrWrite`, zeroing each handle immediately to prevent double-close or invalid-handle reuse.
+  - On any post-`CreateProcessW` initialization failure before transfer, `StartSuspended()` keeps the child suspended (never calls `ResumeThread`), calls `TerminateProcess(hProcess, 1)`, waits bounded `WaitForSingleObject(hProcess, 2000)`, independently verifies OS state via `IsOsPidAlive(childPid)`, closes both `hThread` and `hProcess` checking every `CloseHandle` return, and emits `START_INIT_CLEANUP_CONFIRMED` only when termination, wait, OS exit, and both handle closes all succeed — otherwise emitting `FATAL_START_INIT_CLEANUP_FAILED` preserving the original initialization error and all cleanup errors.
+  - Verified with `P1.18a` (`START_STDOUT_INIT_FAILED`), `P1.18b` (`START_STDERR_INIT_FAILED`), `P1.18c` (`START_PIPE_CLOSE_FAILED`), `P1.18d` (`START_CLEANUP_TERM_FAILED` -> `FATAL_START_INIT_CLEANUP_FAILED`, supervisor cleans up afterward), and `P1.18e` (`START_CLEANUP_PROC_CLOSE_FAILED` & `START_CLEANUP_THREAD_CLOSE_FAILED` -> `FATAL_START_INIT_CLEANUP_FAILED` even with `osAlive=False`).
+
+---
+
+## 15. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `944.61ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `310439.28ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=192 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `952.26ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `342791.08ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=198 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
