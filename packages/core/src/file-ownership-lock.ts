@@ -81,9 +81,15 @@ export class FileOwnershipLockManager {
     leaseMs?: number;
     nowUtc?: string;
   }): AcquireLockResult {
+    if (!params.agentId || !params.agentId.trim() || !params.sessionId || !params.sessionId.trim()) {
+      throw new Error('INVALID_LOCK_OWNER: agentId and sessionId must be non-empty');
+    }
+    const leaseMs = params.leaseMs ?? 30_000;
+    if (!Number.isFinite(leaseMs) || leaseMs <= 0) {
+      throw new Error(`INVALID_LEASE_MS: ${String(params.leaseMs)}`);
+    }
     const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     const now = params.nowUtc ?? new Date().toISOString();
-    const leaseMs = params.leaseMs ?? 30_000;
     const lockId = `lock_${crypto.randomUUID()}`;
 
     this.storage.db.exec('BEGIN IMMEDIATE;');

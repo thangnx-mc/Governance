@@ -192,13 +192,19 @@
 ## 16. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1075.52ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `335911.46ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=200 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`11/11 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `944.8233ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`7/7 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371849.2869ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=42 links=301 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
-## 3. Remaining Limitations & Acceptance Gates
+## 17. Full-Scope Holistic Audit & Integrated Remediation (`GOV-PHASE-0-FULL-SCOPE-HOLISTIC-AUDIT-AND-REMEDIATION-01`)
+
+A comprehensive Phase 0 audit and integrated remediation (`AUD-01`–`AUD-11`) was executed across all Phase 0 components (`packages/core/src/`, `packages/core/test/`, `reports/`). See [GOV-PHASE-0-HOLISTIC-AUDIT-AND-REMEDIATION-REPORT.md](GOV-PHASE-0-HOLISTIC-AUDIT-AND-REMEDIATION-REPORT.md) for all 7 required deliverables (Full-Scope Audit Report, Requirements Traceability Matrix, Remediation Report, Security Invariant Verification Matrix, Final Validation Report, Remaining Risks & Owner Decisions, and `READY_FOR_INDEPENDENT_ARCHITECT_REVIEW` recommendation).
+
+---
+
+## 18. Remaining Limitations & Acceptance Gates
 
 - `node_modules/` is installed locally for `typescript` and `@types/node` (excluded from Git via `.gitignore`; `package-lock.json` committed).
 - Phase 0 remains pending Independent Architect Re-Review and explicit Owner Acceptance before Phase 1 may be authorized.

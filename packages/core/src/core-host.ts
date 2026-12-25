@@ -26,7 +26,7 @@ export class GovernanceCoreHost {
     this.settings = new PermissionSettingsStore(this.dataDir);
     this.auditEvidence = new AuditAndEvidenceStore(this.dataDir, this.redactor);
     this.locks = new FileOwnershipLockManager(this.storage);
-    this.validationRegistry = new ValidationProfileRegistry();
+    this.validationRegistry = new ValidationProfileRegistry(this.redactor);
   }
 
   reconcileOnStartup(): { sessionsReconciled: number; commandsReconciled: number } {

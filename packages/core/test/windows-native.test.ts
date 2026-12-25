@@ -5,6 +5,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import * as coreExports from '../src/index.ts';
 import {
+  SecretRedactor,
   ValidationProfileRegistry,
   computeManifestHash,
   readSecretDpapiFile,
@@ -2168,4 +2169,84 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   const lhEntries = fs.readFileSync(p19LeakHelperLog, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l) as { kind: string; pid: number });
   assert.ok(lhEntries.some((e) => e.kind === 'helper'));
   for (const e of lhEntries) assert.equal(isPidAlive(e.pid), false);
+});
+
+test('AUD-05: DPAPI/ACL negative checks fail closed on ACL tampering and invalid envelope', (t) => {
+  const dir = createIsolatedTestDir(t, 'aud05-dpapi-neg');
+  const secretPath = path.join(dir, 'secrets', 'tamper.dpapi.json');
+  writeSecretDpapiFile(secretPath, 'top-secret-value-123');
+
+  // Corrupt envelope schema -> INVALID_DPAPI_ENVELOPE
+  const badEnvPath = path.join(dir, 'secrets', 'bad-env.dpapi.json');
+  writeSecretDpapiFile(badEnvPath, 'valid-first');
+  const parsed = JSON.parse(fs.readFileSync(badEnvPath, 'utf8')) as Record<string, unknown>;
+  parsed.schema = 'wrong.schema.v0';
+  fs.writeFileSync(badEnvPath, JSON.stringify(parsed));
+  assert.throws(() => readSecretDpapiFile(badEnvPath), /INVALID_DPAPI_ENVELOPE/);
+
+  // Re-enable ACL inheritance on secretPath -> SECRET_ACL_VERIFICATION_FAILED
+  execFileSync('icacls.exe', [secretPath, '/inheritance:e'], { windowsHide: true, stdio: 'ignore' });
+  const check = verifyOwnerOnlyNtfsAcl(secretPath);
+  assert.equal(check.verified, false);
+  assert.throws(() => readSecretDpapiFile(secretPath), /SECRET_ACL_VERIFICATION_FAILED/);
+});
+
+test('AUD-09: ValidationProfileRegistry ODD-07 immutability/auth and output secret redaction', (t) => {
+  const dir = createIsolatedTestDir(t, 'aud09-profile-auth');
+  const redactor = new SecretRedactor();
+  redactor.registerSecret('registered-secret-xyz');
+  const registry = new ValidationProfileRegistry(redactor);
+
+  const base = {
+    profileId: 'redact-echo',
+    profileVersion: '1.0.0',
+    executable: process.execPath,
+    args: ['-e', 'console.log("OUT: Bearer tok1234567890 sk-1234567890abcdefghij registered-secret-xyz"); console.error("ERR: Basic dXNlcjpwYXNzMTIz");'],
+    cwd: dir,
+    envAllowlist: ['SystemRoot', 'PATH'],
+    timeoutMs: 5000,
+    maxOutputBytes: 4096,
+  };
+  registry.registerApprovedManifest({ ...base, manifestHash: computeManifestHash(base) }, { role: 'OWNER' });
+
+  // Output redaction
+  const runRes = runBoundedValidationProfile(registry, 'redact-echo');
+  assert.equal(runRes.exitCode, 0);
+  assert.ok(!runRes.stdout.includes('tok1234567890'));
+  assert.ok(!runRes.stdout.includes('sk-1234567890abcdefghij'));
+  assert.ok(!runRes.stdout.includes('registered-secret-xyz'));
+  assert.ok(!runRes.stderr.includes('dXNlcjpwYXNzMTIz'));
+
+  // Immutability & authorization gates (ODD-07)
+  const v2 = { ...base, profileVersion: '2.0.0' };
+  const v2Manifest = { ...v2, manifestHash: computeManifestHash(v2) };
+
+  // Overwriting existing profile without Owner allowUpdate fails closed
+  assert.throws(
+    () => registry.registerApprovedManifest(v2Manifest),
+    /PROFILE_ALREADY_REGISTERED_IMMUTABLE/,
+  );
+
+  // Non-OWNER role rejected
+  assert.throws(
+    () => registry.registerApprovedManifest(v2Manifest, { role: 'EXECUTOR', allowUpdate: true }),
+    /UNAUTHORIZED_PROFILE_MUTATION/,
+  );
+
+  // Same-context modify+execute rejected even for OWNER
+  assert.throws(
+    () => registry.registerApprovedManifest(v2Manifest, { role: 'OWNER', allowUpdate: true, executionContext: true }),
+    /SAME_CONTEXT_MODIFY_AND_EXECUTE_FORBIDDEN/,
+  );
+
+  // Explicit OWNER update without executionContext succeeds
+  registry.registerApprovedManifest(v2Manifest, { role: 'OWNER', allowUpdate: true });
+  assert.equal(registry.resolveAndVerify('redact-echo').profileVersion, '2.0.0');
+
+  // Invalid manifest bounds rejected
+  const badTimeout = { ...base, profileId: 'bad-timeout', timeoutMs: 0 };
+  assert.throws(
+    () => registry.registerApprovedManifest({ ...badTimeout, manifestHash: computeManifestHash(badTimeout) }),
+    /INVALID_VALIDATION_MANIFEST/,
+  );
 });

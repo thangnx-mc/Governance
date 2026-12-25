@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import {
   AuditAndEvidenceStore,
+  PermissionSettingsStore,
   SecretRedactor,
   evaluatePermission,
 } from '../src/index.ts';
@@ -109,4 +111,103 @@ test('Audit & Evidence store redacts secrets deterministically and preserves pro
   });
   assert.equal(ev.payload.accessToken, '[REDACTED]');
   assert.equal(store.getEvidence('ev_phase0_1')?.integrityStatus, 'VERIFIED');
+});
+
+test('AUD-04/07/10: Permission ceiling/validation, snake_case/header redaction, and tamper-evident audit chain', (t) => {
+  const dir = createIsolatedTestDir(t, 'aud-pol-aud');
+  const dataDir = path.join(dir, 'data');
+
+  // AUD-07: Ceiling clamping & fail-closed invalid inputs
+  assert.equal(
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO', ceiling: 'REVIEW' }).decision,
+    'ASK',
+  );
+  assert.equal(
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO', ceiling: 'AUTO' }).decision,
+    'ALLOW',
+  );
+  assert.equal(
+    evaluatePermission({ action: '   ', category: 'READ_FILE', mode: 'AUTO' }).decision,
+    'DENY',
+  );
+  assert.equal(
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'INVALID' as never }).decision,
+    'DENY',
+  );
+  assert.equal(
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'AUTO', ceiling: 'BOGUS' as never }).decision,
+    'DENY',
+  );
+
+  // Corrupted settings.json fails closed
+  const settingsStore = new PermissionSettingsStore(dataDir);
+  fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({ globalDefaultPermissionMode: 'BOGUS', killSwitchActive: false }));
+  assert.throws(() => settingsStore.read(), /INVALID_PERMISSION_SETTINGS/);
+
+  // AUD-04: Longest-first registered secrets, Basic/x-api-key headers, snake_case keys
+  const redactor = new SecretRedactor();
+  redactor.registerSecret('short-tok');
+  redactor.registerSecret('short-tok-extended-999');
+  const redactedStr = redactor.redactString('short-tok-extended-999 Basic dXNlcjpwYXNzMTIz x-api-key: mysecret123');
+  assert.ok(!redactedStr.includes('short-tok'));
+  assert.ok(!redactedStr.includes('dXNlcjpwYXNzMTIz'));
+  assert.ok(!redactedStr.includes('mysecret123'));
+
+  const redactedObj = redactor.redactValue({
+    api_key: 'a',
+    access_token: 'b',
+    refresh_token: 'c',
+    client_secret: 'd',
+    private_key: 'e',
+    tunnel_token: 'f',
+    authorization: 'g',
+    safe: 'visible',
+  });
+  for (const k of ['api_key', 'access_token', 'refresh_token', 'client_secret', 'private_key', 'tunnel_token', 'authorization'] as const) {
+    assert.equal(redactedObj[k], '[REDACTED]');
+  }
+  assert.equal(redactedObj.safe, 'visible');
+
+  // AUD-10: Evidence ID validation, immutability, and audit hash chain verification
+  const store = new AuditAndEvidenceStore(dataDir, redactor);
+  assert.throws(() => store.writeEvidence({
+    evidenceId: '../escape',
+    producedByRole: 'SYSTEM',
+    executionPath: 'CORE_LOCAL',
+    correlationId: 'corr-1',
+    integrityStatus: 'VERIFIED',
+    payload: {},
+  }), /INVALID_EVIDENCE_ID/);
+
+  store.writeEvidence({
+    evidenceId: 'ev_imm_1',
+    producedByRole: 'SYSTEM',
+    executionPath: 'CORE_LOCAL',
+    correlationId: 'corr-1',
+    integrityStatus: 'VERIFIED',
+    payload: { ok: true },
+  });
+  assert.throws(() => store.writeEvidence({
+    evidenceId: 'ev_imm_1',
+    producedByRole: 'SYSTEM',
+    executionPath: 'CORE_LOCAL',
+    correlationId: 'corr-1',
+    integrityStatus: 'VERIFIED',
+    payload: { ok: false },
+  }), /EVIDENCE_ALREADY_EXISTS_IMMUTABLE/);
+
+  store.appendAudit({ correlationId: 'c1', actor: 'sys', role: 'SYSTEM', eventType: 'PERMISSION_EVALUATED', outcome: 'ALLOW' });
+  store.appendAudit({ correlationId: 'c2', actor: 'sys', role: 'SYSTEM', eventType: 'DOC_MUTATION', outcome: 'OK' });
+  assert.deepEqual(store.verifyAuditChain(), { valid: true, count: 2 });
+
+  // Tamper with first audit line and verify chain detects it
+  const auditPath = path.join(dataDir, 'audit', 'security-audit.jsonl');
+  const lines = fs.readFileSync(auditPath, 'utf8').trim().split(/\r?\n/);
+  const tampered = JSON.parse(lines[0]) as Record<string, unknown>;
+  tampered.outcome = 'TAMPERED';
+  lines[0] = JSON.stringify(tampered);
+  fs.writeFileSync(auditPath, lines.join('\n') + '\n');
+  const chainAfterTamper = store.verifyAuditChain();
+  assert.equal(chainAfterTamper.valid, false);
+  assert.match(chainAfterTamper.error ?? '', /ENTRY_HASH_MISMATCH_AT_INDEX_0/);
 });

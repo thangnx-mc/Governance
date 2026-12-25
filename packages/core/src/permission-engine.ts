@@ -32,6 +32,10 @@ const NEVER_AUTO_IN_TURBO: ReadonlySet<ActionCategory> = new Set([
   'PRIVILEGE_ESCALATION',
 ]);
 
+export function isValidPermissionMode(value: unknown): value is PermissionMode {
+  return value === 'REVIEW' || value === 'AUTO' || value === 'TURBO';
+}
+
 export interface GlobalSettings {
   globalDefaultPermissionMode: PermissionMode;
   killSwitchActive: boolean;
@@ -53,10 +57,25 @@ export class PermissionSettingsStore {
   }
 
   read(): GlobalSettings {
-    return JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as GlobalSettings;
+    const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as Partial<GlobalSettings> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      !isValidPermissionMode(parsed.globalDefaultPermissionMode) ||
+      typeof parsed.killSwitchActive !== 'boolean'
+    ) {
+      throw new Error('INVALID_PERMISSION_SETTINGS');
+    }
+    return {
+      globalDefaultPermissionMode: parsed.globalDefaultPermissionMode,
+      killSwitchActive: parsed.killSwitchActive,
+    };
   }
 
   setGlobalDefaultPermissionMode(mode: PermissionMode): GlobalSettings {
+    if (!isValidPermissionMode(mode)) {
+      throw new Error(`INVALID_PERMISSION_MODE: ${String(mode)}`);
+    }
     const current = this.read();
     const updated: GlobalSettings = { ...current, globalDefaultPermissionMode: mode };
     writeFileAtomic(this.settingsPath, JSON.stringify(updated, null, 2));
@@ -77,6 +96,15 @@ export function resolveEffectiveMode(requested: PermissionMode, ceiling?: Permis
 }
 
 export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluationResult {
+  if (!input.action || !input.action.trim()) {
+    return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: 'Action must be non-empty' };
+  }
+  if (!isValidPermissionMode(input.mode)) {
+    return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: `Invalid permission mode: ${String(input.mode)}` };
+  }
+  if (input.ceiling !== undefined && !isValidPermissionMode(input.ceiling)) {
+    return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: `Invalid permission ceiling: ${String(input.ceiling)}` };
+  }
   if (input.killSwitchActive) {
     return { decision: 'DENY', matchedRuleId: 'KILL_SWITCH', reason: 'Owner Kill Switch is active' };
   }
@@ -130,7 +158,10 @@ export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluati
     if (effectiveMode === 'REVIEW') {
       return { decision: 'ASK', matchedRuleId: null, reason: 'REVIEW mode requires confirmation' };
     }
-    return { decision: 'ALLOW', matchedRuleId: null, reason: `${effectiveMode} mode permits workspace action` };
+    if (effectiveMode === 'AUTO' || effectiveMode === 'TURBO') {
+      return { decision: 'ALLOW', matchedRuleId: null, reason: `${effectiveMode} mode permits workspace action` };
+    }
+    return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: 'Invalid effective permission mode' };
   }
 
   // 5. Fail-closed default DENY for unknown actions/categories

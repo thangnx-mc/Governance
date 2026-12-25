@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import type { ValidationManifest } from '../types.ts';
+import { SecretRedactor } from '../redaction.ts';
+import type { Role, ValidationManifest } from '../types.ts';
 import { executeBoundedValidationProfileInternal } from './windows-job-runner.internal.ts';
 
 /**
@@ -36,10 +37,42 @@ export interface JobRunResult {
   truncated: boolean;
 }
 
+export interface ProfileRegistrationAuth {
+  role: Role;
+  allowUpdate?: boolean;
+  executionContext?: boolean;
+}
+
 export class ValidationProfileRegistry {
   private readonly manifests = new Map<string, ValidationManifest>();
+  readonly redactor: SecretRedactor;
 
-  registerApprovedManifest(manifest: ValidationManifest): void {
+  constructor(redactor?: SecretRedactor) {
+    this.redactor = redactor ?? new SecretRedactor();
+  }
+
+  registerApprovedManifest(manifest: ValidationManifest, auth?: ProfileRegistrationAuth): void {
+    if (auth?.executionContext) {
+      throw new Error(`SAME_CONTEXT_MODIFY_AND_EXECUTE_FORBIDDEN: ${manifest.profileId}`);
+    }
+    if (auth && auth.role !== 'OWNER') {
+      throw new Error(`UNAUTHORIZED_PROFILE_MUTATION: ${auth.role}`);
+    }
+    if (
+      !manifest.profileId?.trim() ||
+      !manifest.profileVersion?.trim() ||
+      !manifest.executable?.trim() ||
+      !manifest.cwd?.trim() ||
+      !Number.isFinite(manifest.timeoutMs) ||
+      manifest.timeoutMs <= 0 ||
+      !Number.isFinite(manifest.maxOutputBytes) ||
+      manifest.maxOutputBytes < 0
+    ) {
+      throw new Error(`INVALID_VALIDATION_MANIFEST: ${manifest.profileId}`);
+    }
+    if (this.manifests.has(manifest.profileId) && !(auth?.role === 'OWNER' && auth?.allowUpdate === true)) {
+      throw new Error(`PROFILE_ALREADY_REGISTERED_IMMUTABLE: ${manifest.profileId}`);
+    }
     const expected = computeManifestHash({
       profileId: manifest.profileId,
       profileVersion: manifest.profileVersion,

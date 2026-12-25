@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type {
   CommandExecution,
+  CommandStatus,
   PermissionMode,
   PermissionModeSource,
   Session,
@@ -214,6 +215,43 @@ export class GovernanceStorage {
       cmd.startedAtUtc,
       cmd.endedAtUtc,
     );
+  }
+
+  recordCommandFinish(params: {
+    executionId: string;
+    status: Exclude<CommandStatus, 'QUEUED' | 'RUNNING'>;
+    exitCode: number | null;
+    durationMs: number;
+    endedAtUtc?: string;
+  }): void {
+    const endedAt = params.endedAtUtc ?? new Date().toISOString();
+    const res = this.db.prepare(`
+      UPDATE command_executions
+      SET status = ?, exit_code = ?, duration_ms = ?, ended_at_utc = ?
+      WHERE execution_id = ?
+    `).run(params.status, params.exitCode, params.durationMs, endedAt, params.executionId);
+    if (res.changes === 0) {
+      throw new Error(`COMMAND_EXECUTION_NOT_FOUND: ${params.executionId}`);
+    }
+  }
+
+  getCommandExecution(executionId: string): CommandExecution | null {
+    const row = this.db.prepare('SELECT * FROM command_executions WHERE execution_id = ?').get(executionId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      executionId: String(row.execution_id),
+      sessionId: String(row.session_id),
+      correlationId: String(row.correlation_id),
+      shell: row.shell as CommandExecution['shell'],
+      command: String(row.command),
+      cwd: String(row.cwd),
+      pid: row.pid === null ? null : Number(row.pid),
+      status: row.status as CommandStatus,
+      exitCode: row.exit_code === null ? null : Number(row.exit_code),
+      durationMs: row.duration_ms === null ? null : Number(row.duration_ms),
+      startedAtUtc: String(row.started_at_utc),
+      endedAtUtc: row.ended_at_utc ? String(row.ended_at_utc) : null,
+    };
   }
 
   reconcileInterruptedOnStartup(): { sessionsReconciled: number; commandsReconciled: number } {

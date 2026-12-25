@@ -387,6 +387,7 @@ export function executeBoundedValidationProfileInternal(
         int childPid = 0;
         bool transferred = false;
         bool ranCatchCleanup = false;
+        Exception caughtInitEx = null;
         SafeFileHandle safeOut = null;
         SafeFileHandle safeErr = null;
         FileStream outStream = null;
@@ -518,6 +519,7 @@ export function executeBoundedValidationProfileInternal(
           errReader = null;
           return proc;
         } catch (Exception initEx) {
+          caughtInitEx = initEx;
           if (!transferred && hProcess != IntPtr.Zero) {
             ranCatchCleanup = true;
             bool termOk = false;
@@ -625,13 +627,13 @@ export function executeBoundedValidationProfileInternal(
           if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
           if (handleArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(handleArrayPtr);
           if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
-          try { if (outReader != null) outReader.Dispose(); } catch {}
-          try { if (errReader != null) errReader.Dispose(); } catch {}
-          try { if (outStream != null) outStream.Dispose(); } catch {}
-          try { if (errStream != null) errStream.Dispose(); } catch {}
-          try { if (safeOut != null) safeOut.Dispose(); } catch {}
-          try { if (safeErr != null) safeErr.Dispose(); } catch {}
           var finallyPipeErrs = new List<string>();
+          try { if (outReader != null) outReader.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("outReader(" + ex.Message + ")"); }
+          try { if (errReader != null) errReader.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("errReader(" + ex.Message + ")"); }
+          try { if (outStream != null) outStream.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("outStream(" + ex.Message + ")"); }
+          try { if (errStream != null) errStream.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("errStream(" + ex.Message + ")"); }
+          try { if (safeOut != null) safeOut.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("safeOut(" + ex.Message + ")"); }
+          try { if (safeErr != null) safeErr.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("safeErr(" + ex.Message + ")"); }
           if (hInRead != IntPtr.Zero) { if (!CloseHandle(hInRead)) finallyPipeErrs.Add("hInRead"); hInRead = IntPtr.Zero; }
           if (hInWrite != IntPtr.Zero) { if (!CloseHandle(hInWrite)) finallyPipeErrs.Add("hInWrite"); hInWrite = IntPtr.Zero; }
           if (hOutRead != IntPtr.Zero) { if (!CloseHandle(hOutRead)) finallyPipeErrs.Add("hOutRead"); hOutRead = IntPtr.Zero; }
@@ -639,7 +641,8 @@ export function executeBoundedValidationProfileInternal(
           if (hErrRead != IntPtr.Zero) { if (!CloseHandle(hErrRead)) finallyPipeErrs.Add("hErrRead"); hErrRead = IntPtr.Zero; }
           if (hErrWrite != IntPtr.Zero) { if (!CloseHandle(hErrWrite)) finallyPipeErrs.Add("hErrWrite"); hErrWrite = IntPtr.Zero; }
           if (!ranCatchCleanup && !transferred && finallyPipeErrs.Count > 0) {
-            throw new InvalidOperationException("FINALLY_PIPE_CLOSE_FAILED(" + string.Join(", ", finallyPipeErrs.ToArray()) + ")");
+            string prefix = caughtInitEx != null ? (caughtInitEx.Message + " | ") : "";
+            throw new InvalidOperationException(prefix + "FINALLY_PIPE_CLOSE_FAILED(" + string.Join(", ", finallyPipeErrs.ToArray()) + ")", caughtInitEx);
           }
         }
       }
@@ -1795,6 +1798,8 @@ export function executeBoundedValidationProfileInternal(
     profileVersion: manifest.profileVersion,
     manifestHash: manifest.manifestHash,
     ...parsed,
+    stdout: registry.redactor.redactString(parsed.stdout),
+    stderr: registry.redactor.redactString(parsed.stderr),
   };
 }
 

@@ -15,12 +15,13 @@ export interface DpapiEnvelope {
   updatedAtUtc: string;
 }
 
-function runPowerShellJson<T>(script: string, envExtra?: Record<string, string>): T {
+function runPowerShellJson<T>(script: string, envExtra?: Record<string, string>, stdinInput?: string): T {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   const stdout = execFileSync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
     {
+      input: stdinInput,
       encoding: 'utf8',
       env: { ...process.env, ...envExtra },
       windowsHide: true,
@@ -32,21 +33,23 @@ function runPowerShellJson<T>(script: string, envExtra?: Record<string, string>)
 export function dpapiProtectCurrentUser(plaintext: string): string {
   const script = `
     Add-Type -AssemblyName System.Security
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes($env:GOV_DPAPI_INPUT)
+    $rawInput = [Console]::In.ReadToEnd()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($rawInput)
     $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
     [Convert]::ToBase64String($enc) | ConvertTo-Json -Compress
   `;
-  return runPowerShellJson<string>(script, { GOV_DPAPI_INPUT: plaintext });
+  return runPowerShellJson<string>(script, undefined, plaintext);
 }
 
 export function dpapiUnprotectCurrentUser(ciphertextBase64: string): string {
   const script = `
     Add-Type -AssemblyName System.Security
-    $enc = [Convert]::FromBase64String($env:GOV_DPAPI_INPUT)
+    $rawInput = [Console]::In.ReadToEnd()
+    $enc = [Convert]::FromBase64String($rawInput.Trim())
     $dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
     [System.Text.Encoding]::UTF8.GetString($dec) | ConvertTo-Json -Compress
   `;
-  return runPowerShellJson<string>(script, { GOV_DPAPI_INPUT: ciphertextBase64 });
+  return runPowerShellJson<string>(script, undefined, ciphertextBase64);
 }
 
 export function applyOwnerOnlyNtfsAcl(targetPath: string): void {
@@ -146,6 +149,10 @@ export function writeSecretDpapiFile(secretPath: string, plaintext: string): voi
   };
   writeFileAtomic(secretPath, JSON.stringify(envelope, null, 2));
   applyOwnerOnlyNtfsAcl(secretPath);
+  const aclCheck = verifyOwnerOnlyNtfsAcl(secretPath);
+  if (!aclCheck.verified) {
+    throw new Error(`SECRET_ACL_VERIFICATION_FAILED: ${aclCheck.reason}`);
+  }
 }
 
 export function readSecretDpapiFile(secretPath: string): string {
@@ -153,6 +160,16 @@ export function readSecretDpapiFile(secretPath: string): string {
   if (!aclCheck.verified) {
     throw new Error(`SECRET_ACL_VERIFICATION_FAILED: ${aclCheck.reason}`);
   }
-  const envelope = JSON.parse(fs.readFileSync(secretPath, 'utf8')) as DpapiEnvelope;
-  return dpapiUnprotectCurrentUser(envelope.ciphertextBase64);
+  const parsed = JSON.parse(fs.readFileSync(secretPath, 'utf8')) as Partial<DpapiEnvelope> | null;
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.schema !== 'governance.dpapi.v1' ||
+    parsed.scope !== 'CurrentUser' ||
+    typeof parsed.ciphertextBase64 !== 'string' ||
+    parsed.ciphertextBase64.length === 0
+  ) {
+    throw new Error('INVALID_DPAPI_ENVELOPE');
+  }
+  return dpapiUnprotectCurrentUser(parsed.ciphertextBase64);
 }

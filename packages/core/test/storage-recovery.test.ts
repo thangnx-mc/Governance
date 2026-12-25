@@ -483,3 +483,94 @@ test('ODD-05 File Ownership Lock: true multi-process concurrent SQLite WAL race 
   assert.equal(rec.uncommittedChangesPreserved, true);
   verifier.shutdown();
 });
+
+test('AUD-08: CommandExecution completion persistence and lock owner/lease validation', (t) => {
+  const dir = createIsolatedTestDir(t, 'aud-storage-lock');
+  const wsRoot = path.join(dir, 'repo');
+  fs.mkdirSync(wsRoot, { recursive: true });
+  const host = new GovernanceCoreHost(path.join(dir, 'data'));
+
+  host.storage.registerWorkspace({
+    workspaceId: 'ws-1',
+    name: 'TestRepo',
+    canonicalRootPath: wsRoot,
+    allowedReadRoots: ['.'],
+    allowedDocRoots: ['docs'],
+    defaultWorktreeRoot: path.join(dir, 'worktrees'),
+    activePolicyProfileId: 'default',
+    createdAtUtc: '2026-12-25T00:00:00.000Z',
+  });
+  host.storage.createSession({
+    sessionId: 'sess-1',
+    workspaceId: 'ws-1',
+    parentSessionId: null,
+    rootSessionId: 'sess-1',
+    forkedFromSessionId: null,
+    forkedFromTurnId: null,
+    worktreeId: null,
+    role: 'EXECUTOR',
+    providerId: 'mock',
+    modelId: 'mock-1',
+    permissionMode: 'AUTO',
+    permissionModeSource: 'INHERITED_DEFAULT',
+    state: 'RUNNING',
+    createdAtUtc: '2026-12-25T00:00:00.000Z',
+    updatedAtUtc: '2026-12-25T00:00:00.000Z',
+  });
+
+  host.storage.recordCommandStart({
+    executionId: 'cmd-fin-1',
+    sessionId: 'sess-1',
+    correlationId: 'corr-fin-1',
+    shell: 'direct_process',
+    command: 'node -v',
+    cwd: wsRoot,
+    pid: 12345,
+    status: 'RUNNING',
+    exitCode: null,
+    durationMs: null,
+    startedAtUtc: '2026-12-25T00:00:00.000Z',
+    endedAtUtc: null,
+  });
+
+  host.storage.recordCommandFinish({
+    executionId: 'cmd-fin-1',
+    status: 'EXITED',
+    exitCode: 0,
+    durationMs: 42,
+    endedAtUtc: '2026-12-25T00:00:01.000Z',
+  });
+  const finished = host.storage.getCommandExecution('cmd-fin-1');
+  assert.equal(finished?.status, 'EXITED');
+  assert.equal(finished?.exitCode, 0);
+  assert.equal(finished?.durationMs, 42);
+  assert.equal(finished?.endedAtUtc, '2026-12-25T00:00:01.000Z');
+
+  assert.throws(() => host.storage.recordCommandFinish({
+    executionId: 'missing-cmd',
+    status: 'EXITED',
+    exitCode: 0,
+    durationMs: 1,
+  }), /COMMAND_EXECUTION_NOT_FOUND/);
+
+  assert.throws(() => host.locks.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/a.ts',
+    agentId: '  ',
+    sessionId: 'sess-1',
+    ownerPid: process.pid,
+  }), /INVALID_LOCK_OWNER/);
+
+  for (const badLease of [0, -5, Number.NaN]) {
+    assert.throws(() => host.locks.acquire({
+      workspaceId: 'ws-1',
+      canonicalPath: 'src/a.ts',
+      agentId: 'agent-1',
+      sessionId: 'sess-1',
+      ownerPid: process.pid,
+      leaseMs: badLease,
+    }), /INVALID_LEASE_MS/);
+  }
+
+  host.shutdown();
+});

@@ -150,6 +150,8 @@ export interface AuditEvent {
   matchedRuleId?: string | null;
   outcome: string;
   details?: Record<string, unknown>;
+  prevHash?: string;
+  entryHash?: string;
 }
 
 export interface EvidenceRecord {

@@ -7,13 +7,31 @@ import path from 'node:path';
  */
 
 const PROTECTED_SEGMENTS = new Set(['.git', 'state']);
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+function normalizeWindowsSegment(name: string): string {
+  return name.replace(/[. ]+$/, '').toLowerCase();
+}
 
 function isProtectedFilename(name: string): boolean {
-  const lower = name.toLowerCase();
+  const lower = normalizeWindowsSegment(name);
   if (lower === '.env' || lower.startsWith('.env.')) return true;
   if (lower.endsWith('.dpapi.json')) return true;
   if (PROTECTED_SEGMENTS.has(lower)) return true;
   return false;
+}
+
+function assertSafeSegment(seg: string, targetPath: string): void {
+  if (/[\x00-\x1f]/.test(seg)) {
+    throw new Error(`INVALID_PATH: ${targetPath}`);
+  }
+  if (seg.includes(':')) {
+    throw new Error(`NTFS_ADS_BLOCKED: ${seg}`);
+  }
+  const normalized = normalizeWindowsSegment(seg);
+  if (WINDOWS_RESERVED_DEVICE_RE.test(normalized)) {
+    throw new Error(`RESERVED_DEVICE_NAME_BLOCKED: ${seg}`);
+  }
 }
 
 function isWithinRoot(canonicalRoot: string, candidate: string): boolean {
@@ -35,6 +53,7 @@ function assertNoSymlinkOrJunction(rootCanonical: string, targetPath: string): v
     if (seg === '.' || seg === '..') {
       throw new Error(`PATH_TRAVERSAL_BLOCKED: ${targetPath}`);
     }
+    assertSafeSegment(seg, targetPath);
     if (isProtectedFilename(seg)) {
       throw new Error(`PROTECTED_PATH_BLOCKED: ${seg}`);
     }
@@ -109,10 +128,17 @@ export function resolveConfinedPath(requestedPath: string, options: ConfineOptio
   }
 
   if (options.allowedSubRoots && options.allowedSubRoots.length > 0) {
-    const allowed = options.allowedSubRoots.some((sub) => {
+    const validatedSubRoots = options.allowedSubRoots.map((sub) => {
+      if (!sub || sub.includes('\0') || sub.split(/[\\/]/).some((s) => s === '..')) {
+        throw new Error(`INVALID_ALLOWED_SUBROOT: ${sub}`);
+      }
       const subAbs = path.isAbsolute(sub) ? path.resolve(sub) : path.resolve(rootCanonical, sub);
-      return isWithinRoot(subAbs, candidate);
+      if (!isWithinRoot(rootCanonical, subAbs)) {
+        throw new Error(`ALLOWED_SUBROOT_OUTSIDE_ROOT: ${sub}`);
+      }
+      return subAbs;
     });
+    const allowed = validatedSubRoots.some((subAbs) => isWithinRoot(subAbs, candidate));
     if (!allowed) {
       throw new Error(`PATH_OUTSIDE_ALLOWED_SUBROOTS: ${requestedPath}`);
     }

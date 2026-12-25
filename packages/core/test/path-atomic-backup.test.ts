@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import * as coreExports from '../src/index.ts';
 import {
+  computeSimpleDiffSummary,
   mutateFileWithBackup,
   resolveConfinedPath,
   rollbackFromBackup,
   sha256Hex,
+  writeFileAtomic,
 } from '../src/index.ts';
+import { mutateFileWithBackupInternal } from '../src/atomic-file.internal.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
 test('Path confinement blocks traversal, protected segments, and NTFS junctions', (t) => {
@@ -101,7 +105,7 @@ test('Atomic mutation cleans up temp files on failure and preserves original con
 
   for (const stage of ['AFTER_WRITE', 'BEFORE_RENAME'] as const) {
     assert.throws(() => {
-      mutateFileWithBackup({
+      mutateFileWithBackupInternal({
         targetPath: docPath,
         newContent: 'corrupted-partial-content\n',
         backupRootDir: backupRoot,
@@ -129,4 +133,33 @@ test('Atomic mutation cleans up temp files on failure and preserves original con
   });
   assert.equal(fs.readFileSync(docPath, 'utf8'), 'replaced-cleanly\n');
   assert.equal(ok.postMutationSha256, sha256Hex('replaced-cleanly\n'));
+});
+
+test('AUD-01/02/03: Production atomic API boundary, Windows ADS/device/trailing-dot path hardening, and multiset diff accuracy', (t) => {
+  const dir = createIsolatedTestDir(t, 'aud-path-diff');
+  const root = path.join(dir, 'repo');
+  const docsDir = path.join(root, 'docs');
+  fs.mkdirSync(docsDir, { recursive: true });
+
+  // AUD-01: Production API exposes zero test hooks
+  assert.equal(writeFileAtomic.length, 2);
+  assert.equal('writeFileAtomicInternal' in coreExports, false);
+  assert.equal('mutateFileWithBackupInternal' in coreExports, false);
+
+  // AUD-02: Trailing dots/spaces, NTFS ADS, reserved device names, and escaping allowedSubRoots
+  assert.throws(() => resolveConfinedPath('.git.', { canonicalRootPath: root }), /PROTECTED_PATH_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('.git ', { canonicalRootPath: root }), /PROTECTED_PATH_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('state.', { canonicalRootPath: root }), /PROTECTED_PATH_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('docs/key.dpapi.json.', { canonicalRootPath: root }), /PROTECTED_PATH_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('docs/ok.md:ads', { canonicalRootPath: root }), /NTFS_ADS_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('docs/NUL', { canonicalRootPath: root }), /RESERVED_DEVICE_NAME_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('docs/CON.txt', { canonicalRootPath: root }), /RESERVED_DEVICE_NAME_BLOCKED/);
+  assert.throws(
+    () => resolveConfinedPath('docs/ok.md', { canonicalRootPath: root, allowedSubRoots: ['../outside'] }),
+    /INVALID_ALLOWED_SUBROOT/,
+  );
+
+  // AUD-03: Multiset diff counts duplicate line additions & removals accurately
+  assert.equal(computeSimpleDiffSummary('a\nb\n', 'a\na\nb\n', 'docs/dup.md'), 'docs/dup.md: +1 -0 lines');
+  assert.equal(computeSimpleDiffSummary('a\na\nb\n', 'a\nb\n', 'docs/dup.md'), 'docs/dup.md: +0 -1 lines');
 });

@@ -5,6 +5,8 @@
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PEM_KEY]'],
   [/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]'],
+  [/Basic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED_CREDENTIALS]'],
+  [/(\bx-api-key\s*:\s*)([^\s,;]+)/gi, '$1[REDACTED_API_KEY]'],
   [/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_API_KEY]'],
   [/\bghp_[A-Za-z0-9]{20,}\b/g, '[REDACTED_GITHUB_TOKEN]'],
   [/\bAIza[0-9A-Za-z\-_]{25,}\b/g, '[REDACTED_GOOGLE_KEY]'],
@@ -22,7 +24,8 @@ export class SecretRedactor {
 
   redactString(input: string): string {
     let out = input;
-    for (const secret of this.registeredSecrets) {
+    const sortedSecrets = [...this.registeredSecrets].sort((a, b) => b.length - a.length);
+    for (const secret of sortedSecrets) {
       if (out.includes(secret)) {
         out = out.split(secret).join('[REDACTED_SECRET]');
       }
@@ -43,7 +46,7 @@ export class SecretRedactor {
     if (value !== null && typeof value === 'object') {
       const result: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        if (/^(?:apiKey|accessToken|refreshToken|clientSecret|password|dpapiCiphertext|ciphertextBase64|secret)$/i.test(k)) {
+        if (/^(?:api_?key|access_?token|refresh_?token|client_?secret|private_?key|tunnel_?token|password|authorization|dpapi_?ciphertext|ciphertext_?base64|secret)$/i.test(k)) {
           result[k] = '[REDACTED]';
         } else {
           result[k] = this.redactValue(v);
