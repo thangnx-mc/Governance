@@ -24,6 +24,9 @@ export interface FallbackHelperTestOverride {
   simulateKillFailure?: boolean;
   simulateInitialWaitTimeout?: boolean;
   simulateForceTerminateFailure?: boolean;
+  simulateWin32OpenProcessFailure?: boolean;
+  simulateWin32TerminateProcessFailure?: boolean;
+  simulateWin32CloseHandleFailure?: boolean;
   simulateDisposeFailure?: boolean;
   simulateObserverFailure?: boolean;
 }
@@ -112,9 +115,13 @@ export function executeBoundedValidationProfileInternal(
         public int CloseError;
       }
 
-      public static ForceTerminateResult ForceTerminatePidDetailed(int pid) {
+      public static ForceTerminateResult ForceTerminatePidDetailed(int pid, bool simOpenFail, bool simTerminateFail, bool simCloseHandleFail) {
         var r = new ForceTerminateResult();
         if (pid <= 0) return r;
+        if (simOpenFail) {
+          r.OpenError = 5;
+          return r;
+        }
         IntPtr h = OpenProcess(0x0001, false, pid); // PROCESS_TERMINATE
         if (h == IntPtr.Zero) {
           r.OpenError = Marshal.GetLastWin32Error();
@@ -122,17 +129,32 @@ export function executeBoundedValidationProfileInternal(
         }
         r.Opened = true;
         try {
-          r.Terminated = TerminateProcess(h, 1);
-          if (!r.Terminated) {
-            r.TerminateError = Marshal.GetLastWin32Error();
+          if (simTerminateFail) {
+            r.Terminated = false;
+            r.TerminateError = 5;
+          } else {
+            r.Terminated = TerminateProcess(h, 1);
+            if (!r.Terminated) {
+              r.TerminateError = Marshal.GetLastWin32Error();
+            }
           }
         } finally {
-          r.HandleClosed = CloseHandle(h);
-          if (!r.HandleClosed) {
-            r.CloseError = Marshal.GetLastWin32Error();
+          bool realClosed = CloseHandle(h);
+          if (simCloseHandleFail) {
+            r.HandleClosed = false;
+            r.CloseError = 6;
+          } else {
+            r.HandleClosed = realClosed;
+            if (!r.HandleClosed) {
+              r.CloseError = Marshal.GetLastWin32Error();
+            }
           }
         }
         return r;
+      }
+
+      public static ForceTerminateResult ForceTerminatePidDetailed(int pid) {
+        return ForceTerminatePidDetailed(pid, false, false, false);
       }
 
       public static bool ForceTerminatePid(int pid) {
@@ -222,6 +244,8 @@ export function executeBoundedValidationProfileInternal(
         ok = $false
         fallbackPid = $null
         fallbackExited = $false
+        fallbackHandleCleanupConfirmed = $true
+        fallbackCleanupConfirmed = $false
         fallbackOutcome = 'FALLBACK_NOT_STARTED'
         exitCode = $null
         timedOut = $false
@@ -240,6 +264,9 @@ export function executeBoundedValidationProfileInternal(
       $simFbKillFail = $false
       $simFbInitWaitTimeout = $false
       $simFbForceTermFail = $false
+      $simWin32OpenFail = $false
+      $simWin32TermFail = $false
+      $simWin32CloseFail = $false
       $simFbDisposeFail = $false
       $simFbObsFail = $false
 
@@ -255,6 +282,9 @@ export function executeBoundedValidationProfileInternal(
           $simFbKillFail = [bool]$FallbackOverride.simulateKillFailure
           $simFbInitWaitTimeout = [bool]$FallbackOverride.simulateInitialWaitTimeout
           $simFbForceTermFail = [bool]$FallbackOverride.simulateForceTerminateFailure
+          $simWin32OpenFail = [bool]$FallbackOverride.simulateWin32OpenProcessFailure
+          $simWin32TermFail = [bool]$FallbackOverride.simulateWin32TerminateProcessFailure
+          $simWin32CloseFail = [bool]$FallbackOverride.simulateWin32CloseHandleFailure
           $simFbDisposeFail = [bool]$FallbackOverride.simulateDisposeFailure
           $simFbObsFail = [bool]$FallbackOverride.simulateObserverFailure
         } else {
@@ -344,10 +374,11 @@ export function executeBoundedValidationProfileInternal(
               } elseif (-not $fbStage1Done) {
                 # Stage 2: Non-spawning Win32 ForceTerminatePidDetailed + independent OS PID verification
                 $fbForceErr = $null
+                $nativeHandleClosed = $true
                 if ($simFbForceTermFail) {
                   $fbForceErr = 'SIMULATED_FALLBACK_FORCE_TERMINATE_FAILURE'
                 } else {
-                  $ft = [GovJobRunner]::ForceTerminatePidDetailed($fbRes.fallbackPid)
+                  $ft = [GovJobRunner]::ForceTerminatePidDetailed($fbRes.fallbackPid, $simWin32OpenFail, $simWin32TermFail, $simWin32CloseFail)
                   if (-not $ft.Opened) {
                     $fbForceErr = "WIN32_OPEN_PROCESS_FAILED(err=$($ft.OpenError))"
                   } else {
@@ -355,6 +386,8 @@ export function executeBoundedValidationProfileInternal(
                       $fbForceErr = "WIN32_TERMINATE_PROCESS_FAILED(err=$($ft.TerminateError))"
                     }
                     if (-not $ft.HandleClosed) {
+                      $nativeHandleClosed = $false
+                      $fbRes.fallbackHandleCleanupConfirmed = $false
                       $hcErr = "WIN32_CLOSE_HANDLE_FAILED(err=$($ft.CloseError))"
                       if ($fbForceErr) { $fbForceErr = "$fbForceErr; $hcErr" } else { $fbForceErr = $hcErr }
                     }
@@ -373,7 +406,11 @@ export function executeBoundedValidationProfileInternal(
 
                 if ($fbExited2 -and (-not $fbAlive2)) {
                   $fbRes.fallbackExited = $true
-                  $fbRes.fallbackOutcome = 'FALLBACK_TERMINATED_WIN32'
+                  if ($nativeHandleClosed) {
+                    $fbRes.fallbackOutcome = 'FALLBACK_TERMINATED_WIN32'
+                  } else {
+                    $fbRes.fallbackOutcome = 'FALLBACK_TERMINATED_WIN32_HANDLE_CLEANUP_FAILED'
+                  }
                 } elseif ($fbAlive2) {
                   $fbRes.fallbackExited = $false
                   $fbRes.fallbackOutcome = 'FALLBACK_STILL_ALIVE'
@@ -418,6 +455,7 @@ export function executeBoundedValidationProfileInternal(
             }
           } catch {
             $fbRes.ok = $false
+            $fbRes.fallbackHandleCleanupConfirmed = $false
             $fbDispErr = "FALLBACK_DISPOSE_FAILED($($_.Exception.Message))"
             if ($fbRes.cleanupError) { $fbRes.cleanupError = "$($fbRes.cleanupError); $fbDispErr" } else { $fbRes.cleanupError = $fbDispErr }
             if ($fbRes.fallbackOutcome -eq 'FALLBACK_COMPLETED') {
@@ -425,6 +463,8 @@ export function executeBoundedValidationProfileInternal(
             }
           }
         }
+        $badFbOutcomes = @('FALLBACK_DISPOSE_FAILED', 'FALLBACK_TERMINATED_WIN32_HANDLE_CLEANUP_FAILED', 'FALLBACK_STILL_ALIVE', 'FALLBACK_TERMINATION_UNCONFIRMED', 'FALLBACK_NOT_STARTED')
+        $fbRes.fallbackCleanupConfirmed = ([bool]$fbRes.fallbackExited -and [bool]$fbRes.fallbackHandleCleanupConfirmed -and ($badFbOutcomes -notcontains $fbRes.fallbackOutcome))
       }
       return $fbRes
     }
@@ -443,6 +483,8 @@ export function executeBoundedValidationProfileInternal(
         observerError = $null
         fallbackPid = $null
         fallbackExited = $null
+        fallbackHandleCleanupConfirmed = $null
+        fallbackCleanupConfirmed = $null
         fallbackOutcome = 'FALLBACK_NOT_STARTED'
         fallbackError = $null
         fallbackCleanupError = $null
@@ -566,6 +608,8 @@ export function executeBoundedValidationProfileInternal(
                 $fbRes = Invoke-FallbackTreeKill -SecondaryPid $secRes.secondaryPid -FallbackTimeoutMs $secFallbackTimeoutMs -SimFallbackFail $simSecFallbackFail -FallbackOverride $fbOverride -PidLogPath $PidLogPath
                 $secRes.fallbackPid = $fbRes.fallbackPid
                 $secRes.fallbackExited = $fbRes.fallbackExited
+                $secRes.fallbackHandleCleanupConfirmed = $fbRes.fallbackHandleCleanupConfirmed
+                $secRes.fallbackCleanupConfirmed = $fbRes.fallbackCleanupConfirmed
                 $secRes.fallbackOutcome = $fbRes.fallbackOutcome
                 $secRes.fallbackError = $fbRes.error
                 $secRes.fallbackCleanupError = $fbRes.cleanupError
@@ -584,8 +628,7 @@ export function executeBoundedValidationProfileInternal(
                 if ($fbRes.cleanupError) { $cleanParts += $fbRes.cleanupError }
                 $secRes.cleanupError = ($cleanParts -join '; ')
 
-                $badFbOutcomes = @('FALLBACK_DISPOSE_FAILED', 'FALLBACK_STILL_ALIVE', 'FALLBACK_TERMINATION_UNCONFIRMED', 'FALLBACK_NOT_STARTED')
-                $fallbackConfirmed = ([bool]$fbRes.fallbackExited -and ($badFbOutcomes -notcontains $fbRes.fallbackOutcome))
+                $fallbackConfirmed = [bool]$fbRes.fallbackCleanupConfirmed
 
                 if ($secExited2 -and (-not $secAlive2)) {
                   $secRes.secondaryExited = $true
@@ -780,6 +823,8 @@ export function executeBoundedValidationProfileInternal(
         secondaryObserverError = $sec.observerError
         fallbackPid = $sec.fallbackPid
         fallbackExited = $sec.fallbackExited
+        fallbackHandleCleanupConfirmed = $sec.fallbackHandleCleanupConfirmed
+        fallbackCleanupConfirmed = $sec.fallbackCleanupConfirmed
         fallbackOutcome = $sec.fallbackOutcome
         fallbackError = $sec.fallbackError
         fallbackCleanupError = $sec.fallbackCleanupError
@@ -850,7 +895,7 @@ export function executeBoundedValidationProfileInternal(
             $result.timedOut = $true
             $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs $preKillDelayMs -SimInitialKillFail $simKillFail -SimInitialWaitTimeout $simInitialWaitTimeout -SimSecondaryFail $simSecondaryFail -SecondaryOverride $secOverride -PidLogPath $PidLogPath
             $result.helperExited = [bool]$hc.helperExited
-            $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), fallbackPid=$($hc.fallbackPid), fallbackOutcome=$($hc.fallbackOutcome), fallbackExited=$($hc.fallbackExited), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError), fallbackError=$($hc.fallbackError), fallbackCleanupError=$($hc.fallbackCleanupError))"
+            $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), fallbackPid=$($hc.fallbackPid), fallbackOutcome=$($hc.fallbackOutcome), fallbackExited=$($hc.fallbackExited), fallbackHandleCleanupConfirmed=$($hc.fallbackHandleCleanupConfirmed), fallbackCleanupConfirmed=$($hc.fallbackCleanupConfirmed), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError), fallbackError=$($hc.fallbackError), fallbackCleanupError=$($hc.fallbackCleanupError))"
             if ($hc.secondaryObserverError) {
               if ($result.observerError) { $result.observerError = "$($result.observerError) | $($hc.secondaryObserverError)" } else { $result.observerError = $hc.secondaryObserverError }
             }
@@ -878,7 +923,7 @@ export function executeBoundedValidationProfileInternal(
             if (-not $tkProc.HasExited) {
               $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs 0 -SimInitialKillFail $false -SimInitialWaitTimeout $false -SimSecondaryFail $simSecondaryFail -SecondaryOverride $secOverride -PidLogPath $PidLogPath
               $result.helperExited = [bool]$hc.helperExited
-              $excMsg = "$excMsg; CATCH_CLEANUP_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), fallbackPid=$($hc.fallbackPid), fallbackOutcome=$($hc.fallbackOutcome), fallbackExited=$($hc.fallbackExited), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError), fallbackError=$($hc.fallbackError), fallbackCleanupError=$($hc.fallbackCleanupError))"
+              $excMsg = "$excMsg; CATCH_CLEANUP_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), fallbackPid=$($hc.fallbackPid), fallbackOutcome=$($hc.fallbackOutcome), fallbackExited=$($hc.fallbackExited), fallbackHandleCleanupConfirmed=$($hc.fallbackHandleCleanupConfirmed), fallbackCleanupConfirmed=$($hc.fallbackCleanupConfirmed), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError), fallbackError=$($hc.fallbackError), fallbackCleanupError=$($hc.fallbackCleanupError))"
               if ($hc.secondaryObserverError) {
                 if ($result.observerError) { $result.observerError = "$($result.observerError) | $($hc.secondaryObserverError)" } else { $result.observerError = $hc.secondaryObserverError }
               }
@@ -1148,6 +1193,9 @@ export function executeBoundedValidationProfileInternal(
                     simulateKillFailure: testOptions.taskkillOverride.secondaryOverride.fallbackOverride.simulateKillFailure ?? false,
                     simulateInitialWaitTimeout: testOptions.taskkillOverride.secondaryOverride.fallbackOverride.simulateInitialWaitTimeout ?? false,
                     simulateForceTerminateFailure: testOptions.taskkillOverride.secondaryOverride.fallbackOverride.simulateForceTerminateFailure ?? false,
+                    simulateWin32OpenProcessFailure: testOptions.taskkillOverride.secondaryOverride.fallbackOverride.simulateWin32OpenProcessFailure ?? false,
+                    simulateWin32TerminateProcessFailure: testOptions.taskkillOverride.secondaryOverride.fallbackOverride.simulateWin32TerminateProcessFailure ?? false,
+                    simulateWin32CloseHandleFailure: testOptions.taskkillOverride.secondaryOverride.fallbackOverride.simulateWin32CloseHandleFailure ?? false,
                     simulateDisposeFailure: testOptions.taskkillOverride.secondaryOverride.fallbackOverride.simulateDisposeFailure ?? false,
                     simulateObserverFailure: testOptions.taskkillOverride.secondaryOverride.fallbackOverride.simulateObserverFailure ?? false,
                   }

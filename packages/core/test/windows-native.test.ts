@@ -1105,7 +1105,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
         const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
-        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_WIN32, fallbackExited=True/.exec(msg);
+        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_WIN32, fallbackExited=True, fallbackHandleCleanupConfirmed=True, fallbackCleanupConfirmed=True/.exec(msg);
         if (pm) { p114bP = Number(pm[1]); p114bH = Number(pm[2]); }
         if (sm) { p114bS = Number(sm[1]); }
         if (fm) { p114bF = Number(fm[1]); }
@@ -1199,7 +1199,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
         const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
-        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_WIN32, fallbackExited=True/.exec(msg);
+        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_WIN32, fallbackExited=True, fallbackHandleCleanupConfirmed=True, fallbackCleanupConfirmed=True/.exec(msg);
         if (pm) { p114eP = Number(pm[1]); p114eH = Number(pm[2]); }
         if (sm) { p114eS = Number(sm[1]); }
         if (fm) { p114eF = Number(fm[1]); }
@@ -1424,6 +1424,232 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     sup.trackPid(p114hF);
   });
   assert.equal(isPidAlive(p114hF), false);
+
+  // 6f. P1.15 Win32 Native Handle Cleanup Integrity (OpenProcess, TerminateProcess, CloseHandle)
+  // P1.15a OpenProcess failure -> fatal unconfirmed result, supervisor cleans up fallback afterward
+  let p115aP = 0, p115aH = 0, p115aS = 0, p115aF = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 700)'],
+              timeoutMs: 150,
+              simulateKillFailure: true,
+              fallbackOverride: {
+                executable: process.execPath,
+                args: ['-e', 'setTimeout(() => {}, 15000)'],
+                timeoutMs: 200,
+                simulateKillFailure: true,
+                simulateWin32OpenProcessFailure: true,
+              },
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED, secondaryExited=True/.exec(msg);
+        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_STILL_ALIVE, fallbackExited=False/.exec(msg);
+        if (pm) { p115aP = Number(pm[1]); p115aH = Number(pm[2]); }
+        if (sm) { p115aS = Number(sm[1]); }
+        if (fm) { p115aF = Number(fm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          Boolean(fm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /fallbackCleanupConfirmed=False/.test(msg) &&
+          /WIN32_OPEN_PROCESS_FAILED\(err=5\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(p115aP > 0 && p115aH > 0 && p115aS > 0 && p115aF > 0);
+    assert.equal(isPidAlive(p115aP), false);
+    assert.equal(isPidAlive(p115aH), false);
+    assert.equal(isPidAlive(p115aS), false);
+    sup.trackPid(p115aF);
+  });
+  assert.equal(isPidAlive(p115aF), false);
+
+  // P1.15b TerminateProcess failure -> fatal unconfirmed result, supervisor cleans up fallback afterward
+  let p115bP = 0, p115bH = 0, p115bS = 0, p115bF = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 700)'],
+              timeoutMs: 150,
+              simulateKillFailure: true,
+              fallbackOverride: {
+                executable: process.execPath,
+                args: ['-e', 'setTimeout(() => {}, 15000)'],
+                timeoutMs: 200,
+                simulateKillFailure: true,
+                simulateWin32TerminateProcessFailure: true,
+              },
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED, secondaryExited=True/.exec(msg);
+        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_STILL_ALIVE, fallbackExited=False/.exec(msg);
+        if (pm) { p115bP = Number(pm[1]); p115bH = Number(pm[2]); }
+        if (sm) { p115bS = Number(sm[1]); }
+        if (fm) { p115bF = Number(fm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          Boolean(fm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /fallbackCleanupConfirmed=False/.test(msg) &&
+          /WIN32_TERMINATE_PROCESS_FAILED\(err=5\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(p115bP > 0 && p115bH > 0 && p115bS > 0 && p115bF > 0);
+    assert.equal(isPidAlive(p115bP), false);
+    assert.equal(isPidAlive(p115bH), false);
+    assert.equal(isPidAlive(p115bS), false);
+    sup.trackPid(p115bF);
+  });
+  assert.equal(isPidAlive(p115bF), false);
+
+  // P1.15c CloseHandle failure after successful Win32 process termination -> dead fallback PID must NEVER produce confirmed cleanup
+  let p115cP = 0, p115cH = 0, p115cS = 0, p115cF = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 700)'],
+              timeoutMs: 150,
+              simulateKillFailure: true,
+              fallbackOverride: {
+                executable: process.execPath,
+                args: ['-e', 'setTimeout(() => {}, 15000)'],
+                timeoutMs: 200,
+                simulateKillFailure: true,
+                simulateWin32CloseHandleFailure: true,
+              },
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED, secondaryExited=True/.exec(msg);
+        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_TERMINATED_WIN32_HANDLE_CLEANUP_FAILED, fallbackExited=True, fallbackHandleCleanupConfirmed=False, fallbackCleanupConfirmed=False/.exec(msg);
+        if (pm) { p115cP = Number(pm[1]); p115cH = Number(pm[2]); }
+        if (sm) { p115cS = Number(sm[1]); }
+        if (fm) { p115cF = Number(fm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          Boolean(fm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED/.test(msg) &&
+          /WIN32_CLOSE_HANDLE_FAILED\(err=6\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(p115cP > 0 && p115cH > 0 && p115cS > 0 && p115cF > 0);
+    assert.equal(isPidAlive(p115cP), false);
+    assert.equal(isPidAlive(p115cH), false);
+    assert.equal(isPidAlive(p115cS), false);
+    assert.equal(isPidAlive(p115cF), false);
+  });
+
+  // P1.15d CloseHandle failure when process termination is unconfirmed -> BOTH termination and handle-cleanup errors preserved
+  let p115dP = 0, p115dH = 0, p115dS = 0, p115dF = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 700)'],
+              timeoutMs: 150,
+              simulateKillFailure: true,
+              fallbackOverride: {
+                executable: process.execPath,
+                args: ['-e', 'setTimeout(() => {}, 15000)'],
+                timeoutMs: 200,
+                simulateKillFailure: true,
+                simulateWin32TerminateProcessFailure: true,
+                simulateWin32CloseHandleFailure: true,
+              },
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED, secondaryExited=True/.exec(msg);
+        const fm = /fallbackPid=(\d+), fallbackOutcome=FALLBACK_STILL_ALIVE, fallbackExited=False, fallbackHandleCleanupConfirmed=False, fallbackCleanupConfirmed=False/.exec(msg);
+        if (pm) { p115dP = Number(pm[1]); p115dH = Number(pm[2]); }
+        if (sm) { p115dS = Number(sm[1]); }
+        if (fm) { p115dF = Number(fm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          Boolean(fm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED/.test(msg) &&
+          /WIN32_TERMINATE_PROCESS_FAILED\(err=5\)/.test(msg) &&
+          /WIN32_CLOSE_HANDLE_FAILED\(err=6\)/.test(msg)
+        );
+      },
+    );
+    assert.ok(p115dP > 0 && p115dH > 0 && p115dS > 0 && p115dF > 0);
+    assert.equal(isPidAlive(p115dP), false);
+    assert.equal(isPidAlive(p115dH), false);
+    assert.equal(isPidAlive(p115dS), false);
+    sup.trackPid(p115dF);
+  });
+  assert.equal(isPidAlive(p115dF), false);
 
   // 7. P1.9 Deliberate assertion-failure cleanup tests for runner-created processes (no error-message PID parsing)
   // 7a. Runner-created parent + descendant
