@@ -559,9 +559,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     assert.equal(isPidAlive(p112aHelperPid), false);
     assert.equal(isPidAlive(p112aParentPid), false);
 
-    // P1.12b Initial helper termination fails (simulated) and secondary taskkill tree termination succeeds -> helper & parent dead BEFORE supervisor cleanup
+    // P1.12b Initial helper termination fails (simulated) and secondary taskkill tree termination completes normally -> all 3 PIDs dead BEFORE supervisor cleanup
     let p112bParentPid = 0;
     let p112bHelperPid = 0;
+    let p112bSecondaryPid = 0;
     assert.throws(
       () =>
         runBoundedValidationProfileForTest(registry, 'node-timeout', {
@@ -577,12 +578,17 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       (err: Error) => {
         const msg = err.message.replace(/\s+/g, ' ');
         const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_COMPLETED, secondaryExited=True/.exec(msg);
         if (pm) {
           p112bParentPid = Number(pm[1]);
           p112bHelperPid = Number(pm[2]);
         }
+        if (sm) {
+          p112bSecondaryPid = Number(sm[1]);
+        }
         return (
           Boolean(pm) &&
+          Boolean(sm) &&
           /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
           /FATAL_CLEANUP_FAILED\(outcome=PROCESS_ONLY_TERMINATED/.test(msg) &&
           !/PROCESS_TREE_TERMINATED/.test(msg) &&
@@ -592,7 +598,8 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
         );
       },
     );
-    assert.ok(p112bParentPid > 0 && p112bHelperPid > 0);
+    assert.ok(p112bParentPid > 0 && p112bHelperPid > 0 && p112bSecondaryPid > 0);
+    assert.equal(isPidAlive(p112bSecondaryPid), false);
     assert.equal(isPidAlive(p112bHelperPid), false);
     assert.equal(isPidAlive(p112bParentPid), false);
 
@@ -711,6 +718,301 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     sup.trackPid(p112eHelperPid);
   });
   assert.equal(isPidAlive(p112eHelperPid), false);
+
+  // 6d. P1.13 Secondary Termination Helper Lifecycle & Orphan Process Containment
+  await withProcessSupervisor(t, async (sup) => {
+    const assertAllDeadBeforeSupervisor = (parentPid: number, helperPid: number, secondaryPid: number) => {
+      assert.ok(parentPid > 0 && helperPid > 0 && secondaryPid > 0);
+      assert.equal(isPidAlive(secondaryPid), false);
+      assert.equal(isPidAlive(helperPid), false);
+      assert.equal(isPidAlive(parentPid), false);
+    };
+
+    // P1.13a Secondary taskkill times out but is successfully terminated (initial secondary kill)
+    let p113aParent = 0, p113aHelper = 0, p113aSec = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 15000)'],
+              timeoutMs: 200,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_INITIAL, secondaryExited=True/.exec(msg);
+        if (pm) { p113aParent = Number(pm[1]); p113aHelper = Number(pm[2]); }
+        if (sm) { p113aSec = Number(sm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          /SECONDARY_TASKKILL_TIMED_OUT\(200ms/.test(msg) &&
+          /HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg)
+        );
+      },
+    );
+    assertAllDeadBeforeSupervisor(p113aParent, p113aHelper, p113aSec);
+
+    // P1.13b Secondary taskkill initial termination fails (simulated) but fallback succeeds
+    let p113bParent = 0, p113bHelper = 0, p113bSec = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 15000)'],
+              timeoutMs: 200,
+              simulateKillFailure: true,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        if (pm) { p113bParent = Number(pm[1]); p113bHelper = Number(pm[2]); }
+        if (sm) { p113bSec = Number(sm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          /SIMULATED_SECONDARY_INITIAL_KILL_FAILURE/.test(msg) &&
+          /HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg)
+        );
+      },
+    );
+    assertAllDeadBeforeSupervisor(p113bParent, p113bHelper, p113bSec);
+
+    // P1.13d Secondary taskkill exits during termination race
+    let p113dParent = 0, p113dHelper = 0, p113dSec = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 300)'],
+              timeoutMs: 150,
+              preKillDelayMs: 350,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_EXITED_DURING_TERMINATION_RACE, secondaryExited=True/.exec(msg);
+        if (pm) { p113dParent = Number(pm[1]); p113dHelper = Number(pm[2]); }
+        if (sm) { p113dSec = Number(sm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          /SECONDARY_TASKKILL_TIMED_OUT\(150ms/.test(msg) &&
+          /HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg)
+        );
+      },
+    );
+    assertAllDeadBeforeSupervisor(p113dParent, p113dHelper, p113dSec);
+
+    // P1.13e Secondary taskkill remains alive after its initial bounded wait -> fallback terminates it
+    let p113eParent = 0, p113eHelper = 0, p113eSec = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 15000)'],
+              timeoutMs: 200,
+              initialKillWaitMs: 50,
+              simulateInitialWaitTimeout: true,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_TERMINATED_FALLBACK, secondaryExited=True/.exec(msg);
+        if (pm) { p113eParent = Number(pm[1]); p113eHelper = Number(pm[2]); }
+        if (sm) { p113eSec = Number(sm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          /SECONDARY_INITIAL_KILL_WAIT_TIMED_OUT\(50ms\)/.test(msg) &&
+          /HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg)
+        );
+      },
+    );
+    assertAllDeadBeforeSupervisor(p113eParent, p113eHelper, p113eSec);
+
+    // P1.13f Secondary process handle disposal failure -> never reports HELPER_CLEANUP_SECONDARY_CONFIRMED
+    let p113fParent = 0, p113fHelper = 0, p113fSec = 0;
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'process.exit(0)'],
+              timeoutMs: 2000,
+              simulateDisposeFailure: true,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_DISPOSE_FAILED, secondaryExited=True/.exec(msg);
+        if (pm) { p113fParent = Number(pm[1]); p113fHelper = Number(pm[2]); }
+        if (sm) { p113fSec = Number(sm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED/.test(msg) &&
+          /SIMULATED_SECONDARY_DISPOSE_FAILURE/.test(msg)
+        );
+      },
+    );
+    assertAllDeadBeforeSupervisor(p113fParent, p113fHelper, p113fSec);
+  });
+
+  // P1.13c Secondary taskkill termination methods BOTH fail (and primary helper still alive) -> fatal unconfirmed result, supervisor cleans up afterward
+  let p113cParent = 0, p113cHelper = 0, p113cSec = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 5000)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 5000)'],
+              timeoutMs: 200,
+              simulateKillFailure: true,
+              simulateFallbackKillFailure: true,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_STILL_ALIVE, secondaryExited=False/.exec(msg);
+        if (pm) { p113cParent = Number(pm[1]); p113cHelper = Number(pm[2]); }
+        if (sm) { p113cSec = Number(sm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /HELPER_CLEANUP_UNCONFIRMED/.test(msg) &&
+          /SIMULATED_SECONDARY_INITIAL_KILL_FAILURE/.test(msg) &&
+          /SIMULATED_SECONDARY_FALLBACK_KILL_FAILURE/.test(msg)
+        );
+      },
+    );
+    assert.ok(p113cParent > 0 && p113cHelper > 0 && p113cSec > 0);
+    assert.equal(isPidAlive(p113cParent), false);
+    sup.trackPid(p113cHelper);
+    sup.trackPid(p113cSec);
+  });
+  assert.equal(isPidAlive(p113cHelper), false);
+  assert.equal(isPidAlive(p113cSec), false);
+
+  // P1.13g Primary helper exits while secondary cleanup remains unconfirmed -> HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED, supervisor cleans up afterward
+  let p113gParent = 0, p113gHelper = 0, p113gSec = 0;
+  await withProcessSupervisor(t, async (sup) => {
+    assert.throws(
+      () =>
+        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          failMode: 'ASSIGN_FAILED',
+          pidLogPath: sup.runnerPidLogPath,
+          taskkillOverride: {
+            executable: process.execPath,
+            args: ['-e', 'setTimeout(() => {}, 500)'],
+            timeoutMs: 150,
+            simulateHelperKillFailure: true,
+            secondaryOverride: {
+              executable: process.execPath,
+              args: ['-e', 'setTimeout(() => {}, 5000)'],
+              timeoutMs: 200,
+              simulateKillFailure: true,
+              simulateFallbackKillFailure: true,
+            },
+          },
+        }),
+      (err: Error) => {
+        const msg = err.message.replace(/\s+/g, ' ');
+        const pm = /pid=(\d+), helperPid=(\d+)/.exec(msg);
+        const sm = /secondaryPid=(\d+), secondaryOutcome=SECONDARY_STILL_ALIVE, secondaryExited=False/.exec(msg);
+        if (pm) { p113gParent = Number(pm[1]); p113gHelper = Number(pm[2]); }
+        if (sm) { p113gSec = Number(sm[1]); }
+        return (
+          Boolean(pm) &&
+          Boolean(sm) &&
+          /JOB_OBJECT_ASSIGN_FAILED/.test(msg) &&
+          !/PROCESS_TREE_TERMINATED/.test(msg) &&
+          !/HELPER_CLEANUP_SECONDARY_CONFIRMED/.test(msg) &&
+          /HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED/.test(msg) &&
+          /helperExited=True/.test(msg)
+        );
+      },
+    );
+    assert.ok(p113gParent > 0 && p113gHelper > 0 && p113gSec > 0);
+    assert.equal(isPidAlive(p113gParent), false);
+    assert.equal(isPidAlive(p113gHelper), false);
+    sup.trackPid(p113gSec);
+  });
+  assert.equal(isPidAlive(p113gSec), false);
 
   // 7. P1.9 Deliberate assertion-failure cleanup tests for runner-created processes (no error-message PID parsing)
   // 7a. Runner-created parent + descendant

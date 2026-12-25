@@ -1,11 +1,11 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `08`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `09`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1–R8 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8 Baseline)  
-**Status:** `PHASE 0 REMEDIATION 08 COMPLETE — PENDING INDEPENDENT RE-REVIEW AND OWNER ACCEPTANCE`  
+**R1–R9 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9 Baseline)  
+**Status:** `P1.13 IMPLEMENTATION COMPLETE — PENDING INDEPENDENT ARCHITECT RE-REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -106,12 +106,22 @@
 
 ---
 
-## 9. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+## 9. Ninth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-09`, P1.13)
+
+- **P1.13a–d — Secondary Termination Helper Lifecycle & Orphan Process Containment ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - Refactored `Invoke-SecondaryHelperTreeKill` to capture `secondaryPid` immediately after `Process::Start`, record it via `Record-TestPid` (`kind='secondary_helper'`), enforce a bounded execution deadline (`1500ms` default), and on timeout run a bounded two-stage termination sequence: Stage 1 (`$secProc.Kill()` + bounded `WaitForExit` + `Test-OsPidAlive`) followed by Stage 2 (bounded `taskkill.exe /PID <secondaryPid> /T /F` with `GovJobRunner.ForceTerminatePid` Win32 `OpenProcess` + `TerminateProcess` fallback on timeout, and full `Dispose()` in `finally`).
+  - Distinguished `SECONDARY_COMPLETED`, `SECONDARY_EXITED_NONZERO`, `SECONDARY_TERMINATED_INITIAL`, `SECONDARY_TERMINATED_FALLBACK`, `SECONDARY_EXITED_DURING_TERMINATION_RACE`, `SECONDARY_STILL_ALIVE`, `SECONDARY_TERMINATION_UNCONFIRMED`, `SECONDARY_DISPOSE_FAILED`, and `SECONDARY_NOT_STARTED` — never treating `Process.Dispose()` as termination.
+  - Updated `Terminate-HelperBounded` and `Invoke-BoundedTreeKillHelper` to separate primary helper confirmation from secondary helper confirmation: when the primary helper exits while the secondary process is still alive or unconfirmed (including `SECONDARY_DISPOSE_FAILED`), returns `HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED` (never `HELPER_CLEANUP_SECONDARY_CONFIRMED` and never `PROCESS_TREE_TERMINATED`), retaining all PIDs and diagnostics.
+  - Added 7 new P1.13 test cases (`P1.13a`–`P1.13g`, plus `P1.12b` secondary PID verification) in [windows-native.test.ts](../packages/core/test/windows-native.test.ts) verifying `isPidAlive(secondaryPid) === false`, `isPidAlive(helperPid) === false`, and `isPidAlive(parentPid) === false` immediately after runner return (before supervisor cleanup) on all successful cleanup paths, and preserving fatal results + supervisor cleanup on intentionally unconfirmed paths.
+
+---
+
+## 10. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1019.57ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `147119.43ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=180 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `945.03ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `183409.62ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=183 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 

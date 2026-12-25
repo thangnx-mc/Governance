@@ -15,6 +15,19 @@ export type JobRunnerTestFailMode =
   | 'TERMINATE_JOB_FAILED'
   | 'TERMINATE_JOB_FAILED_FALLBACK_FAILED';
 
+export interface SecondaryHelperTestOverride {
+  executable: string;
+  args: string[];
+  timeoutMs?: number;
+  initialKillWaitMs?: number;
+  fallbackTimeoutMs?: number;
+  preKillDelayMs?: number;
+  simulateKillFailure?: boolean;
+  simulateInitialWaitTimeout?: boolean;
+  simulateFallbackKillFailure?: boolean;
+  simulateDisposeFailure?: boolean;
+}
+
 export interface TaskkillHelperTestOverride {
   executable: string;
   args: string[];
@@ -26,6 +39,7 @@ export interface TaskkillHelperTestOverride {
   initialHelperKillWaitMs?: number;
   secondaryHelperTimeoutMs?: number;
   simulateHelperDisposeFailure?: boolean;
+  secondaryOverride?: SecondaryHelperTestOverride;
 }
 
 export interface JobRunnerTestOptions {
@@ -70,6 +84,21 @@ export function executeBoundedValidationProfileInternal(
       public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
       [DllImport("kernel32.dll", SetLastError = true)]
       public static extern bool CloseHandle(IntPtr hObject);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+
+      public static bool ForceTerminatePid(int pid) {
+        if (pid <= 0) return false;
+        IntPtr h = OpenProcess(0x0001, false, pid); // PROCESS_TERMINATE
+        if (h == IntPtr.Zero) return false;
+        try {
+          return TerminateProcess(h, 1);
+        } finally {
+          CloseHandle(h);
+        }
+      }
 
       [StructLayout(LayoutKind.Sequential)]
       public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
@@ -148,47 +177,234 @@ export function executeBoundedValidationProfileInternal(
     }
 
     function Invoke-SecondaryHelperTreeKill {
-      param([int]$HelperPid, [int]$SecondaryTimeoutMs, [bool]$SimSecondaryFail)
+      param([int]$HelperPid, [int]$SecondaryTimeoutMs, [bool]$SimSecondaryFail, $SecondaryOverride, [string]$PidLogPath)
       $secRes = @{
         ok = $false
+        secondaryPid = $null
+        secondaryExited = $false
+        secondaryOutcome = 'SECONDARY_NOT_STARTED'
+        exitCode = $null
+        timedOut = $false
         error = $null
+        cleanupError = $null
+        observerError = $null
       }
       if ($SimSecondaryFail) {
         $secRes.error = "SIMULATED_SECONDARY_HELPER_KILL_FAILURE(helperPid=$HelperPid)"
         return $secRes
       }
+
+      $secTimeoutMs = $SecondaryTimeoutMs
+      $secInitWaitMs = 1500
+      $secFallbackTimeoutMs = 1500
+      $secPreKillDelayMs = 0
+      $simSecKillFail = $false
+      $simSecInitWaitTimeout = $false
+      $simSecFallbackFail = $false
+      $simSecDisposeFail = $false
+
       $secProc = $null
       try {
         $secPsi = New-Object System.Diagnostics.ProcessStartInfo
-        $secPsi.FileName = 'taskkill.exe'
-        $secPsi.Arguments = "/PID $HelperPid /T /F"
+        if ($null -ne $SecondaryOverride) {
+          $secPsi.FileName = [string]$SecondaryOverride.executable
+          $secPsi.Arguments = [string]$SecondaryOverride.argumentsLine
+          if ($null -ne $SecondaryOverride.timeoutMs) { $secTimeoutMs = [int]$SecondaryOverride.timeoutMs }
+          if ($null -ne $SecondaryOverride.initialKillWaitMs) { $secInitWaitMs = [int]$SecondaryOverride.initialKillWaitMs }
+          if ($null -ne $SecondaryOverride.fallbackTimeoutMs) { $secFallbackTimeoutMs = [int]$SecondaryOverride.fallbackTimeoutMs }
+          if ($null -ne $SecondaryOverride.preKillDelayMs) { $secPreKillDelayMs = [int]$SecondaryOverride.preKillDelayMs }
+          $simSecKillFail = [bool]$SecondaryOverride.simulateKillFailure
+          $simSecInitWaitTimeout = [bool]$SecondaryOverride.simulateInitialWaitTimeout
+          $simSecFallbackFail = [bool]$SecondaryOverride.simulateFallbackKillFailure
+          $simSecDisposeFail = [bool]$SecondaryOverride.simulateDisposeFailure
+        } else {
+          $secPsi.FileName = 'taskkill.exe'
+          $secPsi.Arguments = "/PID $HelperPid /T /F"
+        }
         $secPsi.UseShellExecute = $false
+        $secPsi.RedirectStandardInput = $true
         $secPsi.RedirectStandardOutput = $false
         $secPsi.RedirectStandardError = $false
         $secPsi.CreateNoWindow = $true
+
         $secProc = [System.Diagnostics.Process]::Start($secPsi)
         if ($null -eq $secProc) {
           $secRes.error = "SECONDARY_TASKKILL_START_FAILED(helperPid=$HelperPid)"
         } else {
-          $secExited = $secProc.WaitForExit($SecondaryTimeoutMs)
-          if (-not $secExited) {
-            try { if (-not $secProc.HasExited) { $secProc.Kill() } } catch {}
-            try { [void]$secProc.WaitForExit(1000) } catch {}
-            $secRes.error = "SECONDARY_TASKKILL_TIMED_OUT($($SecondaryTimeoutMs)ms, helperPid=$HelperPid)"
-          } elseif ($secProc.ExitCode -eq 0) {
-            $secRes.ok = $true
+          try { $secProc.StandardInput.Close() } catch {}
+          $secRes.secondaryPid = $secProc.Id
+          $secRes.observerError = Record-TestPid -LogPath $PidLogPath -Kind 'secondary_helper' -PidVal $secProc.Id -SimulateFailure $false
+
+          $secExited = $secProc.WaitForExit($secTimeoutMs)
+          if ($secExited) {
+            $secRes.exitCode = $secProc.ExitCode
+            $hasExitedNow = [bool]$secProc.HasExited
+            $osAliveNow = Test-OsPidAlive -PidVal $secRes.secondaryPid
+            if ($hasExitedNow -and (-not $osAliveNow)) {
+              $secRes.secondaryExited = $true
+              if ($secRes.exitCode -eq 0) {
+                $secRes.ok = $true
+                $secRes.secondaryOutcome = 'SECONDARY_COMPLETED'
+              } else {
+                $secRes.secondaryOutcome = 'SECONDARY_EXITED_NONZERO'
+                $secRes.error = "SECONDARY_TASKKILL_EXIT_$($secRes.exitCode)(secondaryPid=$($secRes.secondaryPid), helperPid=$HelperPid)"
+              }
+            } else {
+              $secRes.secondaryExited = $false
+              $secRes.secondaryOutcome = if ($osAliveNow) { 'SECONDARY_STILL_ALIVE' } else { 'SECONDARY_TERMINATION_UNCONFIRMED' }
+              $secRes.error = "SECONDARY_TASKKILL_EXIT_UNCONFIRMED(secondaryPid=$($secRes.secondaryPid), hasExited=$hasExitedNow, osAlive=$osAliveNow)"
+            }
           } else {
-            $secRes.error = "SECONDARY_TASKKILL_EXIT_$($secProc.ExitCode)(helperPid=$HelperPid)"
+            $secRes.timedOut = $true
+            $secRes.error = "SECONDARY_TASKKILL_TIMED_OUT($($secTimeoutMs)ms, secondaryPid=$($secRes.secondaryPid), helperPid=$HelperPid)"
+            if ($secPreKillDelayMs -gt 0) {
+              Start-Sleep -Milliseconds $secPreKillDelayMs
+            }
+
+            $secAlreadyExited = $false
+            try { $secAlreadyExited = [bool]$secProc.HasExited } catch { $secAlreadyExited = $false }
+            if ($secAlreadyExited -and (-not (Test-OsPidAlive -PidVal $secRes.secondaryPid))) {
+              $secRes.secondaryExited = $true
+              $secRes.secondaryOutcome = 'SECONDARY_EXITED_DURING_TERMINATION_RACE'
+            } else {
+              # Stage 1: Initial bounded termination of secondary process
+              $secStage1Done = $false
+              $secInitErr = $null
+              if ($simSecKillFail) {
+                $secInitErr = 'SIMULATED_SECONDARY_INITIAL_KILL_FAILURE'
+              } elseif ($simSecInitWaitTimeout) {
+                $secInitErr = "SECONDARY_INITIAL_KILL_WAIT_TIMED_OUT($($secInitWaitMs)ms)"
+              } else {
+                try {
+                  if (-not $secProc.HasExited) { $secProc.Kill() }
+                  $secWait1 = $secProc.WaitForExit($secInitWaitMs)
+                  $secExited1 = [bool]$secProc.HasExited
+                  $secAlive1 = Test-OsPidAlive -PidVal $secRes.secondaryPid
+                  if ($secWait1 -and $secExited1 -and (-not $secAlive1)) {
+                    $secStage1Done = $true
+                  } else {
+                    $secInitErr = "SECONDARY_INITIAL_KILL_UNCONFIRMED(waitOk=$secWait1, hasExited=$secExited1, osAlive=$secAlive1)"
+                  }
+                } catch {
+                  $secCatchExited = $false
+                  try { $secCatchExited = [bool]$secProc.HasExited } catch { $secCatchExited = $false }
+                  if ($secCatchExited -and (-not (Test-OsPidAlive -PidVal $secRes.secondaryPid))) {
+                    $secRes.secondaryExited = $true
+                    $secRes.secondaryOutcome = 'SECONDARY_EXITED_DURING_TERMINATION_RACE'
+                    $secStage1Done = $true
+                  } else {
+                    $secInitErr = "SECONDARY_INITIAL_KILL_ERROR($($_.Exception.Message))"
+                  }
+                }
+              }
+
+              if ($secStage1Done -and $secRes.secondaryOutcome -ne 'SECONDARY_EXITED_DURING_TERMINATION_RACE') {
+                $secRes.secondaryExited = $true
+                $secRes.secondaryOutcome = 'SECONDARY_TERMINATED_INITIAL'
+              } elseif (-not $secStage1Done) {
+                # Stage 2: Bounded fallback process-tree kill for secondary process
+                $secFbErr = $null
+                if ($simSecFallbackFail) {
+                  $secFbErr = 'SIMULATED_SECONDARY_FALLBACK_KILL_FAILURE'
+                } else {
+                  $fbProc = $null
+                  try {
+                    $fbPsi = New-Object System.Diagnostics.ProcessStartInfo
+                    $fbPsi.FileName = 'taskkill.exe'
+                    $fbPsi.Arguments = "/PID $($secRes.secondaryPid) /T /F"
+                    $fbPsi.UseShellExecute = $false
+                    $fbPsi.RedirectStandardInput = $true
+                    $fbPsi.RedirectStandardOutput = $false
+                    $fbPsi.RedirectStandardError = $false
+                    $fbPsi.CreateNoWindow = $true
+                    $fbProc = [System.Diagnostics.Process]::Start($fbPsi)
+                    if ($null -eq $fbProc) {
+                      $secFbErr = "SECONDARY_FALLBACK_TASKKILL_START_FAILED(secondaryPid=$($secRes.secondaryPid))"
+                    } else {
+                      try { $fbProc.StandardInput.Close() } catch {}
+                      $fbExited = $fbProc.WaitForExit($secFallbackTimeoutMs)
+                      if (-not $fbExited) {
+                        $fbKilled = [GovJobRunner]::ForceTerminatePid($fbProc.Id)
+                        try { [void]$fbProc.WaitForExit(1000) } catch {}
+                        $secFbErr = "SECONDARY_FALLBACK_TASKKILL_TIMED_OUT($($secFallbackTimeoutMs)ms, fbPid=$($fbProc.Id), forceTerm=$fbKilled)"
+                      } elseif ($fbProc.ExitCode -ne 0) {
+                        $secFbErr = "SECONDARY_FALLBACK_TASKKILL_EXIT_$($fbProc.ExitCode)"
+                      }
+                    }
+                  } catch {
+                    $secFbErr = "SECONDARY_FALLBACK_TASKKILL_EXCEPTION($($_.Exception.Message))"
+                  } finally {
+                    if ($null -ne $fbProc) {
+                      try { $fbProc.Dispose() } catch {
+                        $fbDispErr = "SECONDARY_FALLBACK_DISPOSE_FAILED($($_.Exception.Message))"
+                        if ($secFbErr) { $secFbErr = "$secFbErr; $fbDispErr" } else { $secFbErr = $fbDispErr }
+                      }
+                    }
+                  }
+                }
+
+                try { [void]$secProc.WaitForExit(1500) } catch {}
+                $secExited2 = $false
+                try { $secExited2 = [bool]$secProc.HasExited } catch { $secExited2 = $false }
+                $secAlive2 = Test-OsPidAlive -PidVal $secRes.secondaryPid
+
+                $cleanParts = @()
+                if ($secInitErr) { $cleanParts += $secInitErr }
+                if ($secFbErr) { $cleanParts += $secFbErr }
+                $secRes.cleanupError = ($cleanParts -join '; ')
+
+                if ($secExited2 -and (-not $secAlive2)) {
+                  $secRes.secondaryExited = $true
+                  $secRes.secondaryOutcome = 'SECONDARY_TERMINATED_FALLBACK'
+                } elseif ($secAlive2) {
+                  $secRes.secondaryExited = $false
+                  $secRes.secondaryOutcome = 'SECONDARY_STILL_ALIVE'
+                } else {
+                  $secRes.secondaryExited = $false
+                  $secRes.secondaryOutcome = 'SECONDARY_TERMINATION_UNCONFIRMED'
+                }
+              }
+            }
           }
         }
       } catch {
-        $secRes.error = "SECONDARY_TASKKILL_EXCEPTION(helperPid=$HelperPid, $($_.Exception.Message))"
+        $secExc = "SECONDARY_TASKKILL_EXCEPTION(helperPid=$HelperPid, $($_.Exception.Message))"
+        if ($null -ne $secProc -and $null -ne $secRes.secondaryPid) {
+          try {
+            if (-not $secProc.HasExited) {
+              $secProc.Kill()
+              [void]$secProc.WaitForExit(1000)
+            }
+            $secCatchExitedNow = [bool]$secProc.HasExited
+            $secCatchAliveNow = Test-OsPidAlive -PidVal $secRes.secondaryPid
+            if ($secCatchExitedNow -and (-not $secCatchAliveNow)) {
+              $secRes.secondaryExited = $true
+              $secRes.secondaryOutcome = 'SECONDARY_TERMINATED_INITIAL'
+            } else {
+              $secRes.secondaryExited = $false
+              $secRes.secondaryOutcome = if ($secCatchAliveNow) { 'SECONDARY_STILL_ALIVE' } else { 'SECONDARY_TERMINATION_UNCONFIRMED' }
+            }
+          } catch {
+            $secRes.secondaryExited = $false
+            $secRes.secondaryOutcome = 'SECONDARY_TERMINATION_UNCONFIRMED'
+            $secExc = "$secExc; SECONDARY_CATCH_KILL_ERROR($($_.Exception.Message))"
+          }
+        }
+        if ($secRes.error) { $secRes.error = "$($secRes.error); $secExc" } else { $secRes.error = $secExc }
       } finally {
         if ($null -ne $secProc) {
-          try { $secProc.Dispose() } catch {
+          try {
+            $secProc.Dispose()
+            if ($simSecDisposeFail) {
+              throw 'SIMULATED_SECONDARY_DISPOSE_FAILURE'
+            }
+          } catch {
             $secRes.ok = $false
-            $dErr = "SECONDARY_TASKKILL_DISPOSE_FAILED($($_.Exception.Message))"
-            if ($secRes.error) { $secRes.error = "$($secRes.error); $dErr" } else { $secRes.error = $dErr }
+            $dErr = "SECONDARY_DISPOSE_FAILED($($_.Exception.Message))"
+            if ($secRes.cleanupError) { $secRes.cleanupError = "$($secRes.cleanupError); $dErr" } else { $secRes.cleanupError = $dErr }
+            if ($secRes.secondaryOutcome -eq 'SECONDARY_COMPLETED') {
+              $secRes.secondaryOutcome = 'SECONDARY_DISPOSE_FAILED'
+            }
           }
         }
       }
@@ -204,7 +420,9 @@ export function executeBoundedValidationProfileInternal(
         [int]$PreKillDelayMs,
         [bool]$SimInitialKillFail,
         [bool]$SimInitialWaitTimeout,
-        [bool]$SimSecondaryFail
+        [bool]$SimSecondaryFail,
+        $SecondaryOverride,
+        [string]$PidLogPath
       )
       if ($PreKillDelayMs -gt 0) {
         Start-Sleep -Milliseconds $PreKillDelayMs
@@ -218,6 +436,11 @@ export function executeBoundedValidationProfileInternal(
           outcome = 'HELPER_EXITED_DURING_TERMINATION_RACE'
           initialError = $null
           secondaryError = $null
+          secondaryPid = $null
+          secondaryExited = $null
+          secondaryOutcome = 'SECONDARY_NOT_STARTED'
+          secondaryCleanupError = $null
+          secondaryObserverError = $null
         }
       }
 
@@ -248,6 +471,11 @@ export function executeBoundedValidationProfileInternal(
               outcome = 'HELPER_EXITED_DURING_TERMINATION_RACE'
               initialError = $null
               secondaryError = $null
+              secondaryPid = $null
+              secondaryExited = $null
+              secondaryOutcome = 'SECONDARY_NOT_STARTED'
+              secondaryCleanupError = $null
+              secondaryObserverError = $null
             }
           }
           $initialErr = "INITIAL_HELPER_KILL_ERROR($($_.Exception.Message))"
@@ -260,31 +488,43 @@ export function executeBoundedValidationProfileInternal(
           outcome = 'HELPER_TERMINATED_INITIAL'
           initialError = $null
           secondaryError = $null
+          secondaryPid = $null
+          secondaryExited = $null
+          secondaryOutcome = 'SECONDARY_NOT_STARTED'
+          secondaryCleanupError = $null
+          secondaryObserverError = $null
         }
       }
 
       # Stage 2: Secondary bounded process-tree termination via fixed taskkill.exe
-      $sec = Invoke-SecondaryHelperTreeKill -HelperPid $HelperPid -SecondaryTimeoutMs $SecondaryTimeoutMs -SimSecondaryFail $SimSecondaryFail
+      $sec = Invoke-SecondaryHelperTreeKill -HelperPid $HelperPid -SecondaryTimeoutMs $SecondaryTimeoutMs -SimSecondaryFail $SimSecondaryFail -SecondaryOverride $SecondaryOverride -PidLogPath $PidLogPath
       try { [void]$TkProc.WaitForExit(1500) } catch {}
       $exitedNow = $false
       try { $exitedNow = [bool]$TkProc.HasExited } catch { $exitedNow = $false }
       $stillAlive = Test-OsPidAlive -PidVal $HelperPid
 
-      if ($exitedNow -and (-not $stillAlive)) {
-        return @{
-          helperExited = $true
-          outcome = 'HELPER_CLEANUP_SECONDARY_CONFIRMED'
-          initialError = $initialErr
-          secondaryError = $sec.error
-        }
+      $primaryConfirmed = ($exitedNow -and (-not $stillAlive))
+      $badSecOutcomes = @('SECONDARY_DISPOSE_FAILED', 'SECONDARY_STILL_ALIVE', 'SECONDARY_TERMINATION_UNCONFIRMED', 'SECONDARY_NOT_STARTED')
+      $secondaryConfirmed = ([bool]$sec.secondaryExited -and ($badSecOutcomes -notcontains $sec.secondaryOutcome))
+
+      $combinedOutcome = 'HELPER_CLEANUP_UNCONFIRMED'
+      if ($primaryConfirmed -and $secondaryConfirmed) {
+        $combinedOutcome = 'HELPER_CLEANUP_SECONDARY_CONFIRMED'
+      } elseif ($primaryConfirmed -and (-not $secondaryConfirmed)) {
+        $combinedOutcome = 'HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED'
       }
 
-      $secErrOut = if ($sec.error) { $sec.error } else { "SECONDARY_WAIT_EXITED=$exitedNow, OS_ALIVE=$stillAlive" }
+      $secErrOut = if ($sec.error) { $sec.error } elseif (-not $primaryConfirmed) { "SECONDARY_WAIT_EXITED=$exitedNow, OS_ALIVE=$stillAlive" } else { $null }
       return @{
-        helperExited = $false
-        outcome = 'HELPER_CLEANUP_UNCONFIRMED'
+        helperExited = $primaryConfirmed
+        outcome = $combinedOutcome
         initialError = $initialErr
         secondaryError = $secErrOut
+        secondaryPid = $sec.secondaryPid
+        secondaryExited = $sec.secondaryExited
+        secondaryOutcome = $sec.secondaryOutcome
+        secondaryCleanupError = $sec.cleanupError
+        secondaryObserverError = $sec.observerError
       }
     }
 
@@ -310,6 +550,7 @@ export function executeBoundedValidationProfileInternal(
       $simInitialWaitTimeout = $false
       $simSecondaryFail = $false
       $simDisposeFail = $false
+      $secOverride = $null
 
       try {
         $tk = New-Object System.Diagnostics.ProcessStartInfo
@@ -324,6 +565,7 @@ export function executeBoundedValidationProfileInternal(
           $simInitialWaitTimeout = [bool]$Override.simulateInitialKillWaitTimeout
           $simSecondaryFail = [bool]$Override.simulateSecondaryHelperKillFailure
           $simDisposeFail = [bool]$Override.simulateHelperDisposeFailure
+          $secOverride = $Override.secondaryOverride
         } else {
           $tk.FileName = 'taskkill.exe'
           $tk.Arguments = "/PID $TargetPid /T /F"
@@ -348,9 +590,12 @@ export function executeBoundedValidationProfileInternal(
           $tkExited = $tkProc.WaitForExit($timeoutMs)
           if (-not $tkExited) {
             $result.timedOut = $true
-            $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs $preKillDelayMs -SimInitialKillFail $simKillFail -SimInitialWaitTimeout $simInitialWaitTimeout -SimSecondaryFail $simSecondaryFail
+            $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs $preKillDelayMs -SimInitialKillFail $simKillFail -SimInitialWaitTimeout $simInitialWaitTimeout -SimSecondaryFail $simSecondaryFail -SecondaryOverride $secOverride -PidLogPath $PidLogPath
             $result.helperExited = [bool]$hc.helperExited
-            $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError))"
+            $result.error = "HELPER_TIMED_OUT($($timeoutMs)ms)_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError))"
+            if ($hc.secondaryObserverError) {
+              if ($result.observerError) { $result.observerError = "$($result.observerError) | $($hc.secondaryObserverError)" } else { $result.observerError = $hc.secondaryObserverError }
+            }
           } else {
             $result.helperExited = [bool]$tkProc.HasExited
             $result.exitCode = $tkProc.ExitCode
@@ -373,9 +618,12 @@ export function executeBoundedValidationProfileInternal(
         if ($null -ne $tkProc) {
           try {
             if (-not $tkProc.HasExited) {
-              $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs 0 -SimInitialKillFail $false -SimInitialWaitTimeout $false -SimSecondaryFail $simSecondaryFail
+              $hc = Terminate-HelperBounded -TkProc $tkProc -HelperPid $result.helperPid -InitialWaitMs $initialWaitMs -SecondaryTimeoutMs $secondaryTimeoutMs -PreKillDelayMs 0 -SimInitialKillFail $false -SimInitialWaitTimeout $false -SimSecondaryFail $simSecondaryFail -SecondaryOverride $secOverride -PidLogPath $PidLogPath
               $result.helperExited = [bool]$hc.helperExited
-              $excMsg = "$excMsg; CATCH_CLEANUP_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError))"
+              $excMsg = "$excMsg; CATCH_CLEANUP_$($hc.outcome)(helperPid=$($result.helperPid), helperExited=$($result.helperExited), secondaryPid=$($hc.secondaryPid), secondaryOutcome=$($hc.secondaryOutcome), secondaryExited=$($hc.secondaryExited), initialKillError=$($hc.initialError), secondaryKillError=$($hc.secondaryError), secondaryCleanupError=$($hc.secondaryCleanupError))"
+              if ($hc.secondaryObserverError) {
+                if ($result.observerError) { $result.observerError = "$($result.observerError) | $($hc.secondaryObserverError)" } else { $result.observerError = $hc.secondaryObserverError }
+              }
             } else {
               $result.helperExited = $true
             }
@@ -620,6 +868,20 @@ export function executeBoundedValidationProfileInternal(
         simulateInitialKillWaitTimeout: testOptions.taskkillOverride.simulateInitialKillWaitTimeout ?? false,
         simulateSecondaryHelperKillFailure: testOptions.taskkillOverride.simulateSecondaryHelperKillFailure ?? false,
         simulateHelperDisposeFailure: testOptions.taskkillOverride.simulateHelperDisposeFailure ?? false,
+        secondaryOverride: testOptions.taskkillOverride.secondaryOverride
+          ? {
+              executable: testOptions.taskkillOverride.secondaryOverride.executable,
+              argumentsLine: testOptions.taskkillOverride.secondaryOverride.args.map(quoteWinArg).join(' '),
+              timeoutMs: testOptions.taskkillOverride.secondaryOverride.timeoutMs ?? 1500,
+              initialKillWaitMs: testOptions.taskkillOverride.secondaryOverride.initialKillWaitMs ?? 1500,
+              fallbackTimeoutMs: testOptions.taskkillOverride.secondaryOverride.fallbackTimeoutMs ?? 1500,
+              preKillDelayMs: testOptions.taskkillOverride.secondaryOverride.preKillDelayMs ?? 0,
+              simulateKillFailure: testOptions.taskkillOverride.secondaryOverride.simulateKillFailure ?? false,
+              simulateInitialWaitTimeout: testOptions.taskkillOverride.secondaryOverride.simulateInitialWaitTimeout ?? false,
+              simulateFallbackKillFailure: testOptions.taskkillOverride.secondaryOverride.simulateFallbackKillFailure ?? false,
+              simulateDisposeFailure: testOptions.taskkillOverride.secondaryOverride.simulateDisposeFailure ?? false,
+            }
+          : null,
       }
     : null;
 
