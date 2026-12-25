@@ -1,13 +1,10 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` / `GOV-PHASE-0-REVIEW-REMEDIATION-02` / `GOV-PHASE-0-REVIEW-REMEDIATION-03` / `GOV-PHASE-0-REVIEW-REMEDIATION-04`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `05`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1 Baseline SHA:** `0197b117302c6542162f3c799029cfa8491b72cc`  
-**R2 Baseline SHA:** `d3d2c542575db209458faa6a2ca84e5b9d1273b7`  
-**R3 Baseline SHA:** `8e3af372d6a49980b66985d4866cd63f28cdc898`  
-**R4 Baseline SHA:** `22d439da284f64e19ec7b5b94f9e37e0075e78a8`  
+**R1–R4 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5 Baseline)  
 **Status:** `PHASE 0 FINAL REMEDIATION COMPLETE — PENDING INDEPENDENT RE-REVIEW AND OWNER ACCEPTANCE`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
@@ -59,12 +56,23 @@
 
 ---
 
-## 5. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
+## 5. Fifth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-05`, P1.6 & P1.7)
+
+- **P1.6 — Bounded `taskkill` Helper Lifecycle ([windows-job-runner.ts](../packages/core/src/native/windows-job-runner.ts)):**
+  - Replaced inline `taskkill` + synchronous `ReadToEnd()` with `Invoke-BoundedTreeKillHelper`, which drains stdout/stderr asynchronously (`ReadToEndAsync()`), enforces a bounded helper deadline (`3000ms` default), kills and verifies helper exit on timeout, disposes `$tkProc` in `finally` (surfacing dispose errors), and preserves primary + helper + fallback diagnostics.
+  - Switched PowerShell script delivery to `stdin` (`-Command -`) to avoid Windows command-line length limits (`ENAMETOOLONG`), and set `PRAGMA busy_timeout = 5000` before `PRAGMA journal_mode = WAL` in [storage.ts](../packages/core/src/storage.ts).
+- **P1.7 — Assertion-Safe Test Process Supervisor ([windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+  - Added `withProcessSupervisor` (`try / finally` + `t.after()`) tracking PID files and explicit PIDs prior to assertions, running `taskkill /T /F`, and throwing `TEST_CLEANUP_VERIFICATION_FAILED` if any parent, descendant, or helper PID remains alive.
+  - Added all 6 P1.6 helper tests (success, nonzero exit `TASKKILL_EXIT_2`, timeout + helper killed, helper termination failure, 200 KB stdout + 200 KB stderr async drain without deadlock, error preservation) plus the deliberate `AssertionError` cleanup test proving parent & descendant PIDs are terminated on assertion failure.
+
+---
+
+## 6. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `406.47ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `23980.31ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=165 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `911.87ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`4/4 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `61251.13ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=41 links=167 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 

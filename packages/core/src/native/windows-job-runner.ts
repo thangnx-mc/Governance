@@ -86,10 +86,20 @@ export type JobRunnerTestFailMode =
   | 'TERMINATE_JOB_FAILED'
   | 'TERMINATE_JOB_FAILED_FALLBACK_FAILED';
 
+export interface TaskkillHelperTestOverride {
+  executable: string;
+  args: string[];
+  timeoutMs?: number;
+  simulateHelperKillFailure?: boolean;
+}
+
 export function runBoundedValidationProfile(
   registry: ValidationProfileRegistry,
   profileId: string,
-  options?: { _testFailMode?: JobRunnerTestFailMode },
+  options?: {
+    _testFailMode?: JobRunnerTestFailMode;
+    _testTaskkillOverride?: TaskkillHelperTestOverride;
+  },
 ): JobRunResult {
   const manifest = registry.resolveAndVerify(profileId);
   const sanitizedEnv: Record<string, string> = {};
@@ -159,52 +169,123 @@ export function runBoundedValidationProfile(
 '@
     Add-Type -TypeDefinition $code -Language CSharp
 
+    function Invoke-BoundedTreeKillHelper {
+      param([int]$TargetPid, $Override)
+      $helperPid = $null
+      $helperExited = $false
+      $timedOut = $false
+      $exitCode = $null
+      $helperError = $null
+      $tkProc = $null
+      $tkOutTask = $null
+      $tkErrTask = $null
+      $timeoutMs = 3000
+      $simKillFail = $false
+
+      try {
+        $tk = New-Object System.Diagnostics.ProcessStartInfo
+        if ($null -ne $Override) {
+          $tk.FileName = [string]$Override.executable
+          $tk.Arguments = [string]$Override.argumentsLine
+          if ($null -ne $Override.timeoutMs) { $timeoutMs = [int]$Override.timeoutMs }
+          $simKillFail = [bool]$Override.simulateHelperKillFailure
+        } else {
+          $tk.FileName = 'taskkill.exe'
+          $tk.Arguments = "/PID $TargetPid /T /F"
+        }
+        $tk.UseShellExecute = $false
+        $tk.RedirectStandardOutput = $true
+        $tk.RedirectStandardError = $true
+        $tk.CreateNoWindow = $true
+
+        $tkProc = [System.Diagnostics.Process]::Start($tk)
+        if ($null -eq $tkProc) {
+          return @{ ok = $false; helperPid = $null; helperExited = $false; timedOut = $false; exitCode = $null; error = 'HELPER_START_FAILED' }
+        }
+        $helperPid = $tkProc.Id
+        # Drain stdout and stderr asynchronously immediately so large output cannot deadlock pipes
+        $tkOutTask = $tkProc.StandardOutput.ReadToEndAsync()
+        $tkErrTask = $tkProc.StandardError.ReadToEndAsync()
+
+        $tkExited = $tkProc.WaitForExit($timeoutMs)
+        if (-not $tkExited) {
+          $timedOut = $true
+          if ($simKillFail) {
+            $helperExited = [bool]$tkProc.HasExited
+            $helperError = "HELPER_TIMED_OUT($($timeoutMs)ms)_AND_HELPER_TERMINATION_FAILED(helperPid=$helperPid)"
+          } else {
+            try {
+              if (-not $tkProc.HasExited) { $tkProc.Kill() }
+              $killWait = $tkProc.WaitForExit(1500)
+              $helperExited = [bool]$tkProc.HasExited
+              $helperError = "HELPER_TIMED_OUT($($timeoutMs)ms)_HELPER_KILLED_EXITED=$helperExited(helperPid=$helperPid, waitOk=$killWait)"
+            } catch {
+              try { $helperExited = [bool]$tkProc.HasExited } catch { $helperExited = $false }
+              $helperError = "HELPER_TIMED_OUT($($timeoutMs)ms)_HELPER_KILL_ERROR(helperPid=$helperPid, $($_.Exception.Message))"
+            }
+          }
+          return @{ ok = $false; helperPid = $helperPid; helperExited = $helperExited; timedOut = $true; exitCode = $null; error = $helperError }
+        }
+
+        $helperExited = [bool]$tkProc.HasExited
+        $exitCode = $tkProc.ExitCode
+        $errSnippet = ''
+        if ($null -ne $tkOutTask) { [void]$tkOutTask.Wait(500) }
+        if ($null -ne $tkErrTask -and $tkErrTask.Wait(500)) {
+          $rawErr = $tkErrTask.Result.Trim()
+          if ($rawErr.Length -gt 256) { $rawErr = $rawErr.Substring(0, 256) + '...' }
+          $errSnippet = $rawErr
+        }
+
+        if ($helperExited -and $exitCode -eq 0) {
+          return @{ ok = $true; helperPid = $helperPid; helperExited = $true; timedOut = $false; exitCode = 0; error = $null }
+        }
+        return @{ ok = $false; helperPid = $helperPid; helperExited = $helperExited; timedOut = $false; exitCode = $exitCode; error = "TASKKILL_EXIT_$($exitCode)(helperPid=$helperPid, $errSnippet)" }
+      } catch {
+        return @{ ok = $false; helperPid = $helperPid; helperExited = $helperExited; timedOut = $timedOut; exitCode = $exitCode; error = "HELPER_EXCEPTION($($_.Exception.Message))" }
+      } finally {
+        if ($null -ne $tkProc) {
+          try {
+            $tkProc.Dispose()
+          } catch {
+            if ($helperError) {
+              $helperError = "$helperError; HELPER_DISPOSE_FAILED($($_.Exception.Message))"
+            } else {
+              $helperError = "HELPER_DISPOSE_FAILED($($_.Exception.Message))"
+            }
+          }
+        }
+      }
+    }
+
     function Terminate-ChildFailClosed {
-      param($Proc, [string]$Mode)
+      param($Proc, [string]$Mode, $HelperOverride)
       $childPid = $Proc.Id
       $outcome = 'TERMINATION_UNCONFIRMED'
       $taskkillError = $null
       $fallbackError = $null
-      $confirmed = $false
+      $helperPid = $null
       $parentExited = $false
 
       $simTaskkillFail = ($Mode -eq 'ASSIGN_FAILED_TASKKILL_FAILED' -or $Mode -eq 'ASSIGN_FAILED_UNCONFIRMED' -or $Mode -eq 'TERMINATE_JOB_FAILED_FALLBACK_FAILED')
       $simKillFail = ($Mode -eq 'ASSIGN_FAILED_UNCONFIRMED' -or $Mode -eq 'TERMINATE_JOB_FAILED_FALLBACK_FAILED')
 
       if ($Proc.HasExited) {
-        # Parent already exited; without Job Object or taskkill tree confirmation, descendant state is unconfirmed.
         return @{
-          confirmed = $false; outcome = 'PROCESS_ONLY_TERMINATED'; pid = $childPid
+          confirmed = $false; outcome = 'PROCESS_ONLY_TERMINATED'; pid = $childPid; helperPid = $null
           parentExited = $true; taskkillError = 'PARENT_ALREADY_EXITED_DESCENDANTS_UNCONFIRMED'; fallbackError = $null
         }
       }
 
-      # 1. Attempt Windows process-tree termination via taskkill.exe /PID <pid> /T /F
+      # 1. Attempt Windows process-tree termination via bounded helper
       $tkOk = $false
       if ($simTaskkillFail) {
         $taskkillError = 'SIMULATED_TASKKILL_FAILURE'
       } else {
-        try {
-          $tk = New-Object System.Diagnostics.ProcessStartInfo
-          $tk.FileName = 'taskkill.exe'
-          $tk.Arguments = "/PID $childPid /T /F"
-          $tk.UseShellExecute = $false
-          $tk.RedirectStandardOutput = $true
-          $tk.RedirectStandardError = $true
-          $tk.CreateNoWindow = $true
-          $tkProc = [System.Diagnostics.Process]::Start($tk)
-          $tkExited = $tkProc.WaitForExit(3000)
-          $tkCode = if ($tkExited) { $tkProc.ExitCode } else { -1 }
-          $tkErrText = $tkProc.StandardError.ReadToEnd().Trim()
-          $tkProc.Dispose()
-          if ($tkExited -and $tkCode -eq 0) {
-            $tkOk = $true
-          } else {
-            $taskkillError = "TASKKILL_EXIT_$tkCode($tkErrText)"
-          }
-        } catch {
-          $taskkillError = $_.Exception.Message
-        }
+        $helperRes = Invoke-BoundedTreeKillHelper -TargetPid $childPid -Override $HelperOverride
+        $helperPid = $helperRes.helperPid
+        $tkOk = [bool]$helperRes.ok
+        $taskkillError = $helperRes.error
       }
 
       $waitOk = $Proc.WaitForExit(2000)
@@ -212,7 +293,7 @@ export function runBoundedValidationProfile(
 
       if ($tkOk -and $waitOk -and $parentExited) {
         return @{
-          confirmed = $true; outcome = 'PROCESS_TREE_TERMINATED'; pid = $childPid
+          confirmed = $true; outcome = 'PROCESS_TREE_TERMINATED'; pid = $childPid; helperPid = $helperPid
           parentExited = $true; taskkillError = $null; fallbackError = $null
         }
       }
@@ -234,14 +315,13 @@ export function runBoundedValidationProfile(
       }
 
       if ($parentExited) {
-        # Parent exited via best-effort kill, but descendants cannot be proven terminated -> fail closed!
         $outcome = 'PROCESS_ONLY_TERMINATED'
       } else {
         $outcome = 'TERMINATION_UNCONFIRMED'
       }
 
       return @{
-        confirmed = $false; outcome = $outcome; pid = $childPid
+        confirmed = $false; outcome = $outcome; pid = $childPid; helperPid = $helperPid
         parentExited = $parentExited; taskkillError = $taskkillError; fallbackError = $fallbackError
       }
     }
@@ -279,11 +359,11 @@ export function runBoundedValidationProfile(
       $isSimAssignFail = ($cfg.testFailMode -eq 'ASSIGN_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_TASKKILL_FAILED' -or $cfg.testFailMode -eq 'ASSIGN_FAILED_UNCONFIRMED')
       if ($isSimAssignFail -or (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.Handle))) {
         $err = if ($isSimAssignFail) { 5 } else { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
-        $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode)
+        $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode) -HelperOverride $cfg.taskkillOverride
         if ($term.confirmed) {
-          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | CLEANUP_CONFIRMED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited))"
+          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | CLEANUP_CONFIRMED(outcome=$($term.outcome), pid=$($term.pid), helperPid=$($term.helperPid), parentExited=$($term.parentExited))"
         } else {
-          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | FATAL_CLEANUP_FAILED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
+          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | FATAL_CLEANUP_FAILED(outcome=$($term.outcome), pid=$($term.pid), helperPid=$($term.helperPid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
         }
       }
       $outTask = $proc.StandardOutput.ReadToEndAsync()
@@ -295,11 +375,11 @@ export function runBoundedValidationProfile(
         $isSimTermFail = ($cfg.testFailMode -eq 'TERMINATE_JOB_FAILED' -or $cfg.testFailMode -eq 'TERMINATE_JOB_FAILED_FALLBACK_FAILED')
         if ($isSimTermFail -or (-not [GovJobRunner]::TerminateJobObject($job, 124))) {
           $err = if ($isSimTermFail) { 5 } else { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
-          $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode)
+          $term = Terminate-ChildFailClosed -Proc $proc -Mode ([string]$cfg.testFailMode) -HelperOverride $cfg.taskkillOverride
           if ($term.confirmed) {
-            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FALLBACK_CONFIRMED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited))"
+            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FALLBACK_CONFIRMED(outcome=$($term.outcome), pid=$($term.pid), helperPid=$($term.helperPid), parentExited=$($term.parentExited))"
           } else {
-            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FATAL_CLEANUP_FAILED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
+            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FATAL_CLEANUP_FAILED(outcome=$($term.outcome), pid=$($term.pid), helperPid=$($term.helperPid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
           }
         }
         $proc.WaitForExit(2000) | Out-Null
@@ -342,6 +422,15 @@ export function runBoundedValidationProfile(
     return '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
   };
 
+  const taskkillOverride = options?._testTaskkillOverride
+    ? {
+        executable: options._testTaskkillOverride.executable,
+        argumentsLine: options._testTaskkillOverride.args.map(quoteWinArg).join(' '),
+        timeoutMs: options._testTaskkillOverride.timeoutMs ?? 3000,
+        simulateHelperKillFailure: options._testTaskkillOverride.simulateHelperKillFailure ?? false,
+      }
+    : null;
+
   const payload = JSON.stringify({
     executable: manifest.executable,
     argumentsLine: manifest.args.map(quoteWinArg).join(' '),
@@ -350,13 +439,14 @@ export function runBoundedValidationProfile(
     timeoutMs: manifest.timeoutMs,
     maxOutputBytes: manifest.maxOutputBytes,
     testFailMode: options?._testFailMode ?? null,
+    taskkillOverride,
   });
 
-  const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
   const raw = execFileSync(
     'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+    ['-NoProfile', '-NonInteractive', '-Command', '-'],
     {
+      input: psScript + '\n',
       encoding: 'utf8',
       env: { ...process.env, GOV_JOB_CFG: payload },
       windowsHide: true,
