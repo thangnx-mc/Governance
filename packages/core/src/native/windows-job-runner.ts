@@ -1,15 +1,65 @@
 import crypto from 'node:crypto';
+import type { OwnerAuthorizationAuthority, OwnerAuthorizationToken } from '../owner-authority.ts';
 import { SecretRedactor } from '../redaction.ts';
-import type { Role, ValidationManifest } from '../types.ts';
+import type { ValidationManifest } from '../types.ts';
 import { executeBoundedValidationProfileInternal } from './windows-job-runner.internal.ts';
 
 /**
  * Scoped Windows native Job Object runner + ODD-07 immutable manifest-hash verifier.
- * - Callers supply `profileId` only; server resolves & verifies `manifestHash` internally.
- * - Runs child inside a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
- * - Strips Governance secrets via explicit envAllowlist.
+ * - Registration/updates require a trusted, single-use OwnerAuthorizationToken (NEW-01).
+ * - Approved manifests are deep-frozen and hash-verified via timingSafeEqual (NEW-02).
+ * - Child environment uses an independent, non-overridable secret denylist (NEW-03).
  * - Production API exposes zero test hooks, failure-injection flags, or helper overrides.
  */
+
+const SECRET_ENV_DENYLIST_PATTERNS: readonly RegExp[] = [
+  /^GOV_/i,
+  /API_?KEY/i,
+  /SECRET/i,
+  /TOKEN/i,
+  /PASSWORD/i,
+  /PASSWD/i,
+  /^PWD$/i,
+  /CREDENTIAL/i,
+  /PRIVATE_?KEY/i,
+  /ACCESS_?KEY/i,
+  /AUTH_?HEADER/i,
+  /^AUTHORIZATION$/i,
+  /BEARER/i,
+  /COOKIE/i,
+  /SESSION_?ID/i,
+  /CONNECTION_?STRING/i,
+  /(?:^|_)DSN$/i,
+  /CERT_?KEY/i,
+  /SIGNING_?KEY/i,
+  /ENCRYPTION_?KEY/i,
+  /DPAPI/i,
+];
+
+/**
+ * Independent, non-overridable denylist for Governance and credential environment variables.
+ * Denylist precedence: always overrides `manifest.envAllowlist`; parent environment is never inherited.
+ */
+export function isDeniedSecretEnvKey(key: string): boolean {
+  const trimmed = key.trim();
+  if (!trimmed) return true;
+  return SECRET_ENV_DENYLIST_PATTERNS.some((re) => re.test(trimmed));
+}
+
+export function buildSanitizedChildEnv(
+  allowlist: readonly string[],
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const sanitized: Record<string, string> = {};
+  for (const key of allowlist) {
+    if (isDeniedSecretEnvKey(key)) continue;
+    const val = sourceEnv[key];
+    if (val !== undefined) {
+      sanitized[key] = val;
+    }
+  }
+  return sanitized;
+}
 
 export function computeManifestHash(manifest: Omit<ValidationManifest, 'manifestHash'>): string {
   const canonical = JSON.stringify({
@@ -35,43 +85,64 @@ export interface JobRunResult {
   stdout: string;
   stderr: string;
   truncated: boolean;
+  stdoutBytes?: number;
+  stderrBytes?: number;
 }
 
-export interface ProfileRegistrationAuth {
-  role: Role;
-  allowUpdate?: boolean;
-  executionContext?: boolean;
+function freezeManifestCopy(manifest: ValidationManifest): Readonly<ValidationManifest> {
+  return Object.freeze({
+    profileId: manifest.profileId,
+    profileVersion: manifest.profileVersion,
+    executable: manifest.executable,
+    args: Object.freeze([...manifest.args]) as unknown as string[],
+    cwd: manifest.cwd,
+    envAllowlist: Object.freeze([...manifest.envAllowlist]) as unknown as string[],
+    timeoutMs: manifest.timeoutMs,
+    maxOutputBytes: manifest.maxOutputBytes,
+    manifestHash: manifest.manifestHash,
+  });
 }
 
 export class ValidationProfileRegistry {
-  private readonly manifests = new Map<string, ValidationManifest>();
+  readonly #manifests = new Map<string, Readonly<ValidationManifest>>();
+  readonly #approvedHashes = new Map<string, string>();
+  readonly #authority: OwnerAuthorizationAuthority | null;
   readonly redactor: SecretRedactor;
 
-  constructor(redactor?: SecretRedactor) {
+  constructor(authority?: OwnerAuthorizationAuthority, redactor?: SecretRedactor) {
+    this.#authority = authority ?? null;
     this.redactor = redactor ?? new SecretRedactor();
   }
 
-  registerApprovedManifest(manifest: ValidationManifest, auth?: ProfileRegistrationAuth): void {
-    if (auth?.executionContext) {
-      throw new Error(`SAME_CONTEXT_MODIFY_AND_EXECUTE_FORBIDDEN: ${manifest.profileId}`);
-    }
-    if (auth && auth.role !== 'OWNER') {
-      throw new Error(`UNAUTHORIZED_PROFILE_MUTATION: ${auth.role}`);
+  registerApprovedManifest(
+    manifest: ValidationManifest,
+    authToken: OwnerAuthorizationToken,
+    options?: { nowMs?: number },
+  ): void {
+    if (!this.#authority) {
+      throw new Error('OWNER_AUTHORITY_NOT_CONFIGURED');
     }
     if (
+      !manifest ||
       !manifest.profileId?.trim() ||
       !manifest.profileVersion?.trim() ||
       !manifest.executable?.trim() ||
       !manifest.cwd?.trim() ||
+      !Array.isArray(manifest.args) ||
+      !Array.isArray(manifest.envAllowlist) ||
       !Number.isFinite(manifest.timeoutMs) ||
       manifest.timeoutMs <= 0 ||
       !Number.isFinite(manifest.maxOutputBytes) ||
-      manifest.maxOutputBytes < 0
+      manifest.maxOutputBytes < 0 ||
+      typeof manifest.manifestHash !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(manifest.manifestHash)
     ) {
-      throw new Error(`INVALID_VALIDATION_MANIFEST: ${manifest.profileId}`);
+      throw new Error(`INVALID_VALIDATION_MANIFEST: ${manifest?.profileId ?? 'unknown'}`);
     }
-    if (this.manifests.has(manifest.profileId) && !(auth?.role === 'OWNER' && auth?.allowUpdate === true)) {
-      throw new Error(`PROFILE_ALREADY_REGISTERED_IMMUTABLE: ${manifest.profileId}`);
+    for (const envKey of manifest.envAllowlist) {
+      if (isDeniedSecretEnvKey(envKey)) {
+        throw new Error(`SECRET_ENV_KEY_DENIED: ${envKey}`);
+      }
     }
     const expected = computeManifestHash({
       profileId: manifest.profileId,
@@ -83,15 +154,29 @@ export class ValidationProfileRegistry {
       timeoutMs: manifest.timeoutMs,
       maxOutputBytes: manifest.maxOutputBytes,
     });
-    if (expected !== manifest.manifestHash) {
+    if (expected !== manifest.manifestHash.toLowerCase()) {
       throw new Error(`MANIFEST_HASH_MISMATCH_ON_REGISTER: ${manifest.profileId}`);
     }
-    this.manifests.set(manifest.profileId, { ...manifest, args: [...manifest.args], envAllowlist: [...manifest.envAllowlist] });
+
+    const exists = this.#manifests.has(manifest.profileId);
+    this.#authority.verifyAndConsume(authToken, {
+      scope: exists ? 'VALIDATION_PROFILE_UPDATE' : 'VALIDATION_PROFILE_REGISTER',
+      targetId: manifest.profileId,
+      nowMs: options?.nowMs,
+    });
+
+    const normalized: ValidationManifest = {
+      ...manifest,
+      manifestHash: expected,
+    };
+    this.#manifests.set(manifest.profileId, freezeManifestCopy(normalized));
+    this.#approvedHashes.set(manifest.profileId, expected);
   }
 
-  resolveAndVerify(profileId: string): ValidationManifest {
-    const m = this.manifests.get(profileId);
-    if (!m) {
+  resolveAndVerify(profileId: string): Readonly<ValidationManifest> {
+    const m = this.#manifests.get(profileId);
+    const approvedHash = this.#approvedHashes.get(profileId);
+    if (!m || !approvedHash) {
       throw new Error(`UNKNOWN_VALIDATION_PROFILE: ${profileId}`);
     }
     const recomputed = computeManifestHash({
@@ -104,10 +189,18 @@ export class ValidationProfileRegistry {
       timeoutMs: m.timeoutMs,
       maxOutputBytes: m.maxOutputBytes,
     });
-    if (recomputed !== m.manifestHash) {
+    const recomputedBuf = Buffer.from(recomputed, 'hex');
+    const approvedBuf = Buffer.from(approvedHash, 'hex');
+    const storedBuf = Buffer.from(m.manifestHash, 'hex');
+    if (
+      recomputedBuf.length !== approvedBuf.length ||
+      storedBuf.length !== approvedBuf.length ||
+      !crypto.timingSafeEqual(recomputedBuf, approvedBuf) ||
+      !crypto.timingSafeEqual(storedBuf, approvedBuf)
+    ) {
       throw new Error(`MANIFEST_TAMPERED: ${profileId}`);
     }
-    return m;
+    return freezeManifestCopy(m);
   }
 }
 

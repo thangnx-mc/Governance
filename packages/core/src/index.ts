@@ -1,4 +1,5 @@
 export * from './types.ts';
+export * from './owner-authority.ts';
 export * from './redaction.ts';
 export * from './path-confinement.ts';
 export * from './atomic-file.ts';

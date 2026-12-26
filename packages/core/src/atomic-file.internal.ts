@@ -3,12 +3,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Internal-only atomic file helpers with failure-injection hooks for testing.
+ * Internal-only atomic file helpers with complete-write loop (NEW-10)
+ * and deterministic fault-injection hooks for testing.
  * NOT exported from `packages/core/src/index.ts`.
  */
 
+export type AtomicWriteFailAt =
+  | 'PARTIAL_WRITE_LOOP'
+  | 'ZERO_BYTE_WRITE'
+  | 'AFTER_WRITE'
+  | 'FSYNC_FAILED'
+  | 'CLOSE_FAILED'
+  | 'BEFORE_RENAME'
+  | 'RENAME_FAILED'
+  | 'CLEANUP_FAILED';
+
 export interface AtomicWriteTestOptions {
-  _testFailAt?: 'AFTER_WRITE' | 'BEFORE_RENAME';
+  _testFailAt?: AtomicWriteFailAt;
 }
 
 export function sha256HexInternal(content: string | Buffer): string {
@@ -51,6 +62,30 @@ export function computeSimpleDiffSummaryInternal(
   return `${relLabel}: +${added} -${removed} lines`;
 }
 
+export function writeAllSync(
+  fd: number,
+  buf: Buffer,
+  options?: AtomicWriteTestOptions,
+): void {
+  let offset = 0;
+  let iterations = 0;
+  while (offset < buf.length) {
+    iterations++;
+    if (options?._testFailAt === 'ZERO_BYTE_WRITE') {
+      throw new Error('ATOMIC_WRITE_ZERO_PROGRESS: 0 bytes written');
+    }
+    const maxChunk = options?._testFailAt === 'PARTIAL_WRITE_LOOP' ? Math.min(3, buf.length - offset) : buf.length - offset;
+    const written = fs.writeSync(fd, buf, offset, maxChunk, null);
+    if (written <= 0) {
+      throw new Error(`ATOMIC_WRITE_ZERO_PROGRESS: ${written} bytes written at offset ${offset}`);
+    }
+    offset += written;
+    if (iterations > buf.length + 1024) {
+      throw new Error('ATOMIC_WRITE_EXCEEDED_MAX_ITERATIONS');
+    }
+  }
+}
+
 export function writeFileAtomicInternal(
   targetPath: string,
   content: string | Buffer,
@@ -62,28 +97,56 @@ export function writeFileAtomicInternal(
     dir,
     `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
   );
+  const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  let primaryErr: unknown = null;
+  let fd: number | null = null;
+  let closed = false;
+
   try {
-    const fd = fs.openSync(tmpPath, 'w');
-    try {
-      fs.writeSync(fd, typeof content === 'string' ? Buffer.from(content, 'utf8') : content);
-      if (options?._testFailAt === 'AFTER_WRITE') {
-        throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: AFTER_WRITE');
-      }
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
+    fd = fs.openSync(tmpPath, 'w');
+    writeAllSync(fd, buf, options);
+    if (options?._testFailAt === 'AFTER_WRITE') {
+      throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: AFTER_WRITE');
     }
-    if (options?._testFailAt === 'BEFORE_RENAME') {
-      throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: BEFORE_RENAME');
+    if (options?._testFailAt === 'FSYNC_FAILED') {
+      throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: FSYNC_FAILED');
+    }
+    fs.fsyncSync(fd);
+    if (options?._testFailAt === 'CLOSE_FAILED') {
+      throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: CLOSE_FAILED');
+    }
+    fs.closeSync(fd);
+    closed = true;
+
+    if (options?._testFailAt === 'BEFORE_RENAME' || options?._testFailAt === 'CLEANUP_FAILED') {
+      throw new Error(`ATOMIC_WRITE_INJECTED_FAILURE: ${options._testFailAt}`);
+    }
+    if (options?._testFailAt === 'RENAME_FAILED') {
+      throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: RENAME_FAILED');
     }
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      /* best-effort cleanup */
+    primaryErr = err;
+    if (fd !== null && !closed) {
+      try {
+        fs.closeSync(fd);
+      } catch (closeErr) {
+        const pMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        const cMsg = closeErr instanceof Error ? closeErr.message : String(closeErr);
+        primaryErr = new Error(`${pMsg} | CLOSE_FAILED(${cMsg})`);
+      }
     }
-    throw err;
+    try {
+      if (options?._testFailAt === 'CLEANUP_FAILED') {
+        throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: CLEANUP_FAILED');
+      }
+      fs.rmSync(tmpPath, { force: true });
+    } catch (cleanupErr) {
+      const pMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      const clMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+      primaryErr = new Error(`${pMsg} | TEMP_CLEANUP_FAILED(${clMsg})`);
+    }
+    throw primaryErr;
   }
 }
 
@@ -102,7 +165,7 @@ export function mutateFileWithBackupInternal(params: {
   workspaceId: string;
   correlationId: string;
   relLabel?: string;
-  _testFailAt?: 'AFTER_WRITE' | 'BEFORE_RENAME';
+  _testFailAt?: AtomicWriteFailAt;
 }): MutationResultInternal {
   const existed = fs.existsSync(params.targetPath);
   const beforeBuf = existed ? fs.readFileSync(params.targetPath) : null;
@@ -112,8 +175,25 @@ export function mutateFileWithBackupInternal(params: {
   if (beforeBuf !== null) {
     const backupDir = path.join(params.backupRootDir, params.workspaceId, params.correlationId);
     fs.mkdirSync(backupDir, { recursive: true });
-    backupRef = path.join(backupDir, `${path.basename(params.targetPath)}.bak`);
-    writeFileAtomicInternal(backupRef, beforeBuf);
+    backupRef = path.join(
+      backupDir,
+      `${path.basename(params.targetPath)}.${Date.now()}-${crypto.randomUUID().slice(0, 8)}.bak`,
+    );
+    const tmpBackup = path.join(backupDir, `.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`);
+    const bfd = fs.openSync(tmpBackup, 'wx');
+    let bClosed = false;
+    try {
+      writeAllSync(bfd, beforeBuf);
+      fs.fsyncSync(bfd);
+      fs.closeSync(bfd);
+      bClosed = true;
+      fs.linkSync(tmpBackup, backupRef);
+    } finally {
+      if (!bClosed) {
+        try { fs.closeSync(bfd); } catch { /* ignore */ }
+      }
+      try { fs.rmSync(tmpBackup, { force: true }); } catch { /* ignore */ }
+    }
   }
 
   writeFileAtomicInternal(params.targetPath, params.newContent, { _testFailAt: params._testFailAt });

@@ -32,6 +32,7 @@ function runPowerShellJson<T>(script: string, envExtra?: Record<string, string>,
 
 export function dpapiProtectCurrentUser(plaintext: string): string {
   const script = `
+    $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName System.Security
     $rawInput = [Console]::In.ReadToEnd()
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($rawInput)
@@ -43,6 +44,7 @@ export function dpapiProtectCurrentUser(plaintext: string): string {
 
 export function dpapiUnprotectCurrentUser(ciphertextBase64: string): string {
   const script = `
+    $ErrorActionPreference = 'Stop'
     Add-Type -AssemblyName System.Security
     $rawInput = [Console]::In.ReadToEnd()
     $enc = [Convert]::FromBase64String($rawInput.Trim())
@@ -54,24 +56,34 @@ export function dpapiUnprotectCurrentUser(ciphertextBase64: string): string {
 
 export function applyOwnerOnlyNtfsAcl(targetPath: string): void {
   const script = `
+    $ErrorActionPreference = 'Stop'
     $p = $env:GOV_ACL_PATH
     $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
     $sys = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
-    $acl = Get-Acl -LiteralPath $p
-    $acl.SetOwner($me)
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
     $isDir = Test-Path -LiteralPath $p -PathType Container
     if ($isDir) {
+      $acl = [System.IO.Directory]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]'Access,Owner')
+      $acl.SetOwner($me)
+      $acl.SetAccessRuleProtection($true, $false)
+      foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+        [void]$acl.RemoveAccessRule($rule)
+      }
       $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
       $prop = [System.Security.AccessControl.PropagationFlags]::None
       $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', $inh, $prop, 'Allow')))
       $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sys, 'FullControl', $inh, $prop, 'Allow')))
+      [System.IO.Directory]::SetAccessControl($p, $acl)
     } else {
+      $acl = [System.IO.File]::GetAccessControl($p, [System.Security.AccessControl.AccessControlSections]'Access,Owner')
+      $acl.SetOwner($me)
+      $acl.SetAccessRuleProtection($true, $false)
+      foreach ($rule in @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))) {
+        [void]$acl.RemoveAccessRule($rule)
+      }
       $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, 'FullControl', 'Allow')))
       $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sys, 'FullControl', 'Allow')))
+      [System.IO.File]::SetAccessControl($p, $acl)
     }
-    Set-Acl -LiteralPath $p -AclObject $acl
     @{ ok = $true } | ConvertTo-Json -Compress
   `;
   runPowerShellJson<{ ok: boolean }>(script, { GOV_ACL_PATH: path.resolve(targetPath) });
@@ -141,6 +153,10 @@ export function writeSecretDpapiFile(secretPath: string, plaintext: string): voi
   const dir = path.dirname(secretPath);
   fs.mkdirSync(dir, { recursive: true });
   applyOwnerOnlyNtfsAcl(dir);
+  const dirAclCheck = verifyOwnerOnlyNtfsAcl(dir);
+  if (!dirAclCheck.verified) {
+    throw new Error(`SECRET_DIR_ACL_VERIFICATION_FAILED: ${dirAclCheck.reason}`);
+  }
   const envelope: DpapiEnvelope = {
     schema: 'governance.dpapi.v1',
     scope: 'CurrentUser',

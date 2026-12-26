@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
   AuditAndEvidenceStore,
   PermissionSettingsStore,
   SecretRedactor,
   evaluatePermission,
+  evaluatePermissionWithSettings,
 } from '../src/index.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
@@ -210,4 +213,142 @@ test('AUD-04/07/10: Permission ceiling/validation, snake_case/header redaction, 
   const chainAfterTamper = store.verifyAuditChain();
   assert.equal(chainAfterTamper.valid, false);
   assert.match(chainAfterTamper.error ?? '', /ENTRY_HASH_MISMATCH_AT_INDEX_0/);
+
+  // Appending to corrupted audit chain MUST fail closed
+  assert.throws(
+    () => store.appendAudit({ correlationId: 'c3', actor: 'sys', role: 'SYSTEM', eventType: 'DOC_MUTATION', outcome: 'OK' }),
+    /AUDIT_CHAIN_CORRUPTED_BEFORE_APPEND/,
+  );
+});
+
+test('NEW-05: Owner Permission Ceiling blocks explicit ALLOW rules & evaluatePermissionWithSettings fails closed', (t) => {
+  const dir = createIsolatedTestDir(t, 'new05-policy-ceiling');
+  const dataDir = path.join(dir, 'data');
+
+  // Explicit ALLOW rule MUST NOT bypass Owner Permission Ceiling (REVIEW)
+  assert.equal(
+    evaluatePermission({
+      action: 'edit_src',
+      category: 'WORKSPACE_SOURCE_EDIT',
+      mode: 'TURBO',
+      ceiling: 'REVIEW',
+      rules: [{ ruleId: 'ALLOW_EDIT', actionPattern: 'edit_src', effect: 'ALLOW' }],
+    }).decision,
+    'ASK',
+  );
+
+  // Explicit DENY wins before BOUNDARY_ASK on DEPLOYMENT_OR_PUBLISH
+  assert.equal(
+    evaluatePermission({
+      action: 'deploy_prod',
+      category: 'DEPLOYMENT_OR_PUBLISH',
+      mode: 'TURBO',
+      rules: [{ ruleId: 'DENY_DEPLOY', actionPattern: 'deploy_prod', effect: 'DENY' }],
+    }).decision,
+    'DENY',
+  );
+
+  // Non-boolean killSwitchActive fails closed
+  assert.equal(
+    evaluatePermission({
+      action: 'read_doc',
+      category: 'READ_FILE',
+      mode: 'AUTO',
+      killSwitchActive: 'false' as never,
+    }).decision,
+    'DENY',
+  );
+
+  // Missing or corrupted settings.json fails closed via evaluatePermissionWithSettings
+  const settingsStore = new PermissionSettingsStore(dataDir);
+  assert.equal(
+    evaluatePermissionWithSettings(settingsStore, {
+      action: 'read_doc',
+      category: 'READ_FILE',
+      mode: 'AUTO',
+    }).decision,
+    'ALLOW',
+  );
+  fs.rmSync(path.join(dataDir, 'settings.json'));
+  const missingRes = evaluatePermissionWithSettings(settingsStore, {
+    action: 'read_doc',
+    category: 'READ_FILE',
+    mode: 'AUTO',
+  });
+  assert.equal(missingRes.decision, 'DENY');
+  assert.equal(missingRes.matchedRuleId, 'SETTINGS_UNAVAILABLE_FAIL_CLOSED');
+});
+
+test('NEW-08 & NEW-09: Multi-process concurrent audit append and evidence no-clobber race', async (t) => {
+  const dir = createIsolatedTestDir(t, 'new08-new09-race');
+  const dataDir = path.join(dir, 'data');
+  const indexModuleUrl = pathToFileURL(path.resolve('packages/core/src/index.ts')).href;
+
+  // Initialize directory
+  const initStore = new AuditAndEvidenceStore(dataDir);
+  assert.equal(initStore.verifyAuditChain().valid, true);
+
+  // 4 concurrent Node child processes appending 5 audit events each + racing on the same evidenceId
+  const runWorker = (workerId: number): Promise<{ evCreated: boolean; evCollision: boolean }> =>
+    new Promise((resolve, reject) => {
+      const script = `
+        import { AuditAndEvidenceStore } from ${JSON.stringify(indexModuleUrl)};
+        const store = new AuditAndEvidenceStore(${JSON.stringify(dataDir)});
+        for (let i = 0; i < 5; i++) {
+          store.appendAudit({
+            correlationId: 'race-${workerId}-' + i,
+            actor: 'worker-${workerId}',
+            role: 'EXECUTOR',
+            eventType: 'PERMISSION_EVALUATED',
+            outcome: 'ALLOW',
+          });
+        }
+        let evCreated = false;
+        let evCollision = false;
+        try {
+          store.writeEvidence({
+            evidenceId: 'ev_race_shared',
+            producedByRole: 'EXECUTOR',
+            executionPath: 'CORE_LOCAL',
+            correlationId: 'corr-worker-${workerId}',
+            integrityStatus: 'VERIFIED',
+            payload: { winner: ${workerId} },
+          });
+          evCreated = true;
+        } catch (err) {
+          if (err && err.message && err.message.includes('EVIDENCE_ALREADY_EXISTS_IMMUTABLE')) {
+            evCollision = true;
+          } else {
+            throw err;
+          }
+        }
+        process.stdout.write(JSON.stringify({ evCreated, evCollision }));
+      `;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => { out += String(d); });
+      child.stderr.on('data', (d) => { err += String(d); });
+      child.on('exit', (code) => {
+        if (code !== 0) reject(new Error(`Worker ${workerId} exited ${code}: ${err}`));
+        else resolve(JSON.parse(out.trim()));
+      });
+    });
+
+  const results = await Promise.all([0, 1, 2, 3].map((i) => runWorker(i)));
+  const creators = results.filter((r) => r.evCreated);
+  const collisions = results.filter((r) => r.evCollision);
+  assert.equal(creators.length, 1);
+  assert.equal(collisions.length, 3);
+
+  const verifier = new AuditAndEvidenceStore(dataDir);
+  const chain = verifier.verifyAuditChain();
+  assert.equal(chain.valid, true);
+  assert.equal(chain.count, 20);
+  const savedEv = verifier.getEvidence('ev_race_shared');
+  assert.ok(savedEv !== null);
+  assert.equal(typeof savedEv.payload.winner, 'number');
 });

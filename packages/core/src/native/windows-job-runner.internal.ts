@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import type { JobRunResult, ValidationProfileRegistry } from './windows-job-runner.ts';
+import { buildSanitizedChildEnv, type JobRunResult, type ValidationProfileRegistry } from './windows-job-runner.ts';
 
 /**
  * Internal-only Windows Job Object runner with test/failure-injection and PID observation hooks.
@@ -98,11 +98,7 @@ export function executeBoundedValidationProfileInternal(
   testOptions?: JobRunnerTestOptions,
 ): JobRunResult {
   const manifest = registry.resolveAndVerify(profileId);
-  const sanitizedEnv: Record<string, string> = {};
-  for (const key of manifest.envAllowlist) {
-    const val = process.env[key];
-    if (val !== undefined) sanitizedEnv[key] = val;
-  }
+  const sanitizedEnv = buildSanitizedChildEnv(manifest.envAllowlist, process.env);
 
   const psScript = `
     $code = @'
@@ -114,7 +110,75 @@ export function executeBoundedValidationProfileInternal(
     using System.IO;
     using System.Runtime.InteropServices;
     using System.Text;
+    using System.Threading.Tasks;
     using Microsoft.Win32.SafeHandles;
+
+    public sealed class GovBoundedPipeReader {
+      public long TotalBytes;
+      public bool Truncated;
+      private readonly int _maxBytes;
+      private readonly Stream _stream;
+      private readonly MemoryStream _retained;
+      private readonly Task _drainTask;
+
+      public GovBoundedPipeReader(Stream stream, int maxBytes) {
+        _stream = stream;
+        _maxBytes = maxBytes < 0 ? 0 : maxBytes;
+        _retained = new MemoryStream(_maxBytes > 0 && _maxBytes < 65536 ? _maxBytes : 0);
+        _drainTask = Task.Run(() => DrainLoop());
+      }
+
+      private void DrainLoop() {
+        byte[] buf = new byte[4096];
+        try {
+          while (true) {
+            int n = _stream.Read(buf, 0, buf.Length);
+            if (n <= 0) break;
+            TotalBytes += n;
+            int remaining = _maxBytes - (int)_retained.Length;
+            if (remaining > 0) {
+              int toWrite = n < remaining ? n : remaining;
+              _retained.Write(buf, 0, toWrite);
+              if (n > remaining) {
+                Truncated = true;
+              }
+            } else {
+              Truncated = true;
+            }
+          }
+        } catch (ObjectDisposedException) {
+        } catch (IOException) {
+        }
+      }
+
+      public bool Wait(int timeoutMs) {
+        return _drainTask.Wait(timeoutMs);
+      }
+
+      public string DecodeBoundedUtf8() {
+        byte[] arr = _retained.ToArray();
+        int len = arr.Length;
+        if (len == 0) return "";
+        if (Truncated) {
+          // Trim any incomplete trailing UTF-8 sequence at the byte cap
+          int idx = len - 1;
+          while (idx >= 0 && idx >= len - 4 && (arr[idx] & 0xC0) == 0x80) {
+            idx--;
+          }
+          if (idx >= 0 && (arr[idx] & 0x80) != 0) {
+            byte lead = arr[idx];
+            int expectedLen = 1;
+            if ((lead & 0xE0) == 0xC0) expectedLen = 2;
+            else if ((lead & 0xF0) == 0xE0) expectedLen = 3;
+            else if ((lead & 0xF8) == 0xF0) expectedLen = 4;
+            if (idx + expectedLen > len) {
+              len = idx;
+            }
+          }
+        }
+        return Encoding.UTF8.GetString(arr, 0, len);
+      }
+    }
 
     public sealed class GovSuspendedProcess {
       public IntPtr ProcessHandle;
@@ -419,6 +483,7 @@ export function executeBoundedValidationProfileInternal(
               envSb.Append(k).Append('=').Append(val == null ? "" : val.ToString()).Append((char)0);
             }
           }
+          if (envSb.Length == 0) envSb.Append((char)0);
           envSb.Append((char)0);
           envPtr = Marshal.StringToHGlobalUni(envSb.ToString());
 
@@ -1637,8 +1702,9 @@ export function executeBoundedValidationProfileInternal(
         }
         throw "$resumeErr | RESUME_FAILURE_CLEANUP_CONFIRMED(jobTermOk=$jobTermOk, waitOk=$waitAfterResumeFail, osAlive=$osAliveAfterResumeFail, pid=$($proc.Id))"
       }
-      $outTask = $proc.StandardOutput.ReadToEndAsync()
-      $errTask = $proc.StandardError.ReadToEndAsync()
+      $maxB = [int]$cfg.maxOutputBytes
+      $outReaderBounded = New-Object GovBoundedPipeReader($proc.StandardOutput.BaseStream, $maxB)
+      $errReaderBounded = New-Object GovBoundedPipeReader($proc.StandardError.BaseStream, $maxB)
       $exited = $proc.WaitForExit([int]$cfg.timeoutMs)
       $timedOut = $false
       if (-not $exited) {
@@ -1663,12 +1729,11 @@ export function executeBoundedValidationProfileInternal(
       if ($parentObserverError) {
         throw "$parentObserverError | PROCESS_CONTAINED_AND_EXITED(pid=$($proc.Id), timedOut=$timedOut, hasExited=$($proc.HasExited))"
       }
-      $stdout = if ($outTask.Wait(1000)) { $outTask.Result } else { '' }
-      $stderr = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
-      $maxB = [int]$cfg.maxOutputBytes
-      $trunc = $false
-      if ($stdout.Length -gt $maxB) { $stdout = $stdout.Substring(0, $maxB); $trunc = $true }
-      if ($stderr.Length -gt $maxB) { $stderr = $stderr.Substring(0, $maxB); $trunc = $true }
+      [void]$outReaderBounded.Wait(1000)
+      [void]$errReaderBounded.Wait(1000)
+      $stdout = $outReaderBounded.DecodeBoundedUtf8()
+      $stderr = $errReaderBounded.DecodeBoundedUtf8()
+      $trunc = ([bool]$outReaderBounded.Truncated -or [bool]$errReaderBounded.Truncated)
       @{
         exitCode = if ($timedOut) { $null } else { $proc.ExitCode }
         timedOut = $timedOut
@@ -1676,6 +1741,8 @@ export function executeBoundedValidationProfileInternal(
         stdout = $stdout
         stderr = $stderr
         truncated = $trunc
+        stdoutBytes = [int64]$outReaderBounded.TotalBytes
+        stderrBytes = [int64]$errReaderBounded.TotalBytes
       } | ConvertTo-Json -Compress
     } catch {
       $primaryError = $_.Exception.Message

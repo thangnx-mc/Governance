@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
+import type { OwnerAuthorizationAuthority, OwnerAuthorizationToken } from './owner-authority.ts';
 import { resolveConfinedPath } from './path-confinement.ts';
 import type { GovernanceStorage } from './storage.ts';
 import type { FileOwnershipLock } from './types.ts';
@@ -54,10 +56,12 @@ export const defaultLivenessProbe = (storage: GovernanceStorage): LivenessProbe 
 export class FileOwnershipLockManager {
   private readonly storage: GovernanceStorage;
   private readonly liveness: LivenessProbe;
+  readonly #authority: OwnerAuthorizationAuthority | null;
 
-  constructor(storage: GovernanceStorage, liveness?: LivenessProbe) {
+  constructor(storage: GovernanceStorage, liveness?: LivenessProbe, authority?: OwnerAuthorizationAuthority) {
     this.storage = storage;
     this.liveness = liveness ?? defaultLivenessProbe(storage);
+    this.#authority = authority ?? null;
   }
 
   private normalizeWorkspaceLockPath(workspaceId: string, requestedPath: string): string {
@@ -68,7 +72,7 @@ export class FileOwnershipLockManager {
     const confined = resolveConfinedPath(requestedPath, {
       canonicalRootPath: ws.canonicalRootPath,
     });
-    const resolved = path.resolve(confined);
+    const resolved = fs.existsSync(confined) ? fs.realpathSync.native(confined) : path.resolve(confined);
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   }
 
@@ -165,7 +169,8 @@ export class FileOwnershipLockManager {
     canonicalPath: string;
     agentId: string;
     sessionId: string;
-    ownerAdminOverride?: boolean;
+    ownerAuthToken?: OwnerAuthorizationToken;
+    nowMs?: number;
   }): boolean {
     const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     this.storage.db.exec('BEGIN IMMEDIATE;');
@@ -176,9 +181,20 @@ export class FileOwnershipLockManager {
         return false;
       }
       const sameOwner = existing.agentId === params.agentId && existing.sessionId === params.sessionId;
-      if (!sameOwner && !params.ownerAdminOverride) {
-        this.storage.db.exec('ROLLBACK;');
-        throw new Error(`LOCK_RELEASE_FORBIDDEN: active lock owned by ${existing.agentId}/${existing.sessionId}`);
+      if (!sameOwner) {
+        if (!params.ownerAuthToken) {
+          this.storage.db.exec('ROLLBACK;');
+          throw new Error(`LOCK_RELEASE_FORBIDDEN: active lock owned by ${existing.agentId}/${existing.sessionId}`);
+        }
+        if (!this.#authority) {
+          this.storage.db.exec('ROLLBACK;');
+          throw new Error('OWNER_AUTHORITY_NOT_CONFIGURED');
+        }
+        this.#authority.verifyAndConsume(params.ownerAuthToken, {
+          scope: 'LOCK_ADMIN_RELEASE',
+          targetId: `${params.workspaceId}:${canonicalPath}`,
+          nowMs: params.nowMs,
+        });
       }
       this.storage.db.prepare(`UPDATE file_ownership_locks SET status = 'RELEASED' WHERE lock_id = ?`).run(existing.lockId);
       this.storage.db.exec('COMMIT;');
@@ -218,22 +234,28 @@ export class FileOwnershipLockManager {
       const procState = this.liveness.getProcessLiveness(existing.ownerPid);
       const sessState = this.liveness.getSessionLiveness(existing.sessionId);
 
-      // Never use timeout alone; never recover when session is UNKNOWN and owner is ALIVE;
-      // fail closed when both process and session liveness are UNKNOWN (or ACTIVE + UNKNOWN).
+      // Never use timeout alone; never recover while owner process is ALIVE (even if session is TERMINAL).
       let recoverReason: string | null = null;
-      if (sessState === 'TERMINAL') {
-        recoverReason = 'SESSION_TERMINAL_CORROBORATED';
-      } else if (procState === 'DEAD') {
-        recoverReason = 'OWNER_PROCESS_DEAD_CORROBORATED';
-      } else {
+      if (procState === 'ALIVE') {
         this.storage.db.exec('ROLLBACK;');
         const reason =
-          procState === 'ALIVE'
-            ? 'TIMEOUT_ALONE_INSUFFICIENT_OWNER_STILL_LIVE'
-            : 'UNKNOWN_LIVENESS_FAIL_CLOSED';
+          sessState === 'TERMINAL'
+            ? 'OWNER_PROCESS_STILL_ALIVE_DESPITE_TERMINAL_SESSION'
+            : 'TIMEOUT_ALONE_INSUFFICIENT_OWNER_STILL_LIVE';
         return {
           recovered: false,
           reason,
+          uncommittedChangesPreserved: true,
+        };
+      } else if (procState === 'DEAD') {
+        recoverReason = 'OWNER_PROCESS_DEAD_CORROBORATED';
+      } else if (existing.ownerPid === null && sessState === 'TERMINAL') {
+        recoverReason = 'SESSION_TERMINAL_NO_PID_CORROBORATED';
+      } else {
+        this.storage.db.exec('ROLLBACK;');
+        return {
+          recovered: false,
+          reason: 'UNKNOWN_LIVENESS_FAIL_CLOSED',
           uncommittedChangesPreserved: true,
         };
       }

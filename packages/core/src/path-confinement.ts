@@ -25,6 +25,9 @@ function assertSafeSegment(seg: string, targetPath: string): void {
   if (/[\x00-\x1f]/.test(seg)) {
     throw new Error(`INVALID_PATH: ${targetPath}`);
   }
+  if (/[. ]$/.test(seg)) {
+    throw new Error(`TRAILING_DOT_OR_SPACE_BLOCKED: ${seg}`);
+  }
   if (seg.includes(':')) {
     throw new Error(`NTFS_ADS_BLOCKED: ${seg}`);
   }
@@ -88,14 +91,21 @@ export function resolveConfinedPath(requestedPath: string, options: ConfineOptio
   if (!requestedPath || requestedPath.includes('\0')) {
     throw new Error('INVALID_PATH');
   }
-  if (requestedPath.split(/[\\/]/).some((s) => s === '..')) {
+  const normalizedReq = requestedPath.normalize('NFC');
+  if (/^\\\\/.test(normalizedReq)) {
+    throw new Error(`EXTENDED_OR_UNC_PATH_BLOCKED: ${requestedPath}`);
+  }
+  if (/^[A-Za-z]:(?![\\/])/.test(normalizedReq)) {
+    throw new Error(`DRIVE_RELATIVE_PATH_BLOCKED: ${requestedPath}`);
+  }
+  if (normalizedReq.split(/[\\/]/).some((s) => s === '..')) {
     throw new Error(`PATH_TRAVERSAL_BLOCKED: ${requestedPath}`);
   }
 
-  const rootCanonical = fs.realpathSync(options.canonicalRootPath);
-  const candidate = path.isAbsolute(requestedPath)
-    ? path.resolve(requestedPath)
-    : path.resolve(rootCanonical, requestedPath);
+  const rootCanonical = fs.realpathSync.native(options.canonicalRootPath);
+  const candidate = path.isAbsolute(normalizedReq)
+    ? path.resolve(normalizedReq)
+    : path.resolve(rootCanonical, normalizedReq);
 
   if (!isWithinRoot(rootCanonical, candidate)) {
     throw new Error(`PATH_OUTSIDE_ROOT: ${requestedPath}`);
@@ -103,14 +113,16 @@ export function resolveConfinedPath(requestedPath: string, options: ConfineOptio
 
   assertNoSymlinkOrJunction(rootCanonical, candidate);
 
+  let canonicalCandidate = candidate;
   if (options.mustExist) {
     if (!fs.existsSync(candidate)) {
       throw new Error(`PATH_NOT_FOUND: ${requestedPath}`);
     }
-    const resolvedReal = fs.realpathSync(candidate);
+    const resolvedReal = fs.realpathSync.native(candidate);
     if (!isWithinRoot(rootCanonical, resolvedReal)) {
       throw new Error(`REALPATH_ESCAPE_BLOCKED: ${requestedPath}`);
     }
+    canonicalCandidate = resolvedReal;
   } else {
     // Verify deepest existing ancestor resolves inside root
     let probe = candidate;
@@ -120,29 +132,33 @@ export function resolveConfinedPath(requestedPath: string, options: ConfineOptio
       probe = parent;
     }
     if (fs.existsSync(probe)) {
-      const realProbe = fs.realpathSync(probe);
+      const realProbe = fs.realpathSync.native(probe);
       if (!isWithinRoot(rootCanonical, realProbe)) {
         throw new Error(`REALPATH_ESCAPE_BLOCKED: ${requestedPath}`);
       }
+      const tail = path.relative(probe, candidate);
+      canonicalCandidate = tail ? path.join(realProbe, tail) : realProbe;
     }
   }
 
   if (options.allowedSubRoots && options.allowedSubRoots.length > 0) {
     const validatedSubRoots = options.allowedSubRoots.map((sub) => {
-      if (!sub || sub.includes('\0') || sub.split(/[\\/]/).some((s) => s === '..')) {
+      const normSub = sub.normalize('NFC');
+      if (!normSub || normSub.includes('\0') || /^\\\\/.test(normSub) || /^[A-Za-z]:(?![\\/])/.test(normSub) || normSub.split(/[\\/]/).some((s) => s === '..')) {
         throw new Error(`INVALID_ALLOWED_SUBROOT: ${sub}`);
       }
-      const subAbs = path.isAbsolute(sub) ? path.resolve(sub) : path.resolve(rootCanonical, sub);
-      if (!isWithinRoot(rootCanonical, subAbs)) {
+      const subAbs = path.isAbsolute(normSub) ? path.resolve(normSub) : path.resolve(rootCanonical, normSub);
+      const subReal = fs.existsSync(subAbs) ? fs.realpathSync.native(subAbs) : subAbs;
+      if (!isWithinRoot(rootCanonical, subReal)) {
         throw new Error(`ALLOWED_SUBROOT_OUTSIDE_ROOT: ${sub}`);
       }
-      return subAbs;
+      return subReal;
     });
-    const allowed = validatedSubRoots.some((subAbs) => isWithinRoot(subAbs, candidate));
+    const allowed = validatedSubRoots.some((subReal) => isWithinRoot(subReal, canonicalCandidate));
     if (!allowed) {
       throw new Error(`PATH_OUTSIDE_ALLOWED_SUBROOTS: ${requestedPath}`);
     }
   }
 
-  return candidate;
+  return canonicalCandidate;
 }

@@ -5,9 +5,12 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import * as coreExports from '../src/index.ts';
 import {
+  OwnerAuthorizationAuthority,
   SecretRedactor,
   ValidationProfileRegistry,
+  buildSanitizedChildEnv,
   computeManifestHash,
+  isDeniedSecretEnvKey,
   readSecretDpapiFile,
   runBoundedValidationProfile,
   verifyOwnerOnlyNtfsAcl,
@@ -31,7 +34,8 @@ test('Windows DPAPI CurrentUser + Owner-only NTFS ACL roundtrip and verification
 
 test('Windows Job Object bounded validation profile: profileId-only, tamper fail-closed, sanitized env, timeout kill', async (t) => {
   const dir = createIsolatedTestDir(t, 'job-runner');
-  const registry = new ValidationProfileRegistry();
+  const authority = new OwnerAuthorizationAuthority();
+  const registry = new ValidationProfileRegistry(authority);
 
   const okBase = {
     profileId: 'node-echo',
@@ -43,10 +47,13 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     timeoutMs: 5000,
     maxOutputBytes: 4096,
   };
-  registry.registerApprovedManifest({
-    ...okBase,
-    manifestHash: computeManifestHash(okBase),
-  });
+  registry.registerApprovedManifest(
+    {
+      ...okBase,
+      manifestHash: computeManifestHash(okBase),
+    },
+    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-echo' }),
+  );
 
   process.env.GOV_SECRET_LEAK = 'MUST_NOT_LEAK';
   t.after(() => { delete process.env.GOV_SECRET_LEAK; });
@@ -96,13 +103,15 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     /UNKNOWN_VALIDATION_PROFILE/,
   );
 
-  // Tampered manifest fails closed
-  const tampered = registry.resolveAndVerify('node-echo');
-  tampered.args.push('--tamper');
-  assert.throws(
-    () => runBoundedValidationProfile(registry, 'node-echo'),
-    /MANIFEST_TAMPERED/,
-  );
+  // NEW-02: Approved manifests are deep-frozen and immutable through returned references
+  const resolvedCopy = registry.resolveAndVerify('node-echo');
+  assert.throws(() => {
+    resolvedCopy.args.push('--tamper');
+  }, TypeError);
+  assert.throws(() => {
+    (resolvedCopy as { timeoutMs: number }).timeoutMs = 1;
+  }, TypeError);
+  assert.equal(runBoundedValidationProfile(registry, 'node-echo').exitCode, 0);
 
   // Timeout terminates Job Object process tree
   const sleepBase = {
@@ -115,10 +124,13 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     timeoutMs: 300,
     maxOutputBytes: 1024,
   };
-  registry.registerApprovedManifest({
-    ...sleepBase,
-    manifestHash: computeManifestHash(sleepBase),
-  });
+  registry.registerApprovedManifest(
+    {
+      ...sleepBase,
+      manifestHash: computeManifestHash(sleepBase),
+    },
+    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-timeout' }),
+  );
   const timed = runBoundedValidationProfile(registry, 'node-timeout');
   assert.equal(timed.timedOut, true);
 
@@ -236,7 +248,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       timeoutMs,
       maxOutputBytes: 1024,
     };
-    registry.registerApprovedManifest({ ...base, manifestHash: computeManifestHash(base) });
+    registry.registerApprovedManifest(
+      { ...base, manifestHash: computeManifestHash(base) },
+      authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: profileId }),
+    );
   };
 
   await withProcessSupervisor(t, async (sup) => {
@@ -252,7 +267,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       timeoutMs: 3000,
       maxOutputBytes: 1024,
     };
-    registry.registerApprovedManifest({ ...markerBase, manifestHash: computeManifestHash(markerBase) });
+    registry.registerApprovedManifest(
+      { ...markerBase, manifestHash: computeManifestHash(markerBase) },
+      authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-marker' }),
+    );
 
     assert.throws(
       () =>
@@ -1699,7 +1717,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     timeoutMs: 5000,
     maxOutputBytes: 1024,
   };
-  registry.registerApprovedManifest({ ...p116bBase, manifestHash: computeManifestHash(p116bBase) });
+  registry.registerApprovedManifest(
+    { ...p116bBase, manifestHash: computeManifestHash(p116bBase) },
+    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-p116b-parent-exits' }),
+  );
 
   await withProcessSupervisor(t, async (sup) => {
     sup.trackPidFile(p116bPidFile);
@@ -1860,7 +1881,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       timeoutMs: 3000,
       maxOutputBytes: 1024,
     };
-    registry.registerApprovedManifest({ ...p118Base, manifestHash: computeManifestHash(p118Base) });
+    registry.registerApprovedManifest(
+      { ...p118Base, manifestHash: computeManifestHash(p118Base) },
+      authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-p118-init' }),
+    );
 
     for (const mode of ['START_STDOUT_INIT_FAILED', 'START_STDERR_INIT_FAILED'] as const) {
       let pid118 = 0;
@@ -2191,11 +2215,12 @@ test('AUD-05: DPAPI/ACL negative checks fail closed on ACL tampering and invalid
   assert.throws(() => readSecretDpapiFile(secretPath), /SECRET_ACL_VERIFICATION_FAILED/);
 });
 
-test('AUD-09: ValidationProfileRegistry ODD-07 immutability/auth and output secret redaction', (t) => {
-  const dir = createIsolatedTestDir(t, 'aud09-profile-auth');
+test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env denylist, and streaming byte-bounded output', (t) => {
+  const dir = createIsolatedTestDir(t, 'new-job-security');
+  const authority = new OwnerAuthorizationAuthority();
   const redactor = new SecretRedactor();
   redactor.registerSecret('registered-secret-xyz');
-  const registry = new ValidationProfileRegistry(redactor);
+  const registry = new ValidationProfileRegistry(authority, redactor);
 
   const base = {
     profileId: 'redact-echo',
@@ -2207,7 +2232,46 @@ test('AUD-09: ValidationProfileRegistry ODD-07 immutability/auth and output secr
     timeoutMs: 5000,
     maxOutputBytes: 4096,
   };
-  registry.registerApprovedManifest({ ...base, manifestHash: computeManifestHash(base) }, { role: 'OWNER' });
+  const m1 = { ...base, manifestHash: computeManifestHash(base) };
+
+  // NEW-01: Missing, forged, wrong-scope, wrong-target, expired, and replayed tokens all fail closed
+  assert.throws(
+    () => registry.registerApprovedManifest(m1, undefined as never),
+    /OWNER_AUTH_REQUIRED/,
+  );
+  assert.throws(
+    () => registry.registerApprovedManifest(m1, { role: 'OWNER' } as never),
+    /OWNER_AUTH_INVALID/,
+  );
+  const validTok = authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' });
+  const forgedTok = { ...validTok, signatureHex: '0'.repeat(64) };
+  assert.throws(() => registry.registerApprovedManifest(m1, forgedTok), /OWNER_AUTH_FORGED/);
+
+  const wrongScope = authority.issueAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'redact-echo' });
+  assert.throws(() => registry.registerApprovedManifest(m1, wrongScope), /OWNER_AUTH_SCOPE_MISMATCH/);
+
+  const wrongTarget = authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'other-profile' });
+  assert.throws(() => registry.registerApprovedManifest(m1, wrongTarget), /OWNER_AUTH_TARGET_MISMATCH/);
+
+  const now = Date.now();
+  const expiredTok = authority.issueAuthorization({
+    scope: 'VALIDATION_PROFILE_REGISTER',
+    targetId: 'redact-echo',
+    ttlMs: 1000,
+    nowMs: now - 10_000,
+  });
+  assert.throws(() => registry.registerApprovedManifest(m1, expiredTok, { nowMs: now }), /OWNER_AUTH_EXPIRED/);
+
+  // Valid token registers once and cannot be replayed
+  const inputArgsRef = [...base.args];
+  const m1Copy = { ...base, args: inputArgsRef, manifestHash: m1.manifestHash };
+  registry.registerApprovedManifest(m1Copy, validTok);
+  // Mutating input array after registration does NOT affect stored manifest
+  inputArgsRef.push('--post-reg-mutate');
+  assert.equal(registry.resolveAndVerify('redact-echo').args.length, 2);
+
+  // Replay fails closed
+  assert.throws(() => registry.registerApprovedManifest(m1, validTok), /OWNER_AUTH_REPLAYED/);
 
   // Output redaction
   const runRes = runBoundedValidationProfile(registry, 'redact-echo');
@@ -2217,36 +2281,90 @@ test('AUD-09: ValidationProfileRegistry ODD-07 immutability/auth and output secr
   assert.ok(!runRes.stdout.includes('registered-secret-xyz'));
   assert.ok(!runRes.stderr.includes('dXNlcjpwYXNzMTIz'));
 
-  // Immutability & authorization gates (ODD-07)
+  // Update requires VALIDATION_PROFILE_UPDATE scope
   const v2 = { ...base, profileVersion: '2.0.0' };
   const v2Manifest = { ...v2, manifestHash: computeManifestHash(v2) };
-
-  // Overwriting existing profile without Owner allowUpdate fails closed
   assert.throws(
-    () => registry.registerApprovedManifest(v2Manifest),
-    /PROFILE_ALREADY_REGISTERED_IMMUTABLE/,
+    () =>
+      registry.registerApprovedManifest(
+        v2Manifest,
+        authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' }),
+      ),
+    /OWNER_AUTH_SCOPE_MISMATCH/,
   );
-
-  // Non-OWNER role rejected
-  assert.throws(
-    () => registry.registerApprovedManifest(v2Manifest, { role: 'EXECUTOR', allowUpdate: true }),
-    /UNAUTHORIZED_PROFILE_MUTATION/,
+  registry.registerApprovedManifest(
+    v2Manifest,
+    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_UPDATE', targetId: 'redact-echo' }),
   );
-
-  // Same-context modify+execute rejected even for OWNER
-  assert.throws(
-    () => registry.registerApprovedManifest(v2Manifest, { role: 'OWNER', allowUpdate: true, executionContext: true }),
-    /SAME_CONTEXT_MODIFY_AND_EXECUTE_FORBIDDEN/,
-  );
-
-  // Explicit OWNER update without executionContext succeeds
-  registry.registerApprovedManifest(v2Manifest, { role: 'OWNER', allowUpdate: true });
   assert.equal(registry.resolveAndVerify('redact-echo').profileVersion, '2.0.0');
 
   // Invalid manifest bounds rejected
   const badTimeout = { ...base, profileId: 'bad-timeout', timeoutMs: 0 };
   assert.throws(
-    () => registry.registerApprovedManifest({ ...badTimeout, manifestHash: computeManifestHash(badTimeout) }),
+    () =>
+      registry.registerApprovedManifest(
+        { ...badTimeout, manifestHash: computeManifestHash(badTimeout) },
+        authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'bad-timeout' }),
+      ),
     /INVALID_VALIDATION_MANIFEST/,
   );
+
+  // NEW-03: Secret environment denylist overrides allowlist and blocks registration & execution
+  for (const secretKey of [
+    'OPENAI_API_KEY',
+    'GOV_SECRET_TOKEN',
+    'GITHUB_TOKEN',
+    'DB_PASSWORD',
+    'AWS_ACCESS_KEY_ID',
+    'CLIENT_SECRET',
+    'PRIVATE_KEY',
+    'GOV_JOB_CFG',
+  ]) {
+    assert.equal(isDeniedSecretEnvKey(secretKey), true, `Expected ${secretKey} to be denied`);
+    const badEnv = { ...base, profileId: `bad-${secretKey}`, envAllowlist: ['SystemRoot', secretKey] };
+    assert.throws(
+      () =>
+        registry.registerApprovedManifest(
+          { ...badEnv, manifestHash: computeManifestHash(badEnv) },
+          authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: badEnv.profileId }),
+        ),
+      /SECRET_ENV_KEY_DENIED/,
+    );
+  }
+  const builtEnv = buildSanitizedChildEnv(['SystemRoot', 'OPENAI_API_KEY', 'GOV_INTERNAL', 'SAFE_VAR'], {
+    SystemRoot: 'C:\\Windows',
+    OPENAI_API_KEY: 'sk-leak',
+    GOV_INTERNAL: 'secret',
+    SAFE_VAR: 'ok',
+    UNLISTED_VAR: 'nope',
+  });
+  assert.deepEqual(builtEnv, { SystemRoot: 'C:\\Windows', SAFE_VAR: 'ok' });
+
+  // NEW-04: Streaming byte-bounded output: 2MB concurrent stdout+stderr without deadlock, exact byte cap, multibyte UTF-8 safe
+  const floodBase = {
+    profileId: 'flood-utf8',
+    profileVersion: '1.0.0',
+    executable: process.execPath,
+    args: [
+      '-e',
+      'const chunk = "A".repeat(1020) + "🚀"; for (let i = 0; i < 1024; i++) { process.stdout.write(chunk); process.stderr.write(chunk); }',
+    ],
+    cwd: dir,
+    envAllowlist: ['SystemRoot'],
+    timeoutMs: 10000,
+    maxOutputBytes: 1023,
+  };
+  registry.registerApprovedManifest(
+    { ...floodBase, manifestHash: computeManifestHash(floodBase) },
+    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'flood-utf8' }),
+  );
+  const floodRes = runBoundedValidationProfile(registry, 'flood-utf8');
+  assert.equal(floodRes.exitCode, 0);
+  assert.equal(floodRes.timedOut, false);
+  assert.equal(floodRes.truncated, true);
+  assert.ok(Buffer.byteLength(floodRes.stdout, 'utf8') <= 1023);
+  assert.ok(Buffer.byteLength(floodRes.stderr, 'utf8') <= 1023);
+  assert.ok(!floodRes.stdout.includes('\uFFFD'), 'Truncated multibyte UTF-8 must not produce replacement char');
+  assert.ok((floodRes.stdoutBytes ?? 0) > 1_000_000);
+  assert.ok((floodRes.stderrBytes ?? 0) > 1_000_000);
 });

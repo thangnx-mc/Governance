@@ -147,10 +147,10 @@ test('AUD-01/02/03: Production atomic API boundary, Windows ADS/device/trailing-
   assert.equal('mutateFileWithBackupInternal' in coreExports, false);
 
   // AUD-02: Trailing dots/spaces, NTFS ADS, reserved device names, and escaping allowedSubRoots
-  assert.throws(() => resolveConfinedPath('.git.', { canonicalRootPath: root }), /PROTECTED_PATH_BLOCKED/);
-  assert.throws(() => resolveConfinedPath('.git ', { canonicalRootPath: root }), /PROTECTED_PATH_BLOCKED/);
-  assert.throws(() => resolveConfinedPath('state.', { canonicalRootPath: root }), /PROTECTED_PATH_BLOCKED/);
-  assert.throws(() => resolveConfinedPath('docs/key.dpapi.json.', { canonicalRootPath: root }), /PROTECTED_PATH_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('.git.', { canonicalRootPath: root }), /TRAILING_DOT_OR_SPACE_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('.git ', { canonicalRootPath: root }), /TRAILING_DOT_OR_SPACE_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('state.', { canonicalRootPath: root }), /TRAILING_DOT_OR_SPACE_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('docs/key.dpapi.json.', { canonicalRootPath: root }), /TRAILING_DOT_OR_SPACE_BLOCKED/);
   assert.throws(() => resolveConfinedPath('docs/ok.md:ads', { canonicalRootPath: root }), /NTFS_ADS_BLOCKED/);
   assert.throws(() => resolveConfinedPath('docs/NUL', { canonicalRootPath: root }), /RESERVED_DEVICE_NAME_BLOCKED/);
   assert.throws(() => resolveConfinedPath('docs/CON.txt', { canonicalRootPath: root }), /RESERVED_DEVICE_NAME_BLOCKED/);
@@ -162,4 +162,71 @@ test('AUD-01/02/03: Production atomic API boundary, Windows ADS/device/trailing-
   // AUD-03: Multiset diff counts duplicate line additions & removals accurately
   assert.equal(computeSimpleDiffSummary('a\nb\n', 'a\na\nb\n', 'docs/dup.md'), 'docs/dup.md: +1 -0 lines');
   assert.equal(computeSimpleDiffSummary('a\na\nb\n', 'a\nb\n', 'docs/dup.md'), 'docs/dup.md: +0 -1 lines');
+});
+
+test('NEW-07 & NEW-10: Windows path alias attacks and atomic partial-write/fault-injection/backup non-collision', (t) => {
+  const dir = createIsolatedTestDir(t, 'new07-new10');
+  const root = path.join(dir, 'repo');
+  const docsDir = path.join(root, 'docs');
+  const backupRoot = path.join(dir, 'backups');
+  fs.mkdirSync(docsDir, { recursive: true });
+  fs.writeFileSync(path.join(docsDir, 'nfc-caf\u00e9.md'), 'initial\n', 'utf8');
+
+  // NEW-07: Drive-relative, UNC/extended-length, and trailing-space attacks fail closed
+  assert.throws(() => resolveConfinedPath('C:docs/ok.md', { canonicalRootPath: root }), /DRIVE_RELATIVE_PATH_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('\\\\?\\' + path.join(docsDir, 'ok.md'), { canonicalRootPath: root }), /EXTENDED_OR_UNC_PATH_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('\\\\localhost\\c$\\Windows', { canonicalRootPath: root }), /EXTENDED_OR_UNC_PATH_BLOCKED/);
+  assert.throws(() => resolveConfinedPath('docs/sub /ok.md', { canonicalRootPath: root }), /TRAILING_DOT_OR_SPACE_BLOCKED/);
+
+  // NFC vs NFD Unicode normalization resolves identically
+  const nfcResolved = resolveConfinedPath('docs/nfc-caf\u00e9.md', { canonicalRootPath: root, mustExist: true });
+  const nfdResolved = resolveConfinedPath('docs/nfc-cafe\u0301.md', { canonicalRootPath: root, mustExist: true });
+  assert.equal(nfcResolved.toLowerCase(), nfdResolved.toLowerCase());
+
+  // NEW-10: Partial-write loop succeeds completely; fault injections preserve original & surface cleanup errors
+  const target = path.join(docsDir, 'atomic-loop.md');
+  fs.writeFileSync(target, 'safe-original\n', 'utf8');
+
+  const loopRes = mutateFileWithBackupInternal({
+    targetPath: target,
+    newContent: 'partial-write-loop-complete-content-0123456789\n',
+    backupRootDir: backupRoot,
+    workspaceId: 'ws-1',
+    correlationId: 'corr-loop',
+    _testFailAt: 'PARTIAL_WRITE_LOOP',
+  });
+  assert.equal(fs.readFileSync(target, 'utf8'), 'partial-write-loop-complete-content-0123456789\n');
+  assert.ok(loopRes.backupRef && fs.existsSync(loopRes.backupRef));
+
+  // Repeated same correlationId does NOT clobber prior backup
+  const loopRes2 = mutateFileWithBackupInternal({
+    targetPath: target,
+    newContent: 'second-edit-same-corr\n',
+    backupRootDir: backupRoot,
+    workspaceId: 'ws-1',
+    correlationId: 'corr-loop',
+  });
+  assert.notEqual(loopRes.backupRef, loopRes2.backupRef);
+  assert.equal(fs.readFileSync(loopRes.backupRef!, 'utf8'), 'safe-original\n');
+  assert.equal(fs.readFileSync(loopRes2.backupRef!, 'utf8'), 'partial-write-loop-complete-content-0123456789\n');
+
+  for (const [mode, expectedRegex] of [
+    ['ZERO_BYTE_WRITE', /ATOMIC_WRITE_ZERO_PROGRESS/],
+    ['FSYNC_FAILED', /FSYNC_FAILED/],
+    ['CLOSE_FAILED', /CLOSE_FAILED/],
+    ['RENAME_FAILED', /RENAME_FAILED/],
+    ['CLEANUP_FAILED', /TEMP_CLEANUP_FAILED/],
+  ] as const) {
+    assert.throws(() => {
+      mutateFileWithBackupInternal({
+        targetPath: target,
+        newContent: 'should-not-overwrite\n',
+        backupRootDir: backupRoot,
+        workspaceId: 'ws-1',
+        correlationId: `corr-${mode}`,
+        _testFailAt: mode,
+      });
+    }, expectedRegex);
+    assert.equal(fs.readFileSync(target, 'utf8'), 'second-edit-same-corr\n');
+  }
 });

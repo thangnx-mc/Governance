@@ -32,6 +32,20 @@ const NEVER_AUTO_IN_TURBO: ReadonlySet<ActionCategory> = new Set([
   'PRIVILEGE_ESCALATION',
 ]);
 
+const VALID_CATEGORIES: ReadonlySet<ActionCategory> = new Set([
+  'READ_FILE',
+  'DOC_MUTATION',
+  'VALIDATION_PROFILE',
+  'WORKSPACE_SOURCE_EDIT',
+  'APPROVED_BUILD_TEST',
+  'ARBITRARY_SHELL',
+  'DESTRUCTIVE_GIT',
+  'DEPLOYMENT_OR_PUBLISH',
+  'PRODUCTION_CHANGE',
+  'SECURITY_POLICY_CHANGE',
+  'PRIVILEGE_ESCALATION',
+]);
+
 export function isValidPermissionMode(value: unknown): value is PermissionMode {
   return value === 'REVIEW' || value === 'AUTO' || value === 'TURBO';
 }
@@ -96,8 +110,11 @@ export function resolveEffectiveMode(requested: PermissionMode, ceiling?: Permis
 }
 
 export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluationResult {
-  if (!input.action || !input.action.trim()) {
+  if (!input || !input.action || !input.action.trim()) {
     return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: 'Action must be non-empty' };
+  }
+  if (!VALID_CATEGORIES.has(input.category)) {
+    return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: `Unknown action category: ${String(input.category)}` };
   }
   if (!isValidPermissionMode(input.mode)) {
     return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: `Invalid permission mode: ${String(input.mode)}` };
@@ -105,20 +122,30 @@ export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluati
   if (input.ceiling !== undefined && !isValidPermissionMode(input.ceiling)) {
     return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: `Invalid permission ceiling: ${String(input.ceiling)}` };
   }
+  if (input.killSwitchActive !== undefined && typeof input.killSwitchActive !== 'boolean') {
+    return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: 'Invalid killSwitchActive value' };
+  }
   if (input.killSwitchActive) {
     return { decision: 'DENY', matchedRuleId: 'KILL_SWITCH', reason: 'Owner Kill Switch is active' };
   }
 
   const rules = input.rules ?? [];
 
-  // 1. Immutable DENY rules always win regardless of mode
+  // 1. Immutable DENY rules always win regardless of mode or ceiling
   for (const r of rules) {
     if (r.immutable && r.effect === 'DENY' && r.actionPattern === input.action) {
       return { decision: 'DENY', matchedRuleId: r.ruleId, reason: r.reason ?? 'Immutable DENY rule' };
     }
   }
 
-  // 2. Hard security boundaries that Turbo can NEVER bypass
+  // 2. Explicit DENY rules win before boundary ASK prompts
+  for (const r of rules) {
+    if (r.effect === 'DENY' && r.actionPattern === input.action) {
+      return { decision: 'DENY', matchedRuleId: r.ruleId, reason: r.reason ?? 'Explicit DENY rule' };
+    }
+  }
+
+  // 3. Hard security boundaries that Turbo can NEVER bypass
   if (NEVER_AUTO_IN_TURBO.has(input.category)) {
     if (input.category === 'PRIVILEGE_ESCALATION' || input.category === 'SECURITY_POLICY_CHANGE') {
       return { decision: 'DENY', matchedRuleId: 'BOUNDARY_DENY', reason: `${input.category} denied by security boundary` };
@@ -130,26 +157,34 @@ export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluati
     };
   }
 
-  // 3. Explicit non-immutable DENY / ASK / ALLOW rules
-  for (const r of rules) {
-    if (r.effect === 'DENY' && r.actionPattern === input.action) {
-      return { decision: 'DENY', matchedRuleId: r.ruleId, reason: r.reason ?? 'Explicit DENY rule' };
-    }
-  }
+  // 4. Explicit ASK rules
   for (const r of rules) {
     if (r.effect === 'ASK' && r.actionPattern === input.action) {
       return { decision: 'ASK', matchedRuleId: r.ruleId, reason: r.reason ?? 'Explicit ASK rule' };
     }
   }
+
+  // 5. Hard Owner Permission Ceiling (explicit ALLOW must NEVER bypass ceiling)
+  const effectiveMode = resolveEffectiveMode(input.mode, input.ceiling);
+  if (
+    input.ceiling === 'REVIEW' &&
+    (input.category === 'WORKSPACE_SOURCE_EDIT' || input.category === 'APPROVED_BUILD_TEST')
+  ) {
+    return {
+      decision: 'ASK',
+      matchedRuleId: 'OWNER_CEILING_REVIEW_ENFORCED',
+      reason: 'Owner Permission Ceiling (REVIEW) requires confirmation and cannot be bypassed by ALLOW rules',
+    };
+  }
+
+  // 6. Explicit ALLOW rules (bounded by ceiling above)
   for (const r of rules) {
     if (r.effect === 'ALLOW' && r.actionPattern === input.action) {
       return { decision: 'ALLOW', matchedRuleId: r.ruleId, reason: r.reason ?? 'Explicit ALLOW rule' };
     }
   }
 
-  const effectiveMode = resolveEffectiveMode(input.mode, input.ceiling);
-
-  // 4. Mode-based evaluation for bounded categories
+  // 7. Mode-based evaluation for bounded categories
   if (input.category === 'READ_FILE' || input.category === 'DOC_MUTATION' || input.category === 'VALIDATION_PROFILE') {
     return { decision: 'ALLOW', matchedRuleId: null, reason: `${input.category} policy-auto-approved` };
   }
@@ -164,8 +199,28 @@ export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluati
     return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: 'Invalid effective permission mode' };
   }
 
-  // 5. Fail-closed default DENY for unknown actions/categories
+  // 8. Fail-closed default DENY for unknown actions/categories
   return { decision: 'DENY', matchedRuleId: null, reason: 'Fail-closed default DENY' };
+}
+
+export function evaluatePermissionWithSettings(
+  settingsStore: PermissionSettingsStore,
+  input: Omit<PolicyEvaluationInput, 'killSwitchActive'>,
+): PolicyEvaluationResult {
+  let settings: GlobalSettings;
+  try {
+    settings = settingsStore.read();
+  } catch {
+    return {
+      decision: 'DENY',
+      matchedRuleId: 'SETTINGS_UNAVAILABLE_FAIL_CLOSED',
+      reason: 'Permission settings unavailable or corrupted; failing closed',
+    };
+  }
+  return evaluatePermission({
+    ...input,
+    killSwitchActive: settings.killSwitchActive,
+  });
 }
 
 export function resetSessionToGlobalDefault(

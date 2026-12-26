@@ -228,10 +228,14 @@ export class GovernanceStorage {
     const res = this.db.prepare(`
       UPDATE command_executions
       SET status = ?, exit_code = ?, duration_ms = ?, ended_at_utc = ?
-      WHERE execution_id = ?
+      WHERE execution_id = ? AND status IN ('QUEUED', 'RUNNING')
     `).run(params.status, params.exitCode, params.durationMs, endedAt, params.executionId);
     if (res.changes === 0) {
-      throw new Error(`COMMAND_EXECUTION_NOT_FOUND: ${params.executionId}`);
+      const existing = this.getCommandExecution(params.executionId);
+      if (!existing) {
+        throw new Error(`COMMAND_EXECUTION_NOT_FOUND: ${params.executionId}`);
+      }
+      throw new Error(`INVALID_COMMAND_STATE_TRANSITION: ${params.executionId} already ${existing.status}`);
     }
   }
 
@@ -254,22 +258,74 @@ export class GovernanceStorage {
     };
   }
 
-  reconcileInterruptedOnStartup(): { sessionsReconciled: number; commandsReconciled: number } {
+  reconcileInterruptedOnStartup(livenessProbe?: {
+    isPidAlive(pid: number): boolean;
+  }): {
+    sessionsReconciled: number;
+    commandsReconciled: number;
+    liveCommandsSkipped: number;
+    liveSessionsSkipped: number;
+  } {
     const now = new Date().toISOString();
+    const isPidAlive =
+      livenessProbe?.isPidAlive ??
+      ((pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException).code === 'EPERM';
+        }
+      });
+
     this.db.exec('BEGIN IMMEDIATE;');
     try {
-      const sRes = this.db.prepare(`
-        UPDATE sessions SET state = 'INTERRUPTED_BY_CRASH', updated_at_utc = ?
-        WHERE state = 'RUNNING'
-      `).run(now);
-      const cRes = this.db.prepare(`
-        UPDATE command_executions SET status = 'INTERRUPTED_BY_CRASH', ended_at_utc = ?
-        WHERE status = 'RUNNING'
-      `).run(now);
+      const runningCmds = this.db.prepare(`
+        SELECT execution_id, session_id, pid FROM command_executions WHERE status = 'RUNNING'
+      `).all() as Array<{ execution_id: string; session_id: string; pid: number | null }>;
+
+      const liveSessionIds = new Set<string>();
+      let commandsReconciled = 0;
+      let liveCommandsSkipped = 0;
+
+      for (const row of runningCmds) {
+        if (row.pid !== null && isPidAlive(Number(row.pid))) {
+          liveCommandsSkipped++;
+          liveSessionIds.add(String(row.session_id));
+        } else {
+          const res = this.db.prepare(`
+            UPDATE command_executions SET status = 'INTERRUPTED_BY_CRASH', ended_at_utc = ?
+            WHERE execution_id = ? AND status = 'RUNNING'
+          `).run(now, row.execution_id);
+          commandsReconciled += Number(res.changes);
+        }
+      }
+
+      const runningSessions = this.db.prepare(`
+        SELECT session_id FROM sessions WHERE state = 'RUNNING'
+      `).all() as Array<{ session_id: string }>;
+
+      let sessionsReconciled = 0;
+      let liveSessionsSkipped = 0;
+      for (const row of runningSessions) {
+        const sid = String(row.session_id);
+        if (liveSessionIds.has(sid)) {
+          liveSessionsSkipped++;
+        } else {
+          const res = this.db.prepare(`
+            UPDATE sessions SET state = 'INTERRUPTED_BY_CRASH', updated_at_utc = ?
+            WHERE session_id = ? AND state = 'RUNNING'
+          `).run(now, sid);
+          sessionsReconciled += Number(res.changes);
+        }
+      }
+
       this.db.exec('COMMIT;');
       return {
-        sessionsReconciled: Number(sRes.changes),
-        commandsReconciled: Number(cRes.changes),
+        sessionsReconciled,
+        commandsReconciled,
+        liveCommandsSkipped,
+        liveSessionsSkipped,
       };
     } catch (err) {
       this.db.exec('ROLLBACK;');

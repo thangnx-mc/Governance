@@ -304,8 +304,29 @@ test('ODD-05 File Ownership Lock: P1.1 safe stale-lock recovery matrix (missing 
   testCase('c1.ts', 'ALIVE', 'UNKNOWN', false, /TIMEOUT_ALONE_INSUFFICIENT/);
   // 2. Missing session (UNKNOWN) + dead PID (DEAD) -> recovered (dead owner corroborated)
   testCase('c2.ts', 'DEAD', 'UNKNOWN', true, /OWNER_PROCESS_DEAD_CORROBORATED/);
-  // 3. Terminal session (TERMINAL) + live PID (ALIVE) -> recovered (terminal session corroborated)
-  testCase('c3.ts', 'ALIVE', 'TERMINAL', true, /SESSION_TERMINAL_CORROBORATED/);
+  // 3. Terminal session (TERMINAL) + live PID (ALIVE) -> MUST fail closed (live writer still exists!)
+  testCase('c3.ts', 'ALIVE', 'TERMINAL', false, /OWNER_PROCESS_STILL_ALIVE_DESPITE_TERMINAL_SESSION/);
+  // 3b. Terminal session (TERMINAL) + UNKNOWN liveness with no PID -> recovered (terminal session corroborated)
+  const mgr3b = new FileOwnershipLockManager(host.storage, {
+    getProcessLiveness: () => 'UNKNOWN',
+    getSessionLiveness: () => 'TERMINAL',
+  });
+  mgr3b.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/c3b.ts',
+    agentId: 'agent-1',
+    sessionId: 'sess-term-nopid',
+    ownerPid: null,
+    leaseMs: 1000,
+    nowUtc: '2026-12-25T00:00:00.000Z',
+  });
+  const rec3b = mgr3b.recoverStaleLock({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/c3b.ts',
+    nowMs: Date.parse('2026-12-25T01:00:00.000Z'),
+  });
+  assert.equal(rec3b.recovered, true);
+  assert.match(rec3b.reason, /SESSION_TERMINAL_NO_PID_CORROBORATED/);
   // 4. Active session (ACTIVE) + dead PID (DEAD) -> recovered (dead owner corroborated)
   testCase('c4.ts', 'DEAD', 'ACTIVE', true, /OWNER_PROCESS_DEAD_CORROBORATED/);
   // 5. Unknown liveness (UNKNOWN + UNKNOWN, and ACTIVE + UNKNOWN) -> fail closed
@@ -571,6 +592,134 @@ test('AUD-08: CommandExecution completion persistence and lock owner/lease valid
       leaseMs: badLease,
     }), /INVALID_LEASE_MS/);
   }
+
+  host.shutdown();
+});
+
+test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup reconciliation skip, and terminal transition guard', (t) => {
+  const dir = createIsolatedTestDir(t, 'new06-lock-storage');
+  const wsRoot = path.join(dir, 'repo');
+  fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
+  const host = new GovernanceCoreHost(path.join(dir, 'data'));
+
+  host.storage.registerWorkspace({
+    workspaceId: 'ws-1',
+    name: 'TestRepo',
+    canonicalRootPath: wsRoot,
+    allowedReadRoots: ['.'],
+    allowedDocRoots: ['docs'],
+    defaultWorktreeRoot: path.join(dir, 'worktrees'),
+    activePolicyProfileId: 'default',
+    createdAtUtc: '2026-12-25T00:00:00.000Z',
+  });
+
+  const acq = host.locks.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'agent-1',
+    sessionId: 'sess-1',
+    ownerPid: process.pid,
+  });
+  assert.equal(acq.acquired, true);
+  const lockTarget = `ws-1:${acq.lock!.canonicalPath}`;
+
+  // Forged / missing / wrong-scope / wrong-target tokens fail closed
+  assert.throws(() => host.locks.release({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'attacker',
+    sessionId: 'sess-atk',
+    ownerAuthToken: { ownerAdminOverride: true } as never,
+  }), /OWNER_AUTH_INVALID/);
+
+  const wrongScope = host.ownerAuthority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: lockTarget });
+  assert.throws(() => host.locks.release({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'attacker',
+    sessionId: 'sess-atk',
+    ownerAuthToken: wrongScope,
+  }), /OWNER_AUTH_SCOPE_MISMATCH/);
+
+  const validReleaseTok = host.ownerAuthority.issueAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: lockTarget });
+  const forgedReleaseTok = { ...validReleaseTok, signatureHex: 'f'.repeat(64) };
+  assert.throws(() => host.locks.release({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'attacker',
+    sessionId: 'sess-atk',
+    ownerAuthToken: forgedReleaseTok,
+  }), /OWNER_AUTH_FORGED/);
+
+  // Valid token releases lock once and cannot be replayed
+  assert.equal(host.locks.release({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'admin',
+    sessionId: 'sess-admin',
+    ownerAuthToken: validReleaseTok,
+  }), true);
+
+  host.locks.acquire({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'agent-2',
+    sessionId: 'sess-2',
+    ownerPid: process.pid,
+  });
+  assert.throws(() => host.locks.release({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'admin',
+    sessionId: 'sess-admin',
+    ownerAuthToken: validReleaseTok,
+  }), /OWNER_AUTH_REPLAYED/);
+
+  // Startup reconciliation skips live PIDs and reconciles dead PIDs
+  host.storage.createSession({
+    sessionId: 'sess-live',
+    workspaceId: 'ws-1',
+    parentSessionId: null,
+    rootSessionId: 'sess-live',
+    forkedFromSessionId: null,
+    forkedFromTurnId: null,
+    worktreeId: null,
+    role: 'EXECUTOR',
+    providerId: 'mock',
+    modelId: 'mock-1',
+    permissionMode: 'AUTO',
+    permissionModeSource: 'INHERITED_DEFAULT',
+    state: 'RUNNING',
+    createdAtUtc: '2026-12-25T00:00:00.000Z',
+    updatedAtUtc: '2026-12-25T00:00:00.000Z',
+  });
+  host.storage.recordCommandStart({
+    executionId: 'cmd-live',
+    sessionId: 'sess-live',
+    correlationId: 'corr-live',
+    shell: 'direct_process',
+    command: 'node',
+    cwd: wsRoot,
+    pid: process.pid,
+    status: 'RUNNING',
+    exitCode: null,
+    durationMs: null,
+    startedAtUtc: '2026-12-25T00:00:00.000Z',
+    endedAtUtc: null,
+  });
+  const recLive = host.storage.reconcileInterruptedOnStartup();
+  assert.equal(recLive.liveCommandsSkipped, 1);
+  assert.equal(recLive.liveSessionsSkipped, 1);
+  assert.equal(host.storage.getCommandExecution('cmd-live')?.status, 'RUNNING');
+
+  // Terminal transition guard rejects duplicate finish
+  host.storage.recordCommandFinish({ executionId: 'cmd-live', status: 'EXITED', exitCode: 0, durationMs: 5 });
+  assert.throws(() => host.storage.recordCommandFinish({
+    executionId: 'cmd-live',
+    status: 'CANCELLED',
+    exitCode: 1,
+    durationMs: 10,
+  }), /INVALID_COMMAND_STATE_TRANSITION/);
 
   host.shutdown();
 });
