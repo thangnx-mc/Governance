@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import type { AuditAndEvidenceStore } from '../audit-evidence.ts';
-import type { OwnerAuthorizationToken } from '../owner-authority.ts';
-import { resolveBoundOwnerChannel } from '../owner-authority.internal.ts';
+import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from '../owner-authority.ts';
 import { SecretRedactor } from '../redaction.ts';
 import type { ValidationManifest } from '../types.ts';
 import { executeBoundedValidationProfileInternal } from './windows-job-runner.internal.ts';
@@ -109,6 +108,7 @@ export class ValidationProfileRegistry {
   readonly #manifests = new Map<string, Readonly<ValidationManifest>>();
   readonly #approvedHashes = new Map<string, string>();
   readonly #auditStore: AuditAndEvidenceStore | null;
+  readonly #approvalChannel: OwnerApprovalChannel = new DisabledOwnerApprovalChannel();
   readonly redactor: SecretRedactor;
 
   constructor(redactor?: SecretRedactor, auditStore?: AuditAndEvidenceStore) {
@@ -162,7 +162,7 @@ export class ValidationProfileRegistry {
 
     const exists = this.#manifests.has(manifest.profileId);
     const scope = exists ? 'VALIDATION_PROFILE_UPDATE' : 'VALIDATION_PROFILE_REGISTER';
-    const approvalChannel = resolveBoundOwnerChannel(this);
+    const approvalChannel = this.#approvalChannel;
     let expiresAtMs: number;
     try {
       expiresAtMs = approvalChannel.verify(authToken, {

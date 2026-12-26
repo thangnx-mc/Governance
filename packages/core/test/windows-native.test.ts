@@ -3,8 +3,14 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import * as coreExports from '../src/index.ts';
 import {
+  AuditAndEvidenceStore,
+  FileOwnershipLockManager,
+  GovernanceCoreHost,
+  OwnerTokenReplayGuard,
+  PermissionSettingsStore,
   SecretRedactor,
   ValidationProfileRegistry,
   buildSanitizedChildEnv,
@@ -15,10 +21,6 @@ import {
   verifyOwnerOnlyNtfsAcl,
   writeSecretDpapiFile,
 } from '../src/index.ts';
-import {
-  InternalAuthenticatedOwnerChannel,
-  bindTrustedOwnerChannelForInternalUse,
-} from '../src/owner-authority.internal.ts';
 import { runBoundedValidationProfileForTest } from '../src/native/windows-job-runner.internal.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
@@ -37,9 +39,7 @@ test('Windows DPAPI CurrentUser + Owner-only NTFS ACL roundtrip and verification
 
 test('Windows Job Object bounded validation profile: profileId-only, tamper fail-closed, sanitized env, timeout kill', async (t) => {
   const dir = createIsolatedTestDir(t, 'job-runner');
-  const authority = new InternalAuthenticatedOwnerChannel();
   const registry = new ValidationProfileRegistry();
-  bindTrustedOwnerChannelForInternalUse(registry, authority);
 
   const okBase = {
     profileId: 'node-echo',
@@ -51,18 +51,18 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     timeoutMs: 5000,
     maxOutputBytes: 4096,
   };
-  registry.registerApprovedManifest(
-    {
-      ...okBase,
-      manifestHash: computeManifestHash(okBase),
-    },
-    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-echo' }),
+  const okManifest = { ...okBase, manifestHash: computeManifestHash(okBase) };
+
+  // Production registry ALWAYS fails closed in Phase 0 (no internal channel-binding backdoor)
+  assert.throws(
+    () => registry.registerApprovedManifest(okManifest, { role: 'OWNER' } as never),
+    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
   );
 
   process.env.GOV_SECRET_LEAK = 'MUST_NOT_LEAK';
   t.after(() => { delete process.env.GOV_SECRET_LEAK; });
 
-  const res = runBoundedValidationProfile(registry, 'node-echo');
+  const res = runBoundedValidationProfileForTest(okManifest);
   assert.equal(res.exitCode, 0);
   assert.equal(res.timedOut, false);
   assert.match(res.stdout, /OK:CLEAN/);
@@ -76,28 +76,30 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   }
   const prodBoundaryMarker = path.join(dir, 'p110-prod-override-should-not-run.txt');
   const prodBoundaryPidLog = path.join(dir, 'p110-prod-pids-should-not-exist.jsonl');
-  const prodOverrideAttempt = (
-    runBoundedValidationProfile as unknown as (
-      r: ValidationProfileRegistry,
-      p: string,
-      extra: Record<string, unknown>,
-    ) => ReturnType<typeof runBoundedValidationProfile>
-  )(registry, 'node-echo', {
-    _testFailMode: 'ASSIGN_FAILED',
-    failMode: 'ASSIGN_FAILED',
-    _testTaskkillOverride: {
-      executable: process.execPath,
-      args: ['-e', `require('fs').writeFileSync(${JSON.stringify(prodBoundaryMarker)}, 'RAN')`],
-    },
-    taskkillOverride: {
-      executable: process.execPath,
-      args: ['-e', `require('fs').writeFileSync(${JSON.stringify(prodBoundaryMarker)}, 'RAN')`],
-    },
-    _testPidLogPath: prodBoundaryPidLog,
-    pidLogPath: prodBoundaryPidLog,
-  });
-  assert.equal(prodOverrideAttempt.exitCode, 0);
-  assert.match(prodOverrideAttempt.stdout, /OK:CLEAN/);
+  assert.throws(
+    () =>
+      (
+        runBoundedValidationProfile as unknown as (
+          r: ValidationProfileRegistry,
+          p: string,
+          extra: Record<string, unknown>,
+        ) => ReturnType<typeof runBoundedValidationProfile>
+      )(registry, 'node-echo', {
+        _testFailMode: 'ASSIGN_FAILED',
+        failMode: 'ASSIGN_FAILED',
+        _testTaskkillOverride: {
+          executable: process.execPath,
+          args: ['-e', `require('fs').writeFileSync(${JSON.stringify(prodBoundaryMarker)}, 'RAN')`],
+        },
+        taskkillOverride: {
+          executable: process.execPath,
+          args: ['-e', `require('fs').writeFileSync(${JSON.stringify(prodBoundaryMarker)}, 'RAN')`],
+        },
+        _testPidLogPath: prodBoundaryPidLog,
+        pidLogPath: prodBoundaryPidLog,
+      }),
+    /UNKNOWN_VALIDATION_PROFILE/,
+  );
   assert.equal(fs.existsSync(prodBoundaryMarker), false);
   assert.equal(fs.existsSync(prodBoundaryPidLog), false);
 
@@ -106,16 +108,6 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     () => runBoundedValidationProfile(registry, 'unknown-profile'),
     /UNKNOWN_VALIDATION_PROFILE/,
   );
-
-  // NEW-02: Approved manifests are deep-frozen and immutable through returned references
-  const resolvedCopy = registry.resolveAndVerify('node-echo');
-  assert.throws(() => {
-    resolvedCopy.args.push('--tamper');
-  }, TypeError);
-  assert.throws(() => {
-    (resolvedCopy as { timeoutMs: number }).timeoutMs = 1;
-  }, TypeError);
-  assert.equal(runBoundedValidationProfile(registry, 'node-echo').exitCode, 0);
 
   // Timeout terminates Job Object process tree
   const sleepBase = {
@@ -128,25 +120,19 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     timeoutMs: 300,
     maxOutputBytes: 1024,
   };
-  registry.registerApprovedManifest(
-    {
-      ...sleepBase,
-      manifestHash: computeManifestHash(sleepBase),
-    },
-    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-timeout' }),
-  );
-  const timed = runBoundedValidationProfile(registry, 'node-timeout');
+  const timeoutManifest = { ...sleepBase, manifestHash: computeManifestHash(sleepBase) };
+  const timed = runBoundedValidationProfileForTest(timeoutManifest);
   assert.equal(timed.timedOut, true);
 
   // Fail-closed Win32 Job Object creation failure
   assert.throws(
-    () => runBoundedValidationProfileForTest(registry, 'node-timeout', { failMode: 'CREATE_FAILED' }),
+    () => runBoundedValidationProfileForTest(timeoutManifest, { failMode: 'CREATE_FAILED' }),
     /JOB_OBJECT_CREATE_FAILED/,
   );
 
   // Fail-closed Win32 SetInformationJobObject failure closes newly created handle
   assert.throws(
-    () => runBoundedValidationProfileForTest(registry, 'node-timeout', { failMode: 'SET_INFO_FAILED' }),
+    () => runBoundedValidationProfileForTest(timeoutManifest, { failMode: 'SET_INFO_FAILED' }),
     (err: Error) => /JOB_OBJECT_SET_INFO_FAILED/.test(err.message) && /HANDLE_CLOSED=True/.test(err.message),
   );
 
@@ -234,7 +220,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     }
   };
 
-  const registerTreeProfile = (profileId: string, pidFile: string, timeoutMs: number) => {
+  const buildTreeManifest = (profileId: string, pidFile: string, timeoutMs: number) => {
     const script = [
       `const fs = require('fs');`,
       `const { spawn } = require('child_process');`,
@@ -252,10 +238,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       timeoutMs,
       maxOutputBytes: 1024,
     };
-    registry.registerApprovedManifest(
-      { ...base, manifestHash: computeManifestHash(base) },
-      authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: profileId }),
-    );
+    return { ...base, manifestHash: computeManifestHash(base) };
   };
 
   await withProcessSupervisor(t, async (sup) => {
@@ -271,14 +254,11 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       timeoutMs: 3000,
       maxOutputBytes: 1024,
     };
-    registry.registerApprovedManifest(
-      { ...markerBase, manifestHash: computeManifestHash(markerBase) },
-      authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-marker' }),
-    );
+    const markerManifest = { ...markerBase, manifestHash: computeManifestHash(markerBase) };
 
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-marker', {
+        runBoundedValidationProfileForTest(markerManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -295,7 +275,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // 2. Assignment failure + simulated taskkill failure + real parent-only fallback -> MUST fail closed (PROCESS_ONLY_TERMINATED)
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED_TASKKILL_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -309,7 +289,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // 3. Assignment failure + unconfirmed termination
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED_UNCONFIRMED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -322,10 +302,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // 4. Job termination failure on real timeout + real Windows tree fallback kills BOTH parent AND descendant
     const treeOkPids = path.join(dir, 'tree-ok-pids.json');
     sup.trackPidFile(treeOkPids);
-    registerTreeProfile('node-tree-ok', treeOkPids, 600);
+    const treeOkManifest = buildTreeManifest('node-tree-ok', treeOkPids, 600);
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-tree-ok', {
+        runBoundedValidationProfileForTest(treeOkManifest, {
           failMode: 'TERMINATE_JOB_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -338,10 +318,10 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // 5. Job termination failure + unsuccessful fallback
     const treeFailPids = path.join(dir, 'tree-fail-pids.json');
     sup.trackPidFile(treeFailPids);
-    registerTreeProfile('node-tree-fail', treeFailPids, 600);
+    const treeFailManifest = buildTreeManifest('node-tree-fail', treeFailPids, 600);
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-tree-fail', {
+        runBoundedValidationProfileForTest(treeFailManifest, {
           failMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -354,7 +334,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // 6. P1.6 & P1.8 Bounded taskkill helper: nonzero exit, timeout, helper termination failure, large output, and disposal failure
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: { executable: process.execPath, args: ['-e', 'process.exit(2)'], timeoutMs: 2000 },
@@ -364,7 +344,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
 
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
@@ -377,7 +357,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
 
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -398,7 +378,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // P1.8 Disposal failure on exit-0 helper MUST force ok=false and NEVER report PROCESS_TREE_TERMINATED
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -418,7 +398,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // P1.8 Disposal failure on nonzero-exit helper preserves BOTH TASKKILL_EXIT_2 and HELPER_DISPOSE_FAILED
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -435,7 +415,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     // Large stdout + stderr (200 KB each) drained asynchronously without deadlock
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -454,7 +434,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let capturedParentPid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           pidLogPath: unwritableDir,
         }),
       (err: Error) => {
@@ -471,7 +451,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let simParentFailPid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           simulateParentObserverFailure: true,
@@ -494,7 +474,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let simHelperFailPid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           simulateHelperObserverFailure: true,
@@ -521,7 +501,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let simHelperLeakFailPid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           simulateHelperObserverFailure: true,
@@ -556,7 +536,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p112aHelperPid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
@@ -588,7 +568,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p112bSecondaryPid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -631,7 +611,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p112cHelperPid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -666,7 +646,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p112dHelperPid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -706,7 +686,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -755,7 +735,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p113aParent = 0, p113aHelper = 0, p113aSec = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -792,7 +772,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p113bParent = 0, p113bHelper = 0, p113bSec = 0, p113bFb = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -835,7 +815,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p113dParent = 0, p113dHelper = 0, p113dSec = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -873,7 +853,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p113eParent = 0, p113eHelper = 0, p113eSec = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -912,7 +892,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p113fParent = 0, p113fHelper = 0, p113fSec = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -953,7 +933,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1001,7 +981,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1056,7 +1036,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p114aP = 0, p114aH = 0, p114aS = 0, p114aF = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1102,7 +1082,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p114bP = 0, p114bH = 0, p114bS = 0, p114bF = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1149,7 +1129,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p114dP = 0, p114dH = 0, p114dS = 0, p114dF = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1195,7 +1175,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p114eP = 0, p114eH = 0, p114eS = 0, p114eF = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1243,7 +1223,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p114fP = 0, p114fH = 0, p114fS = 0, p114fF = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1291,7 +1271,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let p114gP = 0, p114gH = 0, p114gS = 0, p114gF = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1339,7 +1319,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1398,7 +1378,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1454,7 +1434,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1510,7 +1490,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1566,7 +1546,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1621,7 +1601,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1677,12 +1657,12 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   // 6g. P1.16 Eliminate Pre-Assignment Job Object Race (CREATE_SUSPENDED -> AssignProcessToJobObject -> ResumeThread)
   // P1.16a Immediate descendant-spawn on startup + ASSIGN_FAILED: child cannot execute before Job Object assignment (marker/PID file never created)
   const p116aPidFile = path.join(dir, 'p116a-must-not-exist.json');
-  registerTreeProfile('node-p116a-immediate-spawn', p116aPidFile, 3000);
+  const p116aManifest = buildTreeManifest('node-p116a-immediate-spawn', p116aPidFile, 3000);
   let p116aParentPid = 0;
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-p116a-immediate-spawn', {
+        runBoundedValidationProfileForTest(p116aManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -1721,14 +1701,11 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     timeoutMs: 5000,
     maxOutputBytes: 1024,
   };
-  registry.registerApprovedManifest(
-    { ...p116bBase, manifestHash: computeManifestHash(p116bBase) },
-    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-p116b-parent-exits' }),
-  );
+  const p116bManifest = { ...p116bBase, manifestHash: computeManifestHash(p116bBase) };
 
   await withProcessSupervisor(t, async (sup) => {
     sup.trackPidFile(p116bPidFile);
-    const res116b = runBoundedValidationProfile(registry, 'node-p116b-parent-exits');
+    const res116b = runBoundedValidationProfileForTest(p116bManifest);
     assert.equal(res116b.exitCode, 0);
     assert.equal(res116b.timedOut, false);
     const ids116b = JSON.parse(fs.readFileSync(p116bPidFile, 'utf8')) as { parentPid: number; childPid: number };
@@ -1740,14 +1717,14 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   // P1.16c CREATE_PROCESS_FAILED, RESUME_FAILED (with Job Object termination & OS dead check), and PROCESS_HANDLE_CLOSE_FAILED
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
-      () => runBoundedValidationProfileForTest(registry, 'node-timeout', { failMode: 'CREATE_PROCESS_FAILED' }),
+      () => runBoundedValidationProfileForTest(timeoutManifest, { failMode: 'CREATE_PROCESS_FAILED' }),
       /CREATE_PROCESS_FAILED/,
     );
 
     let p116cResumePid = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'RESUME_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -1767,7 +1744,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     assert.equal(isPidAlive(p116cResumePid), false);
 
     assert.throws(
-      () => runBoundedValidationProfileForTest(registry, 'node-p116b-parent-exits', { failMode: 'PROCESS_HANDLE_CLOSE_FAILED' }),
+      () => runBoundedValidationProfileForTest(p116bManifest, { failMode: 'PROCESS_HANDLE_CLOSE_FAILED' }),
       /PROCESS_HANDLE_CLOSE_FAILED\(err=6\)/,
     );
   });
@@ -1778,7 +1755,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1827,7 +1804,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-timeout', {
+        runBoundedValidationProfileForTest(timeoutManifest, {
           failMode: 'ASSIGN_FAILED',
           pidLogPath: sup.runnerPidLogPath,
           taskkillOverride: {
@@ -1873,28 +1850,26 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
 
   // 6i. P1.18 Fail-Closed Cleanup After Successful CreateProcessW
   // P1.18a, P1.18b, P1.18c: stdout init fails, stderr init fails, parent pipe close fails -> suspended child terminated & handles closed BEFORE supervisor cleanup
+  const p118Marker = path.join(dir, 'p118-must-not-exist.txt');
+  const p118Base = {
+    profileId: 'node-p118-init',
+    profileVersion: '1.0.0',
+    executable: process.execPath,
+    args: ['-e', `require('fs').writeFileSync(${JSON.stringify(p118Marker)}, 'RAN'); setTimeout(() => {}, 15000);`],
+    cwd: dir,
+    envAllowlist: ['SystemRoot'],
+    timeoutMs: 3000,
+    maxOutputBytes: 1024,
+  };
+  const p118Manifest = { ...p118Base, manifestHash: computeManifestHash(p118Base) };
+
   await withProcessSupervisor(t, async (sup) => {
-    const p118Marker = path.join(dir, 'p118-must-not-exist.txt');
-    const p118Base = {
-      profileId: 'node-p118-init',
-      profileVersion: '1.0.0',
-      executable: process.execPath,
-      args: ['-e', `require('fs').writeFileSync(${JSON.stringify(p118Marker)}, 'RAN'); setTimeout(() => {}, 15000);`],
-      cwd: dir,
-      envAllowlist: ['SystemRoot'],
-      timeoutMs: 3000,
-      maxOutputBytes: 1024,
-    };
-    registry.registerApprovedManifest(
-      { ...p118Base, manifestHash: computeManifestHash(p118Base) },
-      authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-p118-init' }),
-    );
 
     for (const mode of ['START_STDOUT_INIT_FAILED', 'START_STDERR_INIT_FAILED'] as const) {
       let pid118 = 0;
       assert.throws(
         () =>
-          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          runBoundedValidationProfileForTest(p118Manifest, {
             failMode: mode,
             pidLogPath: sup.runnerPidLogPath,
           }),
@@ -1916,7 +1891,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       const expectedErr = closeMode === 'START_CLEANUP_PROC_CLOSE_FAILED' ? 'PROCESS_HANDLE_CLOSE_FAILED(err=6)' : 'THREAD_CLOSE_HANDLE_FAILED(err=6)';
       assert.throws(
         () =>
-          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          runBoundedValidationProfileForTest(p118Manifest, {
             failMode: closeMode,
             pidLogPath: sup.runnerPidLogPath,
           }),
@@ -1942,7 +1917,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   await withProcessSupervisor(t, async (sup) => {
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+        runBoundedValidationProfileForTest(p118Manifest, {
           failMode: 'START_CLEANUP_TERM_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -1976,7 +1951,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       let pid119a = 0;
       assert.throws(
         () =>
-          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          runBoundedValidationProfileForTest(p118Manifest, {
             failMode: mode,
             pidLogPath: sup.runnerPidLogPath,
           }),
@@ -2004,7 +1979,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       let pid119b = 0;
       assert.throws(
         () =>
-          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          runBoundedValidationProfileForTest(p118Manifest, {
             failMode: mode,
             pidLogPath: sup.runnerPidLogPath,
           }),
@@ -2032,7 +2007,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       let pid119c = 0;
       assert.throws(
         () =>
-          runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+          runBoundedValidationProfileForTest(p118Manifest, {
             failMode: mode,
             pidLogPath: sup.runnerPidLogPath,
           }),
@@ -2055,7 +2030,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let pid119d = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+        runBoundedValidationProfileForTest(p118Manifest, {
           failMode: 'START_MULTI_CLEANUP_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -2080,7 +2055,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let pid119eOk = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+        runBoundedValidationProfileForTest(p118Manifest, {
           failMode: 'START_PIPE_RETRY_SUCCESS',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -2097,7 +2072,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     let pid119eFail = 0;
     assert.throws(
       () =>
-        runBoundedValidationProfileForTest(registry, 'node-p118-init', {
+        runBoundedValidationProfileForTest(p118Manifest, {
           failMode: 'START_PIPE_RETRY_FAILED',
           pidLogPath: sup.runnerPidLogPath,
         }),
@@ -2120,7 +2095,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   // 7. P1.9 Deliberate assertion-failure cleanup tests for runner-created processes (no error-message PID parsing)
   // 7a. Runner-created parent + descendant
   const runnerTreePidFile = path.join(dir, 'p19-runner-tree.json');
-  registerTreeProfile('node-p19-tree', runnerTreePidFile, 600);
+  const p19TreeManifest = buildTreeManifest('node-p19-tree', runnerTreePidFile, 600);
   let p19TreeLog = '';
   await assert.rejects(
     async () => {
@@ -2128,7 +2103,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
         p19TreeLog = sup.runnerPidLogPath;
         sup.trackPidFile(runnerTreePidFile);
         try {
-          runBoundedValidationProfileForTest(registry, 'node-p19-tree', {
+          runBoundedValidationProfileForTest(p19TreeManifest, {
             failMode: 'TERMINATE_JOB_FAILED_FALLBACK_FAILED',
             pidLogPath: sup.runnerPidLogPath,
           });
@@ -2153,7 +2128,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       await withProcessSupervisor(t, async (sup) => {
         p19TimeoutHelperLog = sup.runnerPidLogPath;
         try {
-          runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          runBoundedValidationProfileForTest(timeoutManifest, {
             failMode: 'ASSIGN_FAILED',
             pidLogPath: sup.runnerPidLogPath,
             taskkillOverride: { executable: process.execPath, args: ['-e', 'setTimeout(() => {}, 15000)'], timeoutMs: 250 },
@@ -2176,7 +2151,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       await withProcessSupervisor(t, async (sup) => {
         p19LeakHelperLog = sup.runnerPidLogPath;
         try {
-          runBoundedValidationProfileForTest(registry, 'node-timeout', {
+          runBoundedValidationProfileForTest(timeoutManifest, {
             failMode: 'ASSIGN_FAILED',
             pidLogPath: sup.runnerPidLogPath,
             taskkillOverride: {
@@ -2219,19 +2194,16 @@ test('AUD-05: DPAPI/ACL negative checks fail closed on ACL tampering and invalid
   assert.throws(() => readSecretDpapiFile(secretPath), /SECRET_ACL_VERIFICATION_FAILED/);
 });
 
-test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env denylist, and streaming byte-bounded output', (t) => {
+test('NEW-02/03/04 & TB-04: Fail-closed profile registration, secret env denylist, output redaction, and streaming byte-bounded output', (t) => {
   const dir = createIsolatedTestDir(t, 'new-job-security');
-  // Section 3: Public API exports NO token-minting class and default registry fails closed
+  // Section 3: Public API exports NO token-minting class and production registry ALWAYS fails closed in Phase 0
   assert.equal('OwnerAuthorizationAuthority' in coreExports, false);
   assert.equal('InternalAuthenticatedOwnerChannel' in coreExports, false);
-  const disabledRegistry = new ValidationProfileRegistry();
-
-  const authority = new InternalAuthenticatedOwnerChannel({ maxConsumedTracked: 5 });
-  const otherAuthority = new InternalAuthenticatedOwnerChannel();
+  assert.equal('bindTrustedOwnerChannelForInternalUse' in coreExports, false);
   const redactor = new SecretRedactor();
   redactor.registerSecret('registered-secret-xyz');
-  const registry = new ValidationProfileRegistry(redactor);
-  bindTrustedOwnerChannelForInternalUse(registry, authority);
+  const auditStore = new AuditAndEvidenceStore(path.join(dir, 'audit-data'), redactor);
+  const registry = new ValidationProfileRegistry(redactor, auditStore);
 
   const base = {
     profileId: 'redact-echo',
@@ -2245,100 +2217,17 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   };
   const m1 = { ...base, manifestHash: computeManifestHash(base) };
 
-  // Default disabled registry fails closed even with a signed token from another channel
-  const foreignTok = otherAuthority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' });
-  assert.throws(
-    () => disabledRegistry.registerApprovedManifest(m1, foreignTok),
-    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
-  );
-
-  // NEW-01: Missing, forged, wrong-channel, wrong-session, wrong-scope, wrong-target, expired, and replayed tokens fail closed
-  assert.throws(
-    () => registry.registerApprovedManifest(m1, undefined as never),
-    /OWNER_AUTH_REQUIRED/,
-  );
-  assert.throws(
-    () => registry.registerApprovedManifest(m1, { role: 'OWNER' } as never),
-    /OWNER_AUTH_INVALID/,
-  );
-  assert.throws(
-    () => registry.registerApprovedManifest(m1, foreignTok),
-    /OWNER_AUTH_CHANNEL_MISMATCH/,
-  );
-  const validTok = authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' });
-  const forgedTok = { ...validTok, signatureHex: '0'.repeat(64) };
-  assert.throws(() => registry.registerApprovedManifest(m1, forgedTok), /OWNER_AUTH_FORGED/);
-
-  const sessionTok = authority.issueApprovedAuthorization({
-    scope: 'VALIDATION_PROFILE_REGISTER',
-    targetId: 'redact-echo',
-    sessionId: 'sess-A',
-  });
-  assert.throws(
-    () => registry.registerApprovedManifest(m1, sessionTok, { sessionId: 'sess-B' }),
-    /OWNER_AUTH_SESSION_MISMATCH/,
-  );
-
-  const wrongScope = authority.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'redact-echo' });
-  assert.throws(() => registry.registerApprovedManifest(m1, wrongScope), /OWNER_AUTH_SCOPE_MISMATCH/);
-
-  const wrongTarget = authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'other-profile' });
-  assert.throws(() => registry.registerApprovedManifest(m1, wrongTarget), /OWNER_AUTH_TARGET_MISMATCH/);
-
-  const now = Date.now();
-  const expiredTok = authority.issueApprovedAuthorization({
-    scope: 'VALIDATION_PROFILE_REGISTER',
-    targetId: 'redact-echo',
-    ttlMs: 100,
-    nowMs: now,
-  });
-  assert.throws(() => registry.registerApprovedManifest(m1, expiredTok, { nowMs: now + 500 }), /OWNER_AUTH_EXPIRED/);
-
-  // Valid token registers once and cannot be replayed
-  const inputArgsRef = [...base.args];
-  const m1Copy = { ...base, args: inputArgsRef, manifestHash: m1.manifestHash };
-  registry.registerApprovedManifest(m1Copy, validTok);
-  // Mutating input array after registration does NOT affect stored manifest
-  inputArgsRef.push('--post-reg-mutate');
-  assert.equal(registry.resolveAndVerify('redact-echo').args.length, 2);
-
-  // Replay fails closed
-  assert.throws(() => registry.registerApprovedManifest(m1, validTok), /OWNER_AUTH_REPLAYED/);
-
-  // Output redaction
-  const runRes = runBoundedValidationProfile(registry, 'redact-echo');
-  assert.equal(runRes.exitCode, 0);
-  assert.ok(!runRes.stdout.includes('tok1234567890'));
-  assert.ok(!runRes.stdout.includes('sk-1234567890abcdefghij'));
-  assert.ok(!runRes.stdout.includes('registered-secret-xyz'));
-  assert.ok(!runRes.stderr.includes('dXNlcjpwYXNzMTIz'));
-
-  // Update requires VALIDATION_PROFILE_UPDATE scope
-  const v2 = { ...base, profileVersion: '2.0.0' };
-  const v2Manifest = { ...v2, manifestHash: computeManifestHash(v2) };
-  assert.throws(
-    () =>
-      registry.registerApprovedManifest(
-        v2Manifest,
-        authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' }),
-      ),
-    /OWNER_AUTH_SCOPE_MISMATCH/,
-  );
-  registry.registerApprovedManifest(
-    v2Manifest,
-    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_UPDATE', targetId: 'redact-echo' }),
-  );
-  assert.equal(registry.resolveAndVerify('redact-echo').profileVersion, '2.0.0');
-
-  // Invalid manifest bounds rejected
+  // Invalid manifest bounds rejected before channel check
   const badTimeout = { ...base, profileId: 'bad-timeout', timeoutMs: 0 };
   assert.throws(
-    () =>
-      registry.registerApprovedManifest(
-        { ...badTimeout, manifestHash: computeManifestHash(badTimeout) },
-        authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'bad-timeout' }),
-      ),
+    () => registry.registerApprovedManifest({ ...badTimeout, manifestHash: computeManifestHash(badTimeout) }, {} as never),
     /INVALID_VALIDATION_MANIFEST/,
+  );
+
+  // Hash mismatch rejected before channel check
+  assert.throws(
+    () => registry.registerApprovedManifest({ ...base, manifestHash: '0'.repeat(64) }, {} as never),
+    /MANIFEST_HASH_MISMATCH_ON_REGISTER/,
   );
 
   // NEW-03: Secret environment denylist overrides allowlist and blocks registration & execution
@@ -2355,11 +2244,7 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
     assert.equal(isDeniedSecretEnvKey(secretKey), true, `Expected ${secretKey} to be denied`);
     const badEnv = { ...base, profileId: `bad-${secretKey}`, envAllowlist: ['SystemRoot', secretKey] };
     assert.throws(
-      () =>
-        registry.registerApprovedManifest(
-          { ...badEnv, manifestHash: computeManifestHash(badEnv) },
-          authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: badEnv.profileId }),
-        ),
+      () => registry.registerApprovedManifest({ ...badEnv, manifestHash: computeManifestHash(badEnv) }, {} as never),
       /SECRET_ENV_KEY_DENIED/,
     );
   }
@@ -2371,6 +2256,22 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
     UNLISTED_VAR: 'nope',
   });
   assert.deepEqual(builtEnv, { SystemRoot: 'C:\\Windows', SAFE_VAR: 'ok' });
+
+  // Production registry ALWAYS fails closed in Phase 0 even with a well-formed manifest & token object
+  assert.throws(
+    () => registry.registerApprovedManifest(m1, { role: 'OWNER' } as never),
+    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+  );
+  assert.ok(auditStore.readAuditEvents().some((e) => e.eventType === 'OWNER_APPROVAL_DENIED'));
+  assert.throws(() => registry.resolveAndVerify('redact-echo'), /UNKNOWN_VALIDATION_PROFILE/);
+
+  // Output redaction via internal test runner (without bypassing production ValidationProfileRegistry)
+  const runRes = runBoundedValidationProfileForTest(m1, { redactor });
+  assert.equal(runRes.exitCode, 0);
+  assert.ok(!runRes.stdout.includes('tok1234567890'));
+  assert.ok(!runRes.stdout.includes('sk-1234567890abcdefghij'));
+  assert.ok(!runRes.stdout.includes('registered-secret-xyz'));
+  assert.ok(!runRes.stderr.includes('dXNlcjpwYXNzMTIz'));
 
   // NEW-04: Streaming byte-bounded output: 2MB concurrent stdout+stderr without deadlock, exact byte cap, multibyte UTF-8 safe
   const floodBase = {
@@ -2386,11 +2287,8 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
     timeoutMs: 10000,
     maxOutputBytes: 1023,
   };
-  registry.registerApprovedManifest(
-    { ...floodBase, manifestHash: computeManifestHash(floodBase) },
-    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'flood-utf8' }),
-  );
-  const floodRes = runBoundedValidationProfile(registry, 'flood-utf8');
+  const floodManifest = { ...floodBase, manifestHash: computeManifestHash(floodBase) };
+  const floodRes = runBoundedValidationProfileForTest(floodManifest);
   assert.equal(floodRes.exitCode, 0);
   assert.equal(floodRes.timedOut, false);
   assert.equal(floodRes.truncated, true);
@@ -2399,128 +2297,191 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   assert.ok(!floodRes.stdout.includes('\uFFFD'), 'Truncated multibyte UTF-8 must not produce replacement char');
   assert.ok((floodRes.stdoutBytes ?? 0) > 1_000_000);
   assert.ok((floodRes.stderrBytes ?? 0) > 1_000_000);
-
-  // Bounded consumed-token pruning (only expired entries are pruned; unexpired are NEVER evicted)
-  const pruneNow = Date.now();
-  const expiredCleanupTok = authority.issueApprovedAuthorization({
-    scope: 'LOCK_ADMIN_RELEASE',
-    targetId: 't-exp',
-    ttlMs: 100,
-    nowMs: pruneNow,
-  });
-  const expMs = authority.verify(expiredCleanupTok, { scope: 'LOCK_ADMIN_RELEASE', targetId: 't-exp', nowMs: pruneNow });
-  authority.consume(expiredCleanupTok.tokenId, expMs, pruneNow);
-  assert.ok(authority.getConsumedCountForTest() >= 1);
-  const laterNow = pruneNow + 10_000;
-  const freshTok = authority.issueApprovedAuthorization({
-    scope: 'LOCK_ADMIN_RELEASE',
-    targetId: 't-fresh',
-    ttlMs: 60_000,
-    nowMs: laterNow,
-  });
-  const freshExp = authority.verify(freshTok, { scope: 'LOCK_ADMIN_RELEASE', targetId: 't-fresh', nowMs: laterNow });
-  authority.consume(freshTok.tokenId, freshExp, laterNow);
-  assert.ok(authority.getConsumedCountForTest() <= 5);
-
-  // Shutdown zeroes key & closes channel fail-closed
-  authority.shutdown();
-  assert.throws(
-    () => authority.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'x' }),
-    /OWNER_AUTH_CHANNEL_CLOSED/,
-  );
 });
 
-test('TB-01 & TB-03: Zero caller channel injection, package export isolation, and non-evicting replay protection', async (t) => {
-  const dir = createIsolatedTestDir(t, 'tb01-tb03');
+test('TB-01, TB-02, TB-03 & TB-04: Zero internal trust binding, fail-closed CoreHost across restart, non-evicting replay guard', async (t) => {
+  const dir = createIsolatedTestDir(t, 'tb01-tb04');
 
-  // TB-01: Fake always-approve channel cannot be injected into CoreHost or ValidationProfileRegistry
+  // 1. Removed internal channel-binding module MUST NOT exist and cannot be imported via relative or absolute path
+  const removedInternalPath = path.resolve('packages/core/src/owner-authority.internal.ts');
+  assert.equal(fs.existsSync(removedInternalPath), false);
+  await assert.rejects(
+    async () => import(pathToFileURL(removedInternalPath).href),
+    /ERR_MODULE_NOT_FOUND/,
+  );
+
+  // 2. Scan all production source files under packages/core/src/ to prove zero token-minting or WeakMap binding remains
+  const srcRoot = path.resolve('packages/core/src');
+  const collectTsFiles = (d: string): string[] => {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) out.push(...collectTsFiles(full));
+      else if (entry.isFile() && entry.name.endsWith('.ts')) out.push(full);
+    }
+    return out;
+  };
+  const forbiddenPatterns = [
+    'InternalAuthenticatedOwnerChannel',
+    'issueApprovedAuthorization',
+    'bindTrustedOwnerChannelForInternalUse',
+    'resolveBoundOwnerChannel',
+    'TRUSTED_CHANNELS',
+    'BOUND_CHANNELS',
+  ];
+  for (const srcFile of collectTsFiles(srcRoot)) {
+    const content = fs.readFileSync(srcFile, 'utf8');
+    for (const pat of forbiddenPatterns) {
+      assert.equal(content.includes(pat), false, `Forbidden TB-04 symbol ${pat} found in ${srcFile}`);
+    }
+  }
+
+  // 3. Package exports block external deep imports AND are NOT the sole control:
+  // even direct filesystem imports of production modules expose zero channel-binding or token-minting APIs.
+  const blockedDeepSpecifier = ['governance', 'packages', 'core', 'src', 'owner-authority.ts'].join('/');
+  await assert.rejects(
+    async () => import(blockedDeepSpecifier),
+    /ERR_PACKAGE_PATH_NOT_EXPORTED|Cannot find package/,
+  );
+  const directOwnerAuth = await import(pathToFileURL(path.resolve('packages/core/src/owner-authority.ts')).href);
+  assert.equal('InternalAuthenticatedOwnerChannel' in directOwnerAuth, false);
+  assert.equal('issueAuthorization' in directOwnerAuth, false);
+  assert.equal('issueApprovedAuthorization' in directOwnerAuth, false);
+  assert.equal('bindTrustedOwnerChannelForInternalUse' in directOwnerAuth, false);
+
+  // 4. TB-01: Fake always-approve channel cannot be injected into CoreHost, ValidationProfileRegistry, Settings, or Locks
   const fakeChannel = {
     channelId: 'fake',
     verify: () => Date.now() + 60_000,
     consume: () => {},
     shutdown: () => {},
   };
-  assert.throws(
-    () => new ValidationProfileRegistry(fakeChannel as never),
-    /INVALID_REDACTOR/,
-  );
-  assert.throws(
-    () => bindTrustedOwnerChannelForInternalUse(new ValidationProfileRegistry(), fakeChannel as never),
-    /UNTRUSTED_OWNER_APPROVAL_CHANNEL/,
-  );
+  assert.throws(() => new ValidationProfileRegistry(fakeChannel as never), /INVALID_REDACTOR/);
+  assert.equal(GovernanceCoreHost.length, 1);
 
-  // Re-binding an already-bound registry fails closed
-  const reg = new ValidationProfileRegistry();
-  const ch1 = new InternalAuthenticatedOwnerChannel({ maxConsumedTracked: 3 });
-  bindTrustedOwnerChannelForInternalUse(reg, ch1);
+  // 5. Production GovernanceCoreHost remains fail-closed after initialization AND after restart
+  const wsRoot = path.join(dir, 'repo');
+  const dataDir = path.join(dir, 'core-data');
+  fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
+  const sampleBase = {
+    profileId: 'p-check',
+    profileVersion: '1.0.0',
+    executable: process.execPath,
+    args: ['-e', 'console.log("hi")'],
+    cwd: dir,
+    envAllowlist: ['SystemRoot'],
+    timeoutMs: 1000,
+    maxOutputBytes: 1024,
+  };
+  const sampleManifest = { ...sampleBase, manifestHash: computeManifestHash(sampleBase) };
+
+  const assertHostFailClosed = (host: GovernanceCoreHost) => {
+    assert.throws(
+      () => host.settings.setOwnerPermissionCeiling('TURBO', { tokenId: 't1' } as never),
+      /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+    );
+    assert.throws(
+      () => host.settings.setKillSwitch(true, { tokenId: 't2' } as never),
+      /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+    );
+    assert.throws(
+      () => host.validationRegistry.registerApprovedManifest(sampleManifest, { tokenId: 't3' } as never),
+      /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+    );
+    assert.throws(
+      () =>
+        host.locks.release({
+          workspaceId: 'ws-tb04',
+          canonicalPath: 'src/locked.ts',
+          agentId: 'attacker',
+          sessionId: 'sess-atk',
+          ownerAuthToken: { tokenId: 't4' } as never,
+        }),
+      /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+    );
+  };
+
+  const host1 = new GovernanceCoreHost(dataDir);
+  host1.storage.registerWorkspace({
+    workspaceId: 'ws-tb04',
+    name: 'TB04Repo',
+    canonicalRootPath: wsRoot,
+    allowedReadRoots: ['.'],
+    allowedDocRoots: ['docs'],
+    defaultWorktreeRoot: path.join(dir, 'worktrees'),
+    activePolicyProfileId: 'default',
+    createdAtUtc: '2026-12-26T00:00:00.000Z',
+  });
+  host1.locks.acquire({
+    workspaceId: 'ws-tb04',
+    canonicalPath: 'src/locked.ts',
+    agentId: 'agent-1',
+    sessionId: 'sess-1',
+    ownerPid: process.pid,
+  });
+  assertHostFailClosed(host1);
+  host1.shutdown();
+
+  // Restart with a fresh GovernanceCoreHost on the same dataDir -> still strictly fail-closed
+  const host2 = new GovernanceCoreHost(dataDir);
+  assertHostFailClosed(host2);
+  assert.equal(host2.settings.read().ownerPermissionCeiling, 'REVIEW');
+  assert.equal(host2.settings.read().killSwitchActive, false);
+  const deniedCount = host2.auditEvidence
+    .readAuditEvents()
+    .filter((e) => e.eventType === 'OWNER_APPROVAL_DENIED').length;
+  assert.ok(deniedCount >= 8);
+  host2.shutdown();
+
+  // Also verify standalone PermissionSettingsStore & FileOwnershipLockManager fail closed
+  const standaloneSettings = new PermissionSettingsStore(path.join(dir, 'standalone-settings'));
   assert.throws(
-    () => bindTrustedOwnerChannelForInternalUse(reg, new InternalAuthenticatedOwnerChannel()),
-    /OWNER_CHANNEL_ALREADY_BOUND_IMMUTABLE/,
+    () => standaloneSettings.setOwnerPermissionCeiling('AUTO', { tokenId: 's1' } as never),
+    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
   );
+  const standaloneLocksHost = new GovernanceCoreHost(path.join(dir, 'standalone-locks'));
+  const standaloneLocks = new FileOwnershipLockManager(standaloneLocksHost.storage);
+  assert.throws(() => standaloneLocks.release({ workspaceId: 'missing', canonicalPath: 'a.ts', agentId: 'a', sessionId: 's' }), /UNKNOWN_WORKSPACE/);
+  standaloneLocksHost.shutdown();
 
-  // Package exports block external deep import of *.internal.ts
-  const blockedDeepSpecifier = ['governance', 'packages', 'core', 'src', 'owner-authority.internal.ts'].join('/');
-  await assert.rejects(
-    async () => import(blockedDeepSpecifier),
-    /ERR_PACKAGE_PATH_NOT_EXPORTED|Cannot find package/,
-  );
-
-  // TB-03: Fill capacity (3) with unexpired consumed tokens -> NEVER evicts oldest; 4th fails closed!
+  // 6. TB-03: OwnerTokenReplayGuard non-evicting replay protection & monotonic clock
+  const guardAudit = new AuditAndEvidenceStore(path.join(dir, 'guard-audit'));
+  const guard = new OwnerTokenReplayGuard({ maxConsumedTracked: 3, auditStore: guardAudit });
   const now = Date.now();
-  const consumedTokens: ReturnType<InternalAuthenticatedOwnerChannel['issueApprovedAuthorization']>[] = [];
   for (let i = 0; i < 3; i++) {
-    const tok = ch1.issueApprovedAuthorization({
-      scope: 'LOCK_ADMIN_RELEASE',
-      targetId: `target-${i}`,
-      ttlMs: 60_000,
-      nowMs: now,
-    });
-    const exp = ch1.verify(tok, { scope: 'LOCK_ADMIN_RELEASE', targetId: `target-${i}`, nowMs: now });
-    ch1.consume(tok.tokenId, exp, now);
-    consumedTokens.push(tok);
+    guard.assertNotReplayed(`tok-${i}`, now, { scope: 'LOCK_ADMIN_RELEASE', targetId: `target-${i}` });
+    guard.recordConsumed(`tok-${i}`, now + 60_000, now);
   }
-  assert.equal(ch1.getConsumedCountForTest(), 3);
+  assert.equal(guard.getConsumedCount(), 3);
 
-  // 4th operation fails closed with OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED
+  // 4th unexpired token fails closed with OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED
   assert.throws(
-    () => ch1.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-3', nowMs: now }),
+    () => guard.assertNotReplayed('tok-3', now, { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-3' }),
+    /OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED/,
+  );
+  assert.throws(
+    () => guard.recordConsumed('tok-3', now + 60_000, now),
     /OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED/,
   );
   // Oldest AND newest unexpired consumed tokens MUST still be rejected as replayed
-  assert.throws(
-    () => ch1.verify(consumedTokens[0], { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-0', nowMs: now }),
-    /OWNER_AUTH_REPLAYED/,
-  );
-  assert.throws(
-    () => ch1.verify(consumedTokens[2], { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-2', nowMs: now }),
-    /OWNER_AUTH_REPLAYED/,
-  );
+  assert.throws(() => guard.assertNotReplayed('tok-0', now), /OWNER_AUTH_REPLAYED/);
+  assert.throws(() => guard.assertNotReplayed('tok-2', now), /OWNER_AUTH_REPLAYED/);
 
   // Clock rollback fails closed
   assert.throws(
-    () => ch1.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-rb', nowMs: now - 10_000 }),
+    () => guard.assertNotReplayed('tok-rb', now - 10_000),
     /OWNER_AUTH_CLOCK_ROLLBACK_DETECTED/,
   );
 
-  // Advancing past expiry prunes expired entries and restores capacity
+  // Advancing past expiry prunes strictly expired entries and restores capacity
   const afterExpiry = now + 70_000;
-  const fresh = ch1.issueApprovedAuthorization({
-    scope: 'LOCK_ADMIN_RELEASE',
-    targetId: 'target-after-exp',
-    ttlMs: 60_000,
-    nowMs: afterExpiry,
-  });
-  const freshExp = ch1.verify(fresh, { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-after-exp', nowMs: afterExpiry });
-  ch1.consume(fresh.tokenId, freshExp, afterExpiry);
-  assert.equal(ch1.getConsumedCountForTest(), 1);
-  // Concurrent / second consume of same tokenId fails with OWNER_AUTH_REPLAYED
-  assert.throws(() => ch1.consume(fresh.tokenId, freshExp, afterExpiry), /OWNER_AUTH_REPLAYED/);
+  guard.assertNotReplayed('tok-after-exp', afterExpiry);
+  guard.recordConsumed('tok-after-exp', afterExpiry + 60_000, afterExpiry);
+  assert.equal(guard.getConsumedCount(), 1);
+  assert.throws(() => guard.recordConsumed('tok-after-exp', afterExpiry + 60_000, afterExpiry), /OWNER_AUTH_REPLAYED/);
 
-  // Prior channel tokens rejected after host/channel restart
-  const chRestarted = new InternalAuthenticatedOwnerChannel();
-  assert.throws(
-    () => chRestarted.verify(fresh, { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-after-exp', nowMs: afterExpiry }),
-    /OWNER_AUTH_CHANNEL_MISMATCH/,
-  );
-  assert.ok(dir.length > 0);
+  // Shutdown closes guard fail-closed
+  guard.shutdown();
+  assert.throws(() => guard.assertNotReplayed('tok-closed', afterExpiry), /OWNER_AUTH_CHANNEL_CLOSED/);
+  assert.ok(guardAudit.readAuditEvents().some((e) => e.eventType === 'OWNER_APPROVAL_DENIED'));
 });

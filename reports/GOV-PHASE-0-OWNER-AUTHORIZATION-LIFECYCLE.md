@@ -1,14 +1,19 @@
 # GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE — Owner Approval Channel Lifecycle
 
-## 1. Phase 0 Production Boundary (`TB-01`)
-- [owner-authority.ts](../packages/core/src/owner-authority.ts) exports only read-only types (`OwnerActionScope`, `OwnerAuthorizationToken`, `OwnerApprovalVerificationRequest`, `OwnerApprovalChannel`) and `DisabledOwnerApprovalChannel`.
-- [package.json](../package.json) defines `"exports": { ".": "./packages/core/src/index.ts" }`, blocking external package deep imports of `*.internal.ts` (`ERR_PACKAGE_PATH_NOT_EXPORTED`).
-- `GovernanceCoreHost` (`length === 1`), `PermissionSettingsStore`, `ValidationProfileRegistry`, and `FileOwnershipLockManager` accept **no** caller-supplied `OwnerApprovalChannel`. All resolve their channel via `resolveBoundOwnerChannel(this)`, defaulting to `DisabledOwnerApprovalChannel` (`OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED`).
+## 1. Phase 0 Production Boundary (`TB-01` & `TB-04`)
+- [owner-authority.ts](../packages/core/src/owner-authority.ts) exports only read-only types (`OwnerActionScope`, `OwnerAuthorizationToken`, `OwnerApprovalVerificationRequest`, `OwnerApprovalChannel`, `FutureOwnerChannelIntegrationContract`), `DisabledOwnerApprovalChannel`, and the pure non-evicting `OwnerTokenReplayGuard`.
+- `owner-authority.internal.ts` (`InternalAuthenticatedOwnerChannel`, `issueApprovedAuthorization()`, `bindTrustedOwnerChannelForInternalUse()`, `resolveBoundOwnerChannel()`, `TRUSTED_CHANNELS`, `BOUND_CHANNELS`) has been **completely deleted** from `packages/core/src/`. No same-process relative or absolute import can create a trusted channel, mint tokens, or override production channel binding.
+- [package.json](../package.json) defines `"exports": { ".": "./packages/core/src/index.ts" }` as defense-in-depth only (never as the sole security control).
+- `GovernanceCoreHost` (`length === 1`), `PermissionSettingsStore`, `ValidationProfileRegistry`, and `FileOwnershipLockManager` accept **no** caller-supplied `OwnerApprovalChannel` and hard-wire private `#approvalChannel = new DisabledOwnerApprovalChannel()`. Sensitive operations fail closed (`OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED`) across both initialization and restart in Phase 0.
 
-## 2. Internal Channel Binding & Lifecycle ([owner-authority.internal.ts](../packages/core/src/owner-authority.internal.ts))
-- `InternalAuthenticatedOwnerChannel` registers itself in a module-private `WeakSet` (`TRUSTED_CHANNELS`) and binds via `bindTrustedOwnerChannelForInternalUse(target, channel)` (rejecting untrusted objects with `UNTRUSTED_OWNER_APPROVAL_CHANNEL` and double-binding with `OWNER_CHANNEL_ALREADY_BOUND_IMMUTABLE`).
-- **Lifecycle:**
-  1. **Issuance:** Binds `channelId`, `scope`, `targetId`, optional `sessionId`, `executionContext: false`, `issuedAtUtc`, `expiresAtUtc` via HMAC-SHA256.
-  2. **Verification:** Checks channel/HMAC/replay/scope/target/session/expiry/clock-rollback without consuming.
-  3. **Consumption:** Marks `tokenId` consumed only after the state/DB transaction commits (or before mutating registry/settings inside lock), emitting `OWNER_APPROVAL_GRANTED` (or `OWNER_APPROVAL_DENIED` on failure).
-  4. **Shutdown & Restart:** `shutdown()` zeroes `#signingKey`, clears `#consumedTokens`, and rejects all calls (`OWNER_AUTH_CHANNEL_CLOSED`). Restart creates a new `channelId` and key, rejecting prior-instance tokens (`OWNER_AUTH_CHANNEL_MISMATCH`).
+## 2. Four Distinct Security Properties (Non-Interchangeable)
+1. **Cryptographic token integrity:** Verifies a token signature/HMAC against a key; does not establish Owner identity or interactive approval.
+2. **Authorization-channel authenticity:** Establishes that the channel comes from a trusted UI/CLI origin, not an in-process class or `WeakSet` registration.
+3. **Actual Owner authentication:** Out-of-band human Owner authentication performed by the Phase 1/3/4 UI/CLI.
+4. **Owner approval of a specific operation:** Explicit human confirmation bound to exact `scope`, `targetId`, optional `sessionId`, and short TTL, with token issuance unavailable to ordinary AI callers or arbitrary application components.
+
+## 3. Future Phase 1/3/4 Lifecycle Contract (`FutureOwnerChannelIntegrationContract`)
+1. **Issuance (Out-of-Band Interactive Channel Only):** Performed only after actual Owner authentication and explicit per-operation approval; binds `channelId`, `scope`, `targetId`, optional `sessionId`, `executionContext: false`, `issuedAtUtc`, `expiresAtUtc`.
+2. **Verification:** Checks channel authenticity, cryptographic integrity, replay state (`OwnerTokenReplayGuard.assertNotReplayed`), scope, target, session, expiry, and monotonic clock.
+3. **Consumption:** Marks `tokenId` consumed via `OwnerTokenReplayGuard.recordConsumed` only after the state/DB transaction commits (or inside the lock before mutating registry/settings), emitting `OWNER_APPROVAL_GRANTED` (or `OWNER_APPROVAL_DENIED` on failure).
+4. **Shutdown & Restart:** `shutdown()` zeroes channel state, clears `OwnerTokenReplayGuard`, and rejects further calls (`OWNER_AUTH_CHANNEL_CLOSED`). Restart requires a new authenticated channel instance.

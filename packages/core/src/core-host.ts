@@ -2,7 +2,7 @@ import path from 'node:path';
 import { AuditAndEvidenceStore } from './audit-evidence.ts';
 import { FileOwnershipLockManager } from './file-ownership-lock.ts';
 import { ValidationProfileRegistry } from './native/windows-job-runner.ts';
-import { resolveBoundOwnerChannel } from './owner-authority.internal.ts';
+import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel } from './owner-authority.ts';
 import { PermissionSettingsStore } from './permission-engine.ts';
 import { SecretRedactor } from './redaction.ts';
 import { GovernanceStorage } from './storage.ts';
@@ -21,6 +21,7 @@ export class GovernanceCoreHost {
   readonly settings: PermissionSettingsStore;
   readonly locks: FileOwnershipLockManager;
   readonly validationRegistry: ValidationProfileRegistry;
+  readonly #approvalChannel: OwnerApprovalChannel = new DisabledOwnerApprovalChannel();
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir);
@@ -37,7 +38,7 @@ export class GovernanceCoreHost {
   }
 
   shutdown(): void {
-    resolveBoundOwnerChannel(this).shutdown();
+    this.#approvalChannel.shutdown();
     this.storage.close();
   }
 }

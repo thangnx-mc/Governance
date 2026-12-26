@@ -2,8 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AuditAndEvidenceStore } from './audit-evidence.ts';
-import type { OwnerAuthorizationToken } from './owner-authority.ts';
-import { resolveBoundOwnerChannel } from './owner-authority.internal.ts';
+import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from './owner-authority.ts';
 import { resolveConfinedPath } from './path-confinement.ts';
 import type { GovernanceStorage } from './storage.ts';
 import type { FileOwnershipLock } from './types.ts';
@@ -59,6 +58,7 @@ export class FileOwnershipLockManager {
   private readonly storage: GovernanceStorage;
   private readonly liveness: LivenessProbe;
   readonly #auditStore: AuditAndEvidenceStore | null;
+  readonly #approvalChannel: OwnerApprovalChannel = new DisabledOwnerApprovalChannel();
 
   constructor(
     storage: GovernanceStorage,
@@ -193,7 +193,7 @@ export class FileOwnershipLockManager {
           this.storage.db.exec('ROLLBACK;');
           throw new Error(`LOCK_RELEASE_FORBIDDEN: active lock owned by ${existing.agentId}/${existing.sessionId}`);
         }
-        const approvalChannel = resolveBoundOwnerChannel(this);
+        const approvalChannel = this.#approvalChannel;
         const targetId = `${params.workspaceId}:${canonicalPath}`;
         let expiresAtMs: number;
         try {
@@ -219,7 +219,7 @@ export class FileOwnershipLockManager {
       this.storage.db.prepare(`UPDATE file_ownership_locks SET status = 'RELEASED' WHERE lock_id = ?`).run(existing.lockId);
       this.storage.db.exec('COMMIT;');
       if (adminReleaseToken) {
-        const approvalChannel = resolveBoundOwnerChannel(this);
+        const approvalChannel = this.#approvalChannel;
         approvalChannel.consume(adminReleaseToken.tokenId, adminReleaseToken.expiresAtMs, params.nowMs);
         this.#auditStore?.appendAudit({
           correlationId: `lock_${existing.lockId}`,

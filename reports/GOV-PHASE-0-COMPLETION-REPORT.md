@@ -1,11 +1,11 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `14`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `14` / `GOV-PHASE-0-INTERNAL-TRUST-BOUNDARY-AND-OWNER-CHANNEL-CLOSURE-01`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**R1–R14 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9) → `49fcca66` (R10) → `b35c0fe5` (R11) → `3b81c3b3` (R12) → `520e630f` (R13) → `85f90b21` (R14 Baseline)  
-**Status:** `REMEDIATED — BLOCKED ON OWNER DECISIONS (OD-P0-CEILING-DEFAULT & OD-P0-OWNER-CHANNEL-GATE)`  
+**Latest Baseline SHA (`TB-04`):** `424713650eadd8f85c4c04671f71e87753f773d0`  
+**Status:** `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` *(Phase 0 only; Phase 1 not started)*  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -192,18 +192,18 @@
 ## 16. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1181.1933ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`11/11 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371650.8257ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=454 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1351.4202ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`11/11 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371910.8877ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=458 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
-## 17. Post-Remediation Trust-Boundary & Replay Security Audit (`GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AND-REPLAY-SECURITY-AUDIT-01`)
+## 17. Post-Remediation Trust-Boundary & Internal Channel Closure (`TB-01`–`TB-04`)
 
-- [GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md](GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md) — `TB-01`–`TB-03` findings, root causes, and status (`BLOCKED_OWNER_DECISION_REQUIRED`).
-- [GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md](GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md) — `DisabledOwnerApprovalChannel` default, `WeakSet`/`WeakMap` binding, and `package.json` `"exports"` isolation.
-- [GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md](GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md) — Protected `setOwnerPermissionCeiling` / `setKillSwitch` and unexported `evaluatePermission`.
-- [GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md](GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md) — Non-evicting bounded replay store and monotonic clock rollback guard.
+- [GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md](GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md) — `TB-01`–`TB-04` findings, root causes, non-interchangeable security properties, and `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` status.
+- [GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md](GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md) — Complete removal of `owner-authority.internal.ts` (`InternalAuthenticatedOwnerChannel`, `issueApprovedAuthorization`, `bindTrustedOwnerChannelForInternalUse`, `resolveBoundOwnerChannel`, `TRUSTED_CHANNELS`, `BOUND_CHANNELS`), hard-wired `DisabledOwnerApprovalChannel` in Phase 0, and `FutureOwnerChannelIntegrationContract`.
+- [GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md](GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md) — Protected `setOwnerPermissionCeiling` / `setKillSwitch` (fail-closed in Phase 0) and unexported `evaluatePermission`.
+- [GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md](GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md) — Pure non-evicting `OwnerTokenReplayGuard` and monotonic clock rollback guard.
 - [GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md](GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md) — Updated traceability matrix.
 - [GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md](GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md) — Updated security invariant matrix.
 
@@ -212,4 +212,5 @@
 ## 18. Remaining Limitations & Acceptance Gates
 
 - `node_modules/` is installed locally for `typescript` and `@types/node` (excluded from Git via `.gitignore`; `package-lock.json` committed).
-- Phase 0 remains pending Independent Architect Re-Review and explicit Owner Acceptance before Phase 1 may be authorized.
+- Phase 0 remains `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` before Phase 1 may be authorized.
+- Sensitive Owner-gated mutations (`setOwnerPermissionCeiling`, `setKillSwitch`, `registerApprovedManifest`, and cross-owner `locks.release`) remain fail-closed (`OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED`) until a genuine authenticated Owner interaction channel is built in Phases 1/3/4.

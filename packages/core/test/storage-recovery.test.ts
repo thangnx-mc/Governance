@@ -12,10 +12,6 @@ import {
   type ProcessLivenessState,
   type SessionLivenessState,
 } from '../src/index.ts';
-import {
-  InternalAuthenticatedOwnerChannel,
-  bindTrustedOwnerChannelForInternalUse,
-} from '../src/owner-authority.internal.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
 test('SQLite WAL startup crash recovery reconciles RUNNING sessions & commands', (t) => {
@@ -639,9 +635,9 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
   }), /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/);
   defaultHost.shutdown();
 
-  const ownerChannel = new InternalAuthenticatedOwnerChannel();
+  // TB-04: Production GovernanceCoreHost NEVER accepts an internal channel binding and ALWAYS fails closed
+  // on cross-owner lock release in Phase 0 (whether token is missing, forged, or crafted).
   const host = new GovernanceCoreHost(path.join(dir, 'data'));
-  bindTrustedOwnerChannelForInternalUse(host.locks, ownerChannel);
 
   host.storage.registerWorkspace({
     workspaceId: 'ws-1',
@@ -662,72 +658,34 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
     ownerPid: process.pid,
   });
   assert.equal(acq.acquired, true);
-  const lockTarget = `ws-1:${acq.lock!.canonicalPath}`;
 
-  // Forged / missing / wrong-scope / wrong-target / substituted-channel tokens fail closed
+  // Cross-owner release without token -> LOCK_RELEASE_FORBIDDEN
+  assert.throws(() => host.locks.release({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'attacker',
+    sessionId: 'sess-atk',
+  }), /LOCK_RELEASE_FORBIDDEN/);
+
+  // Cross-owner release with forged/crafted token -> OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED + OWNER_APPROVAL_DENIED audit
   assert.throws(() => host.locks.release({
     workspaceId: 'ws-1',
     canonicalPath: 'src/protected.ts',
     agentId: 'attacker',
     sessionId: 'sess-atk',
     ownerAuthToken: { ownerAdminOverride: true } as never,
-  }), /OWNER_AUTH_INVALID/);
+  }), /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/);
 
-  const otherChannel = new InternalAuthenticatedOwnerChannel();
-  const foreignToken = otherChannel.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: lockTarget });
-  assert.throws(() => host.locks.release({
-    workspaceId: 'ws-1',
-    canonicalPath: 'src/protected.ts',
-    agentId: 'attacker',
-    sessionId: 'sess-atk',
-    ownerAuthToken: foreignToken,
-  }), /OWNER_AUTH_CHANNEL_MISMATCH/);
+  const auditEvents = host.auditEvidence.readAuditEvents();
+  assert.ok(auditEvents.some((e) => e.eventType === 'OWNER_APPROVAL_DENIED'));
 
-  const wrongScope = ownerChannel.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: lockTarget });
-  assert.throws(() => host.locks.release({
-    workspaceId: 'ws-1',
-    canonicalPath: 'src/protected.ts',
-    agentId: 'attacker',
-    sessionId: 'sess-atk',
-    ownerAuthToken: wrongScope,
-  }), /OWNER_AUTH_SCOPE_MISMATCH/);
-
-  const validReleaseTok = ownerChannel.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: lockTarget });
-  const forgedReleaseTok = { ...validReleaseTok, signatureHex: 'f'.repeat(64) };
-  assert.throws(() => host.locks.release({
-    workspaceId: 'ws-1',
-    canonicalPath: 'src/protected.ts',
-    agentId: 'attacker',
-    sessionId: 'sess-atk',
-    ownerAuthToken: forgedReleaseTok,
-  }), /OWNER_AUTH_FORGED/);
-
-  // Valid token releases lock once and emits OWNER_APPROVAL_GRANTED; cannot be replayed
+  // Same-owner release succeeds cleanly
   assert.equal(host.locks.release({
     workspaceId: 'ws-1',
     canonicalPath: 'src/protected.ts',
-    agentId: 'admin',
-    sessionId: 'sess-admin',
-    ownerAuthToken: validReleaseTok,
+    agentId: 'agent-1',
+    sessionId: 'sess-1',
   }), true);
-  const auditEvents = host.auditEvidence.readAuditEvents();
-  assert.ok(auditEvents.some((e) => e.eventType === 'OWNER_APPROVAL_DENIED'));
-  assert.ok(auditEvents.some((e) => e.eventType === 'OWNER_APPROVAL_GRANTED'));
-
-  host.locks.acquire({
-    workspaceId: 'ws-1',
-    canonicalPath: 'src/protected.ts',
-    agentId: 'agent-2',
-    sessionId: 'sess-2',
-    ownerPid: process.pid,
-  });
-  assert.throws(() => host.locks.release({
-    workspaceId: 'ws-1',
-    canonicalPath: 'src/protected.ts',
-    agentId: 'admin',
-    sessionId: 'sess-admin',
-    ownerAuthToken: validReleaseTok,
-  }), /OWNER_AUTH_REPLAYED/);
 
   // Startup reconciliation skips live PIDs and reconciles dead PIDs
   host.storage.createSession({

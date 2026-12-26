@@ -3,8 +3,7 @@ import path from 'node:path';
 import { writeFileAtomic } from './atomic-file.ts';
 import { withCrossProcessLockFile } from './atomic-file.internal.ts';
 import type { AuditAndEvidenceStore } from './audit-evidence.ts';
-import type { OwnerAuthorizationToken } from './owner-authority.ts';
-import { resolveBoundOwnerChannel } from './owner-authority.internal.ts';
+import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from './owner-authority.ts';
 import type { GovernanceStorage } from './storage.ts';
 import type {
   ActionCategory,
@@ -64,6 +63,7 @@ export class PermissionSettingsStore {
   private readonly settingsPath: string;
   private readonly settingsLockPath: string;
   readonly #auditStore: AuditAndEvidenceStore | null;
+  readonly #approvalChannel: OwnerApprovalChannel = new DisabledOwnerApprovalChannel();
 
   constructor(dataDir: string, auditStore?: AuditAndEvidenceStore) {
     this.settingsPath = path.join(dataDir, 'settings.json');
@@ -119,7 +119,7 @@ export class PermissionSettingsStore {
     if (!isValidPermissionMode(mode)) {
       throw new Error(`INVALID_PERMISSION_CEILING: ${String(mode)}`);
     }
-    const approvalChannel = resolveBoundOwnerChannel(this);
+    const approvalChannel = this.#approvalChannel;
     const targetId = `settings:owner_permission_ceiling:${mode}`;
     let expiresAtMs: number;
     try {
@@ -168,7 +168,7 @@ export class PermissionSettingsStore {
     if (typeof active !== 'boolean') {
       throw new Error('INVALID_KILL_SWITCH_VALUE');
     }
-    const approvalChannel = resolveBoundOwnerChannel(this);
+    const approvalChannel = this.#approvalChannel;
     const targetId = `settings:kill_switch:${active ? 'ACTIVATE' : 'REVOKE'}`;
     let expiresAtMs: number;
     try {

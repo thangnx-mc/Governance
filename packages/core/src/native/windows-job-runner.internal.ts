@@ -1,5 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { buildSanitizedChildEnv, type JobRunResult, type ValidationProfileRegistry } from './windows-job-runner.ts';
+import crypto from 'node:crypto';
+import { SecretRedactor } from '../redaction.ts';
+import type { ValidationManifest } from '../types.ts';
+import {
+  buildSanitizedChildEnv,
+  computeManifestHash,
+  isDeniedSecretEnvKey,
+  type JobRunResult,
+  type ValidationProfileRegistry,
+} from './windows-job-runner.ts';
 
 /**
  * Internal-only Windows Job Object runner with test/failure-injection and PID observation hooks.
@@ -98,6 +107,14 @@ export function executeBoundedValidationProfileInternal(
   testOptions?: JobRunnerTestOptions,
 ): JobRunResult {
   const manifest = registry.resolveAndVerify(profileId);
+  return executeBoundedValidationManifestInternal(manifest, registry.redactor, testOptions);
+}
+
+function executeBoundedValidationManifestInternal(
+  manifest: Readonly<ValidationManifest>,
+  redactor: SecretRedactor,
+  testOptions?: JobRunnerTestOptions,
+): JobRunResult {
   const sanitizedEnv = buildSanitizedChildEnv(manifest.envAllowlist, process.env);
 
   const psScript = `
@@ -1865,9 +1882,66 @@ export function executeBoundedValidationProfileInternal(
     profileVersion: manifest.profileVersion,
     manifestHash: manifest.manifestHash,
     ...parsed,
-    stdout: registry.redactor.redactString(parsed.stdout),
-    stderr: registry.redactor.redactString(parsed.stderr),
+    stdout: redactor.redactString(parsed.stdout),
+    stderr: redactor.redactString(parsed.stderr),
   };
 }
 
-export const runBoundedValidationProfileForTest = executeBoundedValidationProfileInternal;
+export function runBoundedValidationProfileForTest(
+  manifest: ValidationManifest,
+  testOptions?: JobRunnerTestOptions & { redactor?: SecretRedactor },
+): JobRunResult {
+  if (
+    !manifest ||
+    !manifest.profileId?.trim() ||
+    !manifest.profileVersion?.trim() ||
+    !manifest.executable?.trim() ||
+    !manifest.cwd?.trim() ||
+    !Array.isArray(manifest.args) ||
+    !Array.isArray(manifest.envAllowlist) ||
+    !Number.isFinite(manifest.timeoutMs) ||
+    manifest.timeoutMs <= 0 ||
+    !Number.isFinite(manifest.maxOutputBytes) ||
+    manifest.maxOutputBytes < 0 ||
+    typeof manifest.manifestHash !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(manifest.manifestHash)
+  ) {
+    throw new Error(`INVALID_VALIDATION_MANIFEST: ${manifest?.profileId ?? 'unknown'}`);
+  }
+  for (const envKey of manifest.envAllowlist) {
+    if (isDeniedSecretEnvKey(envKey)) {
+      throw new Error(`SECRET_ENV_KEY_DENIED: ${envKey}`);
+    }
+  }
+  const expectedHash = computeManifestHash({
+    profileId: manifest.profileId,
+    profileVersion: manifest.profileVersion,
+    executable: manifest.executable,
+    args: manifest.args,
+    cwd: manifest.cwd,
+    envAllowlist: manifest.envAllowlist,
+    timeoutMs: manifest.timeoutMs,
+    maxOutputBytes: manifest.maxOutputBytes,
+  });
+  const expectedBuf = Buffer.from(expectedHash, 'hex');
+  const actualBuf = Buffer.from(manifest.manifestHash.toLowerCase(), 'hex');
+  if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+    throw new Error(`MANIFEST_HASH_MISMATCH_ON_TEST: ${manifest.profileId}`);
+  }
+  const frozen: Readonly<ValidationManifest> = Object.freeze({
+    profileId: manifest.profileId,
+    profileVersion: manifest.profileVersion,
+    executable: manifest.executable,
+    args: Object.freeze([...manifest.args]) as unknown as string[],
+    cwd: manifest.cwd,
+    envAllowlist: Object.freeze([...manifest.envAllowlist]) as unknown as string[],
+    timeoutMs: manifest.timeoutMs,
+    maxOutputBytes: manifest.maxOutputBytes,
+    manifestHash: expectedHash,
+  });
+  return executeBoundedValidationManifestInternal(
+    frozen,
+    testOptions?.redactor ?? new SecretRedactor(),
+    testOptions,
+  );
+}
