@@ -1,30 +1,61 @@
 import crypto from 'node:crypto';
-import type {
-  OwnerActionScope,
-  OwnerApprovalChannel,
-  OwnerApprovalVerificationRequest,
-  OwnerAuthorizationToken,
+import type { AuditAndEvidenceStore } from './audit-evidence.ts';
+import {
+  DisabledOwnerApprovalChannel,
+  type OwnerActionScope,
+  type OwnerApprovalChannel,
+  type OwnerApprovalVerificationRequest,
+  type OwnerAuthorizationToken,
 } from './owner-authority.ts';
 
 /**
- * Internal authenticated Owner approval channel (NOT exported from `packages/core/src/index.ts`).
- * Models a single-session, bounded-memory, HMAC-signed Owner approval boundary for
- * future Phase 1/3/4 Owner interaction wiring and adversarial testing.
+ * Internal authenticated Owner approval channel & trusted binding registry
+ * (NOT exported from `packages/core/src/index.ts` or `package.json` exports).
+ * - TB-01: Only instances created from InternalAuthenticatedOwnerChannel can be bound via
+ *   `bindTrustedOwnerChannelForInternalUse`; production constructors never accept caller channels.
+ * - TB-03: Never evicts unexpired consumed tokens; fails closed with
+ *   `OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED` and rejects clock rollback (`OWNER_AUTH_CLOCK_ROLLBACK_DETECTED`).
  */
 
 const DEFAULT_TTL_MS = 60_000;
 const MAX_TTL_MS = 300_000;
 const DEFAULT_MAX_CONSUMED_TRACKED = 10_000;
+const CLOCK_SKEW_TOLERANCE_MS = 5_000;
+
+const TRUSTED_CHANNELS = new WeakSet<OwnerApprovalChannel>();
+const BOUND_CHANNELS = new WeakMap<object, OwnerApprovalChannel>();
+const SHARED_DISABLED_CHANNEL = new DisabledOwnerApprovalChannel();
+
+export function bindTrustedOwnerChannelForInternalUse(
+  target: object,
+  channel: InternalAuthenticatedOwnerChannel,
+): void {
+  if (!TRUSTED_CHANNELS.has(channel)) {
+    throw new Error('UNTRUSTED_OWNER_APPROVAL_CHANNEL');
+  }
+  if (BOUND_CHANNELS.has(target)) {
+    throw new Error('OWNER_CHANNEL_ALREADY_BOUND_IMMUTABLE');
+  }
+  BOUND_CHANNELS.set(target, channel);
+}
+
+export function resolveBoundOwnerChannel(target: object): OwnerApprovalChannel {
+  return BOUND_CHANNELS.get(target) ?? SHARED_DISABLED_CHANNEL;
+}
 
 export class InternalAuthenticatedOwnerChannel implements OwnerApprovalChannel {
   readonly channelId = `och_${crypto.randomUUID()}`;
   readonly #signingKey = crypto.randomBytes(32);
   readonly #consumedTokens = new Map<string, number>();
   readonly #maxConsumedTracked: number;
+  readonly #auditStore: AuditAndEvidenceStore | null;
+  #highestSeenNowMs = 0;
   #closed = false;
 
-  constructor(options?: { maxConsumedTracked?: number }) {
+  constructor(options?: { maxConsumedTracked?: number; auditStore?: AuditAndEvidenceStore }) {
     this.#maxConsumedTracked = options?.maxConsumedTracked ?? DEFAULT_MAX_CONSUMED_TRACKED;
+    this.#auditStore = options?.auditStore ?? null;
+    TRUSTED_CHANNELS.add(this);
   }
 
   private assertOpen(): void {
@@ -33,11 +64,49 @@ export class InternalAuthenticatedOwnerChannel implements OwnerApprovalChannel {
     }
   }
 
-  private pruneExpiredConsumed(nowMs: number): void {
+  private advanceAndValidateClock(nowMs: number): number {
+    if (!Number.isFinite(nowMs) || nowMs <= 0) {
+      throw new Error('OWNER_AUTH_INVALID_CLOCK');
+    }
+    if (this.#highestSeenNowMs > 0 && nowMs < this.#highestSeenNowMs - CLOCK_SKEW_TOLERANCE_MS) {
+      this.#auditStore?.appendAudit({
+        correlationId: `auth_${this.channelId}`,
+        actor: 'owner-channel',
+        role: 'SYSTEM',
+        eventType: 'OWNER_APPROVAL_DENIED',
+        decision: 'DENY',
+        outcome: 'OWNER_AUTH_CLOCK_ROLLBACK_DETECTED',
+        details: { nowMs, highestSeenNowMs: this.#highestSeenNowMs },
+      });
+      throw new Error('OWNER_AUTH_CLOCK_ROLLBACK_DETECTED');
+    }
+    if (nowMs > this.#highestSeenNowMs) {
+      this.#highestSeenNowMs = nowMs;
+    }
+    return this.#highestSeenNowMs;
+  }
+
+  private pruneStrictlyExpired(referenceNowMs: number): void {
     for (const [tid, exp] of this.#consumedTokens.entries()) {
-      if (exp < nowMs - 5_000) {
+      if (exp < referenceNowMs - CLOCK_SKEW_TOLERANCE_MS) {
         this.#consumedTokens.delete(tid);
       }
+    }
+  }
+
+  private assertReplayCapacity(referenceNowMs: number, context: string): void {
+    this.pruneStrictlyExpired(referenceNowMs);
+    if (this.#consumedTokens.size >= this.#maxConsumedTracked) {
+      this.#auditStore?.appendAudit({
+        correlationId: `auth_${this.channelId}`,
+        actor: 'owner-channel',
+        role: 'SYSTEM',
+        eventType: 'OWNER_APPROVAL_DENIED',
+        decision: 'DENY',
+        outcome: `OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED:${context}`,
+        details: { tracked: this.#consumedTokens.size, maxConsumedTracked: this.#maxConsumedTracked },
+      });
+      throw new Error('OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED');
     }
   }
 
@@ -80,7 +149,9 @@ export class InternalAuthenticatedOwnerChannel implements OwnerApprovalChannel {
       throw new Error(`OWNER_AUTH_INVALID_TTL: ${String(params.ttlMs)}`);
     }
     const nowMs = params.nowMs ?? Date.now();
-    this.pruneExpiredConsumed(nowMs);
+    const refNow = this.advanceAndValidateClock(nowMs);
+    this.assertReplayCapacity(refNow, 'issue');
+
     const tokenId = `oat_${crypto.randomUUID()}`;
     const issuedAtUtc = new Date(nowMs).toISOString();
     const expiresAtUtc = new Date(nowMs + ttlMs).toISOString();
@@ -140,10 +211,23 @@ export class InternalAuthenticatedOwnerChannel implements OwnerApprovalChannel {
     }
 
     const nowMs = expected.nowMs ?? Date.now();
-    this.pruneExpiredConsumed(nowMs);
+    const refNow = this.advanceAndValidateClock(nowMs);
+    this.pruneStrictlyExpired(refNow);
+
     if (this.#consumedTokens.has(t.tokenId)) {
+      this.#auditStore?.appendAudit({
+        correlationId: `auth_${t.tokenId}`,
+        actor: 'owner-channel',
+        role: 'SYSTEM',
+        eventType: 'OWNER_APPROVAL_DENIED',
+        decision: 'DENY',
+        outcome: `OWNER_AUTH_REPLAYED:${t.tokenId}`,
+        details: { scope: expected.scope, targetId: expected.targetId },
+      });
       throw new Error(`OWNER_AUTH_REPLAYED: ${t.tokenId}`);
     }
+    this.assertReplayCapacity(refNow, 'verify');
+
     if (t.scope !== expected.scope) {
       throw new Error(`OWNER_AUTH_SCOPE_MISMATCH: expected=${expected.scope}, got=${t.scope}`);
     }
@@ -159,7 +243,7 @@ export class InternalAuthenticatedOwnerChannel implements OwnerApprovalChannel {
     if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || expiresMs <= issuedMs) {
       throw new Error('OWNER_AUTH_INVALID');
     }
-    if (nowMs > expiresMs || nowMs < issuedMs - 5_000) {
+    if (nowMs > expiresMs || nowMs < issuedMs - CLOCK_SKEW_TOLERANCE_MS) {
       throw new Error('OWNER_AUTH_EXPIRED');
     }
     return expiresMs;
@@ -167,14 +251,20 @@ export class InternalAuthenticatedOwnerChannel implements OwnerApprovalChannel {
 
   consume(tokenId: string, expiresAtMs: number, nowMs = Date.now()): void {
     this.assertOpen();
-    this.pruneExpiredConsumed(nowMs);
+    const refNow = this.advanceAndValidateClock(nowMs);
+    this.pruneStrictlyExpired(refNow);
     if (this.#consumedTokens.has(tokenId)) {
+      this.#auditStore?.appendAudit({
+        correlationId: `auth_${tokenId}`,
+        actor: 'owner-channel',
+        role: 'SYSTEM',
+        eventType: 'OWNER_APPROVAL_DENIED',
+        decision: 'DENY',
+        outcome: `OWNER_AUTH_REPLAYED:${tokenId}`,
+      });
       throw new Error(`OWNER_AUTH_REPLAYED: ${tokenId}`);
     }
-    if (this.#consumedTokens.size >= this.#maxConsumedTracked) {
-      const oldestKey = this.#consumedTokens.keys().next().value;
-      if (oldestKey !== undefined) this.#consumedTokens.delete(oldestKey);
-    }
+    this.assertReplayCapacity(refNow, 'consume');
     this.#consumedTokens.set(tokenId, expiresAtMs);
   }
 

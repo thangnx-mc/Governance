@@ -1,10 +1,7 @@
 import crypto from 'node:crypto';
 import type { AuditAndEvidenceStore } from '../audit-evidence.ts';
-import {
-  DisabledOwnerApprovalChannel,
-  type OwnerApprovalChannel,
-  type OwnerAuthorizationToken,
-} from '../owner-authority.ts';
+import type { OwnerAuthorizationToken } from '../owner-authority.ts';
+import { resolveBoundOwnerChannel } from '../owner-authority.internal.ts';
 import { SecretRedactor } from '../redaction.ts';
 import type { ValidationManifest } from '../types.ts';
 import { executeBoundedValidationProfileInternal } from './windows-job-runner.internal.ts';
@@ -111,12 +108,13 @@ function freezeManifestCopy(manifest: ValidationManifest): Readonly<ValidationMa
 export class ValidationProfileRegistry {
   readonly #manifests = new Map<string, Readonly<ValidationManifest>>();
   readonly #approvedHashes = new Map<string, string>();
-  readonly #approvalChannel: OwnerApprovalChannel;
   readonly #auditStore: AuditAndEvidenceStore | null;
   readonly redactor: SecretRedactor;
 
-  constructor(approvalChannel?: OwnerApprovalChannel, redactor?: SecretRedactor, auditStore?: AuditAndEvidenceStore) {
-    this.#approvalChannel = approvalChannel ?? new DisabledOwnerApprovalChannel();
+  constructor(redactor?: SecretRedactor, auditStore?: AuditAndEvidenceStore) {
+    if (redactor !== undefined && !(redactor instanceof SecretRedactor)) {
+      throw new Error('INVALID_REDACTOR');
+    }
     this.redactor = redactor ?? new SecretRedactor();
     this.#auditStore = auditStore ?? null;
   }
@@ -164,9 +162,10 @@ export class ValidationProfileRegistry {
 
     const exists = this.#manifests.has(manifest.profileId);
     const scope = exists ? 'VALIDATION_PROFILE_UPDATE' : 'VALIDATION_PROFILE_REGISTER';
+    const approvalChannel = resolveBoundOwnerChannel(this);
     let expiresAtMs: number;
     try {
-      expiresAtMs = this.#approvalChannel.verify(authToken, {
+      expiresAtMs = approvalChannel.verify(authToken, {
         scope,
         targetId: manifest.profileId,
         sessionId: options?.sessionId,
@@ -185,7 +184,7 @@ export class ValidationProfileRegistry {
       throw err;
     }
 
-    this.#approvalChannel.consume(authToken.tokenId, expiresAtMs, options?.nowMs);
+    approvalChannel.consume(authToken.tokenId, expiresAtMs, options?.nowMs);
     const normalized: ValidationManifest = {
       ...manifest,
       manifestHash: expected,
@@ -199,7 +198,7 @@ export class ValidationProfileRegistry {
       eventType: 'OWNER_APPROVAL_GRANTED',
       decision: 'ALLOW',
       outcome: `${scope}:${manifest.profileId}`,
-      details: { tokenId: authToken.tokenId, channelId: this.#approvalChannel.channelId },
+      details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
     });
   }
 

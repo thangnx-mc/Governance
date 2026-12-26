@@ -9,7 +9,9 @@
 export type OwnerActionScope =
   | 'VALIDATION_PROFILE_REGISTER'
   | 'VALIDATION_PROFILE_UPDATE'
-  | 'LOCK_ADMIN_RELEASE';
+  | 'LOCK_ADMIN_RELEASE'
+  | 'OWNER_CEILING_UPDATE'
+  | 'KILL_SWITCH_UPDATE';
 
 export interface OwnerAuthorizationToken {
   readonly tokenId: string;

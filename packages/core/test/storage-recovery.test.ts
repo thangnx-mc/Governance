@@ -12,7 +12,10 @@ import {
   type ProcessLivenessState,
   type SessionLivenessState,
 } from '../src/index.ts';
-import { InternalAuthenticatedOwnerChannel } from '../src/owner-authority.internal.ts';
+import {
+  InternalAuthenticatedOwnerChannel,
+  bindTrustedOwnerChannelForInternalUse,
+} from '../src/owner-authority.internal.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
 test('SQLite WAL startup crash recovery reconciles RUNNING sessions & commands', (t) => {
@@ -602,8 +605,13 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
   const wsRoot = path.join(dir, 'repo');
   fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
 
-  // Phase 0 default host fails closed when no authenticated Owner channel is wired
-  const defaultHost = new GovernanceCoreHost(path.join(dir, 'default-data'));
+  // Phase 0 default host fails closed when no authenticated Owner channel is wired (and rejects caller channel injection)
+  assert.equal(GovernanceCoreHost.length, 1);
+  const fakeChannel = { channelId: 'fake', verify: () => Date.now() + 60_000, consume: () => {}, shutdown: () => {} };
+  const defaultHost = new (GovernanceCoreHost as unknown as new (d: string, o?: unknown) => GovernanceCoreHost)(
+    path.join(dir, 'default-data'),
+    { ownerApprovalChannel: fakeChannel },
+  );
   assert.equal('ownerAuthority' in defaultHost, false);
   defaultHost.storage.registerWorkspace({
     workspaceId: 'ws-def',
@@ -632,7 +640,8 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
   defaultHost.shutdown();
 
   const ownerChannel = new InternalAuthenticatedOwnerChannel();
-  const host = new GovernanceCoreHost(path.join(dir, 'data'), { ownerApprovalChannel: ownerChannel });
+  const host = new GovernanceCoreHost(path.join(dir, 'data'));
+  bindTrustedOwnerChannelForInternalUse(host.locks, ownerChannel);
 
   host.storage.registerWorkspace({
     workspaceId: 'ws-1',

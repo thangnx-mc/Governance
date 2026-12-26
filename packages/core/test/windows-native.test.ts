@@ -15,7 +15,10 @@ import {
   verifyOwnerOnlyNtfsAcl,
   writeSecretDpapiFile,
 } from '../src/index.ts';
-import { InternalAuthenticatedOwnerChannel } from '../src/owner-authority.internal.ts';
+import {
+  InternalAuthenticatedOwnerChannel,
+  bindTrustedOwnerChannelForInternalUse,
+} from '../src/owner-authority.internal.ts';
 import { runBoundedValidationProfileForTest } from '../src/native/windows-job-runner.internal.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
@@ -35,7 +38,8 @@ test('Windows DPAPI CurrentUser + Owner-only NTFS ACL roundtrip and verification
 test('Windows Job Object bounded validation profile: profileId-only, tamper fail-closed, sanitized env, timeout kill', async (t) => {
   const dir = createIsolatedTestDir(t, 'job-runner');
   const authority = new InternalAuthenticatedOwnerChannel();
-  const registry = new ValidationProfileRegistry(authority);
+  const registry = new ValidationProfileRegistry();
+  bindTrustedOwnerChannelForInternalUse(registry, authority);
 
   const okBase = {
     profileId: 'node-echo',
@@ -2226,7 +2230,8 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   const otherAuthority = new InternalAuthenticatedOwnerChannel();
   const redactor = new SecretRedactor();
   redactor.registerSecret('registered-secret-xyz');
-  const registry = new ValidationProfileRegistry(authority, redactor);
+  const registry = new ValidationProfileRegistry(redactor);
+  bindTrustedOwnerChannelForInternalUse(registry, authority);
 
   const base = {
     profileId: 'redact-echo',
@@ -2284,10 +2289,10 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   const expiredTok = authority.issueApprovedAuthorization({
     scope: 'VALIDATION_PROFILE_REGISTER',
     targetId: 'redact-echo',
-    ttlMs: 1000,
-    nowMs: now - 10_000,
+    ttlMs: 100,
+    nowMs: now,
   });
-  assert.throws(() => registry.registerApprovedManifest(m1, expiredTok, { nowMs: now }), /OWNER_AUTH_EXPIRED/);
+  assert.throws(() => registry.registerApprovedManifest(m1, expiredTok, { nowMs: now + 500 }), /OWNER_AUTH_EXPIRED/);
 
   // Valid token registers once and cannot be replayed
   const inputArgsRef = [...base.args];
@@ -2299,20 +2304,6 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
 
   // Replay fails closed
   assert.throws(() => registry.registerApprovedManifest(m1, validTok), /OWNER_AUTH_REPLAYED/);
-
-  // Bounded consumed-token pruning + shutdown cleanup
-  const pruneNow = Date.now();
-  for (let i = 0; i < 8; i++) {
-    const tShort = authority.issueApprovedAuthorization({
-      scope: 'LOCK_ADMIN_RELEASE',
-      targetId: `t-${i}`,
-      ttlMs: 100,
-      nowMs: pruneNow,
-    });
-    const exp = authority.verify(tShort, { scope: 'LOCK_ADMIN_RELEASE', targetId: `t-${i}`, nowMs: pruneNow });
-    authority.consume(tShort.tokenId, exp, pruneNow);
-  }
-  assert.ok(authority.getConsumedCountForTest() <= 5);
 
   // Output redaction
   const runRes = runBoundedValidationProfile(registry, 'redact-echo');
@@ -2409,10 +2400,127 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   assert.ok((floodRes.stdoutBytes ?? 0) > 1_000_000);
   assert.ok((floodRes.stderrBytes ?? 0) > 1_000_000);
 
+  // Bounded consumed-token pruning (only expired entries are pruned; unexpired are NEVER evicted)
+  const pruneNow = Date.now();
+  const expiredCleanupTok = authority.issueApprovedAuthorization({
+    scope: 'LOCK_ADMIN_RELEASE',
+    targetId: 't-exp',
+    ttlMs: 100,
+    nowMs: pruneNow,
+  });
+  const expMs = authority.verify(expiredCleanupTok, { scope: 'LOCK_ADMIN_RELEASE', targetId: 't-exp', nowMs: pruneNow });
+  authority.consume(expiredCleanupTok.tokenId, expMs, pruneNow);
+  assert.ok(authority.getConsumedCountForTest() >= 1);
+  const laterNow = pruneNow + 10_000;
+  const freshTok = authority.issueApprovedAuthorization({
+    scope: 'LOCK_ADMIN_RELEASE',
+    targetId: 't-fresh',
+    ttlMs: 60_000,
+    nowMs: laterNow,
+  });
+  const freshExp = authority.verify(freshTok, { scope: 'LOCK_ADMIN_RELEASE', targetId: 't-fresh', nowMs: laterNow });
+  authority.consume(freshTok.tokenId, freshExp, laterNow);
+  assert.ok(authority.getConsumedCountForTest() <= 5);
+
   // Shutdown zeroes key & closes channel fail-closed
   authority.shutdown();
   assert.throws(
     () => authority.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'x' }),
     /OWNER_AUTH_CHANNEL_CLOSED/,
   );
+});
+
+test('TB-01 & TB-03: Zero caller channel injection, package export isolation, and non-evicting replay protection', async (t) => {
+  const dir = createIsolatedTestDir(t, 'tb01-tb03');
+
+  // TB-01: Fake always-approve channel cannot be injected into CoreHost or ValidationProfileRegistry
+  const fakeChannel = {
+    channelId: 'fake',
+    verify: () => Date.now() + 60_000,
+    consume: () => {},
+    shutdown: () => {},
+  };
+  assert.throws(
+    () => new ValidationProfileRegistry(fakeChannel as never),
+    /INVALID_REDACTOR/,
+  );
+  assert.throws(
+    () => bindTrustedOwnerChannelForInternalUse(new ValidationProfileRegistry(), fakeChannel as never),
+    /UNTRUSTED_OWNER_APPROVAL_CHANNEL/,
+  );
+
+  // Re-binding an already-bound registry fails closed
+  const reg = new ValidationProfileRegistry();
+  const ch1 = new InternalAuthenticatedOwnerChannel({ maxConsumedTracked: 3 });
+  bindTrustedOwnerChannelForInternalUse(reg, ch1);
+  assert.throws(
+    () => bindTrustedOwnerChannelForInternalUse(reg, new InternalAuthenticatedOwnerChannel()),
+    /OWNER_CHANNEL_ALREADY_BOUND_IMMUTABLE/,
+  );
+
+  // Package exports block external deep import of *.internal.ts
+  const blockedDeepSpecifier = ['governance', 'packages', 'core', 'src', 'owner-authority.internal.ts'].join('/');
+  await assert.rejects(
+    async () => import(blockedDeepSpecifier),
+    /ERR_PACKAGE_PATH_NOT_EXPORTED|Cannot find package/,
+  );
+
+  // TB-03: Fill capacity (3) with unexpired consumed tokens -> NEVER evicts oldest; 4th fails closed!
+  const now = Date.now();
+  const consumedTokens: ReturnType<InternalAuthenticatedOwnerChannel['issueApprovedAuthorization']>[] = [];
+  for (let i = 0; i < 3; i++) {
+    const tok = ch1.issueApprovedAuthorization({
+      scope: 'LOCK_ADMIN_RELEASE',
+      targetId: `target-${i}`,
+      ttlMs: 60_000,
+      nowMs: now,
+    });
+    const exp = ch1.verify(tok, { scope: 'LOCK_ADMIN_RELEASE', targetId: `target-${i}`, nowMs: now });
+    ch1.consume(tok.tokenId, exp, now);
+    consumedTokens.push(tok);
+  }
+  assert.equal(ch1.getConsumedCountForTest(), 3);
+
+  // 4th operation fails closed with OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED
+  assert.throws(
+    () => ch1.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-3', nowMs: now }),
+    /OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED/,
+  );
+  // Oldest AND newest unexpired consumed tokens MUST still be rejected as replayed
+  assert.throws(
+    () => ch1.verify(consumedTokens[0], { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-0', nowMs: now }),
+    /OWNER_AUTH_REPLAYED/,
+  );
+  assert.throws(
+    () => ch1.verify(consumedTokens[2], { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-2', nowMs: now }),
+    /OWNER_AUTH_REPLAYED/,
+  );
+
+  // Clock rollback fails closed
+  assert.throws(
+    () => ch1.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-rb', nowMs: now - 10_000 }),
+    /OWNER_AUTH_CLOCK_ROLLBACK_DETECTED/,
+  );
+
+  // Advancing past expiry prunes expired entries and restores capacity
+  const afterExpiry = now + 70_000;
+  const fresh = ch1.issueApprovedAuthorization({
+    scope: 'LOCK_ADMIN_RELEASE',
+    targetId: 'target-after-exp',
+    ttlMs: 60_000,
+    nowMs: afterExpiry,
+  });
+  const freshExp = ch1.verify(fresh, { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-after-exp', nowMs: afterExpiry });
+  ch1.consume(fresh.tokenId, freshExp, afterExpiry);
+  assert.equal(ch1.getConsumedCountForTest(), 1);
+  // Concurrent / second consume of same tokenId fails with OWNER_AUTH_REPLAYED
+  assert.throws(() => ch1.consume(fresh.tokenId, freshExp, afterExpiry), /OWNER_AUTH_REPLAYED/);
+
+  // Prior channel tokens rejected after host/channel restart
+  const chRestarted = new InternalAuthenticatedOwnerChannel();
+  assert.throws(
+    () => chRestarted.verify(fresh, { scope: 'LOCK_ADMIN_RELEASE', targetId: 'target-after-exp', nowMs: afterExpiry }),
+    /OWNER_AUTH_CHANNEL_MISMATCH/,
+  );
+  assert.ok(dir.length > 0);
 });

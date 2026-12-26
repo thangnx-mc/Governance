@@ -192,18 +192,18 @@
 ## 16. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1228.8233ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`10/10 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371953.8874ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=51 links=432 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1181.1933ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`11/11 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371650.8257ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=454 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
-## 17. Independent Review Remediation & Trust-Boundary Hardening (`GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-AND-TRUST-BOUNDARY-HARDENING-01`)
+## 17. Post-Remediation Trust-Boundary & Replay Security Audit (`GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AND-REPLAY-SECURITY-AUDIT-01`)
 
-- [GOV-PHASE-0-INDEPENDENT-REVIEW-FINDINGS.md](GOV-PHASE-0-INDEPENDENT-REVIEW-FINDINGS.md) — Findings (`IR-01`–`IR-05`) and Owner decisions (`OD-P0-CEILING-DEFAULT`, `OD-P0-OWNER-CHANNEL-GATE`).
-- [GOV-PHASE-0-TRUST-BOUNDARY-REMEDIATION-REPORT.md](GOV-PHASE-0-TRUST-BOUNDARY-REMEDIATION-REPORT.md) — Owner approval channel redesign (`DisabledOwnerApprovalChannel` fail-closed default + `owner-authority.internal.ts`).
-- [GOV-PHASE-0-AUTHORIZATION-AND-PERMISSION-VERIFICATION.md](GOV-PHASE-0-AUTHORIZATION-AND-PERMISSION-VERIFICATION.md) — Server-side `ownerPermissionCeiling` enforcement and precedence.
-- [GOV-PHASE-0-AUDIT-AND-FILESYSTEM-CONCURRENCY-REPORT.md](GOV-PHASE-0-AUDIT-AND-FILESYSTEM-CONCURRENCY-REPORT.md) — Crash-safe audit lock recovery, concurrent atomic mutations, and TOCTOU re-validation.
+- [GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md](GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md) — `TB-01`–`TB-03` findings, root causes, and status (`BLOCKED_OWNER_DECISION_REQUIRED`).
+- [GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md](GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md) — `DisabledOwnerApprovalChannel` default, `WeakSet`/`WeakMap` binding, and `package.json` `"exports"` isolation.
+- [GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md](GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md) — Protected `setOwnerPermissionCeiling` / `setKillSwitch` and unexported `evaluatePermission`.
+- [GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md](GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md) — Non-evicting bounded replay store and monotonic clock rollback guard.
 - [GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md](GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md) — Updated traceability matrix.
 - [GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md](GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md) — Updated security invariant matrix.
 

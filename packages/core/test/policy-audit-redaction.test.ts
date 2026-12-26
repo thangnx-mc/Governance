@@ -4,13 +4,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import * as coreExports from '../src/index.ts';
 import {
   AuditAndEvidenceStore,
   PermissionSettingsStore,
   SecretRedactor,
-  evaluatePermission,
   evaluatePermissionWithSettings,
 } from '../src/index.ts';
+import {
+  InternalAuthenticatedOwnerChannel,
+  bindTrustedOwnerChannelForInternalUse,
+} from '../src/owner-authority.internal.ts';
+import { evaluatePermission } from '../src/permission-engine.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
 test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-bypass, immutable DENY, Kill Switch', () => {
@@ -268,10 +273,25 @@ test('NEW-05: Owner Permission Ceiling blocks explicit ALLOW rules & evaluatePer
     'DENY',
   );
 
-  // IR-02: First-install settings default conservatively to ownerPermissionCeiling: 'REVIEW',
-  // caller-supplied ceiling cannot elevate, and setOwnerPermissionCeiling takes effect immediately.
+  // IR-02 & TB-02: First-install settings default conservatively to ownerPermissionCeiling: 'REVIEW',
+  // caller-supplied ceiling cannot elevate, and unauthenticated ceiling/Kill Switch mutations fail closed.
+  assert.equal('evaluatePermission' in coreExports, false);
   const settingsStore = new PermissionSettingsStore(dataDir);
   assert.equal(settingsStore.read().ownerPermissionCeiling, 'REVIEW');
+  assert.throws(
+    () => settingsStore.setOwnerPermissionCeiling('TURBO', { role: 'OWNER' } as never),
+    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+  );
+  assert.throws(
+    () => settingsStore.setKillSwitch(true, { role: 'OWNER' } as never),
+    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+  );
+  assert.equal(settingsStore.read().ownerPermissionCeiling, 'REVIEW');
+
+  // Bind internal authenticated channel for authorized ceiling & Kill Switch mutation verification
+  const ownerChannel = new InternalAuthenticatedOwnerChannel();
+  bindTrustedOwnerChannelForInternalUse(settingsStore, ownerChannel);
+
   assert.equal(
     (
       evaluatePermissionWithSettings as unknown as (
@@ -287,7 +307,21 @@ test('NEW-05: Owner Permission Ceiling blocks explicit ALLOW rules & evaluatePer
     }).decision,
     'ASK',
   );
-  settingsStore.setOwnerPermissionCeiling('AUTO');
+
+  // Changing Global Default never alters ownerPermissionCeiling
+  settingsStore.setGlobalDefaultPermissionMode('TURBO');
+  assert.equal(settingsStore.read().ownerPermissionCeiling, 'REVIEW');
+
+  // Valid Owner token updates ceiling; replay fails closed
+  const autoCeilingTok = ownerChannel.issueApprovedAuthorization({
+    scope: 'OWNER_CEILING_UPDATE',
+    targetId: 'settings:owner_permission_ceiling:AUTO',
+  });
+  settingsStore.setOwnerPermissionCeiling('AUTO', autoCeilingTok);
+  assert.throws(
+    () => settingsStore.setOwnerPermissionCeiling('AUTO', autoCeilingTok),
+    /OWNER_AUTH_REPLAYED/,
+  );
   assert.equal(
     evaluatePermissionWithSettings(settingsStore, {
       action: 'edit_src',
@@ -296,7 +330,32 @@ test('NEW-05: Owner Permission Ceiling blocks explicit ALLOW rules & evaluatePer
     }).decision,
     'ALLOW',
   );
-  settingsStore.setOwnerPermissionCeiling('REVIEW');
+
+  // Kill Switch activate & revoke via trusted Owner tokens
+  const ksOnTok = ownerChannel.issueApprovedAuthorization({
+    scope: 'KILL_SWITCH_UPDATE',
+    targetId: 'settings:kill_switch:ACTIVATE',
+  });
+  settingsStore.setKillSwitch(true, ksOnTok);
+  assert.equal(
+    evaluatePermissionWithSettings(settingsStore, {
+      action: 'read_doc',
+      category: 'READ_FILE',
+      mode: 'TURBO',
+    }).matchedRuleId,
+    'KILL_SWITCH',
+  );
+  const ksOffTok = ownerChannel.issueApprovedAuthorization({
+    scope: 'KILL_SWITCH_UPDATE',
+    targetId: 'settings:kill_switch:REVOKE',
+  });
+  settingsStore.setKillSwitch(false, ksOffTok);
+
+  const reviewCeilingTok = ownerChannel.issueApprovedAuthorization({
+    scope: 'OWNER_CEILING_UPDATE',
+    targetId: 'settings:owner_permission_ceiling:REVIEW',
+  });
+  settingsStore.setOwnerPermissionCeiling('REVIEW', reviewCeilingTok);
   assert.equal(
     evaluatePermissionWithSettings(settingsStore, {
       action: 'edit_src',
