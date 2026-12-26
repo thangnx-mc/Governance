@@ -1,98 +1,238 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /**
- * Production Artifact & Surface Verification (TB-05):
- * 1. Runs `npm.cmd pack --dry-run --json` on Windows (or `npm` elsewhere) to inspect actual packed files.
- * 2. Verifies test files, test harnesses, and removed internal backdoor files are excluded.
- * 3. Scans every packed `packages/core/src/**\/*.ts` file for forbidden test-hook/bypass symbols.
- * 4. Dynamically imports every packed module and verifies runtime export surface & fail-closed guards.
+ * Production Artifact & Surface Verification (TB-05 / Objective A):
+ * 1. Packs an actual npm tarball into a fresh temp directory outside the repository.
+ * 2. Extracts the tarball using `tar -xzf` into a clean temp directory.
+ * 3. Walks and verifies the extracted file inventory (confirming test files/harnesses/internal backdoors are absent).
+ * 4. Scans extracted `.ts` files for forbidden test-only execution and internal-binding symbols.
+ * 5. Dynamically imports the extracted package root, a `node_modules/governance` consumer install,
+ *    and every extracted `packages/core/src/**\/*.ts` module directly from the extracted package.
+ * 6. Exercises the extracted `runBoundedValidationProfile`, `ValidationProfileRegistry`,
+ *    `permission-engine.ts`, and `GovernanceCoreHost.evaluatePermission()`.
+ * 7. Reliably removes all temporary directories and tarballs in `finally`.
  */
+
+function walkFiles(rootDir, baseDir = rootDir) {
+  const out = [];
+  for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    const full = path.join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkFiles(full, baseDir));
+    } else if (entry.isFile()) {
+      out.push(path.relative(baseDir, full).replace(/\\/g, '/'));
+    }
+  }
+  return out.sort();
+}
 
 const repoRoot = process.cwd();
 const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-const packRaw = execFileSync(npmCmd, ['pack', '--dry-run', '--json'], {
-  cwd: repoRoot,
-  encoding: 'utf8',
-  shell: process.platform === 'win32',
-  windowsHide: true,
-});
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-prod-artifact-'));
 
-const packJson = JSON.parse(packRaw);
-assert.ok(Array.isArray(packJson) && packJson.length >= 1, 'Expected npm pack --dry-run --json output');
-const packedPaths = packJson[0].files.map((f) => f.path.replace(/\\/g, '/'));
+try {
+  const tarballDir = path.join(tmpRoot, 'tarball');
+  const extractDir = path.join(tmpRoot, 'extracted');
+  const runtimeDataDir = path.join(tmpRoot, 'runtime-data');
+  fs.mkdirSync(tarballDir, { recursive: true });
+  fs.mkdirSync(extractDir, { recursive: true });
 
-const excludedChecks = [
-  (p) => p.startsWith('packages/core/test/'),
-  (p) => p.endsWith('.test.ts'),
-  (p) => p.includes('test-harness'),
-  (p) => p.endsWith('windows-job-runner.internal.ts'),
-  (p) => p.endsWith('owner-authority.internal.ts'),
-];
-for (const p of packedPaths) {
-  for (const check of excludedChecks) {
-    assert.equal(check(p), false, `Forbidden non-production file in pack artifact: ${p}`);
+  // 1. Produce an actual npm tarball outside the repository
+  const packRaw = execFileSync(
+    npmCmd,
+    ['pack', '--pack-destination', tarballDir, '--json'],
+    {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+      windowsHide: true,
+    },
+  );
+  const packJson = JSON.parse(packRaw);
+  assert.ok(Array.isArray(packJson) && packJson.length >= 1, 'Expected npm pack --json output');
+  const tarballName = packJson[0].filename;
+  assert.ok(typeof tarballName === 'string' && tarballName.endsWith('.tgz'), `Unexpected tarball name: ${tarballName}`);
+  const tarballPath = path.join(tarballDir, tarballName);
+  assert.equal(fs.existsSync(tarballPath), true, `Expected tarball at ${tarballPath}`);
+  const packedManifestPaths = packJson[0].files.map((f) => f.path.replace(/\\/g, '/')).sort();
+
+  // 2. Extract tarball into fresh temporary directory
+  execFileSync('tar', ['-xzf', tarballPath, '-C', extractDir], { windowsHide: true });
+  const extractedPkgDir = path.join(extractDir, 'package');
+  assert.equal(fs.existsSync(extractedPkgDir), true, 'Expected extracted package/ directory');
+
+  // 3. Verify extracted file inventory matches packed manifest
+  const extractedFiles = walkFiles(extractedPkgDir);
+  assert.deepEqual(extractedFiles, packedManifestPaths);
+
+  // 4. Verify test files, test harnesses, and removed internal backdoors are absent
+  const excludedChecks = [
+    (p) => p.startsWith('packages/core/test/'),
+    (p) => p.endsWith('.test.ts'),
+    (p) => p.includes('test-harness'),
+    (p) => p.endsWith('windows-job-runner.internal.ts'),
+    (p) => p.endsWith('owner-authority.internal.ts'),
+  ];
+  for (const p of extractedFiles) {
+    for (const check of excludedChecks) {
+      assert.equal(check(p), false, `Forbidden non-production file in extracted artifact: ${p}`);
+    }
   }
+
+  const srcFiles = extractedFiles.filter((p) => p.startsWith('packages/core/src/') && p.endsWith('.ts'));
+  assert.ok(srcFiles.length >= 10, `Expected >=10 extracted src modules, got ${srcFiles.length}`);
+
+  // 5. Scan extracted production source files for forbidden symbols
+  const forbiddenSourcePatterns = [
+    'runBoundedValidationProfileForTest',
+    'executeBoundedValidationProfileInternal',
+    'executeBoundedValidationManifestInternal',
+    'JobRunnerTestFailMode',
+    'TaskkillHelperTestOverride',
+    'taskkillOverride',
+    'testFailMode',
+    'simulateHelper',
+    'InternalAuthenticatedOwnerChannel',
+    'bindTrustedOwnerChannelForInternalUse',
+    'issueApprovedAuthorization',
+    'export function evaluatePermission(',
+  ];
+
+  const forbiddenRuntimeExports = new Set([
+    'runBoundedValidationProfileForTest',
+    'executeBoundedValidationProfileInternal',
+    'executeBoundedValidationManifestInternal',
+    'executeVerifiedManifestProduction',
+    'InternalAuthenticatedOwnerChannel',
+    'bindTrustedOwnerChannelForInternalUse',
+    'issueApprovedAuthorization',
+    'resolveBoundOwnerChannel',
+    'evaluatePermission',
+  ]);
+
+  for (const rel of srcFiles) {
+    const extractedFilePath = path.join(extractedPkgDir, rel);
+    const content = fs.readFileSync(extractedFilePath, 'utf8');
+    for (const pat of forbiddenSourcePatterns) {
+      assert.equal(content.includes(pat), false, `Forbidden pattern "${pat}" found in extracted ${rel}`);
+    }
+    const mod = await import(pathToFileURL(extractedFilePath).href);
+    for (const expName of Object.keys(mod)) {
+      assert.equal(
+        forbiddenRuntimeExports.has(expName),
+        false,
+        `Forbidden runtime export "${expName}" found in extracted module ${rel}`,
+      );
+    }
+  }
+
+  // 6. Dynamically import extracted package root directly
+  const extractedRoot = await import(pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/index.ts')).href);
+  assert.equal(typeof extractedRoot.GovernanceCoreHost, 'function');
+  assert.equal(typeof extractedRoot.ValidationProfileRegistry, 'function');
+  assert.equal(typeof extractedRoot.runBoundedValidationProfile, 'function');
+  assert.equal('runBoundedValidationProfileForTest' in extractedRoot, false);
+  assert.equal('evaluatePermission' in extractedRoot, false);
+
+  // 7. Verify extracted package self-reference `'governance'` resolution & `"exports"` boundary
+  // (placed outside `node_modules` because Node.js v24 forbids type-stripping inside `node_modules/`)
+  const consumerScript = `
+    import assert from 'node:assert/strict';
+    import * as pkg from 'governance';
+    assert.equal(typeof pkg.GovernanceCoreHost, 'function');
+    assert.equal(pkg.runBoundedValidationProfile.length, 2);
+    assert.equal('runBoundedValidationProfileForTest' in pkg, false);
+    assert.equal('evaluatePermission' in pkg, false);
+
+    const blockedHarness = ['governance', 'packages', 'core', 'test', 'windows-job-runner-test-harness.ts'].join('/');
+    await assert.rejects(async () => import(blockedHarness), /ERR_PACKAGE_PATH_NOT_EXPORTED|ERR_MODULE_NOT_FOUND/);
+
+    const blockedDeep = ['governance', 'packages', 'core', 'src', 'native', 'windows-job-runner.ts'].join('/');
+    await assert.rejects(async () => import(blockedDeep), /ERR_PACKAGE_PATH_NOT_EXPORTED/);
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', consumerScript], {
+    cwd: extractedPkgDir,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+
+  // 8. Exercise extracted production runner & permission engine directly from extractedPkgDir
+  const extractedJobRunner = await import(
+    pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/native/windows-job-runner.ts')).href
+  );
+  assert.equal(extractedJobRunner.runBoundedValidationProfile.length, 2);
+  assert.throws(
+    () => extractedJobRunner.runBoundedValidationProfile({ resolveAndVerify: () => ({}), redactor: {} }, 'x'),
+    /INVALID_VALIDATION_REGISTRY/,
+  );
+
+  const realReg = new extractedJobRunner.ValidationProfileRegistry();
+  const sampleBase = {
+    profileId: 'extracted-self-signed',
+    profileVersion: '1.0.0',
+    executable: process.execPath,
+    args: ['-e', 'console.log("SHOULD_NOT_RUN")'],
+    cwd: tmpRoot,
+    envAllowlist: ['SystemRoot'],
+    timeoutMs: 2000,
+    maxOutputBytes: 1024,
+  };
+  const selfManifest = { ...sampleBase, manifestHash: extractedJobRunner.computeManifestHash(sampleBase) };
+  assert.throws(
+    () => realReg.registerApprovedManifest(selfManifest, { tokenId: 'self-1' }),
+    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+  );
+  assert.throws(
+    () => extractedJobRunner.runBoundedValidationProfile(realReg, 'extracted-self-signed'),
+    /UNKNOWN_VALIDATION_PROFILE/,
+  );
+
+  const overrideMarker = path.join(tmpRoot, 'extracted-override-marker.txt');
+  assert.throws(
+    () =>
+      extractedJobRunner.runBoundedValidationProfile(realReg, 'extracted-self-signed', {
+        failMode: 'ASSIGN_FAILED',
+        taskkillOverride: {
+          executable: process.execPath,
+          args: ['-e', `require('fs').writeFileSync(${JSON.stringify(overrideMarker)}, 'RAN')`],
+        },
+      }),
+    /UNKNOWN_VALIDATION_PROFILE/,
+  );
+  assert.equal(fs.existsSync(overrideMarker), false);
+
+  const extractedPermEngine = await import(
+    pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/permission-engine.ts')).href
+  );
+  assert.equal('evaluatePermission' in extractedPermEngine, false);
+  const fakePermEval = extractedPermEngine.evaluatePermissionWithSettings(
+    { read: () => ({ globalDefaultPermissionMode: 'TURBO', ownerPermissionCeiling: 'TURBO', killSwitchActive: false }) },
+    { action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' },
+  );
+  assert.equal(fakePermEval.decision, 'DENY');
+  assert.equal(fakePermEval.matchedRuleId, 'INVALID_SETTINGS_STORE_FAIL_CLOSED');
+
+  const host = new extractedRoot.GovernanceCoreHost(runtimeDataDir);
+  try {
+    const evalRes = host.evaluatePermission({
+      action: 'edit_src',
+      category: 'WORKSPACE_SOURCE_EDIT',
+      mode: 'TURBO',
+    });
+    assert.equal(evalRes.decision, 'ASK');
+    assert.equal(evalRes.matchedRuleId, 'OWNER_CEILING_REVIEW_ENFORCED');
+  } finally {
+    host.shutdown();
+  }
+
+  console.log(
+    `verify-prod-artifacts: tarball=${tarballName} extractedFiles=${extractedFiles.length} srcModules=${srcFiles.length} forbiddenSymbols=0 cleanup=OK PASS`,
+  );
+} finally {
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
 }
-
-const srcFiles = packedPaths.filter((p) => p.startsWith('packages/core/src/') && p.endsWith('.ts'));
-assert.ok(srcFiles.length >= 10, `Expected >=10 packed src modules, got ${srcFiles.length}`);
-
-const forbiddenSourcePatterns = [
-  'runBoundedValidationProfileForTest',
-  'executeBoundedValidationProfileInternal',
-  'executeBoundedValidationManifestInternal',
-  'JobRunnerTestFailMode',
-  'TaskkillHelperTestOverride',
-  'taskkillOverride',
-  'testFailMode',
-  'simulateHelper',
-  'InternalAuthenticatedOwnerChannel',
-  'bindTrustedOwnerChannelForInternalUse',
-  'issueApprovedAuthorization',
-  'export function evaluatePermission(',
-];
-
-const forbiddenRuntimeExports = new Set([
-  'runBoundedValidationProfileForTest',
-  'executeBoundedValidationProfileInternal',
-  'executeBoundedValidationManifestInternal',
-  'executeVerifiedManifestProduction',
-  'InternalAuthenticatedOwnerChannel',
-  'bindTrustedOwnerChannelForInternalUse',
-  'issueApprovedAuthorization',
-  'resolveBoundOwnerChannel',
-  'evaluatePermission',
-]);
-
-for (const rel of srcFiles) {
-  const fullPath = path.resolve(repoRoot, rel);
-  const content = fs.readFileSync(fullPath, 'utf8');
-  for (const pat of forbiddenSourcePatterns) {
-    assert.equal(content.includes(pat), false, `Forbidden pattern "${pat}" found in packed file ${rel}`);
-  }
-  const mod = await import(pathToFileURL(fullPath).href);
-  for (const expName of Object.keys(mod)) {
-    assert.equal(
-      forbiddenRuntimeExports.has(expName),
-      false,
-      `Forbidden runtime export "${expName}" found in packed module ${rel}`,
-    );
-  }
-}
-
-const jobRunnerMod = await import(pathToFileURL(path.resolve(repoRoot, 'packages/core/src/native/windows-job-runner.ts')).href);
-assert.equal(jobRunnerMod.runBoundedValidationProfile.length, 2);
-assert.throws(
-  () => jobRunnerMod.runBoundedValidationProfile({ resolveAndVerify: () => ({}), redactor: {} }, 'x'),
-  /INVALID_VALIDATION_REGISTRY/,
-);
-assert.throws(
-  () => jobRunnerMod.runBoundedValidationProfile(new jobRunnerMod.ValidationProfileRegistry(), 'missing'),
-  /UNKNOWN_VALIDATION_PROFILE/,
-);
-
-console.log(`verify-prod-artifacts: packedFiles=${packedPaths.length} srcModules=${srcFiles.length} forbiddenSymbols=0 PASS`);

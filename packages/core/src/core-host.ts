@@ -3,9 +3,10 @@ import { AuditAndEvidenceStore } from './audit-evidence.ts';
 import { FileOwnershipLockManager } from './file-ownership-lock.ts';
 import { ValidationProfileRegistry } from './native/windows-job-runner.ts';
 import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel } from './owner-authority.ts';
-import { PermissionSettingsStore } from './permission-engine.ts';
+import { PermissionSettingsStore, evaluatePermissionWithSettings } from './permission-engine.ts';
 import { SecretRedactor } from './redaction.ts';
 import { GovernanceStorage } from './storage.ts';
+import type { PolicyEvaluationInput, PolicyEvaluationResult } from './types.ts';
 
 /**
  * Application Core composition root (Component 2).
@@ -35,6 +36,16 @@ export class GovernanceCoreHost {
 
   reconcileOnStartup() {
     return this.storage.reconcileInterruptedOnStartup();
+  }
+
+  /**
+   * Host-bound policy evaluation: always reads Owner Permission Ceiling and Kill Switch
+   * strictly from `this.settings` in `this.dataDir` (never a caller-supplied store or ceiling).
+   */
+  evaluatePermission(
+    input: Omit<PolicyEvaluationInput, 'killSwitchActive' | 'ceiling'>,
+  ): PolicyEvaluationResult {
+    return evaluatePermissionWithSettings(this.settings, input);
   }
 
   shutdown(): void {

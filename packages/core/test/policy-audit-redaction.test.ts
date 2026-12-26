@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import * as coreExports from '../src/index.ts';
 import {
   AuditAndEvidenceStore,
+  GovernanceCoreHost,
   PermissionSettingsStore,
   SecretRedactor,
   evaluatePermissionWithSettings,
@@ -97,6 +98,23 @@ test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-
     evaluatePermissionWithSettings(fakeStore as never, { action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' }).matchedRuleId,
     'INVALID_SETTINGS_STORE_FAIL_CLOSED',
   );
+
+  // TB-06: GovernanceCoreHost.evaluatePermission() binds strictly to host.settings in host.dataDir,
+  // unaffected by an attacker-created PermissionSettingsStore pointing to another directory
+  const host = new GovernanceCoreHost(path.join(dir, 'host-data'));
+  try {
+    const attackerDir = path.join(dir, 'attacker-data');
+    new PermissionSettingsStore(attackerDir);
+    fs.writeFileSync(
+      path.join(attackerDir, 'settings.json'),
+      JSON.stringify({ globalDefaultPermissionMode: 'TURBO', ownerPermissionCeiling: 'TURBO', killSwitchActive: false }),
+    );
+    const hostEval = host.evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' });
+    assert.equal(hostEval.decision, 'ASK');
+    assert.equal(hostEval.matchedRuleId, 'OWNER_CEILING_REVIEW_ENFORCED');
+  } finally {
+    host.shutdown();
+  }
 });
 
 test('Audit & Evidence store redacts secrets deterministically and preserves provenance', (t) => {

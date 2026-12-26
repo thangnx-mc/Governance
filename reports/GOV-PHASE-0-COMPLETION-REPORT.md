@@ -1,10 +1,10 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `14` / `GOV-PHASE-0-INTERNAL-TRUST-BOUNDARY-AND-OWNER-CHANNEL-CLOSURE-01` / `GOV-PHASE-0-TEST-HOOK-EXECUTION-BYPASS-AND-PRODUCTION-SURFACE-AUDIT-01`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `14` / `GOV-PHASE-0-INTERNAL-TRUST-BOUNDARY-AND-OWNER-CHANNEL-CLOSURE-01` / `GOV-PHASE-0-TEST-HOOK-EXECUTION-BYPASS-AND-PRODUCTION-SURFACE-AUDIT-01` / `GOV-PHASE-0-PACKED-ARTIFACT-VERIFICATION-AND-POLICY-STORE-TRUST-AUDIT-01`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**Latest Baseline SHA (`TB-05`):** `bf0debcb82e0d7f529c97d76ce79500de24a9636`  
+**Latest Baseline SHA (`TB-06`):** `85a07a5b1d4f080f596b29dfff95b68764216269`  
 **Status:** `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` *(Phase 0 only; Phase 1 not started)*  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
@@ -193,10 +193,10 @@
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
 2. **`typecheck:prod`** (`npm.cmd run typecheck:prod`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-3. **`verify-prod-artifacts`** (`npm.cmd run verify-prod-artifacts`): **`PASS`** (`EXIT_CODE=0`, `packedFiles=16 srcModules=14 forbiddenSymbols=0 PASS`).
-4. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1116.7022ms`).
-5. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`12/12 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371698.1345ms`).
-6. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=483 broken=0 phaseSpecs=7 missingSections=0`).
+3. **`verify-prod-artifacts`** (`npm.cmd run verify-prod-artifacts`): **`PASS`** (`EXIT_CODE=0`, `tarball=governance-0.1.0-phase0.tgz extractedFiles=16 srcModules=14 forbiddenSymbols=0 cleanup=OK PASS`).
+4. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1171.5679ms`).
+5. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`12/12 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `382531.2987ms`).
+6. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=501 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
@@ -208,7 +208,8 @@
 - [GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md](GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md) — Pure non-evicting `OwnerTokenReplayGuard` and monotonic clock rollback guard.
 - [GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md](GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md) — Updated traceability matrix.
 - [GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md](GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md) — Updated security invariant matrix.
-- [verify-prod-artifacts.mjs](../scripts/verify-prod-artifacts.mjs) & [tsconfig.prod.json](../tsconfig.prod.json) — Production artifact exclusion and surface verification (`npm pack --dry-run --json`).
+- [verify-prod-artifacts.mjs](../scripts/verify-prod-artifacts.mjs) & [tsconfig.prod.json](../tsconfig.prod.json) — Real packed `.tgz` extraction into temporary directory outside repository (`extractedFiles=16 srcModules=14 forbiddenSymbols=0 cleanup=OK PASS`) and extracted-module runtime surface verification.
+- `GovernanceCoreHost.evaluatePermission()` ([core-host.ts](../packages/core/src/core-host.ts)) — Host-bound policy evaluation reading strictly from `this.settings` in `this.dataDir` (`TB-06`).
 
 ---
 
