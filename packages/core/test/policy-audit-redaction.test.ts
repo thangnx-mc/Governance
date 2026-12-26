@@ -99,19 +99,82 @@ test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-
     'INVALID_SETTINGS_STORE_FAIL_CLOSED',
   );
 
-  // TB-06: GovernanceCoreHost.evaluatePermission() binds strictly to host.settings in host.dataDir,
-  // unaffected by an attacker-created PermissionSettingsStore pointing to another directory
-  const host = new GovernanceCoreHost(path.join(dir, 'host-data'));
+  // TB-06 & TB-07: GovernanceCoreHost.evaluatePermission() binds strictly to private #settings in #dataDir,
+  // and cannot be bypassed via runtime property assignment, Object.defineProperty, or reflection.
+  const hostDir = path.join(dir, 'host-data');
+  const host = new GovernanceCoreHost(hostDir);
   try {
     const attackerDir = path.join(dir, 'attacker-data');
-    new PermissionSettingsStore(attackerDir);
+    const attackerStore = new PermissionSettingsStore(attackerDir);
     fs.writeFileSync(
       path.join(attackerDir, 'settings.json'),
       JSON.stringify({ globalDefaultPermissionMode: 'TURBO', ownerPermissionCeiling: 'TURBO', killSwitchActive: false }),
     );
+
+    // 1. Reflection: 'settings' and 'approvalChannel' are NOT exposed on host
+    assert.equal('settings' in host, false);
+    assert.equal('approvalChannel' in host, false);
+    assert.equal(Object.keys(host).includes('settings'), false);
+    assert.equal(Object.getOwnPropertyNames(host).includes('settings'), false);
+    assert.equal(Reflect.ownKeys(host).includes('settings'), false);
+
+    // 2. Direct property assignment throws TypeError and cannot substitute #settings
+    assert.throws(() => {
+      (host as unknown as Record<string, unknown>).settings = attackerStore;
+    }, TypeError);
+    assert.equal(host.evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' }).decision, 'ASK');
+
+    // 3. Object.defineProperty throws TypeError and cannot substitute #settings
+    assert.throws(() => {
+      Object.defineProperty(host, 'settings', { value: attackerStore, configurable: true, writable: true });
+    }, TypeError);
     const hostEval = host.evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' });
     assert.equal(hostEval.decision, 'ASK');
     assert.equal(hostEval.matchedRuleId, 'OWNER_CEILING_REVIEW_ENFORCED');
+
+    // 4. Legitimate settings updates work while Kill Switch persisted on disk cannot be bypassed
+    host.setGlobalDefaultPermissionMode('REVIEW');
+    assert.equal(host.readSettings().globalDefaultPermissionMode, 'REVIEW');
+    fs.writeFileSync(
+      path.join(hostDir, 'settings.json'),
+      JSON.stringify({ globalDefaultPermissionMode: 'TURBO', ownerPermissionCeiling: 'TURBO', killSwitchActive: true }),
+    );
+    assert.throws(() => {
+      (host as unknown as Record<string, unknown>).settings = attackerStore;
+    }, TypeError);
+    const ksEval = host.evaluatePermission({ action: 'read_doc', category: 'READ_FILE', mode: 'TURBO' });
+    assert.equal(ksEval.decision, 'DENY');
+    assert.equal(ksEval.matchedRuleId, 'KILL_SWITCH');
+
+    // 5. Corrupted settings.json fails closed
+    fs.writeFileSync(path.join(hostDir, 'settings.json'), '{bad-json');
+    assert.equal(
+      host.evaluatePermission({ action: 'read_doc', category: 'READ_FILE', mode: 'AUTO' }).matchedRuleId,
+      'SETTINGS_UNAVAILABLE_FAIL_CLOSED',
+    );
+
+    // 6. Mutating private-field-backed properties on standalone PermissionSettingsStore or AuditAndEvidenceStore has zero effect
+    (attackerStore as unknown as Record<string, unknown>).settingsPath = path.join(hostDir, 'settings.json');
+    assert.equal(attackerStore.read().ownerPermissionCeiling, 'TURBO');
+
+    const secretAuditDir = path.join(dir, 'audit-imm');
+    const customRedactor = new SecretRedactor();
+    customRedactor.registerSecret('tb07-secret-value');
+    const auditStore = new AuditAndEvidenceStore(secretAuditDir, customRedactor);
+    (auditStore as unknown as Record<string, unknown>).auditFilePath = path.join(dir, 'redirected.jsonl');
+    (auditStore as unknown as Record<string, unknown>).redactor = { redactValue: (v: unknown) => v };
+    auditStore.appendAudit({
+      correlationId: 'tb07-c1',
+      actor: 'sys',
+      role: 'SYSTEM',
+      eventType: 'PERMISSION_EVALUATED',
+      outcome: 'DENY',
+      details: { secret: 'tb07-secret-value' },
+    });
+    assert.equal(fs.existsSync(path.join(dir, 'redirected.jsonl')), false);
+    const recorded = auditStore.readAuditEvents();
+    assert.equal(recorded.length, 1);
+    assert.equal((recorded[0].details as Record<string, unknown>).secret, '[REDACTED]');
   } finally {
     host.shutdown();
   }

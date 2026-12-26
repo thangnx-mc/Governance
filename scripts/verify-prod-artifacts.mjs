@@ -219,6 +219,13 @@ try {
 
   const host = new extractedRoot.GovernanceCoreHost(runtimeDataDir);
   try {
+    assert.equal('settings' in host, false);
+    assert.throws(() => {
+      host.settings = {};
+    }, TypeError);
+    assert.throws(() => {
+      Object.defineProperty(host, 'settings', { value: {} });
+    }, TypeError);
     const evalRes = host.evaluatePermission({
       action: 'edit_src',
       category: 'WORKSPACE_SOURCE_EDIT',

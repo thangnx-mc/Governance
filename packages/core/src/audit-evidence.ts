@@ -19,29 +19,29 @@ import type { AuditEvent, EvidenceRecord } from './types.ts';
  */
 
 export class AuditAndEvidenceStore {
-  private readonly auditFilePath: string;
-  private readonly auditLockPath: string;
-  private readonly evidenceDir: string;
-  private readonly redactor: SecretRedactor;
+  readonly #auditFilePath: string;
+  readonly #auditLockPath: string;
+  readonly #evidenceDir: string;
+  readonly #redactor: SecretRedactor;
 
   constructor(dataDir: string, redactor?: SecretRedactor) {
-    this.auditFilePath = path.join(dataDir, 'audit', 'security-audit.jsonl');
-    this.auditLockPath = `${this.auditFilePath}.lock`;
-    this.evidenceDir = path.join(dataDir, 'evidence');
-    this.redactor = redactor ?? new SecretRedactor();
-    fs.mkdirSync(path.dirname(this.auditFilePath), { recursive: true });
-    fs.mkdirSync(this.evidenceDir, { recursive: true });
+    this.#auditFilePath = path.join(dataDir, 'audit', 'security-audit.jsonl');
+    this.#auditLockPath = `${this.#auditFilePath}.lock`;
+    this.#evidenceDir = path.join(dataDir, 'evidence');
+    this.#redactor = redactor ?? new SecretRedactor();
+    fs.mkdirSync(path.dirname(this.#auditFilePath), { recursive: true });
+    fs.mkdirSync(this.#evidenceDir, { recursive: true });
   }
 
   private withAuditLock<T>(fn: () => T, options?: CrossProcessLockOptions): T {
-    return withCrossProcessLockFile(this.auditLockPath, fn, options);
+    return withCrossProcessLockFile(this.#auditLockPath, fn, options);
   }
 
   private readAndVerifyAuditUnlocked(): { valid: boolean; count: number; lastHash: string; error?: string } {
-    if (!fs.existsSync(this.auditFilePath)) {
+    if (!fs.existsSync(this.#auditFilePath)) {
       return { valid: true, count: 0, lastHash: 'GENESIS' };
     }
-    const raw = fs.readFileSync(this.auditFilePath, 'utf8');
+    const raw = fs.readFileSync(this.#auditFilePath, 'utf8');
     const lines = raw.split(/\r?\n/).filter(Boolean);
     let expectedPrev = 'GENESIS';
     for (let i = 0; i < lines.length; i++) {
@@ -85,12 +85,12 @@ export class AuditAndEvidenceStore {
         outcome: event.outcome,
         details: event.details,
       };
-      const sanitized = this.redactor.redactValue(full);
+      const sanitized = this.#redactor.redactValue(full);
       const withPrev: AuditEvent = { ...sanitized, prevHash: check.lastHash };
       const entryHash = sha256Hex(JSON.stringify(withPrev));
       const chained: AuditEvent = { ...withPrev, entryHash };
       const lineBuf = Buffer.from(JSON.stringify(chained) + '\n', 'utf8');
-      const fd = fs.openSync(this.auditFilePath, 'a');
+      const fd = fs.openSync(this.#auditFilePath, 'a');
       try {
         writeAllSync(fd, lineBuf);
         fs.fsyncSync(fd);
@@ -103,8 +103,8 @@ export class AuditAndEvidenceStore {
 
   readAuditEvents(lockOptions?: CrossProcessLockOptions): AuditEvent[] {
     return this.withAuditLock(() => {
-      if (!fs.existsSync(this.auditFilePath)) return [];
-      const lines = fs.readFileSync(this.auditFilePath, 'utf8').split(/\r?\n/).filter(Boolean);
+      if (!fs.existsSync(this.#auditFilePath)) return [];
+      const lines = fs.readFileSync(this.#auditFilePath, 'utf8').split(/\r?\n/).filter(Boolean);
       return lines.map((line) => JSON.parse(line) as AuditEvent);
     }, lockOptions);
   }
@@ -121,7 +121,7 @@ export class AuditAndEvidenceStore {
     if (!/^[A-Za-z0-9_-]+$/.test(evidenceId)) {
       throw new Error(`INVALID_EVIDENCE_ID: ${evidenceId}`);
     }
-    const outPath = path.join(this.evidenceDir, `${evidenceId}.json`);
+    const outPath = path.join(this.#evidenceDir, `${evidenceId}.json`);
     const full: EvidenceRecord = {
       evidenceId,
       producedByRole: record.producedByRole,
@@ -132,9 +132,9 @@ export class AuditAndEvidenceStore {
       integrityStatus: record.integrityStatus,
       payload: record.payload,
     };
-    const sanitized = this.redactor.redactValue(full);
+    const sanitized = this.#redactor.redactValue(full);
     const tmpPath = path.join(
-      this.evidenceDir,
+      this.#evidenceDir,
       `.${evidenceId}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
     );
     const fd = fs.openSync(tmpPath, 'wx');
@@ -165,7 +165,7 @@ export class AuditAndEvidenceStore {
     if (!/^[A-Za-z0-9_-]+$/.test(evidenceId)) {
       throw new Error(`INVALID_EVIDENCE_ID: ${evidenceId}`);
     }
-    const target = path.join(this.evidenceDir, `${evidenceId}.json`);
+    const target = path.join(this.#evidenceDir, `${evidenceId}.json`);
     if (!fs.existsSync(target)) return null;
     return JSON.parse(fs.readFileSync(target, 'utf8')) as EvidenceRecord;
   }

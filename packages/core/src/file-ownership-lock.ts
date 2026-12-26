@@ -55,8 +55,8 @@ export const defaultLivenessProbe = (storage: GovernanceStorage): LivenessProbe 
 });
 
 export class FileOwnershipLockManager {
-  private readonly storage: GovernanceStorage;
-  private readonly liveness: LivenessProbe;
+  readonly #storage: GovernanceStorage;
+  readonly #liveness: LivenessProbe;
   readonly #auditStore: AuditAndEvidenceStore | null;
   readonly #approvalChannel: OwnerApprovalChannel = new DisabledOwnerApprovalChannel();
 
@@ -65,13 +65,13 @@ export class FileOwnershipLockManager {
     liveness?: LivenessProbe,
     auditStore?: AuditAndEvidenceStore,
   ) {
-    this.storage = storage;
-    this.liveness = liveness ?? defaultLivenessProbe(storage);
+    this.#storage = storage;
+    this.#liveness = liveness ?? defaultLivenessProbe(storage);
     this.#auditStore = auditStore ?? null;
   }
 
   private normalizeWorkspaceLockPath(workspaceId: string, requestedPath: string): string {
-    const ws = this.storage.getWorkspace(workspaceId);
+    const ws = this.#storage.getWorkspace(workspaceId);
     if (!ws) {
       throw new Error(`UNKNOWN_WORKSPACE: ${workspaceId}`);
     }
@@ -102,16 +102,16 @@ export class FileOwnershipLockManager {
     const now = params.nowUtc ?? new Date().toISOString();
     const lockId = `lock_${crypto.randomUUID()}`;
 
-    this.storage.db.exec('BEGIN IMMEDIATE;');
+    this.#storage.db.exec('BEGIN IMMEDIATE;');
     try {
       const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
       if (existing) {
         if (existing.agentId === params.agentId && existing.sessionId === params.sessionId) {
-          this.storage.db.prepare(`
+          this.#storage.db.prepare(`
             UPDATE file_ownership_locks SET heartbeat_at_utc = ?, lease_ms = ?
             WHERE lock_id = ?
           `).run(now, leaseMs, existing.lockId);
-          this.storage.db.exec('COMMIT;');
+          this.#storage.db.exec('COMMIT;');
           return {
             acquired: true,
             lock: { ...existing, heartbeatAtUtc: now, leaseMs },
@@ -119,7 +119,7 @@ export class FileOwnershipLockManager {
             reason: 'REENTRANT_SAME_OWNER_RENEWED',
           };
         }
-        this.storage.db.exec('ROLLBACK;');
+        this.#storage.db.exec('ROLLBACK;');
         return {
           acquired: false,
           lock: existing,
@@ -128,7 +128,7 @@ export class FileOwnershipLockManager {
         };
       }
 
-      this.storage.db.prepare(`
+      this.#storage.db.prepare(`
         INSERT INTO file_ownership_locks (
           lock_id, workspace_id, canonical_path, agent_id, session_id,
           owner_pid, acquired_at_utc, heartbeat_at_utc, lease_ms, status, uncommitted_changes_preserved
@@ -144,7 +144,7 @@ export class FileOwnershipLockManager {
         now,
         leaseMs,
       );
-      this.storage.db.exec('COMMIT;');
+      this.#storage.db.exec('COMMIT;');
 
       return {
         acquired: true,
@@ -165,7 +165,7 @@ export class FileOwnershipLockManager {
         reason: 'LOCK_ACQUIRED',
       };
     } catch (err) {
-      try { this.storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      try { this.#storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
       throw err;
     }
   }
@@ -180,17 +180,17 @@ export class FileOwnershipLockManager {
   }): boolean {
     const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     let adminReleaseToken: { tokenId: string; expiresAtMs: number } | null = null;
-    this.storage.db.exec('BEGIN IMMEDIATE;');
+    this.#storage.db.exec('BEGIN IMMEDIATE;');
     try {
       const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
       if (!existing) {
-        this.storage.db.exec('COMMIT;');
+        this.#storage.db.exec('COMMIT;');
         return false;
       }
       const sameOwner = existing.agentId === params.agentId && existing.sessionId === params.sessionId;
       if (!sameOwner) {
         if (!params.ownerAuthToken) {
-          this.storage.db.exec('ROLLBACK;');
+          this.#storage.db.exec('ROLLBACK;');
           throw new Error(`LOCK_RELEASE_FORBIDDEN: active lock owned by ${existing.agentId}/${existing.sessionId}`);
         }
         const approvalChannel = this.#approvalChannel;
@@ -216,8 +216,8 @@ export class FileOwnershipLockManager {
         }
         adminReleaseToken = { tokenId: params.ownerAuthToken.tokenId, expiresAtMs };
       }
-      this.storage.db.prepare(`UPDATE file_ownership_locks SET status = 'RELEASED' WHERE lock_id = ?`).run(existing.lockId);
-      this.storage.db.exec('COMMIT;');
+      this.#storage.db.prepare(`UPDATE file_ownership_locks SET status = 'RELEASED' WHERE lock_id = ?`).run(existing.lockId);
+      this.#storage.db.exec('COMMIT;');
       if (adminReleaseToken) {
         const approvalChannel = this.#approvalChannel;
         approvalChannel.consume(adminReleaseToken.tokenId, adminReleaseToken.expiresAtMs, params.nowMs);
@@ -233,7 +233,7 @@ export class FileOwnershipLockManager {
       }
       return true;
     } catch (err) {
-      try { this.storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      try { this.#storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
       throw err;
     }
   }
@@ -245,18 +245,18 @@ export class FileOwnershipLockManager {
   }): { recovered: boolean; reason: string; uncommittedChangesPreserved: boolean } {
     const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     const nowMs = params.nowMs ?? Date.now();
-    this.storage.db.exec('BEGIN IMMEDIATE;');
+    this.#storage.db.exec('BEGIN IMMEDIATE;');
     try {
       const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
       if (!existing) {
-        this.storage.db.exec('COMMIT;');
+        this.#storage.db.exec('COMMIT;');
         return { recovered: false, reason: 'NO_ACTIVE_LOCK', uncommittedChangesPreserved: true };
       }
 
       const heartbeatMs = Date.parse(existing.heartbeatAtUtc);
       const leaseExpired = nowMs - heartbeatMs > existing.leaseMs;
       if (!leaseExpired) {
-        this.storage.db.exec('ROLLBACK;');
+        this.#storage.db.exec('ROLLBACK;');
         return {
           recovered: false,
           reason: 'LEASE_NOT_EXPIRED',
@@ -264,13 +264,13 @@ export class FileOwnershipLockManager {
         };
       }
 
-      const procState = this.liveness.getProcessLiveness(existing.ownerPid);
-      const sessState = this.liveness.getSessionLiveness(existing.sessionId);
+      const procState = this.#liveness.getProcessLiveness(existing.ownerPid);
+      const sessState = this.#liveness.getSessionLiveness(existing.sessionId);
 
       // Never use timeout alone; never recover while owner process is ALIVE (even if session is TERMINAL).
       let recoverReason: string | null = null;
       if (procState === 'ALIVE') {
-        this.storage.db.exec('ROLLBACK;');
+        this.#storage.db.exec('ROLLBACK;');
         const reason =
           sessState === 'TERMINAL'
             ? 'OWNER_PROCESS_STILL_ALIVE_DESPITE_TERMINAL_SESSION'
@@ -285,7 +285,7 @@ export class FileOwnershipLockManager {
       } else if (existing.ownerPid === null && sessState === 'TERMINAL') {
         recoverReason = 'SESSION_TERMINAL_NO_PID_CORROBORATED';
       } else {
-        this.storage.db.exec('ROLLBACK;');
+        this.#storage.db.exec('ROLLBACK;');
         return {
           recovered: false,
           reason: 'UNKNOWN_LIVENESS_FAIL_CLOSED',
@@ -293,12 +293,12 @@ export class FileOwnershipLockManager {
         };
       }
 
-      this.storage.db.prepare(`
+      this.#storage.db.prepare(`
         UPDATE file_ownership_locks
         SET status = 'RECOVERED_STALE', uncommitted_changes_preserved = 1
         WHERE lock_id = ?
       `).run(existing.lockId);
-      this.storage.db.exec('COMMIT;');
+      this.#storage.db.exec('COMMIT;');
 
       return {
         recovered: true,
@@ -306,13 +306,13 @@ export class FileOwnershipLockManager {
         uncommittedChangesPreserved: true,
       };
     } catch (err) {
-      try { this.storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      try { this.#storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
       throw err;
     }
   }
 
   private getActiveLockRow(workspaceId: string, canonicalPath: string): FileOwnershipLock | null {
-    const row = this.storage.db.prepare(`
+    const row = this.#storage.db.prepare(`
       SELECT * FROM file_ownership_locks
       WHERE workspace_id = ? AND canonical_path = ? AND status = 'ACTIVE'
     `).get(workspaceId, canonicalPath) as Record<string, unknown> | undefined;

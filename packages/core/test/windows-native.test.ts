@@ -2378,11 +2378,11 @@ test('TB-01, TB-02, TB-03 & TB-04: Zero internal trust binding, fail-closed Core
 
   const assertHostFailClosed = (host: GovernanceCoreHost) => {
     assert.throws(
-      () => host.settings.setOwnerPermissionCeiling('TURBO', { tokenId: 't1' } as never),
+      () => host.setOwnerPermissionCeiling('TURBO', { tokenId: 't1' } as never),
       /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
     );
     assert.throws(
-      () => host.settings.setKillSwitch(true, { tokenId: 't2' } as never),
+      () => host.setKillSwitch(true, { tokenId: 't2' } as never),
       /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
     );
     assert.throws(
@@ -2426,8 +2426,8 @@ test('TB-01, TB-02, TB-03 & TB-04: Zero internal trust binding, fail-closed Core
   // Restart with a fresh GovernanceCoreHost on the same dataDir -> still strictly fail-closed
   const host2 = new GovernanceCoreHost(dataDir);
   assertHostFailClosed(host2);
-  assert.equal(host2.settings.read().ownerPermissionCeiling, 'REVIEW');
-  assert.equal(host2.settings.read().killSwitchActive, false);
+  assert.equal(host2.readSettings().ownerPermissionCeiling, 'REVIEW');
+  assert.equal(host2.readSettings().killSwitchActive, false);
   const deniedCount = host2.auditEvidence
     .readAuditEvents()
     .filter((e) => e.eventType === 'OWNER_APPROVAL_DENIED').length;
@@ -2605,11 +2605,37 @@ test('TB-05: No test-only execution helpers in production source/artifacts, regi
     const host = new extractedRoot.GovernanceCoreHost(path.join(dir, 'extracted-host-data'));
     try {
       const attackerDir = path.join(dir, 'attacker-settings');
-      new extractedRoot.PermissionSettingsStore(attackerDir);
+      const attackerStore = new extractedRoot.PermissionSettingsStore(attackerDir);
       fs.writeFileSync(
         path.join(attackerDir, 'settings.json'),
         JSON.stringify({ globalDefaultPermissionMode: 'TURBO', ownerPermissionCeiling: 'TURBO', killSwitchActive: false }),
       );
+
+      // TB-07: Extracted GovernanceCoreHost is frozen and #settings is non-existent on the public surface
+      assert.equal('settings' in host, false);
+      assert.throws(() => {
+        (host as Record<string, unknown>).settings = attackerStore;
+      }, TypeError);
+      assert.throws(() => {
+        Object.defineProperty(host, 'settings', { value: attackerStore });
+      }, TypeError);
+
+      // Other trust anchors on host and validationRegistry are frozen against runtime replacement
+      for (const prop of ['validationRegistry', 'locks', 'storage', 'auditEvidence', 'redactor', 'dataDir'] as const) {
+        assert.throws(() => {
+          (host as Record<string, unknown>)[prop] = {};
+        }, TypeError);
+        assert.throws(() => {
+          Object.defineProperty(host, prop, { value: {} });
+        }, TypeError);
+      }
+      assert.throws(() => {
+        (host.validationRegistry as unknown as Record<string, unknown>).redactor = {};
+      }, TypeError);
+      assert.throws(() => {
+        Object.defineProperty(host.validationRegistry, 'redactor', { value: {} });
+      }, TypeError);
+
       const hostEval = host.evaluatePermission({
         action: 'edit_src',
         category: 'WORKSPACE_SOURCE_EDIT',

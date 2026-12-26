@@ -60,29 +60,29 @@ export interface GlobalSettings {
 }
 
 export class PermissionSettingsStore {
-  private readonly settingsPath: string;
-  private readonly settingsLockPath: string;
+  readonly #settingsPath: string;
+  readonly #settingsLockPath: string;
   readonly #auditStore: AuditAndEvidenceStore | null;
   readonly #approvalChannel: OwnerApprovalChannel = new DisabledOwnerApprovalChannel();
 
   constructor(dataDir: string, auditStore?: AuditAndEvidenceStore) {
-    this.settingsPath = path.join(dataDir, 'settings.json');
-    this.settingsLockPath = `${this.settingsPath}.lock`;
+    this.#settingsPath = path.join(dataDir, 'settings.json');
+    this.#settingsLockPath = `${this.#settingsPath}.lock`;
     this.#auditStore = auditStore ?? null;
     fs.mkdirSync(dataDir, { recursive: true });
-    if (!fs.existsSync(this.settingsPath)) {
+    if (!fs.existsSync(this.#settingsPath)) {
       // Conservative fail-closed Owner ceiling ('REVIEW') until Owner explicitly sets ceiling (OD-P0-CEILING-DEFAULT)
       const initial: GlobalSettings = {
         globalDefaultPermissionMode: 'AUTO',
         ownerPermissionCeiling: 'REVIEW',
         killSwitchActive: false,
       };
-      writeFileAtomic(this.settingsPath, JSON.stringify(initial, null, 2));
+      writeFileAtomic(this.#settingsPath, JSON.stringify(initial, null, 2));
     }
   }
 
   read(): GlobalSettings {
-    const parsed = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) as Partial<GlobalSettings> | null;
+    const parsed = JSON.parse(fs.readFileSync(this.#settingsPath, 'utf8')) as Partial<GlobalSettings> | null;
     if (
       !parsed ||
       typeof parsed !== 'object' ||
@@ -103,10 +103,10 @@ export class PermissionSettingsStore {
     if (!isValidPermissionMode(mode)) {
       throw new Error(`INVALID_PERMISSION_MODE: ${String(mode)}`);
     }
-    return withCrossProcessLockFile(this.settingsLockPath, () => {
+    return withCrossProcessLockFile(this.#settingsLockPath, () => {
       const current = this.read();
       const updated: GlobalSettings = { ...current, globalDefaultPermissionMode: mode };
-      writeFileAtomic(this.settingsPath, JSON.stringify(updated, null, 2));
+      writeFileAtomic(this.#settingsPath, JSON.stringify(updated, null, 2));
       return updated;
     });
   }
@@ -142,10 +142,10 @@ export class PermissionSettingsStore {
       throw err;
     }
 
-    return withCrossProcessLockFile(this.settingsLockPath, () => {
+    return withCrossProcessLockFile(this.#settingsLockPath, () => {
       const current = this.read();
       const updated: GlobalSettings = { ...current, ownerPermissionCeiling: mode };
-      writeFileAtomic(this.settingsPath, JSON.stringify(updated, null, 2));
+      writeFileAtomic(this.#settingsPath, JSON.stringify(updated, null, 2));
       approvalChannel.consume(authToken.tokenId, expiresAtMs, options?.nowMs);
       this.#auditStore?.appendAudit({
         correlationId: `ceiling_${mode}`,
@@ -191,10 +191,10 @@ export class PermissionSettingsStore {
       throw err;
     }
 
-    return withCrossProcessLockFile(this.settingsLockPath, () => {
+    return withCrossProcessLockFile(this.#settingsLockPath, () => {
       const current = this.read();
       const updated: GlobalSettings = { ...current, killSwitchActive: active };
-      writeFileAtomic(this.settingsPath, JSON.stringify(updated, null, 2));
+      writeFileAtomic(this.#settingsPath, JSON.stringify(updated, null, 2));
       approvalChannel.consume(authToken.tokenId, expiresAtMs, options?.nowMs);
       this.#auditStore?.appendAudit({
         correlationId: `kill_switch_${String(active)}`,

@@ -8,7 +8,6 @@ import {
   FileOwnershipLockManager,
   GovernanceCoreHost,
   defaultLivenessProbe,
-  resetSessionToGlobalDefault,
   type ProcessLivenessState,
   type SessionLivenessState,
 } from '../src/index.ts';
@@ -78,7 +77,7 @@ test('Two-level permission persistence: Global Default AUTO + independent Per-Ch
   const dataDir = path.join(dir, 'data');
 
   const host = new GovernanceCoreHost(dataDir);
-  assert.equal(host.settings.read().globalDefaultPermissionMode, 'AUTO');
+  assert.equal(host.readSettings().globalDefaultPermissionMode, 'AUTO');
 
   host.storage.registerWorkspace({
     workspaceId: 'ws-1',
@@ -91,7 +90,7 @@ test('Two-level permission persistence: Global Default AUTO + independent Per-Ch
     createdAtUtc: '2026-12-25T00:00:00.000Z',
   });
 
-  const globalAtCreate = host.settings.read().globalDefaultPermissionMode;
+  const globalAtCreate = host.readSettings().globalDefaultPermissionMode;
   host.storage.createSession({
     sessionId: 'chat-A',
     workspaceId: 'ws-1',
@@ -133,12 +132,12 @@ test('Two-level permission persistence: Global Default AUTO + independent Per-Ch
   assert.equal(host.storage.getSession('chat-B')?.permissionMode, 'AUTO');
 
   // Change Global Default to REVIEW; existing Chat A & Chat B must NOT change
-  host.settings.setGlobalDefaultPermissionMode('REVIEW');
+  host.setGlobalDefaultPermissionMode('REVIEW');
   assert.equal(host.storage.getSession('chat-A')?.permissionMode, 'TURBO');
   assert.equal(host.storage.getSession('chat-B')?.permissionMode, 'AUTO');
 
   // New Chat C inherits REVIEW; persists across restart
-  const newGlobal = host.settings.read().globalDefaultPermissionMode;
+  const newGlobal = host.readSettings().globalDefaultPermissionMode;
   host.storage.createSession({
     sessionId: 'chat-C',
     workspaceId: 'ws-1',
@@ -164,7 +163,7 @@ test('Two-level permission persistence: Global Default AUTO + independent Per-Ch
   assert.equal(restarted.storage.getSession('chat-C')?.permissionMode, 'REVIEW');
 
   // Reset Chat A back to Global Default (REVIEW)
-  const reset = resetSessionToGlobalDefault(restarted.storage, restarted.settings, 'chat-A');
+  const reset = restarted.resetSessionToGlobalDefault('chat-A');
   assert.equal(reset.permissionMode, 'REVIEW');
   assert.equal(reset.permissionModeSource, 'INHERITED_DEFAULT');
   restarted.shutdown();

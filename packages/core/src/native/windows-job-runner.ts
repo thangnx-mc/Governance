@@ -117,6 +117,7 @@ export class ValidationProfileRegistry {
     }
     this.redactor = redactor ?? new SecretRedactor();
     this.#auditStore = auditStore ?? null;
+    Object.freeze(this);
   }
 
   registerApprovedManifest(
