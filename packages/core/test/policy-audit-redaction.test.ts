@@ -153,16 +153,22 @@ test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-
       'SETTINGS_UNAVAILABLE_FAIL_CLOSED',
     );
 
-    // 6. Mutating private-field-backed properties on standalone PermissionSettingsStore or AuditAndEvidenceStore has zero effect
-    (attackerStore as unknown as Record<string, unknown>).settingsPath = path.join(hostDir, 'settings.json');
+    // 6. Standalone PermissionSettingsStore and AuditAndEvidenceStore are frozen & #private-backed
+    assert.throws(() => {
+      (attackerStore as unknown as Record<string, unknown>).settingsPath = path.join(hostDir, 'settings.json');
+    }, TypeError);
     assert.equal(attackerStore.read().ownerPermissionCeiling, 'TURBO');
 
     const secretAuditDir = path.join(dir, 'audit-imm');
     const customRedactor = new SecretRedactor();
     customRedactor.registerSecret('tb07-secret-value');
     const auditStore = new AuditAndEvidenceStore(secretAuditDir, customRedactor);
-    (auditStore as unknown as Record<string, unknown>).auditFilePath = path.join(dir, 'redirected.jsonl');
-    (auditStore as unknown as Record<string, unknown>).redactor = { redactValue: (v: unknown) => v };
+    assert.throws(() => {
+      (auditStore as unknown as Record<string, unknown>).auditFilePath = path.join(dir, 'redirected.jsonl');
+    }, TypeError);
+    assert.throws(() => {
+      (auditStore as unknown as Record<string, unknown>).redactor = { redactValue: (v: unknown) => v };
+    }, TypeError);
     auditStore.appendAudit({
       correlationId: 'tb07-c1',
       actor: 'sys',
@@ -175,6 +181,81 @@ test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-
     const recorded = auditStore.readAuditEvents();
     assert.equal(recorded.length, 1);
     assert.equal((recorded[0].details as Record<string, unknown>).secret, '[REDACTED]');
+
+    // 7. TB-08: Public service facades on GovernanceCoreHost are frozen, separate from #private instances,
+    // and mutating/redefining any facade method or nested object cannot affect internal host operations.
+    assert.equal(host.auditEvidence instanceof AuditAndEvidenceStore, false);
+    assert.equal(host.redactor instanceof SecretRedactor, false);
+    assert.equal('db' in host.storage, false);
+    assert.equal('close' in host.storage, false);
+    assert.equal('redactor' in host.validationRegistry, false);
+
+    for (const [facadeName, facadeObj, methodName] of [
+      ['auditEvidence', host.auditEvidence, 'appendAudit'],
+      ['auditEvidence', host.auditEvidence, 'writeEvidence'],
+      ['storage', host.storage, 'registerWorkspace'],
+      ['storage', host.storage, 'getWorkspace'],
+      ['locks', host.locks, 'release'],
+      ['locks', host.locks, 'acquire'],
+      ['redactor', host.redactor, 'redactString'],
+      ['redactor', host.redactor, 'redactValue'],
+      ['validationRegistry', host.validationRegistry, 'registerApprovedManifest'],
+      ['validationRegistry', host.validationRegistry, 'resolveAndVerify'],
+    ] as const) {
+      assert.throws(() => {
+        (facadeObj as unknown as Record<string, unknown>)[methodName] = () => 'HIJACKED';
+      }, TypeError, `Expected direct assignment on host.${facadeName}.${methodName} to throw`);
+      assert.throws(() => {
+        Object.defineProperty(facadeObj, methodName, { value: () => 'HIJACKED' });
+      }, TypeError, `Expected Object.defineProperty on host.${facadeName}.${methodName} to throw`);
+    }
+
+    // Internal host audit + redaction still work using trusted #auditEvidence and #redactor after attacks
+    const countBefore = host.auditEvidence.readAuditEvents().length;
+    host.redactor.registerSecret('tb08-host-secret-xyz');
+    assert.throws(
+      () => host.setOwnerPermissionCeiling('TURBO', { tokenId: 'tb08-atk', targetId: 'tb08-host-secret-xyz' } as never),
+      /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+    );
+    const eventsAfter = host.auditEvidence.readAuditEvents();
+    assert.equal(eventsAfter.length, countBefore + 1);
+    assert.equal(eventsAfter[eventsAfter.length - 1].eventType, 'OWNER_APPROVAL_DENIED');
+    assert.equal(host.redactor.redactString('leak tb08-host-secret-xyz'), 'leak [REDACTED_SECRET]');
+
+    // Standalone SecretRedactor #registeredSecrets is private & frozen
+    assert.equal('registeredSecrets' in customRedactor, false);
+    assert.throws(() => {
+      (customRedactor as unknown as Record<string, unknown>).redactString = (s: string) => s;
+    }, TypeError);
+
+    // Legitimate host workspace + lock + audit operations still function cleanly
+    const wsRoot = path.join(dir, 'tb08-repo');
+    fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
+    host.storage.registerWorkspace({
+      workspaceId: 'ws-tb08',
+      name: 'TB08Repo',
+      canonicalRootPath: wsRoot,
+      allowedReadRoots: ['.'],
+      allowedDocRoots: ['docs'],
+      defaultWorktreeRoot: path.join(dir, 'worktrees'),
+      activePolicyProfileId: 'default',
+      createdAtUtc: '2026-12-27T00:00:00.000Z',
+    });
+    const acq = host.locks.acquire({
+      workspaceId: 'ws-tb08',
+      canonicalPath: 'src/a.ts',
+      agentId: 'agent-1',
+      sessionId: 'sess-1',
+      ownerPid: process.pid,
+    });
+    assert.equal(acq.acquired, true);
+    assert.throws(
+      () => host.locks.release({ workspaceId: 'ws-tb08', canonicalPath: 'src/a.ts', agentId: 'atk', sessionId: 's2', ownerAuthToken: { tokenId: 'x' } as never }),
+      /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+    );
+    assert.equal(host.locks.release({ workspaceId: 'ws-tb08', canonicalPath: 'src/a.ts', agentId: 'agent-1', sessionId: 'sess-1' }), true);
+    assert.equal(host.auditEvidence.verifyAuditChain().valid, true);
+    assert.throws(() => host.runValidationProfile('missing'), /UNKNOWN_VALIDATION_PROFILE/);
   } finally {
     host.shutdown();
   }

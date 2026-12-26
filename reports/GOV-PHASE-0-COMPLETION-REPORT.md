@@ -1,11 +1,11 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `14` / `GOV-PHASE-0-INTERNAL-TRUST-BOUNDARY-AND-OWNER-CHANNEL-CLOSURE-01` / `GOV-PHASE-0-TEST-HOOK-EXECUTION-BYPASS-AND-PRODUCTION-SURFACE-AUDIT-01` / `GOV-PHASE-0-PACKED-ARTIFACT-VERIFICATION-AND-POLICY-STORE-TRUST-AUDIT-01` / `GOV-PHASE-0-HOST-SETTINGS-STORE-RUNTIME-IMMUTABILITY-AND-TRUST-ANCHOR-AUDIT-01`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `14` / `GOV-PHASE-0-INTERNAL-TRUST-BOUNDARY-AND-OWNER-CHANNEL-CLOSURE-01` / `GOV-PHASE-0-TEST-HOOK-EXECUTION-BYPASS-AND-PRODUCTION-SURFACE-AUDIT-01` / `GOV-PHASE-0-PACKED-ARTIFACT-VERIFICATION-AND-POLICY-STORE-TRUST-AUDIT-01` / `GOV-PHASE-0-HOST-SETTINGS-STORE-RUNTIME-IMMUTABILITY-AND-TRUST-ANCHOR-AUDIT-01` / `GOV-PHASE-0-PUBLIC-SERVICE-REFERENCE-MUTABILITY-AND-INTERNAL-TRUST-BOUNDARY-REMEDIATION-01`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**Latest Baseline SHA (`TB-07`):** `d184a0c82dc545d5686da7421ec672f3f44c5dd9`  
-**Status:** `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` *(Phase 0 only; Phase 1 not started)*  
+**Latest Baseline SHA (`TB-08`):** `be26caa3880f68cbf159599677be4a92b819ab06`  
+**Status:** `TB-08 REMEDIATION COMPLETE — PENDING INDEPENDENT CHATGPT WEB REVIEW AND OWNER ACCEPTANCE` *(Phase 0 only; Phase 1 not started)*  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -194,22 +194,22 @@
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
 2. **`typecheck:prod`** (`npm.cmd run typecheck:prod`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
 3. **`verify-prod-artifacts`** (`npm.cmd run verify-prod-artifacts`): **`PASS`** (`EXIT_CODE=0`, `tarball=governance-0.1.0-phase0.tgz extractedFiles=16 srcModules=14 forbiddenSymbols=0 cleanup=OK PASS`).
-4. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1225.3172ms`).
-5. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`12/12 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `383750.8371ms`).
-6. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=523 broken=0 phaseSpecs=7 missingSections=0`).
+4. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1320.3677ms`).
+5. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`12/12 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `389099.7004ms`).
+6. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=553 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
-## 17. Post-Remediation Trust-Boundary & Production-Surface Closure (`TB-01`–`TB-07`)
+## 17. Post-Remediation Trust-Boundary & Production-Surface Closure (`TB-01`–`TB-08`)
 
-- [GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md](GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md) — `TB-01`–`TB-07` findings, root causes, self-computed hash vs. Owner approval, production process-execution inventory, artifact exclusion verification, runtime trust-anchor immutability, and `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` status.
+- [GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md](GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md) — `TB-01`–`TB-08` findings, root causes, self-computed hash vs. Owner approval, production process-execution inventory, artifact exclusion verification, runtime trust-anchor immutability, frozen narrow facades, and `TB-08 REMEDIATION COMPLETE — PENDING INDEPENDENT CHATGPT WEB REVIEW AND OWNER ACCEPTANCE` status.
 - [GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md](GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md) — Complete removal of `owner-authority.internal.ts`, hard-wired `DisabledOwnerApprovalChannel` in Phase 0, and `FutureOwnerChannelIntegrationContract`.
 - [GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md](GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md) — Protected `setOwnerPermissionCeiling` / `setKillSwitch` (fail-closed in Phase 0), module-private `evaluatePermission`, and `instanceof PermissionSettingsStore` enforcement.
 - [GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md](GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md) — Pure non-evicting `OwnerTokenReplayGuard` and monotonic clock rollback guard.
 - [GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md](GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md) — Updated traceability matrix.
 - [GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md](GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md) — Updated security invariant matrix.
 - [verify-prod-artifacts.mjs](../scripts/verify-prod-artifacts.mjs) & [tsconfig.prod.json](../tsconfig.prod.json) — Real packed `.tgz` extraction into temporary directory outside repository (`extractedFiles=16 srcModules=14 forbiddenSymbols=0 cleanup=OK PASS`) and extracted-module runtime surface verification.
-- `GovernanceCoreHost.evaluatePermission()` & `#settings` ([core-host.ts](../packages/core/src/core-host.ts)) — Host-bound policy evaluation reading strictly from ECMAScript private `#settings` in `#dataDir` with `Object.freeze(this)` and `#private` subcomponent trust anchors (`TB-06` & `TB-07`).
+- `GovernanceCoreHost` frozen narrow facades & `#private` service isolation ([core-host.ts](../packages/core/src/core-host.ts), [redaction.ts](../packages/core/src/redaction.ts), [storage.ts](../packages/core/src/storage.ts), [audit-evidence.ts](../packages/core/src/audit-evidence.ts), [file-ownership-lock.ts](../packages/core/src/file-ownership-lock.ts)) — Public `host.*` references are separate `Object.freeze()` facades without `storage.db`/`close`/`validationRegistry.redactor`, while `#settings` and internal services remain exclusively in `#private` fields (`TB-06`, `TB-07`, & `TB-08`).
 
 ---
 

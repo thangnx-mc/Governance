@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import {
   FileOwnershipLockManager,
   GovernanceCoreHost,
+  GovernanceStorage,
   defaultLivenessProbe,
   type ProcessLivenessState,
   type SessionLivenessState,
@@ -173,9 +174,9 @@ test('ODD-05 File Ownership Lock: atomic, active-owner protected, non-timeout-al
   const dir = createIsolatedTestDir(t, 'file-lock');
   const wsRoot = path.join(dir, 'repo');
   fs.mkdirSync(wsRoot, { recursive: true });
-  const host = new GovernanceCoreHost(path.join(dir, 'data'));
+  const storage = new GovernanceStorage(path.join(dir, 'data', 'governance.db'));
 
-  host.storage.registerWorkspace({
+  storage.registerWorkspace({
     workspaceId: 'ws-1',
     name: 'TestRepo',
     canonicalRootPath: wsRoot,
@@ -188,7 +189,7 @@ test('ODD-05 File Ownership Lock: atomic, active-owner protected, non-timeout-al
 
   let procState: ProcessLivenessState = 'ALIVE';
   let sessState: SessionLivenessState = 'ACTIVE';
-  const lockMgr = new FileOwnershipLockManager(host.storage, {
+  const lockMgr = new FileOwnershipLockManager(storage, {
     getProcessLiveness: () => procState,
     getSessionLiveness: () => sessState,
   });
@@ -241,16 +242,16 @@ test('ODD-05 File Ownership Lock: atomic, active-owner protected, non-timeout-al
   assert.equal(crashed.recovered, true);
   assert.equal(crashed.uncommittedChangesPreserved, true);
 
-  host.shutdown();
+  storage.close();
 });
 
 test('ODD-05 File Ownership Lock: P1.1 safe stale-lock recovery matrix (missing session, live/dead PID, unknown liveness)', (t) => {
   const dir = createIsolatedTestDir(t, 'lock-liveness-matrix');
   const wsRoot = path.join(dir, 'repo');
   fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
-  const host = new GovernanceCoreHost(path.join(dir, 'data'));
+  const storage = new GovernanceStorage(path.join(dir, 'data', 'governance.db'));
 
-  host.storage.registerWorkspace({
+  storage.registerWorkspace({
     workspaceId: 'ws-1',
     name: 'TestRepo',
     canonicalRootPath: wsRoot,
@@ -262,7 +263,7 @@ test('ODD-05 File Ownership Lock: P1.1 safe stale-lock recovery matrix (missing 
   });
 
   // Verify defaultLivenessProbe returns UNKNOWN (never TERMINAL) for a missing session
-  const probe = defaultLivenessProbe(host.storage);
+  const probe = defaultLivenessProbe(storage);
   assert.equal(probe.getSessionLiveness('non-existent-session'), 'UNKNOWN');
   assert.equal(probe.getProcessLiveness(null), 'UNKNOWN');
 
@@ -274,7 +275,7 @@ test('ODD-05 File Ownership Lock: P1.1 safe stale-lock recovery matrix (missing 
     expectRecovered: boolean,
     expectedReasonPattern: RegExp,
   ) => {
-    const mgr = new FileOwnershipLockManager(host.storage, {
+    const mgr = new FileOwnershipLockManager(storage, {
       getProcessLiveness: () => procState,
       getSessionLiveness: () => sessState,
     });
@@ -306,7 +307,7 @@ test('ODD-05 File Ownership Lock: P1.1 safe stale-lock recovery matrix (missing 
   // 3. Terminal session (TERMINAL) + live PID (ALIVE) -> MUST fail closed (live writer still exists!)
   testCase('c3.ts', 'ALIVE', 'TERMINAL', false, /OWNER_PROCESS_STILL_ALIVE_DESPITE_TERMINAL_SESSION/);
   // 3b. Terminal session (TERMINAL) + UNKNOWN liveness with no PID -> recovered (terminal session corroborated)
-  const mgr3b = new FileOwnershipLockManager(host.storage, {
+  const mgr3b = new FileOwnershipLockManager(storage, {
     getProcessLiveness: () => 'UNKNOWN',
     getSessionLiveness: () => 'TERMINAL',
   });
@@ -332,7 +333,7 @@ test('ODD-05 File Ownership Lock: P1.1 safe stale-lock recovery matrix (missing 
   testCase('c5a.ts', 'UNKNOWN', 'UNKNOWN', false, /UNKNOWN_LIVENESS_FAIL_CLOSED/);
   testCase('c5b.ts', 'UNKNOWN', 'ACTIVE', false, /UNKNOWN_LIVENESS_FAIL_CLOSED/);
 
-  host.shutdown();
+  storage.close();
 });
 
 test('ODD-05 File Ownership Lock: canonical path identity rejects escapes and prevents case/separator duplicates', (t) => {
@@ -342,8 +343,8 @@ test('ODD-05 File Ownership Lock: canonical path identity rejects escapes and pr
   fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
   fs.mkdirSync(outside, { recursive: true });
 
-  const host = new GovernanceCoreHost(path.join(dir, 'data'));
-  host.storage.registerWorkspace({
+  const storage = new GovernanceStorage(path.join(dir, 'data', 'governance.db'));
+  storage.registerWorkspace({
     workspaceId: 'ws-1',
     name: 'TestRepo',
     canonicalRootPath: wsRoot,
@@ -354,7 +355,7 @@ test('ODD-05 File Ownership Lock: canonical path identity rejects escapes and pr
     createdAtUtc: '2026-12-25T00:00:00.000Z',
   });
 
-  const lockMgr = new FileOwnershipLockManager(host.storage);
+  const lockMgr = new FileOwnershipLockManager(storage);
 
   // Outside-workspace, traversal, protected, and unknown-workspace paths are rejected
   assert.throws(() => lockMgr.acquire({
@@ -416,8 +417,7 @@ test('ODD-05 File Ownership Lock: canonical path identity rejects escapes and pr
     sessionId: 'sess-1',
   });
   assert.equal(released, true);
-
-  host.shutdown();
+  storage.close();
 });
 
 test('ODD-05 File Ownership Lock: true multi-process concurrent SQLite WAL race yields single owner', async (t) => {

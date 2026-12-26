@@ -14,17 +14,21 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
 ];
 
 export class SecretRedactor {
-  private readonly registeredSecrets = new Set<string>();
+  readonly #registeredSecrets = new Set<string>();
+
+  constructor() {
+    Object.freeze(this);
+  }
 
   registerSecret(secret: string): void {
     if (secret && secret.length >= 6) {
-      this.registeredSecrets.add(secret);
+      this.#registeredSecrets.add(secret);
     }
   }
 
   redactString(input: string): string {
     let out = input;
-    const sortedSecrets = [...this.registeredSecrets].sort((a, b) => b.length - a.length);
+    const sortedSecrets = [...this.#registeredSecrets].sort((a, b) => b.length - a.length);
     for (const secret of sortedSecrets) {
       if (out.includes(secret)) {
         out = out.split(secret).join('[REDACTED_SECRET]');

@@ -79,6 +79,7 @@ export class PermissionSettingsStore {
       };
       writeFileAtomic(this.#settingsPath, JSON.stringify(initial, null, 2));
     }
+    Object.freeze(this);
   }
 
   read(): GlobalSettings {

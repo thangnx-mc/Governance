@@ -31,6 +31,7 @@ export class AuditAndEvidenceStore {
     this.#redactor = redactor ?? new SecretRedactor();
     fs.mkdirSync(path.dirname(this.#auditFilePath), { recursive: true });
     fs.mkdirSync(this.#evidenceDir, { recursive: true });
+    Object.freeze(this);
   }
 
   private withAuditLock<T>(fn: () => T, options?: CrossProcessLockOptions): T {

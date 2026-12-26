@@ -10,6 +10,7 @@ import {
   AuditAndEvidenceStore,
   FileOwnershipLockManager,
   GovernanceCoreHost,
+  GovernanceStorage,
   OwnerTokenReplayGuard,
   PermissionSettingsStore,
   SecretRedactor,
@@ -2440,10 +2441,10 @@ test('TB-01, TB-02, TB-03 & TB-04: Zero internal trust binding, fail-closed Core
     () => standaloneSettings.setOwnerPermissionCeiling('AUTO', { tokenId: 's1' } as never),
     /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
   );
-  const standaloneLocksHost = new GovernanceCoreHost(path.join(dir, 'standalone-locks'));
-  const standaloneLocks = new FileOwnershipLockManager(standaloneLocksHost.storage);
+  const standaloneStorage = new GovernanceStorage(path.join(dir, 'standalone-locks', 'governance.db'));
+  const standaloneLocks = new FileOwnershipLockManager(standaloneStorage);
   assert.throws(() => standaloneLocks.release({ workspaceId: 'missing', canonicalPath: 'a.ts', agentId: 'a', sessionId: 's' }), /UNKNOWN_WORKSPACE/);
-  standaloneLocksHost.shutdown();
+  standaloneStorage.close();
 
   // 6. TB-03: OwnerTokenReplayGuard non-evicting replay protection & monotonic clock
   const guardAudit = new AuditAndEvidenceStore(path.join(dir, 'guard-audit'));
@@ -2620,7 +2621,7 @@ test('TB-05: No test-only execution helpers in production source/artifacts, regi
         Object.defineProperty(host, 'settings', { value: attackerStore });
       }, TypeError);
 
-      // Other trust anchors on host and validationRegistry are frozen against runtime replacement
+      // Other trust anchors on host are frozen against runtime replacement
       for (const prop of ['validationRegistry', 'locks', 'storage', 'auditEvidence', 'redactor', 'dataDir'] as const) {
         assert.throws(() => {
           (host as Record<string, unknown>)[prop] = {};
@@ -2629,12 +2630,40 @@ test('TB-05: No test-only execution helpers in production source/artifacts, regi
           Object.defineProperty(host, prop, { value: {} });
         }, TypeError);
       }
-      assert.throws(() => {
-        (host.validationRegistry as unknown as Record<string, unknown>).redactor = {};
-      }, TypeError);
-      assert.throws(() => {
-        Object.defineProperty(host.validationRegistry, 'redactor', { value: {} });
-      }, TypeError);
+
+      // TB-08: Extracted host public service references are frozen narrow facades, NOT raw internal instances
+      assert.equal(host.storage instanceof extractedRoot.GovernanceStorage, false);
+      assert.equal(host.auditEvidence instanceof extractedRoot.AuditAndEvidenceStore, false);
+      assert.equal(host.locks instanceof extractedRoot.FileOwnershipLockManager, false);
+      assert.equal(host.redactor instanceof extractedRoot.SecretRedactor, false);
+      assert.equal(host.validationRegistry instanceof extractedRoot.ValidationProfileRegistry, false);
+      assert.equal('db' in host.storage, false);
+      assert.equal('close' in host.storage, false);
+      assert.equal('redactor' in host.validationRegistry, false);
+
+      for (const [obj, method] of [
+        [host.auditEvidence, 'appendAudit'],
+        [host.storage, 'registerWorkspace'],
+        [host.locks, 'release'],
+        [host.redactor, 'redactString'],
+        [host.validationRegistry, 'registerApprovedManifest'],
+      ] as const) {
+        assert.throws(() => {
+          (obj as Record<string, unknown>)[method] = () => {};
+        }, TypeError);
+        assert.throws(() => {
+          Object.defineProperty(obj, method, { value: () => {} });
+        }, TypeError);
+      }
+
+      // Internal audit still records OWNER_APPROVAL_DENIED after facade mutation attempts
+      const auditBefore = host.auditEvidence.readAuditEvents().length;
+      assert.throws(
+        () => host.setOwnerPermissionCeiling('TURBO', { tokenId: 'ext-tb08' } as never),
+        /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+      );
+      assert.equal(host.auditEvidence.readAuditEvents().length, auditBefore + 1);
+      assert.throws(() => host.runValidationProfile('missing'), /UNKNOWN_VALIDATION_PROFILE/);
 
       const hostEval = host.evaluatePermission({
         action: 'edit_src',

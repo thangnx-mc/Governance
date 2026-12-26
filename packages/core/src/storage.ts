@@ -25,6 +25,7 @@ export class GovernanceStorage {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
+    Object.freeze(this);
   }
 
   private migrate(): void {

@@ -68,6 +68,7 @@ export class FileOwnershipLockManager {
     this.#storage = storage;
     this.#liveness = liveness ?? defaultLivenessProbe(storage);
     this.#auditStore = auditStore ?? null;
+    Object.freeze(this);
   }
 
   private normalizeWorkspaceLockPath(workspaceId: string, requestedPath: string): string {

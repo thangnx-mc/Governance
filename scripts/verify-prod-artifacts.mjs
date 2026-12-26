@@ -226,6 +226,14 @@ try {
     assert.throws(() => {
       Object.defineProperty(host, 'settings', { value: {} });
     }, TypeError);
+    assert.equal('db' in host.storage, false);
+    assert.equal('redactor' in host.validationRegistry, false);
+    assert.throws(() => {
+      host.auditEvidence.appendAudit = () => {};
+    }, TypeError);
+    assert.throws(() => {
+      Object.defineProperty(host.locks, 'release', { value: () => true });
+    }, TypeError);
     const evalRes = host.evaluatePermission({
       action: 'edit_src',
       category: 'WORKSPACE_SOURCE_EDIT',
