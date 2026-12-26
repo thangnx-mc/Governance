@@ -12,6 +12,7 @@ import {
   type ProcessLivenessState,
   type SessionLivenessState,
 } from '../src/index.ts';
+import { InternalAuthenticatedOwnerChannel } from '../src/owner-authority.internal.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
 test('SQLite WAL startup crash recovery reconciles RUNNING sessions & commands', (t) => {
@@ -600,7 +601,38 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
   const dir = createIsolatedTestDir(t, 'new06-lock-storage');
   const wsRoot = path.join(dir, 'repo');
   fs.mkdirSync(path.join(wsRoot, 'src'), { recursive: true });
-  const host = new GovernanceCoreHost(path.join(dir, 'data'));
+
+  // Phase 0 default host fails closed when no authenticated Owner channel is wired
+  const defaultHost = new GovernanceCoreHost(path.join(dir, 'default-data'));
+  assert.equal('ownerAuthority' in defaultHost, false);
+  defaultHost.storage.registerWorkspace({
+    workspaceId: 'ws-def',
+    name: 'DefaultRepo',
+    canonicalRootPath: wsRoot,
+    allowedReadRoots: ['.'],
+    allowedDocRoots: ['docs'],
+    defaultWorktreeRoot: path.join(dir, 'worktrees'),
+    activePolicyProfileId: 'default',
+    createdAtUtc: '2026-12-25T00:00:00.000Z',
+  });
+  defaultHost.locks.acquire({
+    workspaceId: 'ws-def',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'agent-1',
+    sessionId: 'sess-1',
+    ownerPid: process.pid,
+  });
+  assert.throws(() => defaultHost.locks.release({
+    workspaceId: 'ws-def',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'attacker',
+    sessionId: 'sess-atk',
+    ownerAuthToken: { ownerAdminOverride: true } as never,
+  }), /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/);
+  defaultHost.shutdown();
+
+  const ownerChannel = new InternalAuthenticatedOwnerChannel();
+  const host = new GovernanceCoreHost(path.join(dir, 'data'), { ownerApprovalChannel: ownerChannel });
 
   host.storage.registerWorkspace({
     workspaceId: 'ws-1',
@@ -623,7 +655,7 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
   assert.equal(acq.acquired, true);
   const lockTarget = `ws-1:${acq.lock!.canonicalPath}`;
 
-  // Forged / missing / wrong-scope / wrong-target tokens fail closed
+  // Forged / missing / wrong-scope / wrong-target / substituted-channel tokens fail closed
   assert.throws(() => host.locks.release({
     workspaceId: 'ws-1',
     canonicalPath: 'src/protected.ts',
@@ -632,7 +664,17 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
     ownerAuthToken: { ownerAdminOverride: true } as never,
   }), /OWNER_AUTH_INVALID/);
 
-  const wrongScope = host.ownerAuthority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: lockTarget });
+  const otherChannel = new InternalAuthenticatedOwnerChannel();
+  const foreignToken = otherChannel.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: lockTarget });
+  assert.throws(() => host.locks.release({
+    workspaceId: 'ws-1',
+    canonicalPath: 'src/protected.ts',
+    agentId: 'attacker',
+    sessionId: 'sess-atk',
+    ownerAuthToken: foreignToken,
+  }), /OWNER_AUTH_CHANNEL_MISMATCH/);
+
+  const wrongScope = ownerChannel.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: lockTarget });
   assert.throws(() => host.locks.release({
     workspaceId: 'ws-1',
     canonicalPath: 'src/protected.ts',
@@ -641,7 +683,7 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
     ownerAuthToken: wrongScope,
   }), /OWNER_AUTH_SCOPE_MISMATCH/);
 
-  const validReleaseTok = host.ownerAuthority.issueAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: lockTarget });
+  const validReleaseTok = ownerChannel.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: lockTarget });
   const forgedReleaseTok = { ...validReleaseTok, signatureHex: 'f'.repeat(64) };
   assert.throws(() => host.locks.release({
     workspaceId: 'ws-1',
@@ -651,7 +693,7 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
     ownerAuthToken: forgedReleaseTok,
   }), /OWNER_AUTH_FORGED/);
 
-  // Valid token releases lock once and cannot be replayed
+  // Valid token releases lock once and emits OWNER_APPROVAL_GRANTED; cannot be replayed
   assert.equal(host.locks.release({
     workspaceId: 'ws-1',
     canonicalPath: 'src/protected.ts',
@@ -659,6 +701,9 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
     sessionId: 'sess-admin',
     ownerAuthToken: validReleaseTok,
   }), true);
+  const auditEvents = host.auditEvidence.readAuditEvents();
+  assert.ok(auditEvents.some((e) => e.eventType === 'OWNER_APPROVAL_DENIED'));
+  assert.ok(auditEvents.some((e) => e.eventType === 'OWNER_APPROVAL_GRANTED'));
 
   host.locks.acquire({
     workspaceId: 'ws-1',

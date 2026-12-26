@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import * as coreExports from '../src/index.ts';
 import {
   computeSimpleDiffSummary,
+  mutateConfinedFileWithBackup,
   mutateFileWithBackup,
   resolveConfinedPath,
   rollbackFromBackup,
@@ -229,4 +232,97 @@ test('NEW-07 & NEW-10: Windows path alias attacks and atomic partial-write/fault
     }, expectedRegex);
     assert.equal(fs.readFileSync(target, 'utf8'), 'second-edit-same-corr\n');
   }
+});
+
+test('IR-04 & IR-05: Multi-process concurrent atomic mutation serialization, conflict detection, and TOCTOU junction defense', async (t) => {
+  const dir = createIsolatedTestDir(t, 'ir04-ir05-mut-toctou');
+  const root = path.join(dir, 'repo');
+  const docsDir = path.join(root, 'docs');
+  const outside = path.join(dir, 'outside');
+  const backupRoot = path.join(dir, 'backups');
+  fs.mkdirSync(docsDir, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+
+  const docPath = path.join(docsDir, 'shared.md');
+  fs.writeFileSync(docPath, 'v0\n', 'utf8');
+  const v0Sha = sha256Hex('v0\n');
+
+  // Optimistic expectedPreMutationSha256 mismatch fails closed
+  assert.throws(
+    () =>
+      mutateConfinedFileWithBackup({
+        canonicalRootPath: root,
+        requestedPath: 'docs/shared.md',
+        allowedSubRoots: ['docs'],
+        newContent: 'bad-write\n',
+        backupRootDir: backupRoot,
+        workspaceId: 'ws-1',
+        correlationId: 'corr-conflict',
+        expectedPreMutationSha256: '0'.repeat(64),
+      }),
+    /MUTATION_CONFLICT_PRE_HASH_MISMATCH/,
+  );
+  assert.equal(fs.readFileSync(docPath, 'utf8'), 'v0\n');
+
+  // Real 2-process concurrent mutation race on same file -> linearizable SHA-256 chain & intact backups
+  const indexUrl = pathToFileURL(path.resolve('packages/core/src/index.ts')).href;
+  const runMutator = (idx: number) =>
+    new Promise<{ pre: string | null; post: string; backupRef: string | null }>((resolve, reject) => {
+      const script = `
+        import { mutateConfinedFileWithBackup } from ${JSON.stringify(indexUrl)};
+        const res = mutateConfinedFileWithBackup({
+          canonicalRootPath: ${JSON.stringify(root)},
+          requestedPath: 'docs/shared.md',
+          allowedSubRoots: ['docs'],
+          newContent: 'writer-${idx}\\n',
+          backupRootDir: ${JSON.stringify(backupRoot)},
+          workspaceId: 'ws-1',
+          correlationId: 'corr-race-${idx}',
+        });
+        process.stdout.write(JSON.stringify({ pre: res.preMutationSha256, post: res.postMutationSha256, backupRef: res.backupRef }));
+      `;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => { out += String(d); });
+      child.stderr.on('data', (d) => { err += String(d); });
+      child.on('exit', (code) => {
+        if (code !== 0) reject(new Error(`Mutator ${idx} exited ${code}: ${err}`));
+        else resolve(JSON.parse(out.trim()));
+      });
+    });
+
+  const mutResults = await Promise.all([runMutator(1), runMutator(2)]);
+  const first = mutResults.find((r) => r.pre === v0Sha);
+  const second = mutResults.find((r) => r.pre !== v0Sha);
+  assert.ok(first && second, 'Expected one writer to observe v0Sha and the second to observe first.post');
+  assert.equal(second.pre, first.post);
+  assert.ok(first.backupRef && fs.existsSync(first.backupRef));
+  assert.ok(second.backupRef && fs.existsSync(second.backupRef));
+
+  // TOCTOU: Junction swapped in before rename is caught fail-closed by beforeRenameCheck
+  const toctouDir = path.join(docsDir, 'swapdir');
+  fs.mkdirSync(toctouDir, { recursive: true });
+  const toctouFile = path.join(toctouDir, 'note.md');
+  fs.writeFileSync(toctouFile, 'safe\n', 'utf8');
+  assert.throws(
+    () =>
+      mutateFileWithBackupInternal({
+        targetPath: toctouFile,
+        newContent: 'escaped\n',
+        backupRootDir: backupRoot,
+        workspaceId: 'ws-1',
+        correlationId: 'corr-toctou',
+        beforeRenameCheck: () => {
+          fs.rmSync(toctouDir, { recursive: true, force: true });
+          fs.symlinkSync(outside, toctouDir, 'junction');
+          resolveConfinedPath('docs/swapdir/note.md', { canonicalRootPath: root, allowedSubRoots: ['docs'] });
+        },
+      }),
+    /SYMLINK_OR_JUNCTION_BLOCKED/,
+  );
+  assert.equal(fs.existsSync(path.join(outside, 'note.md')), false);
 });

@@ -115,7 +115,7 @@ export interface PolicyEvaluationInput {
   action: string;
   category: ActionCategory;
   mode: PermissionMode;
-  ceiling?: PermissionMode;
+  ceiling: PermissionMode;
   rules?: PermissionRule[];
   killSwitchActive?: boolean;
 }

@@ -19,42 +19,43 @@ test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-
     action: 'unknown_op',
     category: 'UNKNOWN_CATEGORY' as never,
     mode: 'TURBO',
+    ceiling: 'TURBO',
   });
   assert.equal(unknown.decision, 'DENY');
 
-  // Workspace edit: REVIEW -> ASK, AUTO -> ALLOW, TURBO -> ALLOW
+  // Workspace edit: REVIEW -> ASK, AUTO -> ALLOW, TURBO -> ALLOW (under TURBO ceiling)
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'REVIEW' }).decision,
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'REVIEW', ceiling: 'TURBO' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'AUTO' }).decision,
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'AUTO', ceiling: 'TURBO' }).decision,
     'ALLOW',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' }).decision,
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO', ceiling: 'TURBO' }).decision,
     'ALLOW',
   );
 
   // Turbo CANNOT bypass deployment/publishing/production/arbitrary shell or security boundaries
   assert.equal(
-    evaluatePermission({ action: 'deploy_prod', category: 'DEPLOYMENT_OR_PUBLISH', mode: 'TURBO' }).decision,
+    evaluatePermission({ action: 'deploy_prod', category: 'DEPLOYMENT_OR_PUBLISH', mode: 'TURBO', ceiling: 'TURBO' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'prod_db', category: 'PRODUCTION_CHANGE', mode: 'TURBO' }).decision,
+    evaluatePermission({ action: 'prod_db', category: 'PRODUCTION_CHANGE', mode: 'TURBO', ceiling: 'TURBO' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'raw_shell', category: 'ARBITRARY_SHELL', mode: 'TURBO' }).decision,
+    evaluatePermission({ action: 'raw_shell', category: 'ARBITRARY_SHELL', mode: 'TURBO', ceiling: 'TURBO' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'escalate', category: 'PRIVILEGE_ESCALATION', mode: 'TURBO' }).decision,
+    evaluatePermission({ action: 'escalate', category: 'PRIVILEGE_ESCALATION', mode: 'TURBO', ceiling: 'TURBO' }).decision,
     'DENY',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_policy', category: 'SECURITY_POLICY_CHANGE', mode: 'TURBO' }).decision,
+    evaluatePermission({ action: 'edit_policy', category: 'SECURITY_POLICY_CHANGE', mode: 'TURBO', ceiling: 'TURBO' }).decision,
     'DENY',
   );
 
@@ -64,6 +65,7 @@ test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-
       action: 'edit_src',
       category: 'WORKSPACE_SOURCE_EDIT',
       mode: 'TURBO',
+      ceiling: 'TURBO',
       rules: [{ ruleId: 'R1', actionPattern: 'edit_src', effect: 'DENY', immutable: true }],
     }).decision,
     'DENY',
@@ -75,6 +77,7 @@ test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-
       action: 'read_doc',
       category: 'READ_FILE',
       mode: 'TURBO',
+      ceiling: 'TURBO',
       killSwitchActive: true,
     }).decision,
     'DENY',
@@ -130,11 +133,15 @@ test('AUD-04/07/10: Permission ceiling/validation, snake_case/header redaction, 
     'ALLOW',
   );
   assert.equal(
-    evaluatePermission({ action: '   ', category: 'READ_FILE', mode: 'AUTO' }).decision,
+    evaluatePermission({ action: '   ', category: 'READ_FILE', mode: 'AUTO', ceiling: 'AUTO' }).decision,
     'DENY',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'INVALID' as never }).decision,
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'INVALID' as never, ceiling: 'AUTO' }).decision,
+    'DENY',
+  );
+  assert.equal(
+    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'AUTO', ceiling: undefined as never }).decision,
     'DENY',
   );
   assert.equal(
@@ -243,6 +250,7 @@ test('NEW-05: Owner Permission Ceiling blocks explicit ALLOW rules & evaluatePer
       action: 'deploy_prod',
       category: 'DEPLOYMENT_OR_PUBLISH',
       mode: 'TURBO',
+      ceiling: 'TURBO',
       rules: [{ ruleId: 'DENY_DEPLOY', actionPattern: 'deploy_prod', effect: 'DENY' }],
     }).decision,
     'DENY',
@@ -254,20 +262,59 @@ test('NEW-05: Owner Permission Ceiling blocks explicit ALLOW rules & evaluatePer
       action: 'read_doc',
       category: 'READ_FILE',
       mode: 'AUTO',
+      ceiling: 'AUTO',
       killSwitchActive: 'false' as never,
     }).decision,
     'DENY',
   );
 
-  // Missing or corrupted settings.json fails closed via evaluatePermissionWithSettings
+  // IR-02: First-install settings default conservatively to ownerPermissionCeiling: 'REVIEW',
+  // caller-supplied ceiling cannot elevate, and setOwnerPermissionCeiling takes effect immediately.
   const settingsStore = new PermissionSettingsStore(dataDir);
+  assert.equal(settingsStore.read().ownerPermissionCeiling, 'REVIEW');
+  assert.equal(
+    (
+      evaluatePermissionWithSettings as unknown as (
+        s: PermissionSettingsStore,
+        i: Record<string, unknown>,
+      ) => ReturnType<typeof evaluatePermissionWithSettings>
+    )(settingsStore, {
+      action: 'edit_src',
+      category: 'WORKSPACE_SOURCE_EDIT',
+      mode: 'TURBO',
+      ceiling: 'TURBO',
+      rules: [{ ruleId: 'ALLOW_EDIT', actionPattern: 'edit_src', effect: 'ALLOW' }],
+    }).decision,
+    'ASK',
+  );
+  settingsStore.setOwnerPermissionCeiling('AUTO');
+  assert.equal(
+    evaluatePermissionWithSettings(settingsStore, {
+      action: 'edit_src',
+      category: 'WORKSPACE_SOURCE_EDIT',
+      mode: 'TURBO',
+    }).decision,
+    'ALLOW',
+  );
+  settingsStore.setOwnerPermissionCeiling('REVIEW');
+  assert.equal(
+    evaluatePermissionWithSettings(settingsStore, {
+      action: 'edit_src',
+      category: 'WORKSPACE_SOURCE_EDIT',
+      mode: 'TURBO',
+    }).decision,
+    'ASK',
+  );
+
+  // Missing or corrupted ceiling fails closed via evaluatePermissionWithSettings
+  fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({ globalDefaultPermissionMode: 'AUTO', killSwitchActive: false }));
   assert.equal(
     evaluatePermissionWithSettings(settingsStore, {
       action: 'read_doc',
       category: 'READ_FILE',
       mode: 'AUTO',
-    }).decision,
-    'ALLOW',
+    }).matchedRuleId,
+    'SETTINGS_UNAVAILABLE_FAIL_CLOSED',
   );
   fs.rmSync(path.join(dataDir, 'settings.json'));
   const missingRes = evaluatePermissionWithSettings(settingsStore, {
@@ -351,4 +398,68 @@ test('NEW-08 & NEW-09: Multi-process concurrent audit append and evidence no-clo
   const savedEv = verifier.getEvidence('ev_race_shared');
   assert.ok(savedEv !== null);
   assert.equal(typeof savedEv.payload.winner, 'number');
+});
+
+test('IR-03: Crash-safe audit lock recovery (real dead child PID, concurrent recovery, live-owner protection, safe readers)', async (t) => {
+  const dir = createIsolatedTestDir(t, 'ir03-audit-lock');
+  const dataDir = path.join(dir, 'data');
+  const store = new AuditAndEvidenceStore(dataDir);
+  const lockPath = path.join(dataDir, 'audit', 'security-audit.jsonl.lock');
+  const indexUrl = pathToFileURL(path.resolve('packages/core/src/index.ts')).href;
+
+  // 1. Live owner holding an old-timestamped lock MUST NOT be stolen
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() - 60_000, nonce: 'live-1' }));
+  assert.throws(
+    () =>
+      store.appendAudit(
+        { correlationId: 'c-live', actor: 'sys', role: 'SYSTEM', eventType: 'DOC_MUTATION', outcome: 'OK' },
+        { timeoutMs: 80, staleAfterMs: 10 },
+      ),
+    /LOCK_HELD_BY_LIVE_PROCESS/,
+  );
+  fs.rmSync(lockPath, { force: true });
+
+  // 2. Real child process crashes while holding lock -> two concurrent processes race to recover & append
+  const crashedChildPid = await new Promise<number>((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `const fs = require('fs'); fs.writeFileSync(${JSON.stringify(lockPath)}, JSON.stringify({ pid: process.pid, acquiredAtMs: Date.now() - 10000, nonce: 'dead-child-1' })); process.exit(1);`,
+      ],
+      { stdio: 'ignore', windowsHide: true },
+    );
+    const cpid = child.pid!;
+    child.on('exit', (code) => {
+      if (code === 1) resolve(cpid);
+      else reject(new Error(`Expected crash exit 1, got ${code}`));
+    });
+  });
+  assert.ok(crashedChildPid > 0);
+
+  const runRecoverWorker = (idx: number) =>
+    new Promise<void>((resolve, reject) => {
+      const script = `
+        import { AuditAndEvidenceStore } from ${JSON.stringify(indexUrl)};
+        const s = new AuditAndEvidenceStore(${JSON.stringify(dataDir)});
+        s.appendAudit({ correlationId: 'rec-${idx}', actor: 'w-${idx}', role: 'SYSTEM', eventType: 'DOC_MUTATION', outcome: 'RECOVERED' }, { timeoutMs: 2000, staleAfterMs: 100 });
+        const check = s.verifyAuditChain({ timeoutMs: 2000, staleAfterMs: 100 });
+        if (!check.valid) throw new Error('CHAIN_INVALID_AFTER_RECOVERY');
+      `;
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      let err = '';
+      child.stderr.on('data', (d) => { err += String(d); });
+      child.on('exit', (code) => {
+        if (code !== 0) reject(new Error(`Recovery worker ${idx} exited ${code}: ${err}`));
+        else resolve();
+      });
+    });
+
+  await Promise.all([runRecoverWorker(1), runRecoverWorker(2)]);
+  const finalChain = store.verifyAuditChain();
+  assert.equal(finalChain.valid, true);
+  assert.equal(finalChain.count, 2);
 });

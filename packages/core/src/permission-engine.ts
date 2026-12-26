@@ -52,6 +52,7 @@ export function isValidPermissionMode(value: unknown): value is PermissionMode {
 
 export interface GlobalSettings {
   globalDefaultPermissionMode: PermissionMode;
+  ownerPermissionCeiling: PermissionMode;
   killSwitchActive: boolean;
 }
 
@@ -62,8 +63,10 @@ export class PermissionSettingsStore {
     this.settingsPath = path.join(dataDir, 'settings.json');
     fs.mkdirSync(dataDir, { recursive: true });
     if (!fs.existsSync(this.settingsPath)) {
+      // Conservative fail-closed Owner ceiling ('REVIEW') until Owner explicitly sets ceiling (OD-P0-CEILING-DEFAULT)
       const initial: GlobalSettings = {
         globalDefaultPermissionMode: 'AUTO',
+        ownerPermissionCeiling: 'REVIEW',
         killSwitchActive: false,
       };
       writeFileAtomic(this.settingsPath, JSON.stringify(initial, null, 2));
@@ -76,12 +79,14 @@ export class PermissionSettingsStore {
       !parsed ||
       typeof parsed !== 'object' ||
       !isValidPermissionMode(parsed.globalDefaultPermissionMode) ||
+      !isValidPermissionMode(parsed.ownerPermissionCeiling) ||
       typeof parsed.killSwitchActive !== 'boolean'
     ) {
       throw new Error('INVALID_PERMISSION_SETTINGS');
     }
     return {
       globalDefaultPermissionMode: parsed.globalDefaultPermissionMode,
+      ownerPermissionCeiling: parsed.ownerPermissionCeiling,
       killSwitchActive: parsed.killSwitchActive,
     };
   }
@@ -92,6 +97,16 @@ export class PermissionSettingsStore {
     }
     const current = this.read();
     const updated: GlobalSettings = { ...current, globalDefaultPermissionMode: mode };
+    writeFileAtomic(this.settingsPath, JSON.stringify(updated, null, 2));
+    return updated;
+  }
+
+  setOwnerPermissionCeiling(mode: PermissionMode): GlobalSettings {
+    if (!isValidPermissionMode(mode)) {
+      throw new Error(`INVALID_PERMISSION_CEILING: ${String(mode)}`);
+    }
+    const current = this.read();
+    const updated: GlobalSettings = { ...current, ownerPermissionCeiling: mode };
     writeFileAtomic(this.settingsPath, JSON.stringify(updated, null, 2));
     return updated;
   }
@@ -119,8 +134,8 @@ export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluati
   if (!isValidPermissionMode(input.mode)) {
     return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: `Invalid permission mode: ${String(input.mode)}` };
   }
-  if (input.ceiling !== undefined && !isValidPermissionMode(input.ceiling)) {
-    return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: `Invalid permission ceiling: ${String(input.ceiling)}` };
+  if (!isValidPermissionMode(input.ceiling)) {
+    return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: `Invalid or missing permission ceiling: ${String(input.ceiling)}` };
   }
   if (input.killSwitchActive !== undefined && typeof input.killSwitchActive !== 'boolean') {
     return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: 'Invalid killSwitchActive value' };
@@ -205,7 +220,7 @@ export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluati
 
 export function evaluatePermissionWithSettings(
   settingsStore: PermissionSettingsStore,
-  input: Omit<PolicyEvaluationInput, 'killSwitchActive'>,
+  input: Omit<PolicyEvaluationInput, 'killSwitchActive' | 'ceiling'>,
 ): PolicyEvaluationResult {
   let settings: GlobalSettings;
   try {
@@ -219,6 +234,7 @@ export function evaluatePermissionWithSettings(
   }
   return evaluatePermission({
     ...input,
+    ceiling: settings.ownerPermissionCeiling,
     killSwitchActive: settings.killSwitchActive,
   });
 }

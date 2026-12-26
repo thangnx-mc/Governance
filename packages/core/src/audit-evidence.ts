@@ -2,24 +2,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { sha256Hex } from './atomic-file.ts';
-import { writeAllSync } from './atomic-file.internal.ts';
+import {
+  withCrossProcessLockFile,
+  writeAllSync,
+  type CrossProcessLockOptions,
+} from './atomic-file.internal.ts';
 import { SecretRedactor } from './redaction.ts';
 import type { AuditEvent, EvidenceRecord } from './types.ts';
 
 /**
  * Append-only security audit log (audit/security-audit.jsonl) and
  * immutable no-clobber execution evidence store (evidence/<id>.json) (Component 17).
- * - NEW-08: Cross-process lockfile serializes audit appends, validates existing chain before extending,
- *   and flushes complete writes. (Note: an unanchored SHA-256 chain detects accidental corruption or
- *   partial edits, not an attacker with full filesystem write access who rewrites the entire file.)
- * - NEW-09: Atomic no-clobber evidence creation via temp file + fs.linkSync (`EEXIST` fail-closed).
+ * - Crash-safe cross-process lockfile serializes appends AND readers (readAuditEvents / verifyAuditChain)
+ *   so readers never observe partial lines and orphan locks are recovered only after corroborated dead PID.
+ * - Evidence creation uses temp file + fs.linkSync (`EEXIST` fail-closed).
  */
-
-const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
-
-function sleepMsSync(ms: number): void {
-  Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
-}
 
 export class AuditAndEvidenceStore {
   private readonly auditFilePath: string;
@@ -36,36 +33,8 @@ export class AuditAndEvidenceStore {
     fs.mkdirSync(this.evidenceDir, { recursive: true });
   }
 
-  private withAuditLock<T>(fn: () => T, timeoutMs = 5000): T {
-    const deadline = Date.now() + timeoutMs;
-    let acquired = false;
-    while (!acquired) {
-      try {
-        const fd = fs.openSync(this.auditLockPath, 'wx');
-        try {
-          fs.writeSync(fd, `${process.pid}:${Date.now()}\n`);
-        } finally {
-          fs.closeSync(fd);
-        }
-        acquired = true;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EACCES') throw err;
-        if (Date.now() >= deadline) {
-          throw new Error('AUDIT_LOCK_TIMEOUT');
-        }
-        sleepMsSync(5);
-      }
-    }
-    try {
-      return fn();
-    } finally {
-      try {
-        fs.rmSync(this.auditLockPath, { force: true });
-      } catch {
-        /* best-effort lock cleanup */
-      }
-    }
+  private withAuditLock<T>(fn: () => T, options?: CrossProcessLockOptions): T {
+    return withCrossProcessLockFile(this.auditLockPath, fn, options);
   }
 
   private readAndVerifyAuditUnlocked(): { valid: boolean; count: number; lastHash: string; error?: string } {
@@ -95,7 +64,10 @@ export class AuditAndEvidenceStore {
     return { valid: true, count: lines.length, lastHash: expectedPrev };
   }
 
-  appendAudit(event: Omit<AuditEvent, 'eventId' | 'timestampUtc'> & { eventId?: string; timestampUtc?: string }): AuditEvent {
+  appendAudit(
+    event: Omit<AuditEvent, 'eventId' | 'timestampUtc'> & { eventId?: string; timestampUtc?: string },
+    lockOptions?: CrossProcessLockOptions,
+  ): AuditEvent {
     return this.withAuditLock(() => {
       const check = this.readAndVerifyAuditUnlocked();
       if (!check.valid) {
@@ -126,18 +98,22 @@ export class AuditAndEvidenceStore {
         fs.closeSync(fd);
       }
       return chained;
-    });
+    }, lockOptions);
   }
 
-  readAuditEvents(): AuditEvent[] {
-    if (!fs.existsSync(this.auditFilePath)) return [];
-    const lines = fs.readFileSync(this.auditFilePath, 'utf8').split(/\r?\n/).filter(Boolean);
-    return lines.map((line) => JSON.parse(line) as AuditEvent);
+  readAuditEvents(lockOptions?: CrossProcessLockOptions): AuditEvent[] {
+    return this.withAuditLock(() => {
+      if (!fs.existsSync(this.auditFilePath)) return [];
+      const lines = fs.readFileSync(this.auditFilePath, 'utf8').split(/\r?\n/).filter(Boolean);
+      return lines.map((line) => JSON.parse(line) as AuditEvent);
+    }, lockOptions);
   }
 
-  verifyAuditChain(): { valid: boolean; count: number; error?: string } {
-    const res = this.readAndVerifyAuditUnlocked();
-    return res.error ? { valid: res.valid, count: res.count, error: res.error } : { valid: res.valid, count: res.count };
+  verifyAuditChain(lockOptions?: CrossProcessLockOptions): { valid: boolean; count: number; error?: string } {
+    return this.withAuditLock(() => {
+      const res = this.readAndVerifyAuditUnlocked();
+      return res.error ? { valid: res.valid, count: res.count, error: res.error } : { valid: res.valid, count: res.count };
+    }, lockOptions);
   }
 
   writeEvidence(record: Omit<EvidenceRecord, 'evidenceId' | 'timestampUtc'> & { evidenceId?: string; timestampUtc?: string }): EvidenceRecord {

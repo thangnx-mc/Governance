@@ -5,7 +5,7 @@
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
 **R1–R14 SHAs:** `0197b117` (R1) → `d3d2c542` (R2) → `8e3af372` (R3) → `22d439da` (R4) → `7f1ada57` (R5) → `aa6217a1` (R6) → `55d96223` (R7) → `8f52602d` (R8) → `a294d24f` (R9) → `49fcca66` (R10) → `b35c0fe5` (R11) → `3b81c3b3` (R12) → `520e630f` (R13) → `85f90b21` (R14 Baseline)  
-**Status:** `P1.19 REMEDIATION COMPLETE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`  
+**Status:** `REMEDIATED — BLOCKED ON OWNER DECISIONS (OD-P0-CEILING-DEFAULT & OD-P0-OWNER-CHANNEL-GATE)`  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
 ---
@@ -192,21 +192,20 @@
 ## 16. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`13/13 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1167.1111ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`9/9 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `391366.4681ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=47 links=413 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1228.8233ms`).
+3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`10/10 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371953.8874ms`).
+4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=51 links=432 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
-## 17. Consolidated Security & Correctness Remediation (`GOV-PHASE-0-CONSOLIDATED-SECURITY-AND-CORRECTNESS-REMEDIATION-01`)
+## 17. Independent Review Remediation & Trust-Boundary Hardening (`GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-AND-TRUST-BOUNDARY-HARDENING-01`)
 
-A full-scope consolidated security and correctness remediation (`NEW-01`–`NEW-10` and cross-component invariants `XC-01`–`XC-03`) was completed and verified on Windows:
-- [GOV-PHASE-0-CONSOLIDATED-AUDIT-REPORT.md](GOV-PHASE-0-CONSOLIDATED-AUDIT-REPORT.md) — Consolidated audit findings, root causes, and residual risk / Owner decision register.
-- [GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md](GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md) — Requirement-to-code-to-test-to-evidence matrix.
-- [GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md](GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md) — Security invariant enforcement and failure-mode matrix.
-- [GOV-PHASE-0-ADVERSARIAL-AND-CONCURRENCY-REPORT.md](GOV-PHASE-0-ADVERSARIAL-AND-CONCURRENCY-REPORT.md) — Multi-process race, adversarial attack, and fault-injection report.
-- [GOV-PHASE-0-CONSOLIDATED-REMEDIATION-REPORT.md](GOV-PHASE-0-CONSOLIDATED-REMEDIATION-REPORT.md) — Detailed remediation summary.
-- Prior holistic audit report: [GOV-PHASE-0-HOLISTIC-AUDIT-AND-REMEDIATION-REPORT.md](GOV-PHASE-0-HOLISTIC-AUDIT-AND-REMEDIATION-REPORT.md).
+- [GOV-PHASE-0-INDEPENDENT-REVIEW-FINDINGS.md](GOV-PHASE-0-INDEPENDENT-REVIEW-FINDINGS.md) — Findings (`IR-01`–`IR-05`) and Owner decisions (`OD-P0-CEILING-DEFAULT`, `OD-P0-OWNER-CHANNEL-GATE`).
+- [GOV-PHASE-0-TRUST-BOUNDARY-REMEDIATION-REPORT.md](GOV-PHASE-0-TRUST-BOUNDARY-REMEDIATION-REPORT.md) — Owner approval channel redesign (`DisabledOwnerApprovalChannel` fail-closed default + `owner-authority.internal.ts`).
+- [GOV-PHASE-0-AUTHORIZATION-AND-PERMISSION-VERIFICATION.md](GOV-PHASE-0-AUTHORIZATION-AND-PERMISSION-VERIFICATION.md) — Server-side `ownerPermissionCeiling` enforcement and precedence.
+- [GOV-PHASE-0-AUDIT-AND-FILESYSTEM-CONCURRENCY-REPORT.md](GOV-PHASE-0-AUDIT-AND-FILESYSTEM-CONCURRENCY-REPORT.md) — Crash-safe audit lock recovery, concurrent atomic mutations, and TOCTOU re-validation.
+- [GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md](GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md) — Updated traceability matrix.
+- [GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md](GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md) — Updated security invariant matrix.
 
 ---
 

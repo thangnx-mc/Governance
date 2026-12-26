@@ -5,7 +5,6 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import * as coreExports from '../src/index.ts';
 import {
-  OwnerAuthorizationAuthority,
   SecretRedactor,
   ValidationProfileRegistry,
   buildSanitizedChildEnv,
@@ -16,6 +15,7 @@ import {
   verifyOwnerOnlyNtfsAcl,
   writeSecretDpapiFile,
 } from '../src/index.ts';
+import { InternalAuthenticatedOwnerChannel } from '../src/owner-authority.internal.ts';
 import { runBoundedValidationProfileForTest } from '../src/native/windows-job-runner.internal.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
@@ -34,7 +34,7 @@ test('Windows DPAPI CurrentUser + Owner-only NTFS ACL roundtrip and verification
 
 test('Windows Job Object bounded validation profile: profileId-only, tamper fail-closed, sanitized env, timeout kill', async (t) => {
   const dir = createIsolatedTestDir(t, 'job-runner');
-  const authority = new OwnerAuthorizationAuthority();
+  const authority = new InternalAuthenticatedOwnerChannel();
   const registry = new ValidationProfileRegistry(authority);
 
   const okBase = {
@@ -52,7 +52,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       ...okBase,
       manifestHash: computeManifestHash(okBase),
     },
-    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-echo' }),
+    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-echo' }),
   );
 
   process.env.GOV_SECRET_LEAK = 'MUST_NOT_LEAK';
@@ -129,7 +129,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       ...sleepBase,
       manifestHash: computeManifestHash(sleepBase),
     },
-    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-timeout' }),
+    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-timeout' }),
   );
   const timed = runBoundedValidationProfile(registry, 'node-timeout');
   assert.equal(timed.timedOut, true);
@@ -250,7 +250,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     };
     registry.registerApprovedManifest(
       { ...base, manifestHash: computeManifestHash(base) },
-      authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: profileId }),
+      authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: profileId }),
     );
   };
 
@@ -269,7 +269,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     };
     registry.registerApprovedManifest(
       { ...markerBase, manifestHash: computeManifestHash(markerBase) },
-      authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-marker' }),
+      authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-marker' }),
     );
 
     assert.throws(
@@ -1719,7 +1719,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
   };
   registry.registerApprovedManifest(
     { ...p116bBase, manifestHash: computeManifestHash(p116bBase) },
-    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-p116b-parent-exits' }),
+    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-p116b-parent-exits' }),
   );
 
   await withProcessSupervisor(t, async (sup) => {
@@ -1883,7 +1883,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     };
     registry.registerApprovedManifest(
       { ...p118Base, manifestHash: computeManifestHash(p118Base) },
-      authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-p118-init' }),
+      authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'node-p118-init' }),
     );
 
     for (const mode of ['START_STDOUT_INIT_FAILED', 'START_STDERR_INIT_FAILED'] as const) {
@@ -2217,7 +2217,13 @@ test('AUD-05: DPAPI/ACL negative checks fail closed on ACL tampering and invalid
 
 test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env denylist, and streaming byte-bounded output', (t) => {
   const dir = createIsolatedTestDir(t, 'new-job-security');
-  const authority = new OwnerAuthorizationAuthority();
+  // Section 3: Public API exports NO token-minting class and default registry fails closed
+  assert.equal('OwnerAuthorizationAuthority' in coreExports, false);
+  assert.equal('InternalAuthenticatedOwnerChannel' in coreExports, false);
+  const disabledRegistry = new ValidationProfileRegistry();
+
+  const authority = new InternalAuthenticatedOwnerChannel({ maxConsumedTracked: 5 });
+  const otherAuthority = new InternalAuthenticatedOwnerChannel();
   const redactor = new SecretRedactor();
   redactor.registerSecret('registered-secret-xyz');
   const registry = new ValidationProfileRegistry(authority, redactor);
@@ -2234,7 +2240,14 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   };
   const m1 = { ...base, manifestHash: computeManifestHash(base) };
 
-  // NEW-01: Missing, forged, wrong-scope, wrong-target, expired, and replayed tokens all fail closed
+  // Default disabled registry fails closed even with a signed token from another channel
+  const foreignTok = otherAuthority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' });
+  assert.throws(
+    () => disabledRegistry.registerApprovedManifest(m1, foreignTok),
+    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+  );
+
+  // NEW-01: Missing, forged, wrong-channel, wrong-session, wrong-scope, wrong-target, expired, and replayed tokens fail closed
   assert.throws(
     () => registry.registerApprovedManifest(m1, undefined as never),
     /OWNER_AUTH_REQUIRED/,
@@ -2243,18 +2256,32 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
     () => registry.registerApprovedManifest(m1, { role: 'OWNER' } as never),
     /OWNER_AUTH_INVALID/,
   );
-  const validTok = authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' });
+  assert.throws(
+    () => registry.registerApprovedManifest(m1, foreignTok),
+    /OWNER_AUTH_CHANNEL_MISMATCH/,
+  );
+  const validTok = authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' });
   const forgedTok = { ...validTok, signatureHex: '0'.repeat(64) };
   assert.throws(() => registry.registerApprovedManifest(m1, forgedTok), /OWNER_AUTH_FORGED/);
 
-  const wrongScope = authority.issueAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'redact-echo' });
+  const sessionTok = authority.issueApprovedAuthorization({
+    scope: 'VALIDATION_PROFILE_REGISTER',
+    targetId: 'redact-echo',
+    sessionId: 'sess-A',
+  });
+  assert.throws(
+    () => registry.registerApprovedManifest(m1, sessionTok, { sessionId: 'sess-B' }),
+    /OWNER_AUTH_SESSION_MISMATCH/,
+  );
+
+  const wrongScope = authority.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'redact-echo' });
   assert.throws(() => registry.registerApprovedManifest(m1, wrongScope), /OWNER_AUTH_SCOPE_MISMATCH/);
 
-  const wrongTarget = authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'other-profile' });
+  const wrongTarget = authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'other-profile' });
   assert.throws(() => registry.registerApprovedManifest(m1, wrongTarget), /OWNER_AUTH_TARGET_MISMATCH/);
 
   const now = Date.now();
-  const expiredTok = authority.issueAuthorization({
+  const expiredTok = authority.issueApprovedAuthorization({
     scope: 'VALIDATION_PROFILE_REGISTER',
     targetId: 'redact-echo',
     ttlMs: 1000,
@@ -2273,6 +2300,20 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   // Replay fails closed
   assert.throws(() => registry.registerApprovedManifest(m1, validTok), /OWNER_AUTH_REPLAYED/);
 
+  // Bounded consumed-token pruning + shutdown cleanup
+  const pruneNow = Date.now();
+  for (let i = 0; i < 8; i++) {
+    const tShort = authority.issueApprovedAuthorization({
+      scope: 'LOCK_ADMIN_RELEASE',
+      targetId: `t-${i}`,
+      ttlMs: 100,
+      nowMs: pruneNow,
+    });
+    const exp = authority.verify(tShort, { scope: 'LOCK_ADMIN_RELEASE', targetId: `t-${i}`, nowMs: pruneNow });
+    authority.consume(tShort.tokenId, exp, pruneNow);
+  }
+  assert.ok(authority.getConsumedCountForTest() <= 5);
+
   // Output redaction
   const runRes = runBoundedValidationProfile(registry, 'redact-echo');
   assert.equal(runRes.exitCode, 0);
@@ -2288,13 +2329,13 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
     () =>
       registry.registerApprovedManifest(
         v2Manifest,
-        authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' }),
+        authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'redact-echo' }),
       ),
     /OWNER_AUTH_SCOPE_MISMATCH/,
   );
   registry.registerApprovedManifest(
     v2Manifest,
-    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_UPDATE', targetId: 'redact-echo' }),
+    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_UPDATE', targetId: 'redact-echo' }),
   );
   assert.equal(registry.resolveAndVerify('redact-echo').profileVersion, '2.0.0');
 
@@ -2304,7 +2345,7 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
     () =>
       registry.registerApprovedManifest(
         { ...badTimeout, manifestHash: computeManifestHash(badTimeout) },
-        authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'bad-timeout' }),
+        authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'bad-timeout' }),
       ),
     /INVALID_VALIDATION_MANIFEST/,
   );
@@ -2326,7 +2367,7 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
       () =>
         registry.registerApprovedManifest(
           { ...badEnv, manifestHash: computeManifestHash(badEnv) },
-          authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: badEnv.profileId }),
+          authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: badEnv.profileId }),
         ),
       /SECRET_ENV_KEY_DENIED/,
     );
@@ -2356,7 +2397,7 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   };
   registry.registerApprovedManifest(
     { ...floodBase, manifestHash: computeManifestHash(floodBase) },
-    authority.issueAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'flood-utf8' }),
+    authority.issueApprovedAuthorization({ scope: 'VALIDATION_PROFILE_REGISTER', targetId: 'flood-utf8' }),
   );
   const floodRes = runBoundedValidationProfile(registry, 'flood-utf8');
   assert.equal(floodRes.exitCode, 0);
@@ -2367,4 +2408,11 @@ test('NEW-01/02/03/04: Trusted Owner auth, manifest immutability, secret env den
   assert.ok(!floodRes.stdout.includes('\uFFFD'), 'Truncated multibyte UTF-8 must not produce replacement char');
   assert.ok((floodRes.stdoutBytes ?? 0) > 1_000_000);
   assert.ok((floodRes.stderrBytes ?? 0) > 1_000_000);
+
+  // Shutdown zeroes key & closes channel fail-closed
+  authority.shutdown();
+  assert.throws(
+    () => authority.issueApprovedAuthorization({ scope: 'LOCK_ADMIN_RELEASE', targetId: 'x' }),
+    /OWNER_AUTH_CHANNEL_CLOSED/,
+  );
 });

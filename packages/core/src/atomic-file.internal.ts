@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Internal-only atomic file helpers with complete-write loop (NEW-10)
- * and deterministic fault-injection hooks for testing.
+ * Internal-only atomic file helpers with complete-write loop (NEW-10),
+ * crash-safe cross-process lockfile recovery, and deterministic fault-injection hooks.
  * NOT exported from `packages/core/src/index.ts`.
  */
 
@@ -20,6 +20,139 @@ export type AtomicWriteFailAt =
 
 export interface AtomicWriteTestOptions {
   _testFailAt?: AtomicWriteFailAt;
+  beforeRenameCheck?: () => void;
+}
+
+export interface CrossProcessLockOptions {
+  timeoutMs?: number;
+  staleAfterMs?: number;
+  isPidAlive?: (pid: number) => boolean;
+}
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepMsSync(ms: number): void {
+  Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+export function withCrossProcessLockFile<T>(
+  lockPath: string,
+  fn: () => T,
+  options?: CrossProcessLockOptions,
+): T {
+  const timeoutMs = options?.timeoutMs ?? 5000;
+  const staleAfterMs = options?.staleAfterMs ?? 2000;
+  const isPidAlive = options?.isPidAlive ?? defaultIsPidAlive;
+  const deadline = Date.now() + timeoutMs;
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+  const ownNonce = crypto.randomUUID();
+  let acquired = false;
+  let lastBlockReason = 'LOCK_TIMEOUT';
+
+  while (!acquired) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      let closed = false;
+      try {
+        const meta = JSON.stringify({
+          pid: process.pid,
+          acquiredAtMs: Date.now(),
+          nonce: ownNonce,
+        });
+        writeAllSync(fd, Buffer.from(meta, 'utf8'));
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        closed = true;
+      } finally {
+        if (!closed) {
+          try { fs.closeSync(fd); } catch { /* ignore */ }
+        }
+      }
+      acquired = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && code !== 'EPERM' && code !== 'EACCES') {
+        throw err;
+      }
+
+      // Inspect existing lock metadata for crash-safe stale recovery
+      let recovered = false;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8').trim();
+        const parsed = JSON.parse(raw) as { pid?: unknown; acquiredAtMs?: unknown; nonce?: unknown };
+        if (
+          typeof parsed.pid === 'number' &&
+          Number.isInteger(parsed.pid) &&
+          parsed.pid > 0 &&
+          typeof parsed.acquiredAtMs === 'number' &&
+          Number.isFinite(parsed.acquiredAtMs) &&
+          typeof parsed.nonce === 'string' &&
+          parsed.nonce.length > 0
+        ) {
+          const ageMs = Date.now() - parsed.acquiredAtMs;
+          if (ageMs >= staleAfterMs) {
+            if (isPidAlive(parsed.pid)) {
+              lastBlockReason = 'LOCK_HELD_BY_LIVE_PROCESS';
+            } else {
+              // Atomic rename-to-claim ensures only one concurrent recoverer wins
+              const claimPath = `${lockPath}.recovering-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+              try {
+                fs.renameSync(lockPath, claimPath);
+                try {
+                  const claimedRaw = fs.readFileSync(claimPath, 'utf8').trim();
+                  const claimed = JSON.parse(claimedRaw) as { nonce?: string };
+                  if (claimed.nonce === parsed.nonce) {
+                    recovered = true;
+                  }
+                } finally {
+                  try { fs.rmSync(claimPath, { force: true }); } catch { /* ignore */ }
+                }
+              } catch {
+                /* another process recovered or released first; retry */
+              }
+            }
+          }
+        } else {
+          lastBlockReason = 'LOCK_AMBIGUOUS_FAIL_CLOSED';
+        }
+      } catch {
+        lastBlockReason = 'LOCK_AMBIGUOUS_FAIL_CLOSED';
+      }
+
+      if (recovered) {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`${lastBlockReason}: ${path.basename(lockPath)}`);
+      }
+      sleepMsSync(10);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      const raw = fs.readFileSync(lockPath, 'utf8').trim();
+      const parsed = JSON.parse(raw) as { nonce?: string };
+      if (parsed.nonce === ownNonce) {
+        fs.rmSync(lockPath, { force: true });
+      }
+    } catch {
+      /* best-effort owner-checked cleanup */
+    }
+  }
 }
 
 export function sha256HexInternal(content: string | Buffer): string {
@@ -124,6 +257,9 @@ export function writeFileAtomicInternal(
     if (options?._testFailAt === 'RENAME_FAILED') {
       throw new Error('ATOMIC_WRITE_INJECTED_FAILURE: RENAME_FAILED');
     }
+    if (options?.beforeRenameCheck) {
+      options.beforeRenameCheck();
+    }
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     primaryErr = err;
@@ -165,50 +301,92 @@ export function mutateFileWithBackupInternal(params: {
   workspaceId: string;
   correlationId: string;
   relLabel?: string;
+  expectedPreMutationSha256?: string | null;
+  revalidateInsideLock?: () => string;
+  beforeRenameCheck?: () => void;
+  lockOptions?: CrossProcessLockOptions;
   _testFailAt?: AtomicWriteFailAt;
 }): MutationResultInternal {
-  const existed = fs.existsSync(params.targetPath);
-  const beforeBuf = existed ? fs.readFileSync(params.targetPath) : null;
-  const preMutationSha256 = beforeBuf ? sha256HexInternal(beforeBuf) : null;
-  let backupRef: string | null = null;
-
-  if (beforeBuf !== null) {
-    const backupDir = path.join(params.backupRootDir, params.workspaceId, params.correlationId);
-    fs.mkdirSync(backupDir, { recursive: true });
-    backupRef = path.join(
-      backupDir,
-      `${path.basename(params.targetPath)}.${Date.now()}-${crypto.randomUUID().slice(0, 8)}.bak`,
-    );
-    const tmpBackup = path.join(backupDir, `.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`);
-    const bfd = fs.openSync(tmpBackup, 'wx');
-    let bClosed = false;
-    try {
-      writeAllSync(bfd, beforeBuf);
-      fs.fsyncSync(bfd);
-      fs.closeSync(bfd);
-      bClosed = true;
-      fs.linkSync(tmpBackup, backupRef);
-    } finally {
-      if (!bClosed) {
-        try { fs.closeSync(bfd); } catch { /* ignore */ }
-      }
-      try { fs.rmSync(tmpBackup, { force: true }); } catch { /* ignore */ }
-    }
-  }
-
-  writeFileAtomicInternal(params.targetPath, params.newContent, { _testFailAt: params._testFailAt });
-  const postMutationSha256 = sha256HexInternal(Buffer.from(params.newContent, 'utf8'));
-  const diffSummary = computeSimpleDiffSummaryInternal(
-    beforeBuf ? beforeBuf.toString('utf8') : null,
-    params.newContent,
-    params.relLabel ?? path.basename(params.targetPath),
+  const lockPath = path.join(
+    path.dirname(params.targetPath),
+    `.${path.basename(params.targetPath)}.gov-mut.lock`,
   );
 
-  return {
-    targetPath: params.targetPath,
-    preMutationSha256,
-    postMutationSha256,
-    backupRef,
-    diffSummary,
-  };
+  return withCrossProcessLockFile(
+    lockPath,
+    () => {
+      const activeTarget = params.revalidateInsideLock ? params.revalidateInsideLock() : params.targetPath;
+      let existed = false;
+      try {
+        const lst = fs.lstatSync(activeTarget);
+        if (lst.isSymbolicLink()) {
+          throw new Error(`SYMLINK_OR_JUNCTION_BLOCKED: ${activeTarget}`);
+        }
+        if (lst.isDirectory()) {
+          throw new Error(`TARGET_IS_DIRECTORY: ${activeTarget}`);
+        }
+        existed = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw err;
+        }
+      }
+
+      const beforeBuf = existed ? fs.readFileSync(activeTarget) : null;
+      const preMutationSha256 = beforeBuf ? sha256HexInternal(beforeBuf) : null;
+      if (
+        params.expectedPreMutationSha256 !== undefined &&
+        preMutationSha256 !== params.expectedPreMutationSha256
+      ) {
+        throw new Error(
+          `MUTATION_CONFLICT_PRE_HASH_MISMATCH: expected=${String(params.expectedPreMutationSha256)}, actual=${String(preMutationSha256)}`,
+        );
+      }
+
+      let backupRef: string | null = null;
+      if (beforeBuf !== null) {
+        const backupDir = path.join(params.backupRootDir, params.workspaceId, params.correlationId);
+        fs.mkdirSync(backupDir, { recursive: true });
+        backupRef = path.join(
+          backupDir,
+          `${path.basename(activeTarget)}.${Date.now()}-${crypto.randomUUID().slice(0, 8)}.bak`,
+        );
+        const tmpBackup = path.join(backupDir, `.tmp-${process.pid}-${crypto.randomUUID().slice(0, 8)}`);
+        const bfd = fs.openSync(tmpBackup, 'wx');
+        let bClosed = false;
+        try {
+          writeAllSync(bfd, beforeBuf);
+          fs.fsyncSync(bfd);
+          fs.closeSync(bfd);
+          bClosed = true;
+          fs.linkSync(tmpBackup, backupRef);
+        } finally {
+          if (!bClosed) {
+            try { fs.closeSync(bfd); } catch { /* ignore */ }
+          }
+          try { fs.rmSync(tmpBackup, { force: true }); } catch { /* ignore */ }
+        }
+      }
+
+      writeFileAtomicInternal(activeTarget, params.newContent, {
+        _testFailAt: params._testFailAt,
+        beforeRenameCheck: params.beforeRenameCheck,
+      });
+      const postMutationSha256 = sha256HexInternal(Buffer.from(params.newContent, 'utf8'));
+      const diffSummary = computeSimpleDiffSummaryInternal(
+        beforeBuf ? beforeBuf.toString('utf8') : null,
+        params.newContent,
+        params.relLabel ?? path.basename(activeTarget),
+      );
+
+      return {
+        targetPath: activeTarget,
+        preMutationSha256,
+        postMutationSha256,
+        backupRef,
+        diffSummary,
+      };
+    },
+    params.lockOptions,
+  );
 }

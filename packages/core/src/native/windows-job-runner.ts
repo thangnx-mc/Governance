@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import type { OwnerAuthorizationAuthority, OwnerAuthorizationToken } from '../owner-authority.ts';
+import type { AuditAndEvidenceStore } from '../audit-evidence.ts';
+import {
+  DisabledOwnerApprovalChannel,
+  type OwnerApprovalChannel,
+  type OwnerAuthorizationToken,
+} from '../owner-authority.ts';
 import { SecretRedactor } from '../redaction.ts';
 import type { ValidationManifest } from '../types.ts';
 import { executeBoundedValidationProfileInternal } from './windows-job-runner.internal.ts';
@@ -106,22 +111,21 @@ function freezeManifestCopy(manifest: ValidationManifest): Readonly<ValidationMa
 export class ValidationProfileRegistry {
   readonly #manifests = new Map<string, Readonly<ValidationManifest>>();
   readonly #approvedHashes = new Map<string, string>();
-  readonly #authority: OwnerAuthorizationAuthority | null;
+  readonly #approvalChannel: OwnerApprovalChannel;
+  readonly #auditStore: AuditAndEvidenceStore | null;
   readonly redactor: SecretRedactor;
 
-  constructor(authority?: OwnerAuthorizationAuthority, redactor?: SecretRedactor) {
-    this.#authority = authority ?? null;
+  constructor(approvalChannel?: OwnerApprovalChannel, redactor?: SecretRedactor, auditStore?: AuditAndEvidenceStore) {
+    this.#approvalChannel = approvalChannel ?? new DisabledOwnerApprovalChannel();
     this.redactor = redactor ?? new SecretRedactor();
+    this.#auditStore = auditStore ?? null;
   }
 
   registerApprovedManifest(
     manifest: ValidationManifest,
     authToken: OwnerAuthorizationToken,
-    options?: { nowMs?: number },
+    options?: { nowMs?: number; sessionId?: string },
   ): void {
-    if (!this.#authority) {
-      throw new Error('OWNER_AUTHORITY_NOT_CONFIGURED');
-    }
     if (
       !manifest ||
       !manifest.profileId?.trim() ||
@@ -159,18 +163,44 @@ export class ValidationProfileRegistry {
     }
 
     const exists = this.#manifests.has(manifest.profileId);
-    this.#authority.verifyAndConsume(authToken, {
-      scope: exists ? 'VALIDATION_PROFILE_UPDATE' : 'VALIDATION_PROFILE_REGISTER',
-      targetId: manifest.profileId,
-      nowMs: options?.nowMs,
-    });
+    const scope = exists ? 'VALIDATION_PROFILE_UPDATE' : 'VALIDATION_PROFILE_REGISTER';
+    let expiresAtMs: number;
+    try {
+      expiresAtMs = this.#approvalChannel.verify(authToken, {
+        scope,
+        targetId: manifest.profileId,
+        sessionId: options?.sessionId,
+        nowMs: options?.nowMs,
+      });
+    } catch (err) {
+      this.#auditStore?.appendAudit({
+        correlationId: `profile_${manifest.profileId}`,
+        actor: 'validation-registry',
+        role: 'SYSTEM',
+        eventType: 'OWNER_APPROVAL_DENIED',
+        decision: 'DENY',
+        outcome: err instanceof Error ? err.message : String(err),
+        details: { scope, targetId: manifest.profileId },
+      });
+      throw err;
+    }
 
+    this.#approvalChannel.consume(authToken.tokenId, expiresAtMs, options?.nowMs);
     const normalized: ValidationManifest = {
       ...manifest,
       manifestHash: expected,
     };
     this.#manifests.set(manifest.profileId, freezeManifestCopy(normalized));
     this.#approvedHashes.set(manifest.profileId, expected);
+    this.#auditStore?.appendAudit({
+      correlationId: `profile_${manifest.profileId}`,
+      actor: 'owner-channel',
+      role: 'OWNER',
+      eventType: 'OWNER_APPROVAL_GRANTED',
+      decision: 'ALLOW',
+      outcome: `${scope}:${manifest.profileId}`,
+      details: { tokenId: authToken.tokenId, channelId: this.#approvalChannel.channelId },
+    });
   }
 
   resolveAndVerify(profileId: string): Readonly<ValidationManifest> {

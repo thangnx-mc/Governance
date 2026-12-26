@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { OwnerAuthorizationAuthority, OwnerAuthorizationToken } from './owner-authority.ts';
+import type { AuditAndEvidenceStore } from './audit-evidence.ts';
+import {
+  DisabledOwnerApprovalChannel,
+  type OwnerApprovalChannel,
+  type OwnerAuthorizationToken,
+} from './owner-authority.ts';
 import { resolveConfinedPath } from './path-confinement.ts';
 import type { GovernanceStorage } from './storage.ts';
 import type { FileOwnershipLock } from './types.ts';
@@ -56,12 +61,19 @@ export const defaultLivenessProbe = (storage: GovernanceStorage): LivenessProbe 
 export class FileOwnershipLockManager {
   private readonly storage: GovernanceStorage;
   private readonly liveness: LivenessProbe;
-  readonly #authority: OwnerAuthorizationAuthority | null;
+  readonly #approvalChannel: OwnerApprovalChannel;
+  readonly #auditStore: AuditAndEvidenceStore | null;
 
-  constructor(storage: GovernanceStorage, liveness?: LivenessProbe, authority?: OwnerAuthorizationAuthority) {
+  constructor(
+    storage: GovernanceStorage,
+    liveness?: LivenessProbe,
+    approvalChannel?: OwnerApprovalChannel,
+    auditStore?: AuditAndEvidenceStore,
+  ) {
     this.storage = storage;
     this.liveness = liveness ?? defaultLivenessProbe(storage);
-    this.#authority = authority ?? null;
+    this.#approvalChannel = approvalChannel ?? new DisabledOwnerApprovalChannel();
+    this.#auditStore = auditStore ?? null;
   }
 
   private normalizeWorkspaceLockPath(workspaceId: string, requestedPath: string): string {
@@ -173,6 +185,7 @@ export class FileOwnershipLockManager {
     nowMs?: number;
   }): boolean {
     const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
+    let adminReleaseToken: { tokenId: string; expiresAtMs: number } | null = null;
     this.storage.db.exec('BEGIN IMMEDIATE;');
     try {
       const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
@@ -186,18 +199,42 @@ export class FileOwnershipLockManager {
           this.storage.db.exec('ROLLBACK;');
           throw new Error(`LOCK_RELEASE_FORBIDDEN: active lock owned by ${existing.agentId}/${existing.sessionId}`);
         }
-        if (!this.#authority) {
-          this.storage.db.exec('ROLLBACK;');
-          throw new Error('OWNER_AUTHORITY_NOT_CONFIGURED');
+        const targetId = `${params.workspaceId}:${canonicalPath}`;
+        let expiresAtMs: number;
+        try {
+          expiresAtMs = this.#approvalChannel.verify(params.ownerAuthToken, {
+            scope: 'LOCK_ADMIN_RELEASE',
+            targetId,
+            nowMs: params.nowMs,
+          });
+        } catch (err) {
+          this.#auditStore?.appendAudit({
+            correlationId: `lock_${existing.lockId}`,
+            actor: params.agentId,
+            role: 'EXECUTOR',
+            eventType: 'OWNER_APPROVAL_DENIED',
+            decision: 'DENY',
+            outcome: err instanceof Error ? err.message : String(err),
+            details: { scope: 'LOCK_ADMIN_RELEASE', targetId },
+          });
+          throw err;
         }
-        this.#authority.verifyAndConsume(params.ownerAuthToken, {
-          scope: 'LOCK_ADMIN_RELEASE',
-          targetId: `${params.workspaceId}:${canonicalPath}`,
-          nowMs: params.nowMs,
-        });
+        adminReleaseToken = { tokenId: params.ownerAuthToken.tokenId, expiresAtMs };
       }
       this.storage.db.prepare(`UPDATE file_ownership_locks SET status = 'RELEASED' WHERE lock_id = ?`).run(existing.lockId);
       this.storage.db.exec('COMMIT;');
+      if (adminReleaseToken) {
+        this.#approvalChannel.consume(adminReleaseToken.tokenId, adminReleaseToken.expiresAtMs, params.nowMs);
+        this.#auditStore?.appendAudit({
+          correlationId: `lock_${existing.lockId}`,
+          actor: 'owner-channel',
+          role: 'OWNER',
+          eventType: 'OWNER_APPROVAL_GRANTED',
+          decision: 'ALLOW',
+          outcome: `LOCK_ADMIN_RELEASE:${existing.lockId}`,
+          details: { tokenId: adminReleaseToken.tokenId, channelId: this.#approvalChannel.channelId },
+        });
+      }
       return true;
     } catch (err) {
       try { this.storage.db.exec('ROLLBACK;'); } catch { /* ignore */ }
