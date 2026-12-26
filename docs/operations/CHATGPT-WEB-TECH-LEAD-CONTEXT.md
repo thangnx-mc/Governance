@@ -9,6 +9,7 @@
 | **Repository / Branch** | `thangnx-mc/Governance` / `main` |
 | **Architecture / State Baseline Commit** | `69202ed7ba60f1cca56642d8fbfd169093de3b33` (Phase 0 implementation & `TB-08` state used to construct this context document) |
 | **Context Document Creation Commit** | `227129a2925cc782229a0c14dc4d7d9f736cb1c6` |
+| **Latest Context Document Update Commit** | `aa597ac254266a0db983d6fc9cbd84fe75b97761` |
 | **Current Project Status** | `Phase 0 implemented & remediated through TB-08; TB-09 and TB-10 open; Phase 0 NOT accepted; Phases 1–6 NOT authorized` |
 | **Current Next Task** | `Phase 0 trust-boundary remediation for TB-09 (mutable service prototypes) and TB-10 (caller-controlled liveness probe on public storage facade)` |
 | **Protected Local File** | `implementation/v2/mcp-cloud/wrangler.toml` (pre-existing local modification — MUST remain untouched, unstaged, and excluded from all commits) |
@@ -110,6 +111,7 @@ Governance is a **single-user, local-first personal desktop AI workspace** under
 - **Repository / Branch:** `thangnx-mc/Governance` / `main`
 - **Architecture / State Baseline Commit:** `69202ed7ba60f1cca56642d8fbfd169093de3b33`
 - **Context Document Creation Commit:** `227129a2925cc782229a0c14dc4d7d9f736cb1c6`
+- **Latest Context Document Update Commit:** `aa597ac254266a0db983d6fc9cbd84fe75b97761`
 - **Phase 0 Status:** Implemented and remediated through `TB-08`; **`TB-09` and `TB-10` OPEN — NOT RESOLVED**; **Phase 0 NOT accepted**.
 - **Open Technical Decisions (Delegated to ChatGPT Web — Record Rationale in Canonical Decision Records):**
   1. `Electron vs. Tauri` host container selection (`ODD-01` sub-selection blocking Phase 3 & Phase 6; research and decide when sufficient technical evidence is available).
@@ -120,11 +122,10 @@ Governance is a **single-user, local-first personal desktop AI workspace** under
   2. Phase 1 authorization (do **NOT** start Phase 1 until security remediation and required acceptance conditions are satisfied).
 - **Deferred Capabilities:** `DEF-01` (Internal AI Assistant — explicitly deferred).
 - **Immediate Next Steps:**
-  1. Complete and independently review this context document (`docs/operations/CHATGPT-WEB-TECH-LEAD-CONTEXT.md`).
-  2. Continue Phase 0 trust-boundary remediation, prioritizing **`TB-09`** and **`TB-10`**.
-  3. Re-run the relevant regression and Windows validation checks (`typecheck`, `typecheck:prod`, `verify-prod-artifacts`, `core-unit-tests`, `core-security-tests`, `doc-link-check`).
-  4. Continue independent Phase 0 completion review.
-  5. **Do NOT start Phase 1** until required security and acceptance conditions are satisfied.
+  1. Execute Phase 0 trust-boundary remediation for **`TB-09`** (mutable service prototypes) and **`TB-10`** (caller-controlled liveness probe on public storage facade).
+  2. Re-run the relevant regression and Windows validation checks (`typecheck`, `typecheck:prod`, `verify-prod-artifacts`, `core-unit-tests`, `core-security-tests`, `doc-link-check`).
+  3. Continue independent Phase 0 completion review.
+  4. **Do NOT start Phase 1** until required security and acceptance conditions are satisfied.
 
 ---
 
