@@ -1,9 +1,9 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import type { AuditAndEvidenceStore } from '../audit-evidence.ts';
 import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from '../owner-authority.ts';
 import { SecretRedactor } from '../redaction.ts';
 import type { ValidationManifest } from '../types.ts';
-import { executeBoundedValidationProfileInternal } from './windows-job-runner.internal.ts';
 
 /**
  * Scoped Windows native Job Object runner + ODD-07 immutable manifest-hash verifier.
@@ -233,9 +233,846 @@ export class ValidationProfileRegistry {
   }
 }
 
+function quoteWinArg(arg: string): string {
+  if (arg.length > 0 && !/[\s"\\]/.test(arg)) return arg;
+  return '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+}
+
+/**
+ * Module-private production Win32 Job Object execution engine.
+ * Contains ZERO test fail modes, ZERO helper overrides, and ZERO PID-log hooks.
+ * Only reachable through `runBoundedValidationProfile(registry, profileId)` after
+ * `ValidationProfileRegistry.resolveAndVerify()`.
+ */
+function executeVerifiedManifestProduction(
+  manifest: Readonly<ValidationManifest>,
+  redactor: SecretRedactor,
+): JobRunResult {
+  const sanitizedEnv = buildSanitizedChildEnv(manifest.envAllowlist, process.env);
+
+  const psScript = `
+    $code = @'
+    using System;
+    using System.Collections;
+    using System.Collections.Generic;
+    using System.ComponentModel;
+    using System.Diagnostics;
+    using System.IO;
+    using System.Runtime.InteropServices;
+    using System.Text;
+    using System.Threading.Tasks;
+    using Microsoft.Win32.SafeHandles;
+
+    public sealed class GovBoundedPipeReader {
+      public long TotalBytes;
+      public bool Truncated;
+      private readonly int _maxBytes;
+      private readonly Stream _stream;
+      private readonly MemoryStream _retained;
+      private readonly Task _drainTask;
+
+      public GovBoundedPipeReader(Stream stream, int maxBytes) {
+        _stream = stream;
+        _maxBytes = maxBytes < 0 ? 0 : maxBytes;
+        _retained = new MemoryStream(_maxBytes > 0 && _maxBytes < 65536 ? _maxBytes : 0);
+        _drainTask = Task.Run(() => DrainLoop());
+      }
+
+      private void DrainLoop() {
+        byte[] buf = new byte[4096];
+        try {
+          while (true) {
+            int n = _stream.Read(buf, 0, buf.Length);
+            if (n <= 0) break;
+            TotalBytes += n;
+            int remaining = _maxBytes - (int)_retained.Length;
+            if (remaining > 0) {
+              int toWrite = n < remaining ? n : remaining;
+              _retained.Write(buf, 0, toWrite);
+              if (n > remaining) {
+                Truncated = true;
+              }
+            } else {
+              Truncated = true;
+            }
+          }
+        } catch (ObjectDisposedException) {
+        } catch (IOException) {
+        }
+      }
+
+      public bool Wait(int timeoutMs) {
+        return _drainTask.Wait(timeoutMs);
+      }
+
+      public string DecodeBoundedUtf8() {
+        byte[] arr = _retained.ToArray();
+        int len = arr.Length;
+        if (len == 0) return "";
+        if (Truncated) {
+          int idx = len - 1;
+          while (idx >= 0 && idx >= len - 4 && (arr[idx] & 0xC0) == 0x80) {
+            idx--;
+          }
+          if (idx >= 0 && (arr[idx] & 0x80) != 0) {
+            byte lead = arr[idx];
+            int expectedLen = 1;
+            if ((lead & 0xE0) == 0xC0) expectedLen = 2;
+            else if ((lead & 0xF0) == 0xE0) expectedLen = 3;
+            else if ((lead & 0xF8) == 0xF0) expectedLen = 4;
+            if (idx + expectedLen > len) {
+              len = idx;
+            }
+          }
+        }
+        return Encoding.UTF8.GetString(arr, 0, len);
+      }
+    }
+
+    public sealed class GovSuspendedProcess {
+      public IntPtr ProcessHandle;
+      public IntPtr ThreadHandle;
+      public int Id;
+      public StreamReader StandardOutput;
+      public StreamReader StandardError;
+      private bool _handlesClosed;
+
+      public bool HasExited {
+        get {
+          if (ProcessHandle == IntPtr.Zero || _handlesClosed) return true;
+          return GovJobRunner.WaitForSingleObject(ProcessHandle, 0) == 0;
+        }
+      }
+
+      public int ExitCode {
+        get {
+          uint code = 0;
+          if (!GovJobRunner.GetExitCodeProcess(ProcessHandle, out code)) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+          }
+          return unchecked((int)code);
+        }
+      }
+
+      public bool WaitForExit(int timeoutMs) {
+        if (ProcessHandle == IntPtr.Zero || _handlesClosed) return true;
+        uint waitMs = timeoutMs < 0 ? 0xFFFFFFFFu : (uint)timeoutMs;
+        return GovJobRunner.WaitForSingleObject(ProcessHandle, waitMs) == 0;
+      }
+
+      public void Kill() {
+        if (ProcessHandle == IntPtr.Zero || _handlesClosed) return;
+        if (!GovJobRunner.TerminateProcess(ProcessHandle, 1)) {
+          if (!HasExited) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+          }
+        }
+      }
+
+      public uint Resume() {
+        uint prev = GovJobRunner.ResumeThread(ThreadHandle);
+        if (prev == 0xFFFFFFFFu) {
+          int err = Marshal.GetLastWin32Error();
+          throw new InvalidOperationException("PROCESS_RESUME_FAILED: err=" + err);
+        }
+        return prev;
+      }
+
+      public string CloseHandlesDetailed() {
+        if (_handlesClosed) return null;
+        _handlesClosed = true;
+        var errs = new List<string>();
+        try { if (StandardOutput != null) StandardOutput.Dispose(); } catch (Exception ex) { errs.Add("STDOUT_DISPOSE_FAILED(" + ex.Message + ")"); }
+        try { if (StandardError != null) StandardError.Dispose(); } catch (Exception ex) { errs.Add("STDERR_DISPOSE_FAILED(" + ex.Message + ")"); }
+        if (ThreadHandle != IntPtr.Zero) {
+          bool tClosed = GovJobRunner.CloseHandle(ThreadHandle);
+          int tErr = tClosed ? 0 : Marshal.GetLastWin32Error();
+          ThreadHandle = IntPtr.Zero;
+          if (!tClosed) errs.Add("THREAD_CLOSE_HANDLE_FAILED(err=" + tErr + ")");
+        }
+        if (ProcessHandle != IntPtr.Zero) {
+          bool pClosed = GovJobRunner.CloseHandle(ProcessHandle);
+          int pErr = pClosed ? 0 : Marshal.GetLastWin32Error();
+          ProcessHandle = IntPtr.Zero;
+          if (!pClosed) errs.Add("PROCESS_HANDLE_CLOSE_FAILED(err=" + pErr + ")");
+        }
+        return errs.Count > 0 ? string.Join("; ", errs.ToArray()) : null;
+      }
+    }
+
+    public static class GovJobRunner {
+      [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+      public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool SetInformationJobObject(IntPtr hJob, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool CloseHandle(IntPtr hObject);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
+      [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+      public static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFOEX lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr Attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern uint ResumeThread(IntPtr hThread);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, ref SECURITY_ATTRIBUTES lpPipeAttributes, uint nSize);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+      [DllImport("kernel32.dll", SetLastError = true)]
+      public static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+      [StructLayout(LayoutKind.Sequential)]
+      public struct SECURITY_ATTRIBUTES {
+        public int nLength;
+        public IntPtr lpSecurityDescriptor;
+        public bool bInheritHandle;
+      }
+
+      [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+      public struct STARTUPINFO {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+      }
+
+      [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+      public struct STARTUPINFOEX {
+        public STARTUPINFO StartupInfo;
+        public IntPtr lpAttributeList;
+      }
+
+      [StructLayout(LayoutKind.Sequential)]
+      public struct PROCESS_INFORMATION {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public int dwProcessId;
+        public int dwThreadId;
+      }
+
+      public static bool IsOsPidAlive(int pid) {
+        if (pid <= 0) return false;
+        Process p = null;
+        try {
+          p = Process.GetProcessById(pid);
+          return !p.HasExited;
+        } catch (ArgumentException) {
+          return false;
+        } catch {
+          return true;
+        } finally {
+          if (p != null) {
+            try { p.Dispose(); } catch {}
+          }
+        }
+      }
+
+      private static bool CloseOwnedPipeWithRetry(ref IntPtr handle, string name, List<string> released, List<string> unresolved) {
+        if (handle == IntPtr.Zero) return true;
+        bool ok1 = CloseHandle(handle);
+        int err1 = ok1 ? 0 : Marshal.GetLastWin32Error();
+        if (ok1) {
+          handle = IntPtr.Zero;
+          released.Add(name);
+          return true;
+        }
+        bool ok2 = CloseHandle(handle);
+        int err2 = ok2 ? 0 : Marshal.GetLastWin32Error();
+        if (ok2) {
+          handle = IntPtr.Zero;
+          released.Add(name + "(retryOk)");
+          return true;
+        }
+        unresolved.Add(name + "(err=" + err1 + ", retryErr=" + err2 + ", retryFailed=True)");
+        return false;
+      }
+
+      private static void DisposeStreamResource(IDisposable res, string name, List<string> released, List<string> unresolved, ref int failCount) {
+        if (res == null) return;
+        try {
+          res.Dispose();
+          released.Add(name);
+        } catch (Exception ex) {
+          failCount++;
+          unresolved.Add(name + "(" + ex.Message + ")");
+        }
+      }
+
+      public static GovSuspendedProcess StartSuspended(string executable, string argumentsLine, string cwd, IDictionary envDict) {
+        var sa = new SECURITY_ATTRIBUTES();
+        sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
+        sa.bInheritHandle = true;
+
+        IntPtr hInRead = IntPtr.Zero, hInWrite = IntPtr.Zero;
+        IntPtr hOutRead = IntPtr.Zero, hOutWrite = IntPtr.Zero;
+        IntPtr hErrRead = IntPtr.Zero, hErrWrite = IntPtr.Zero;
+        IntPtr envPtr = IntPtr.Zero;
+        IntPtr attrList = IntPtr.Zero;
+        IntPtr handleArrayPtr = IntPtr.Zero;
+        bool attrListInit = false;
+
+        IntPtr hProcess = IntPtr.Zero;
+        IntPtr hThread = IntPtr.Zero;
+        int childPid = 0;
+        bool transferred = false;
+        bool ranCatchCleanup = false;
+        Exception caughtInitEx = null;
+        SafeFileHandle safeOut = null;
+        SafeFileHandle safeErr = null;
+        FileStream outStream = null;
+        FileStream errStream = null;
+        StreamReader outReader = null;
+        StreamReader errReader = null;
+        var released = new List<string>();
+        var unresolved = new List<string>();
+
+        try {
+          if (!CreatePipe(out hInRead, out hInWrite, ref sa, 0)) throw new InvalidOperationException("CREATE_PIPE_IN_FAILED: err=" + Marshal.GetLastWin32Error());
+          if (!SetHandleInformation(hInWrite, 1, 0)) throw new InvalidOperationException("SET_PIPE_IN_INFO_FAILED: err=" + Marshal.GetLastWin32Error());
+
+          if (!CreatePipe(out hOutRead, out hOutWrite, ref sa, 0)) throw new InvalidOperationException("CREATE_PIPE_OUT_FAILED: err=" + Marshal.GetLastWin32Error());
+          if (!SetHandleInformation(hOutRead, 1, 0)) throw new InvalidOperationException("SET_PIPE_OUT_INFO_FAILED: err=" + Marshal.GetLastWin32Error());
+
+          if (!CreatePipe(out hErrRead, out hErrWrite, ref sa, 0)) throw new InvalidOperationException("CREATE_PIPE_ERR_FAILED: err=" + Marshal.GetLastWin32Error());
+          if (!SetHandleInformation(hErrRead, 1, 0)) throw new InvalidOperationException("SET_PIPE_ERR_INFO_FAILED: err=" + Marshal.GetLastWin32Error());
+
+          var envSb = new StringBuilder();
+          if (envDict != null) {
+            var keys = new List<string>();
+            foreach (DictionaryEntry de in envDict) {
+              if (de.Key != null) keys.Add(de.Key.ToString());
+            }
+            keys.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (string k in keys) {
+              object val = envDict[k];
+              envSb.Append(k).Append('=').Append(val == null ? "" : val.ToString()).Append((char)0);
+            }
+          }
+          if (envSb.Length == 0) envSb.Append((char)0);
+          envSb.Append((char)0);
+          envPtr = Marshal.StringToHGlobalUni(envSb.ToString());
+
+          var siEx = new STARTUPINFOEX();
+          siEx.StartupInfo.cb = Marshal.SizeOf(typeof(STARTUPINFOEX));
+          siEx.StartupInfo.dwFlags = 0x00000100;
+          siEx.StartupInfo.hStdInput = hInRead;
+          siEx.StartupInfo.hStdOutput = hOutWrite;
+          siEx.StartupInfo.hStdError = hErrWrite;
+
+          IntPtr[] inheritHandles = new IntPtr[] { hInRead, hOutWrite, hErrWrite };
+          handleArrayPtr = Marshal.AllocHGlobal(IntPtr.Size * inheritHandles.Length);
+          Marshal.Copy(inheritHandles, 0, handleArrayPtr, inheritHandles.Length);
+          IntPtr attrSize = IntPtr.Zero;
+          InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attrSize);
+          attrList = Marshal.AllocHGlobal(attrSize);
+          if (!InitializeProcThreadAttributeList(attrList, 1, 0, ref attrSize)) {
+            throw new InvalidOperationException("INIT_PROC_THREAD_ATTR_FAILED: err=" + Marshal.GetLastWin32Error());
+          }
+          attrListInit = true;
+          if (!UpdateProcThreadAttribute(attrList, 0, (IntPtr)0x00020002, handleArrayPtr, (IntPtr)(IntPtr.Size * inheritHandles.Length), IntPtr.Zero, IntPtr.Zero)) {
+            throw new InvalidOperationException("UPDATE_PROC_THREAD_ATTR_FAILED: err=" + Marshal.GetLastWin32Error());
+          }
+          siEx.lpAttributeList = attrList;
+
+          string quotedExe = executable.IndexOf(' ') >= 0 ? (char)34 + executable + (char)34 : executable;
+          var cmdSb = new StringBuilder(string.IsNullOrEmpty(argumentsLine) ? quotedExe : (quotedExe + " " + argumentsLine));
+
+          PROCESS_INFORMATION pi;
+          uint flags = 0x00000004u | 0x08000000u | 0x00000400u | 0x00080000u;
+          if (!CreateProcessW(executable, cmdSb, IntPtr.Zero, IntPtr.Zero, true, flags, envPtr, cwd, ref siEx, out pi)) {
+            int err = Marshal.GetLastWin32Error();
+            throw new InvalidOperationException("CREATE_PROCESS_FAILED: err=" + err);
+          }
+
+          hProcess = pi.hProcess;
+          hThread = pi.hThread;
+          childPid = pi.dwProcessId;
+
+          bool pInR = CloseOwnedPipeWithRetry(ref hInRead, "hInRead", released, unresolved);
+          bool pInW = CloseOwnedPipeWithRetry(ref hInWrite, "hInWrite", released, unresolved);
+          bool pOutW = CloseOwnedPipeWithRetry(ref hOutWrite, "hOutWrite", released, unresolved);
+          bool pErrW = CloseOwnedPipeWithRetry(ref hErrWrite, "hErrWrite", released, unresolved);
+          if (!(pInR && pInW && pOutW && pErrW)) {
+            throw new InvalidOperationException("START_PIPE_CLOSE_FAILED(" + string.Join("; ", unresolved.ToArray()) + ")");
+          }
+
+          safeOut = new SafeFileHandle(hOutRead, true);
+          hOutRead = IntPtr.Zero;
+          outStream = new FileStream(safeOut, FileAccess.Read, 4096, false);
+          safeOut = null;
+          outReader = new StreamReader(outStream, Encoding.UTF8);
+          outStream = null;
+
+          safeErr = new SafeFileHandle(hErrRead, true);
+          hErrRead = IntPtr.Zero;
+          errStream = new FileStream(safeErr, FileAccess.Read, 4096, false);
+          safeErr = null;
+          errReader = new StreamReader(errStream, Encoding.UTF8);
+          errStream = null;
+
+          var proc = new GovSuspendedProcess();
+          proc.ProcessHandle = hProcess;
+          proc.ThreadHandle = hThread;
+          proc.Id = childPid;
+          proc.StandardOutput = outReader;
+          proc.StandardError = errReader;
+          transferred = true;
+          hProcess = IntPtr.Zero;
+          hThread = IntPtr.Zero;
+          outReader = null;
+          errReader = null;
+          return proc;
+        } catch (Exception initEx) {
+          caughtInitEx = initEx;
+          if (!transferred && hProcess != IntPtr.Zero) {
+            ranCatchCleanup = true;
+            bool termOk = TerminateProcess(hProcess, 1);
+            int termErr = termOk ? 0 : Marshal.GetLastWin32Error();
+            bool waitOk = (WaitForSingleObject(hProcess, 2000) == 0);
+            bool osAlive = IsOsPidAlive(childPid);
+            bool procDead = (termOk && waitOk && !osAlive);
+
+            var cleanupErrs = new List<string>();
+            if (!termOk) cleanupErrs.Add("TERM_FAILED(err=" + termErr + ")");
+            if (!waitOk) cleanupErrs.Add("WAIT_TIMED_OUT");
+            if (osAlive) cleanupErrs.Add("OS_PID_STILL_ALIVE");
+
+            bool threadClosed = true;
+            if (hThread != IntPtr.Zero) {
+              bool realTClosed = CloseHandle(hThread);
+              int tErr = realTClosed ? 0 : Marshal.GetLastWin32Error();
+              hThread = IntPtr.Zero;
+              if (!realTClosed) {
+                threadClosed = false;
+                cleanupErrs.Add("THREAD_CLOSE_HANDLE_FAILED(err=" + tErr + ")");
+                unresolved.Add("hThread(err=" + tErr + ")");
+              } else {
+                released.Add("hThread");
+              }
+            }
+
+            bool procClosed = CloseHandle(hProcess);
+            int pErr = procClosed ? 0 : Marshal.GetLastWin32Error();
+            hProcess = IntPtr.Zero;
+            if (!procClosed) {
+              cleanupErrs.Add("PROCESS_HANDLE_CLOSE_FAILED(err=" + pErr + ")");
+              unresolved.Add("hProcess(err=" + pErr + ")");
+            } else {
+              released.Add("hProcess");
+            }
+            bool procHandlesConfirmed = (threadClosed && procClosed);
+
+            int streamFails = 0;
+            if (outReader != null) { DisposeStreamResource(outReader, "STDOUT_STREAM_DISPOSE", released, unresolved, ref streamFails); outReader = null; }
+            else if (outStream != null) { DisposeStreamResource(outStream, "STDOUT_FILESTREAM_DISPOSE", released, unresolved, ref streamFails); outStream = null; }
+            else if (safeOut != null) { DisposeStreamResource(safeOut, "STDOUT_SAFEHANDLE_DISPOSE", released, unresolved, ref streamFails); safeOut = null; }
+            if (errReader != null) { DisposeStreamResource(errReader, "STDERR_STREAM_DISPOSE", released, unresolved, ref streamFails); errReader = null; }
+            else if (errStream != null) { DisposeStreamResource(errStream, "STDERR_FILESTREAM_DISPOSE", released, unresolved, ref streamFails); errStream = null; }
+            else if (safeErr != null) { DisposeStreamResource(safeErr, "STDERR_SAFEHANDLE_DISPOSE", released, unresolved, ref streamFails); safeErr = null; }
+            bool streamsConfirmed = (streamFails == 0);
+
+            int pipeFails = 0;
+            if (!CloseOwnedPipeWithRetry(ref hInRead, "hInRead", released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hInWrite, "hInWrite", released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hOutRead, "hOutRead", released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hOutWrite, "hOutWrite", released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hErrRead, "hErrRead", released, unresolved)) pipeFails++;
+            if (!CloseOwnedPipeWithRetry(ref hErrWrite, "hErrWrite", released, unresolved)) pipeFails++;
+            bool pipeHandlesConfirmed = (pipeFails == 0 && !initEx.Message.StartsWith("START_PIPE_CLOSE_FAILED"));
+
+            string releasedStr = "[" + string.Join(", ", released.ToArray()) + "]";
+            string unresolvedStr = "[" + string.Join(", ", unresolved.ToArray()) + "]";
+            string diag;
+            if (procDead && procHandlesConfirmed && pipeHandlesConfirmed && streamsConfirmed) {
+              diag = "START_INIT_CLEANUP_CONFIRMED(pid=" + childPid + ", procDead=True, procHandlesConfirmed=True, pipeHandlesConfirmed=True, streamsConfirmed=True, released=" + releasedStr + ")";
+            } else {
+              diag = "FATAL_START_INIT_CLEANUP_FAILED(pid=" + childPid + ", termOk=" + termOk + ", waitOk=" + waitOk + ", osAlive=" + osAlive + ", procDead=" + procDead + ", procHandlesConfirmed=" + procHandlesConfirmed + ", pipeHandlesConfirmed=" + pipeHandlesConfirmed + ", streamsConfirmed=" + streamsConfirmed + ", released=" + releasedStr + ", unresolved=" + unresolvedStr + ", errors=" + string.Join("; ", cleanupErrs.ToArray()) + ")";
+            }
+            throw new InvalidOperationException(initEx.Message + " | " + diag, initEx);
+          }
+          throw;
+        } finally {
+          if (attrListInit) DeleteProcThreadAttributeList(attrList);
+          if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList);
+          if (handleArrayPtr != IntPtr.Zero) Marshal.FreeHGlobal(handleArrayPtr);
+          if (envPtr != IntPtr.Zero) Marshal.FreeHGlobal(envPtr);
+          var finallyPipeErrs = new List<string>();
+          try { if (outReader != null) outReader.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("outReader(" + ex.Message + ")"); }
+          try { if (errReader != null) errReader.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("errReader(" + ex.Message + ")"); }
+          try { if (outStream != null) outStream.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("outStream(" + ex.Message + ")"); }
+          try { if (errStream != null) errStream.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("errStream(" + ex.Message + ")"); }
+          try { if (safeOut != null) safeOut.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("safeOut(" + ex.Message + ")"); }
+          try { if (safeErr != null) safeErr.Dispose(); } catch (Exception ex) { finallyPipeErrs.Add("safeErr(" + ex.Message + ")"); }
+          if (hInRead != IntPtr.Zero) { if (!CloseHandle(hInRead)) finallyPipeErrs.Add("hInRead"); hInRead = IntPtr.Zero; }
+          if (hInWrite != IntPtr.Zero) { if (!CloseHandle(hInWrite)) finallyPipeErrs.Add("hInWrite"); hInWrite = IntPtr.Zero; }
+          if (hOutRead != IntPtr.Zero) { if (!CloseHandle(hOutRead)) finallyPipeErrs.Add("hOutRead"); hOutRead = IntPtr.Zero; }
+          if (hOutWrite != IntPtr.Zero) { if (!CloseHandle(hOutWrite)) finallyPipeErrs.Add("hOutWrite"); hOutWrite = IntPtr.Zero; }
+          if (hErrRead != IntPtr.Zero) { if (!CloseHandle(hErrRead)) finallyPipeErrs.Add("hErrRead"); hErrRead = IntPtr.Zero; }
+          if (hErrWrite != IntPtr.Zero) { if (!CloseHandle(hErrWrite)) finallyPipeErrs.Add("hErrWrite"); hErrWrite = IntPtr.Zero; }
+          if (!ranCatchCleanup && !transferred && finallyPipeErrs.Count > 0) {
+            string prefix = caughtInitEx != null ? (caughtInitEx.Message + " | ") : "";
+            throw new InvalidOperationException(prefix + "FINALLY_PIPE_CLOSE_FAILED(" + string.Join(", ", finallyPipeErrs.ToArray()) + ")", caughtInitEx);
+          }
+        }
+      }
+
+      public struct ForceTerminateResult {
+        public bool Opened;
+        public int OpenError;
+        public bool Terminated;
+        public int TerminateError;
+        public bool HandleClosed;
+        public int CloseError;
+      }
+
+      public static ForceTerminateResult ForceTerminatePidDetailed(int pid) {
+        var r = new ForceTerminateResult();
+        if (pid <= 0) return r;
+        IntPtr h = OpenProcess(0x0001, false, pid);
+        if (h == IntPtr.Zero) {
+          r.OpenError = Marshal.GetLastWin32Error();
+          return r;
+        }
+        r.Opened = true;
+        try {
+          r.Terminated = TerminateProcess(h, 1);
+          if (!r.Terminated) r.TerminateError = Marshal.GetLastWin32Error();
+        } finally {
+          r.HandleClosed = CloseHandle(h);
+          if (!r.HandleClosed) r.CloseError = Marshal.GetLastWin32Error();
+        }
+        return r;
+      }
+
+      [StructLayout(LayoutKind.Sequential)]
+      public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+      }
+      [StructLayout(LayoutKind.Sequential)]
+      public struct IO_COUNTERS {
+        public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount;
+        public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount;
+      }
+      [StructLayout(LayoutKind.Sequential)]
+      public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+      }
+      public static IntPtr CreateKillOnCloseJob() {
+        IntPtr h = CreateJobObject(IntPtr.Zero, null);
+        if (h == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = 0x00002000;
+        int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        if (!SetInformationJobObject(h, 9, ref info, (uint)size)) {
+          int err = Marshal.GetLastWin32Error();
+          bool closed = CloseHandle(h);
+          throw new InvalidOperationException("JOB_OBJECT_SET_INFO_FAILED: err=" + err + " HANDLE_CLOSED=" + closed);
+        }
+        return h;
+      }
+    }
+'@
+    Add-Type -TypeDefinition $code -Language CSharp
+
+    function Test-OsPidAlive {
+      param([int]$PidVal)
+      if ($PidVal -le 0) { return $false }
+      $p = $null
+      try {
+        $p = [System.Diagnostics.Process]::GetProcessById($PidVal)
+        return (-not $p.HasExited)
+      } catch [System.ArgumentException] {
+        return $false
+      } catch {
+        return $true
+      } finally {
+        if ($null -ne $p) {
+          try { $p.Dispose() } catch {}
+        }
+      }
+    }
+
+    function Invoke-BoundedTaskkill {
+      param([int]$TargetPid, [int]$TimeoutMs = 3000)
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = 'taskkill.exe'
+      $psi.Arguments = "/PID $TargetPid /T /F"
+      $psi.UseShellExecute = $false
+      $psi.CreateNoWindow = $true
+      $psi.RedirectStandardOutput = $true
+      $psi.RedirectStandardError = $true
+      $tkProc = $null
+      $ok = $false
+      $errMsg = $null
+      try {
+        $tkProc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $tkProc.StandardOutput.ReadToEndAsync()
+        $errTask = $tkProc.StandardError.ReadToEndAsync()
+        $exited = $tkProc.WaitForExit($TimeoutMs)
+        if ($exited) {
+          [void]$outTask.Wait(500)
+          [void]$errTask.Wait(500)
+          if ($tkProc.ExitCode -eq 0) {
+            $ok = $true
+          } else {
+            $errMsg = "TASKKILL_EXIT_$($tkProc.ExitCode)"
+          }
+        } else {
+          $errMsg = "HELPER_TIMED_OUT($($TimeoutMs)ms)"
+          try { $tkProc.Kill() } catch {}
+          [void]$tkProc.WaitForExit(1500)
+          if (Test-OsPidAlive -PidVal $tkProc.Id) {
+            $ft = [GovJobRunner]::ForceTerminatePidDetailed($tkProc.Id)
+            [void]$tkProc.WaitForExit(1500)
+            if (Test-OsPidAlive -PidVal $tkProc.Id) {
+              $errMsg = "$errMsg; HELPER_STILL_ALIVE(opened=$($ft.Opened), term=$($ft.Terminated))"
+            }
+          }
+        }
+      } catch {
+        $errMsg = $_.Exception.Message
+      } finally {
+        if ($null -ne $tkProc) {
+          try {
+            $tkProc.Dispose()
+          } catch {
+            $ok = $false
+            $errMsg = if ($errMsg) { "$errMsg; HELPER_DISPOSE_FAILED($($_.Exception.Message))" } else { "HELPER_DISPOSE_FAILED($($_.Exception.Message))" }
+          }
+        }
+      }
+      return @{ ok = $ok; error = $errMsg }
+    }
+
+    function Terminate-ChildFailClosed {
+      param($Proc)
+      $childPid = $Proc.Id
+      if ($Proc.HasExited) {
+        return @{ confirmed = $false; outcome = 'PROCESS_ONLY_TERMINATED'; pid = $childPid; parentExited = $true; taskkillError = 'PARENT_ALREADY_EXITED_DESCENDANTS_UNCONFIRMED'; fallbackError = $null }
+      }
+      $tk = Invoke-BoundedTaskkill -TargetPid $childPid -TimeoutMs 3000
+      $waitOk = $Proc.WaitForExit(2000)
+      $parentExited = [bool]$Proc.HasExited
+      if ($tk.ok -and $waitOk -and $parentExited) {
+        return @{ confirmed = $true; outcome = 'PROCESS_TREE_TERMINATED'; pid = $childPid; parentExited = $true; taskkillError = $null; fallbackError = $null }
+      }
+      $fallbackError = $null
+      try {
+        if (-not $Proc.HasExited) { $Proc.Kill() }
+        $Proc.WaitForExit(2000) | Out-Null
+        $parentExited = [bool]$Proc.HasExited
+      } catch {
+        $fallbackError = $_.Exception.Message
+        try { $parentExited = [bool]$Proc.HasExited } catch { $parentExited = $false }
+      }
+      $outcome = if ($parentExited) { 'PROCESS_ONLY_TERMINATED' } else { 'TERMINATION_UNCONFIRMED' }
+      return @{ confirmed = $false; outcome = $outcome; pid = $childPid; parentExited = $parentExited; taskkillError = $tk.error; fallbackError = $fallbackError }
+    }
+
+    $cfg = $env:GOV_JOB_CFG | ConvertFrom-Json
+    $job = [IntPtr]::Zero
+    $proc = $null
+    $primaryError = $null
+    $assignedToJob = $false
+    $cleanupAttempted = $false
+    try {
+      $job = [GovJobRunner]::CreateKillOnCloseJob()
+      if ($job -eq [IntPtr]::Zero) { throw 'JOB_OBJECT_CREATE_FAILED: null handle' }
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $envTable = @{}
+      foreach ($prop in $cfg.env.PSObject.Properties) {
+        $envTable[$prop.Name] = [string]$prop.Value
+      }
+      $proc = [GovJobRunner]::StartSuspended($cfg.executable, [string]$cfg.argumentsLine, $cfg.cwd, $envTable)
+      if (-not [GovJobRunner]::AssignProcessToJobObject($job, $proc.ProcessHandle)) {
+        $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        $cleanupAttempted = $true
+        $term = Terminate-ChildFailClosed -Proc $proc
+        if ($term.confirmed) {
+          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | CLEANUP_CONFIRMED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited))"
+        } else {
+          throw "JOB_OBJECT_ASSIGN_FAILED(err=$err) | FATAL_CLEANUP_FAILED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
+        }
+      }
+      $assignedToJob = $true
+      try {
+        [void]$proc.Resume()
+      } catch {
+        $resumeErr = $_.Exception.Message
+        $cleanupAttempted = $true
+        $jobTermOk = [GovJobRunner]::TerminateJobObject($job, 124)
+        $waitAfterResumeFail = $proc.WaitForExit(2000)
+        $osAliveAfterResumeFail = Test-OsPidAlive -PidVal $proc.Id
+        if ((-not $jobTermOk) -or $osAliveAfterResumeFail) {
+          $term = Terminate-ChildFailClosed -Proc $proc
+          throw "$resumeErr | RESUME_FAILURE_CLEANUP(jobTermOk=$jobTermOk, confirmed=$($term.confirmed), outcome=$($term.outcome), pid=$($term.pid), osAlive=$(Test-OsPidAlive -PidVal $proc.Id))"
+        }
+        throw "$resumeErr | RESUME_FAILURE_CLEANUP_CONFIRMED(jobTermOk=$jobTermOk, waitOk=$waitAfterResumeFail, osAlive=$osAliveAfterResumeFail, pid=$($proc.Id))"
+      }
+      $maxB = [int]$cfg.maxOutputBytes
+      $outReaderBounded = New-Object GovBoundedPipeReader($proc.StandardOutput.BaseStream, $maxB)
+      $errReaderBounded = New-Object GovBoundedPipeReader($proc.StandardError.BaseStream, $maxB)
+      $exited = $proc.WaitForExit([int]$cfg.timeoutMs)
+      $timedOut = $false
+      if (-not $exited) {
+        $timedOut = $true
+        if (-not [GovJobRunner]::TerminateJobObject($job, 124)) {
+          $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          $cleanupAttempted = $true
+          $term = Terminate-ChildFailClosed -Proc $proc
+          if ($term.confirmed) {
+            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FALLBACK_CONFIRMED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited))"
+          } else {
+            throw "JOB_OBJECT_TERMINATE_FAILED(err=$err) | FATAL_CLEANUP_FAILED(outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
+          }
+        }
+        $proc.WaitForExit(2000) | Out-Null
+      }
+      $sw.Stop()
+      [void]$outReaderBounded.Wait(1000)
+      [void]$errReaderBounded.Wait(1000)
+      $stdout = $outReaderBounded.DecodeBoundedUtf8()
+      $stderr = $errReaderBounded.DecodeBoundedUtf8()
+      $trunc = ([bool]$outReaderBounded.Truncated -or [bool]$errReaderBounded.Truncated)
+      @{
+        exitCode = if ($timedOut) { $null } else { $proc.ExitCode }
+        timedOut = $timedOut
+        durationMs = [int]$sw.ElapsedMilliseconds
+        stdout = $stdout
+        stderr = $stderr
+        truncated = $trunc
+        stdoutBytes = [int64]$outReaderBounded.TotalBytes
+        stderrBytes = [int64]$errReaderBounded.TotalBytes
+      } | ConvertTo-Json -Compress
+    } catch {
+      $primaryError = $_.Exception.Message
+      if ($null -ne $proc -and (-not $assignedToJob) -and (-not $cleanupAttempted)) {
+        try {
+          $cleanupAttempted = $true
+          $term = Terminate-ChildFailClosed -Proc $proc
+          $primaryError = "$primaryError | UNEXPECTED_PRE_ASSIGN_CLEANUP(confirmed=$($term.confirmed), outcome=$($term.outcome), pid=$($term.pid), parentExited=$($term.parentExited), taskkillError=$($term.taskkillError), fallbackError=$($term.fallbackError))"
+          throw $primaryError
+        } catch {
+          if ($_.Exception.Message -ne $primaryError) {
+            $primaryError = "$primaryError | UNEXPECTED_PRE_ASSIGN_CLEANUP_ERROR($($_.Exception.Message))"
+          }
+          throw $primaryError
+        }
+      }
+      throw
+    } finally {
+      $procCloseErr = $null
+      if ($null -ne $proc) {
+        try {
+          $procCloseErr = $proc.CloseHandlesDetailed()
+        } catch {
+          $procCloseErr = "PROCESS_HANDLE_CLOSE_EXCEPTION($($_.Exception.Message))"
+        }
+      }
+      $jobCloseOk = $true
+      if ($job -ne [IntPtr]::Zero) {
+        $jobCloseOk = [GovJobRunner]::CloseHandle($job)
+      }
+      $closeErrors = @()
+      if ($procCloseErr) { $closeErrors += $procCloseErr }
+      if (-not $jobCloseOk) { $closeErrors += 'JOB_OBJECT_CLOSE_HANDLE_FAILED' }
+      if ($closeErrors.Count -gt 0) {
+        $closeSummary = ($closeErrors -join ' | ')
+        if ($primaryError) {
+          throw "$primaryError | $closeSummary"
+        }
+        throw $closeSummary
+      }
+    }
+  `;
+
+  const payload = JSON.stringify({
+    executable: manifest.executable,
+    argumentsLine: manifest.args.map(quoteWinArg).join(' '),
+    cwd: manifest.cwd,
+    env: sanitizedEnv,
+    timeoutMs: manifest.timeoutMs,
+    maxOutputBytes: manifest.maxOutputBytes,
+  });
+
+  const raw = execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', '-'],
+    {
+      input: psScript + '\n',
+      encoding: 'utf8',
+      env: { ...process.env, GOV_JOB_CFG: payload },
+      windowsHide: true,
+    },
+  );
+  const parsed = JSON.parse(raw.trim()) as Omit<JobRunResult, 'profileId' | 'profileVersion' | 'manifestHash'>;
+  return {
+    profileId: manifest.profileId,
+    profileVersion: manifest.profileVersion,
+    manifestHash: manifest.manifestHash,
+    ...parsed,
+    stdout: redactor.redactString(parsed.stdout),
+    stderr: redactor.redactString(parsed.stderr),
+  };
+}
+
 export function runBoundedValidationProfile(
   registry: ValidationProfileRegistry,
   profileId: string,
 ): JobRunResult {
-  return executeBoundedValidationProfileInternal(registry, profileId);
+  if (!(registry instanceof ValidationProfileRegistry)) {
+    throw new Error('INVALID_VALIDATION_REGISTRY');
+  }
+  const manifest = registry.resolveAndVerify(profileId);
+  return executeVerifiedManifestProduction(manifest, registry.redactor);
 }

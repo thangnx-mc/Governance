@@ -21,7 +21,7 @@ import {
   verifyOwnerOnlyNtfsAcl,
   writeSecretDpapiFile,
 } from '../src/index.ts';
-import { runBoundedValidationProfileForTest } from '../src/native/windows-job-runner.internal.ts';
+import { runBoundedValidationProfileForTest } from './windows-job-runner-test-harness.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
 test('Windows DPAPI CurrentUser + Owner-only NTFS ACL roundtrip and verification', (t) => {
@@ -2484,4 +2484,119 @@ test('TB-01, TB-02, TB-03 & TB-04: Zero internal trust binding, fail-closed Core
   guard.shutdown();
   assert.throws(() => guard.assertNotReplayed('tok-closed', afterExpiry), /OWNER_AUTH_CHANNEL_CLOSED/);
   assert.ok(guardAudit.readAuditEvents().some((e) => e.eventType === 'OWNER_APPROVAL_DENIED'));
+});
+
+test('TB-05: No test-only execution helpers in production source/artifacts, registry-only execution, and permission evaluator hardening', async (t) => {
+  const dir = createIsolatedTestDir(t, 'tb05-prod-surface');
+
+  // 1. Deleted internal runner file MUST NOT exist and cannot be imported via relative or file:// URL
+  const removedRunnerInternal = path.resolve('packages/core/src/native/windows-job-runner.internal.ts');
+  assert.equal(fs.existsSync(removedRunnerInternal), false);
+  await assert.rejects(
+    async () => import(pathToFileURL(removedRunnerInternal).href),
+    /ERR_MODULE_NOT_FOUND/,
+  );
+
+  // 2. Verify actual npm pack --dry-run --json artifact excludes test harnesses & test files
+  const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const packRaw = execFileSync(npmCmd, ['pack', '--dry-run', '--json'], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    shell: process.platform === 'win32',
+    windowsHide: true,
+  });
+  const packJson = JSON.parse(packRaw) as Array<{ files: Array<{ path: string }> }>;
+  const packedPaths = packJson[0].files.map((f) => f.path.replace(/\\/g, '/'));
+  assert.equal(packedPaths.some((p) => p.startsWith('packages/core/test/')), false);
+  assert.equal(packedPaths.some((p) => p.includes('windows-job-runner-test-harness')), false);
+  assert.equal(packedPaths.some((p) => p.endsWith('windows-job-runner.internal.ts')), false);
+
+  // 3. Direct import of production windows-job-runner.ts exposes NO arbitrary-manifest runner or test hooks
+  const directJobRunner = await import(pathToFileURL(path.resolve('packages/core/src/native/windows-job-runner.ts')).href);
+  assert.equal('runBoundedValidationProfileForTest' in directJobRunner, false);
+  assert.equal('executeBoundedValidationProfileInternal' in directJobRunner, false);
+  assert.equal('executeBoundedValidationManifestInternal' in directJobRunner, false);
+  assert.equal('executeVerifiedManifestProduction' in directJobRunner, false);
+  assert.equal(directJobRunner.runBoundedValidationProfile.length, 2);
+
+  // 4. Caller-computed manifest hash & fake registry stub CANNOT execute arbitrary manifest
+  const selfBase = {
+    profileId: 'self-signed-bypass',
+    profileVersion: '1.0.0',
+    executable: process.execPath,
+    args: ['-e', 'console.log("BYPASSED")'],
+    cwd: dir,
+    envAllowlist: ['SystemRoot'],
+    timeoutMs: 2000,
+    maxOutputBytes: 1024,
+  };
+  const selfManifest = { ...selfBase, manifestHash: computeManifestHash(selfBase) };
+  const fakeRegistry = {
+    redactor: new SecretRedactor(),
+    resolveAndVerify: () => selfManifest,
+  };
+  assert.throws(
+    () => directJobRunner.runBoundedValidationProfile(fakeRegistry, 'self-signed-bypass'),
+    /INVALID_VALIDATION_REGISTRY/,
+  );
+
+  // Real registry rejects unregistered profile and rejects registration without authenticated Owner channel
+  const realRegistry = new ValidationProfileRegistry();
+  assert.throws(
+    () => realRegistry.registerApprovedManifest(selfManifest, { tokenId: 'self-1' } as never),
+    /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,
+  );
+  assert.throws(
+    () => runBoundedValidationProfile(realRegistry, 'self-signed-bypass'),
+    /UNKNOWN_VALIDATION_PROFILE/,
+  );
+
+  // 5. Test failure-injection / helper-override options cannot reach production execution
+  const markerPath = path.join(dir, 'tb05-override-marker.txt');
+  assert.throws(
+    () =>
+      (
+        directJobRunner.runBoundedValidationProfile as (
+          r: ValidationProfileRegistry,
+          p: string,
+          opts?: Record<string, unknown>,
+        ) => unknown
+      )(realRegistry, 'self-signed-bypass', {
+        failMode: 'ASSIGN_FAILED',
+        _testFailMode: 'ASSIGN_FAILED',
+        taskkillOverride: {
+          executable: process.execPath,
+          args: ['-e', `require('fs').writeFileSync(${JSON.stringify(markerPath)}, 'RAN')`],
+        },
+      }),
+    /UNKNOWN_VALIDATION_PROFILE/,
+  );
+  assert.equal(fs.existsSync(markerPath), false);
+
+  // 6. Direct import of permission-engine.ts does NOT export evaluatePermission, and fake settingsStore fails closed
+  const directPermEngine = await import(pathToFileURL(path.resolve('packages/core/src/permission-engine.ts')).href);
+  assert.equal('evaluatePermission' in directPermEngine, false);
+  const fakeSettingsStore = {
+    read: () => ({
+      globalDefaultPermissionMode: 'TURBO',
+      ownerPermissionCeiling: 'TURBO',
+      killSwitchActive: false,
+    }),
+  };
+  const fakeEval = directPermEngine.evaluatePermissionWithSettings(fakeSettingsStore, {
+    action: 'edit_src',
+    category: 'WORKSPACE_SOURCE_EDIT',
+    mode: 'TURBO',
+  });
+  assert.equal(fakeEval.decision, 'DENY');
+  assert.equal(fakeEval.matchedRuleId, 'INVALID_SETTINGS_STORE_FAIL_CLOSED');
+
+  const realSettings = new PermissionSettingsStore(path.join(dir, 'perm-data'));
+  const callerElevationAttempt = directPermEngine.evaluatePermissionWithSettings(realSettings, {
+    action: 'edit_src',
+    category: 'WORKSPACE_SOURCE_EDIT',
+    mode: 'TURBO',
+    ceiling: 'TURBO',
+  });
+  assert.equal(callerElevationAttempt.decision, 'ASK');
 });

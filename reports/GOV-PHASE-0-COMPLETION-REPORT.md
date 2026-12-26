@@ -1,10 +1,10 @@
 # GOV-PHASE-0-COMPLETION-REPORT — Phase 0 Implementation & Remediation Report
 
-**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `14` / `GOV-PHASE-0-INTERNAL-TRUST-BOUNDARY-AND-OWNER-CHANNEL-CLOSURE-01`  
+**Task IDs:** `GOV-PROJECT-READINESS-AND-PHASE-0-EXECUTION-01` / `GOV-PHASE-0-INDEPENDENT-REVIEW-REMEDIATION-01` – `14` / `GOV-PHASE-0-INTERNAL-TRUST-BOUNDARY-AND-OWNER-CHANNEL-CLOSURE-01` / `GOV-PHASE-0-TEST-HOOK-EXECUTION-BYPASS-AND-PRODUCTION-SURFACE-AUDIT-01`  
 **Repository:** `thangnx-mc/Governance`  
 **Branch:** `main`  
 **Initial Phase 0 Baseline SHA:** `a0b274ff13a7260de1628e8c77ab97c16a44a819`  
-**Latest Baseline SHA (`TB-04`):** `424713650eadd8f85c4c04671f71e87753f773d0`  
+**Latest Baseline SHA (`TB-05`):** `bf0debcb82e0d7f529c97d76ce79500de24a9636`  
 **Status:** `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` *(Phase 0 only; Phase 1 not started)*  
 **Protected Pre-Existing Local Modification:** `M implementation/v2/mcp-cloud/wrangler.toml` (untouched, unstaged, excluded from commits)
 
@@ -81,11 +81,11 @@
 
 ## 7. Seventh Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-07`, P1.10 & P1.11)
 
-- **P1.10 — Remove Test Hooks from Production API ([windows-job-runner.ts](../packages/core/src/native/windows-job-runner.ts), [windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts)):**
-  - Moved the internal execution engine, `JobRunnerTestFailMode`, `TaskkillHelperTestOverride`, `JobRunnerTestOptions`, and `runBoundedValidationProfileForTest` into [windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts) (NOT exported from [index.ts](../packages/core/src/index.ts)).
+- **P1.10 — Remove Test Hooks from Production API ([windows-job-runner.ts](../packages/core/src/native/windows-job-runner.ts), [windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts)):**
+  - Moved the internal execution engine, `JobRunnerTestFailMode`, `TaskkillHelperTestOverride`, `JobRunnerTestOptions`, and `runBoundedValidationProfileForTest` into [windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts) (NOT exported from [index.ts](../packages/core/src/index.ts)).
   - Production `runBoundedValidationProfile(registry, profileId)` accepts strictly `(registry, profileId)` with zero options, zero test fail modes, zero helper overrides, and zero PID-log filesystem writes (fixed `taskkill.exe /PID <pid> /T /F` in production).
   - Verified in [windows-native.test.ts](../packages/core/test/windows-native.test.ts) (`runBoundedValidationProfile.length === 2`, zero test exports in `index.ts`, and passing extra runtime override arguments cannot trigger failure injection, arbitrary helper execution, or PID log writes).
-- **P1.11 — PID Observation Must Not Break Process Cleanup ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.11 — PID Observation Must Not Break Process Cleanup ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - `Record-TestPid` now catches all errors and returns a `PID_OBSERVER_FAILED(...)` diagnostic string instead of throwing, so parent and helper PID observation failures can never bypass Job Object assignment, bounded helper wait/kill, or `Terminate-ChildFailClosed`.
   - Added pre-assignment unexpected-error defense in `catch` (calling `Terminate-ChildFailClosed` before `finally { $proc.Dispose() }`) and helper `catch` kill-if-running defense before `finally { $tkProc.Dispose() }`.
   - Preserved all observer diagnostics alongside primary and cleanup errors (never silently swallowing failures or falsely claiming `PROCESS_TREE_TERMINATED` on cleanup failure).
@@ -95,7 +95,7 @@
 
 ## 8. Eighth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-08`, P1.12)
 
-- **P1.12 — Two-Stage Bounded Helper Termination & Independent OS Verification ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.12 — Two-Stage Bounded Helper Termination & Independent OS Verification ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - Replaced single-shot `$tkProc.Kill()` with `Terminate-HelperBounded`:
     - **Race check:** Checks `$TkProc.HasExited` and `Test-OsPidAlive` (`Process.GetProcessById`) before Stage 1; if already exited, reports `HELPER_EXITED_DURING_TERMINATION_RACE`.
     - **Stage 1 (Initial, `1500ms` default):** Calls `$TkProc.Kill()` + `$TkProc.WaitForExit($InitialWaitMs)` and verifies both `$TkProc.HasExited` and `!Test-OsPidAlive`.
@@ -108,7 +108,7 @@
 
 ## 9. Ninth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-09`, P1.13)
 
-- **P1.13a–d — Secondary Termination Helper Lifecycle & Orphan Process Containment ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.13a–d — Secondary Termination Helper Lifecycle & Orphan Process Containment ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - Refactored `Invoke-SecondaryHelperTreeKill` to capture `secondaryPid` immediately after `Process::Start`, record it via `Record-TestPid` (`kind='secondary_helper'`), enforce a bounded execution deadline (`1500ms` default), and on timeout run a bounded two-stage termination sequence: Stage 1 (`$secProc.Kill()` + bounded `WaitForExit` + `Test-OsPidAlive`) followed by Stage 2 (bounded `taskkill.exe /PID <secondaryPid> /T /F` with `GovJobRunner.ForceTerminatePid` Win32 `OpenProcess` + `TerminateProcess` fallback on timeout, and full `Dispose()` in `finally`).
   - Distinguished `SECONDARY_COMPLETED`, `SECONDARY_EXITED_NONZERO`, `SECONDARY_TERMINATED_INITIAL`, `SECONDARY_TERMINATED_FALLBACK`, `SECONDARY_EXITED_DURING_TERMINATION_RACE`, `SECONDARY_STILL_ALIVE`, `SECONDARY_TERMINATION_UNCONFIRMED`, `SECONDARY_DISPOSE_FAILED`, and `SECONDARY_NOT_STARTED` — never treating `Process.Dispose()` as termination.
   - Updated `Terminate-HelperBounded` and `Invoke-BoundedTreeKillHelper` to separate primary helper confirmation from secondary helper confirmation: when the primary helper exits while the secondary process is still alive or unconfirmed (including `SECONDARY_DISPOSE_FAILED`), returns `HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED` (never `HELPER_CLEANUP_SECONDARY_CONFIRMED` and never `PROCESS_TREE_TERMINATED`), retaining all PIDs and diagnostics.
@@ -118,7 +118,7 @@
 
 ## 10. Tenth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-10`, P1.14)
 
-- **P1.14a–e — Secondary Fallback Taskkill Lifecycle & Win32 Handle Integrity ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.14a–e — Secondary Fallback Taskkill Lifecycle & Win32 Handle Integrity ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - Extracted `Invoke-FallbackTreeKill` to capture `fallbackPid` immediately after `Process::Start`, register it via `Record-TestPid` (`kind='fallback_helper'`) without allowing observer errors to interrupt cleanup, enforce a bounded deadline (`1500ms` default), and on timeout run a two-stage bounded termination sequence: Stage 1 (`$fbProc.Kill()` + `WaitForExit` + `Test-OsPidAlive`) followed by Stage 2 (non-spawning Win32 `GovJobRunner.ForceTerminatePidDetailed`, checking `OpenProcess`, `TerminateProcess`, and `CloseHandle` return values and Win32 error codes in `finally`), plus `WaitForExit(1500)` and `Test-OsPidAlive` (never assuming `TerminateProcess` or `Dispose` proves OS exit).
   - Distinguished `FALLBACK_COMPLETED`, `FALLBACK_EXITED_NONZERO`, `FALLBACK_TERMINATED_INITIAL`, `FALLBACK_TERMINATED_WIN32`, `FALLBACK_EXITED_DURING_TERMINATION_RACE`, `FALLBACK_STILL_ALIVE`, `FALLBACK_TERMINATION_UNCONFIRMED`, `FALLBACK_DISPOSE_FAILED`, and `FALLBACK_NOT_STARTED`.
   - Updated `Invoke-SecondaryHelperTreeKill` and `Terminate-HelperBounded` so a confirmed secondary exit with an unconfirmed/alive/dispose-failed fallback returns `SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED` and `HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED` (never `HELPER_CLEANUP_SECONDARY_CONFIRMED` and never `PROCESS_TREE_TERMINATED`), retaining all PIDs and diagnostics.
@@ -128,7 +128,7 @@
 
 ## 11. Eleventh Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-11`, P1.15)
 
-- **P1.15 — Win32 `CloseHandle` Cleanup Result Integrity ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.15 — Win32 `CloseHandle` Cleanup Result Integrity ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - Separated process termination confirmation (`fallbackExited`), native/handle cleanup confirmation (`fallbackHandleCleanupConfirmed`), and overall cleanup confirmation (`fallbackCleanupConfirmed`) in `Invoke-FallbackTreeKill`.
   - When `GovJobRunner.ForceTerminatePidDetailed` reports `Opened && !HandleClosed`, `Invoke-FallbackTreeKill` sets `fallbackHandleCleanupConfirmed = $false`, transitions the outcome to `FALLBACK_TERMINATED_WIN32_HANDLE_CLEANUP_FAILED` (even when independent OS PID inspection confirms the target exited), and forces `fallbackCleanupConfirmed = $false`.
   - Propagated `fallbackHandleCleanupConfirmed` and `fallbackCleanupConfirmed` through `Invoke-SecondaryHelperTreeKill`, `Terminate-HelperBounded`, and `Invoke-BoundedTreeKillHelper`, ensuring `SECONDARY_EXITED_BUT_FALLBACK_UNCONFIRMED` and `HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED` are emitted instead of `HELPER_CLEANUP_SECONDARY_CONFIRMED` or `PROCESS_TREE_TERMINATED` whenever handle cleanup fails.
@@ -138,13 +138,13 @@
 
 ## 12. Twelfth Independent Review Remediation (`GOV-PHASE-0-HOLISTIC-REVIEW-REMEDIATION-12`, P1.16 & P1.17)
 
-- **P1.16 — Eliminate Pre-Assignment Job Object Race ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.16 — Eliminate Pre-Assignment Job Object Race ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - Replaced `System.Diagnostics.Process.Start()` with native Win32 `GovJobRunner.StartSuspended()` (`CreateProcessW` with `CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT` and `STARTUPINFOEX` `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` restricting inherited handles exclusively to the 3 explicit stdio pipes).
   - Enforced the deterministic sequence: `CreateKillOnCloseJob` -> `StartSuspended` -> `Record-TestPid` -> `AssignProcessToJobObject($job, $proc.ProcessHandle)` -> `ResumeThread` (`$proc.Resume()`).
   - If `AssignProcessToJobObject` fails, `ResumeThread` is **never** called; `Terminate-ChildFailClosed` terminates the suspended child and cleans up handles. If `ResumeThread` fails, `TerminateJobObject($job, 124)` (with `Terminate-ChildFailClosed` fallback) terminates the child and verifies OS exit.
   - Added `GovSuspendedProcess.CloseHandlesDetailed()` in `finally` to dispose `StandardOutput`/`StandardError` streams and close both `ThreadHandle` and `ProcessHandle` via `CloseHandle`, preserving any primary error alongside handle-close errors.
   - Verified with `P1.16a` (immediate descendant spawn + `ASSIGN_FAILED`: marker/PID file never created, parent dead), `P1.16b` (parent exits immediately while descendant remains: `CloseHandle($job)` kills remaining descendant before return), and `P1.16c` (`CREATE_PROCESS_FAILED`, `RESUME_FAILED`, `PROCESS_HANDLE_CLOSE_FAILED`).
-- **P1.17 — Secondary Helper Disposal Failure Integrity ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.17 — Secondary Helper Disposal Failure Integrity ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - Separated `secondaryExited`, `secondaryHandleCleanupConfirmed`, and `secondaryCleanupConfirmed` in `Invoke-SecondaryHelperTreeKill` so a secondary `Dispose()` failure can never be masked by `SECONDARY_TERMINATED_FALLBACK` or any other termination outcome.
   - Updated `Terminate-HelperBounded` to require `$sec.secondaryCleanupConfirmed` (which requires both `secondaryExited` and `secondaryHandleCleanupConfirmed`) before emitting `HELPER_CLEANUP_SECONDARY_CONFIRMED`.
   - Verified with `P1.12b`, `P1.13b`, `P1.17a` (`SECONDARY_TERMINATED_FALLBACK` + `SECONDARY_DISPOSE_FAILED` -> `HELPER_EXITED_BUT_SECONDARY_UNCONFIRMED`), and `P1.17b` (termination + dispose both fail).
@@ -170,7 +170,7 @@
 
 ## 14. Thirteenth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-13`, P1.18)
 
-- **P1.18 — Fail-Closed Cleanup After Successful `CreateProcessW` ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.18 — Fail-Closed Cleanup After Successful `CreateProcessW` ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - Refactored `GovJobRunner.StartSuspended()` so `hProcess` (`pi.hProcess`), `hThread` (`pi.hThread`), and `childPid` (`pi.dwProcessId`) are captured and tracked immediately upon `CreateProcessW` returning `true`, with ownership transferred to `GovSuspendedProcess` only after all pipe closes and stream initializations succeed.
   - Checked every `CloseHandle` return value for `hInRead`, `hInWrite`, `hOutWrite`, and `hErrWrite`, zeroing each handle immediately to prevent double-close or invalid-handle reuse.
   - On any post-`CreateProcessW` initialization failure before transfer, `StartSuspended()` keeps the child suspended (never calls `ResumeThread`), calls `TerminateProcess(hProcess, 1)`, waits bounded `WaitForSingleObject(hProcess, 2000)`, independently verifies OS state via `IsOsPidAlive(childPid)`, closes both `hThread` and `hProcess` checking every `CloseHandle` return, and emits `START_INIT_CLEANUP_CONFIRMED` only when termination, wait, OS exit, and both handle closes all succeed — otherwise emitting `FATAL_START_INIT_CLEANUP_FAILED` preserving the original initialization error and all cleanup errors.
@@ -180,7 +180,7 @@
 
 ## 15. Fourteenth Independent Review Remediation (`GOV-PHASE-0-REVIEW-REMEDIATION-14`, P1.19)
 
-- **P1.19 — Pipe Handle & Managed Stream Ownership and Cleanup Integrity ([windows-job-runner.internal.ts](../packages/core/src/native/windows-job-runner.internal.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
+- **P1.19 — Pipe Handle & Managed Stream Ownership and Cleanup Integrity ([windows-job-runner-test-harness.ts](../packages/core/test/windows-job-runner-test-harness.ts), [windows-native.test.ts](../packages/core/test/windows-native.test.ts)):**
   - Refactored `GovJobRunner.StartSuspended()` to track all 6 native pipe handles (`hInRead`, `hInWrite`, `hOutRead`, `hOutWrite`, `hErrRead`, `hErrWrite`), `SafeFileHandle`, `FileStream`, and `StreamReader` instances independently via `released` and `unresolved` lists, preventing double-close and ensuring failed handle references are never discarded without explicit diagnostics.
   - Added `CloseOwnedPipeWithRetry()` with a bounded 1-time retry on preserved handles; persistent close failures leave the handle recorded in `unresolved` and force `pipeHandlesConfirmed = false`.
   - Added `DisposeStreamResource()` to dispose whichever single managed layer owns `stdout`/`stderr` without double-disposal, propagating any `Dispose()` error into `unresolved` and forcing `streamsConfirmed = false`.
@@ -192,20 +192,23 @@
 ## 16. Actual Validation Profile Execution Results (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`)
 
 1. **`typecheck`** (`npm.cmd run typecheck`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
-2. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1351.4202ms`).
-3. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`11/11 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371910.8877ms`).
-4. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=458 broken=0 phaseSpecs=7 missingSections=0`).
+2. **`typecheck:prod`** (`npm.cmd run typecheck:prod`): **`PASS`** (`EXIT_CODE=0`, `0` TypeScript errors).
+3. **`verify-prod-artifacts`** (`npm.cmd run verify-prod-artifacts`): **`PASS`** (`EXIT_CODE=0`, `packedFiles=16 srcModules=14 forbiddenSymbols=0 PASS`).
+4. **`core-unit-tests`** (`npm.cmd run core-unit-tests`): **`14/14 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `1116.7022ms`).
+5. **`core-security-tests`** (`npm.cmd run core-security-tests`): **`12/12 PASS`** (`EXIT_CODE=0`, `fail: 0`, `skipped: 0`, `371698.1345ms`).
+6. **`doc-link-check`** (`npm.cmd run doc-link-check`): **`PASS`** (`EXIT_CODE=0`, `files=55 links=483 broken=0 phaseSpecs=7 missingSections=0`).
 
 ---
 
-## 17. Post-Remediation Trust-Boundary & Internal Channel Closure (`TB-01`–`TB-04`)
+## 17. Post-Remediation Trust-Boundary & Production-Surface Closure (`TB-01`–`TB-05`)
 
-- [GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md](GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md) — `TB-01`–`TB-04` findings, root causes, non-interchangeable security properties, and `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` status.
-- [GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md](GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md) — Complete removal of `owner-authority.internal.ts` (`InternalAuthenticatedOwnerChannel`, `issueApprovedAuthorization`, `bindTrustedOwnerChannelForInternalUse`, `resolveBoundOwnerChannel`, `TRUSTED_CHANNELS`, `BOUND_CHANNELS`), hard-wired `DisabledOwnerApprovalChannel` in Phase 0, and `FutureOwnerChannelIntegrationContract`.
-- [GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md](GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md) — Protected `setOwnerPermissionCeiling` / `setKillSwitch` (fail-closed in Phase 0) and unexported `evaluatePermission`.
+- [GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md](GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md) — `TB-01`–`TB-05` findings, root causes, self-computed hash vs. Owner approval, production process-execution inventory, artifact exclusion verification, and `PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE` status.
+- [GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md](GOV-PHASE-0-OWNER-AUTHORIZATION-LIFECYCLE.md) — Complete removal of `owner-authority.internal.ts`, hard-wired `DisabledOwnerApprovalChannel` in Phase 0, and `FutureOwnerChannelIntegrationContract`.
+- [GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md](GOV-PHASE-0-PERMISSION-CEILING-SECURITY.md) — Protected `setOwnerPermissionCeiling` / `setKillSwitch` (fail-closed in Phase 0), module-private `evaluatePermission`, and `instanceof PermissionSettingsStore` enforcement.
 - [GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md](GOV-PHASE-0-REPLAY-PROTECTION-VERIFICATION.md) — Pure non-evicting `OwnerTokenReplayGuard` and monotonic clock rollback guard.
 - [GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md](GOV-PHASE-0-REQUIREMENT-TRACEABILITY.md) — Updated traceability matrix.
 - [GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md](GOV-PHASE-0-SECURITY-INVARIANT-MATRIX.md) — Updated security invariant matrix.
+- [verify-prod-artifacts.mjs](../scripts/verify-prod-artifacts.mjs) & [tsconfig.prod.json](../tsconfig.prod.json) — Production artifact exclusion and surface verification (`npm pack --dry-run --json`).
 
 ---
 

@@ -1,18 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { SecretRedactor } from '../redaction.ts';
-import type { ValidationManifest } from '../types.ts';
 import {
+  SecretRedactor,
   buildSanitizedChildEnv,
   computeManifestHash,
   isDeniedSecretEnvKey,
   type JobRunResult,
-  type ValidationProfileRegistry,
-} from './windows-job-runner.ts';
+  type ValidationManifest,
+} from '../src/index.ts';
 
 /**
- * Internal-only Windows Job Object runner with test/failure-injection and PID observation hooks.
- * NOT exported from `packages/core/src/index.ts`.
+ * Test-only Windows Job Object runner with failure-injection and PID observation hooks.
+ * Lives strictly under `packages/core/test/` and is NEVER shipped in production artifacts.
  */
 
 export type JobRunnerTestFailMode =
@@ -99,15 +98,6 @@ export interface JobRunnerTestOptions {
 function quoteWinArg(arg: string): string {
   if (arg.length > 0 && !/[\s"\\]/.test(arg)) return arg;
   return '"' + arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
-}
-
-export function executeBoundedValidationProfileInternal(
-  registry: ValidationProfileRegistry,
-  profileId: string,
-  testOptions?: JobRunnerTestOptions,
-): JobRunResult {
-  const manifest = registry.resolveAndVerify(profileId);
-  return executeBoundedValidationManifestInternal(manifest, registry.redactor, testOptions);
 }
 
 function executeBoundedValidationManifestInternal(

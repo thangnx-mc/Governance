@@ -6,11 +6,17 @@
   "exports": {
     ".": "./packages/core/src/index.ts"
   },
+  "files": [
+    "packages/core/src/**/*.ts",
+    "README.md"
+  ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "typecheck:prod": "tsc -p tsconfig.prod.json --noEmit",
+    "verify-prod-artifacts": "node scripts/verify-prod-artifacts.mjs",
     "core-unit-tests": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts",
     "core-security-tests": "node --test packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts",
     "doc-link-check": "node scripts/validate-docs.mjs",

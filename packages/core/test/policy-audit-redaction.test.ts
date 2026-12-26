@@ -11,77 +11,91 @@ import {
   SecretRedactor,
   evaluatePermissionWithSettings,
 } from '../src/index.ts';
-import { evaluatePermission } from '../src/permission-engine.ts';
 import { createIsolatedTestDir } from './test-workspace.ts';
 
-test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-bypass, immutable DENY, Kill Switch', () => {
+test('Permission Engine: fail-closed default DENY, Review/Auto/Turbo, Turbo non-bypass, immutable DENY, Kill Switch', (t) => {
+  const dir = createIsolatedTestDir(t, 'perm-engine');
+  const turboStore = new PermissionSettingsStore(path.join(dir, 'turbo-data'));
+  fs.writeFileSync(
+    path.join(dir, 'turbo-data', 'settings.json'),
+    JSON.stringify({ globalDefaultPermissionMode: 'AUTO', ownerPermissionCeiling: 'TURBO', killSwitchActive: false }),
+  );
+
   // Unknown category -> fail-closed DENY
-  const unknown = evaluatePermission({
+  const unknown = evaluatePermissionWithSettings(turboStore, {
     action: 'unknown_op',
     category: 'UNKNOWN_CATEGORY' as never,
     mode: 'TURBO',
-    ceiling: 'TURBO',
   });
   assert.equal(unknown.decision, 'DENY');
 
   // Workspace edit: REVIEW -> ASK, AUTO -> ALLOW, TURBO -> ALLOW (under TURBO ceiling)
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'REVIEW', ceiling: 'TURBO' }).decision,
+    evaluatePermissionWithSettings(turboStore, { action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'REVIEW' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'AUTO', ceiling: 'TURBO' }).decision,
+    evaluatePermissionWithSettings(turboStore, { action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'AUTO' }).decision,
     'ALLOW',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO', ceiling: 'TURBO' }).decision,
+    evaluatePermissionWithSettings(turboStore, { action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' }).decision,
     'ALLOW',
   );
 
   // Turbo CANNOT bypass deployment/publishing/production/arbitrary shell or security boundaries
   assert.equal(
-    evaluatePermission({ action: 'deploy_prod', category: 'DEPLOYMENT_OR_PUBLISH', mode: 'TURBO', ceiling: 'TURBO' }).decision,
+    evaluatePermissionWithSettings(turboStore, { action: 'deploy_prod', category: 'DEPLOYMENT_OR_PUBLISH', mode: 'TURBO' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'prod_db', category: 'PRODUCTION_CHANGE', mode: 'TURBO', ceiling: 'TURBO' }).decision,
+    evaluatePermissionWithSettings(turboStore, { action: 'prod_db', category: 'PRODUCTION_CHANGE', mode: 'TURBO' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'raw_shell', category: 'ARBITRARY_SHELL', mode: 'TURBO', ceiling: 'TURBO' }).decision,
+    evaluatePermissionWithSettings(turboStore, { action: 'raw_shell', category: 'ARBITRARY_SHELL', mode: 'TURBO' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'escalate', category: 'PRIVILEGE_ESCALATION', mode: 'TURBO', ceiling: 'TURBO' }).decision,
+    evaluatePermissionWithSettings(turboStore, { action: 'escalate', category: 'PRIVILEGE_ESCALATION', mode: 'TURBO' }).decision,
     'DENY',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_policy', category: 'SECURITY_POLICY_CHANGE', mode: 'TURBO', ceiling: 'TURBO' }).decision,
+    evaluatePermissionWithSettings(turboStore, { action: 'edit_policy', category: 'SECURITY_POLICY_CHANGE', mode: 'TURBO' }).decision,
     'DENY',
   );
 
   // Immutable DENY wins even in TURBO
   assert.equal(
-    evaluatePermission({
+    evaluatePermissionWithSettings(turboStore, {
       action: 'edit_src',
       category: 'WORKSPACE_SOURCE_EDIT',
       mode: 'TURBO',
-      ceiling: 'TURBO',
       rules: [{ ruleId: 'R1', actionPattern: 'edit_src', effect: 'DENY', immutable: true }],
     }).decision,
     'DENY',
   );
 
   // Owner Kill Switch blocks everything
+  const ksStore = new PermissionSettingsStore(path.join(dir, 'ks-data'));
+  fs.writeFileSync(
+    path.join(dir, 'ks-data', 'settings.json'),
+    JSON.stringify({ globalDefaultPermissionMode: 'AUTO', ownerPermissionCeiling: 'TURBO', killSwitchActive: true }),
+  );
   assert.equal(
-    evaluatePermission({
+    evaluatePermissionWithSettings(ksStore, {
       action: 'read_doc',
       category: 'READ_FILE',
       mode: 'TURBO',
-      ceiling: 'TURBO',
-      killSwitchActive: true,
     }).decision,
     'DENY',
+  );
+
+  // Fake settingsStore stub fails closed (TB-05)
+  const fakeStore = { read: () => ({ globalDefaultPermissionMode: 'TURBO', ownerPermissionCeiling: 'TURBO', killSwitchActive: false }) };
+  assert.equal(
+    evaluatePermissionWithSettings(fakeStore as never, { action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' }).matchedRuleId,
+    'INVALID_SETTINGS_STORE_FAIL_CLOSED',
   );
 });
 
@@ -125,33 +139,21 @@ test('AUD-04/07/10: Permission ceiling/validation, snake_case/header redaction, 
   const dataDir = path.join(dir, 'data');
 
   // AUD-07: Ceiling clamping & fail-closed invalid inputs
+  const settingsStore = new PermissionSettingsStore(dataDir);
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO', ceiling: 'REVIEW' }).decision,
+    evaluatePermissionWithSettings(settingsStore, { action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO' }).decision,
     'ASK',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'TURBO', ceiling: 'AUTO' }).decision,
-    'ALLOW',
-  );
-  assert.equal(
-    evaluatePermission({ action: '   ', category: 'READ_FILE', mode: 'AUTO', ceiling: 'AUTO' }).decision,
+    evaluatePermissionWithSettings(settingsStore, { action: '   ', category: 'READ_FILE', mode: 'AUTO' }).decision,
     'DENY',
   );
   assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'INVALID' as never, ceiling: 'AUTO' }).decision,
-    'DENY',
-  );
-  assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'AUTO', ceiling: undefined as never }).decision,
-    'DENY',
-  );
-  assert.equal(
-    evaluatePermission({ action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'AUTO', ceiling: 'BOGUS' as never }).decision,
+    evaluatePermissionWithSettings(settingsStore, { action: 'edit_src', category: 'WORKSPACE_SOURCE_EDIT', mode: 'INVALID' as never }).decision,
     'DENY',
   );
 
   // Corrupted settings.json fails closed
-  const settingsStore = new PermissionSettingsStore(dataDir);
   fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({ globalDefaultPermissionMode: 'BOGUS', killSwitchActive: false }));
   assert.throws(() => settingsStore.read(), /INVALID_PERMISSION_SETTINGS/);
 
@@ -233,50 +235,32 @@ test('NEW-05: Owner Permission Ceiling blocks explicit ALLOW rules & evaluatePer
   const dir = createIsolatedTestDir(t, 'new05-policy-ceiling');
   const dataDir = path.join(dir, 'data');
 
-  // Explicit ALLOW rule MUST NOT bypass Owner Permission Ceiling (REVIEW)
-  assert.equal(
-    evaluatePermission({
-      action: 'edit_src',
-      category: 'WORKSPACE_SOURCE_EDIT',
-      mode: 'TURBO',
-      ceiling: 'REVIEW',
-      rules: [{ ruleId: 'ALLOW_EDIT', actionPattern: 'edit_src', effect: 'ALLOW' }],
-    }).decision,
-    'ASK',
-  );
-
-  // Explicit DENY wins before BOUNDARY_ASK on DEPLOYMENT_OR_PUBLISH
-  assert.equal(
-    evaluatePermission({
-      action: 'deploy_prod',
-      category: 'DEPLOYMENT_OR_PUBLISH',
-      mode: 'TURBO',
-      ceiling: 'TURBO',
-      rules: [{ ruleId: 'DENY_DEPLOY', actionPattern: 'deploy_prod', effect: 'DENY' }],
-    }).decision,
-    'DENY',
-  );
-
-  // Non-boolean killSwitchActive fails closed
-  assert.equal(
-    evaluatePermission({
-      action: 'read_doc',
-      category: 'READ_FILE',
-      mode: 'AUTO',
-      ceiling: 'AUTO',
-      killSwitchActive: 'false' as never,
-    }).decision,
-    'DENY',
-  );
-
-  // IR-02, TB-02 & TB-04: First-install settings default conservatively to ownerPermissionCeiling: 'REVIEW',
-  // caller-supplied ceiling cannot elevate, and ceiling/Kill Switch mutations ALWAYS fail closed in Phase 0
-  // (no internal channel-binding or token-minting mechanism exists in production code).
+  // IR-02, TB-02, TB-04 & TB-05: First-install settings default conservatively to ownerPermissionCeiling: 'REVIEW',
+  // explicit ALLOW rules cannot bypass REVIEW ceiling, caller-supplied ceiling cannot elevate,
+  // and ceiling/Kill Switch mutations ALWAYS fail closed in Phase 0.
   assert.equal('evaluatePermission' in coreExports, false);
   const auditStore = new AuditAndEvidenceStore(dataDir);
   const settingsStore = new PermissionSettingsStore(dataDir, auditStore);
   assert.equal(settingsStore.read().ownerPermissionCeiling, 'REVIEW');
   assert.equal(settingsStore.read().killSwitchActive, false);
+  assert.equal(
+    evaluatePermissionWithSettings(settingsStore, {
+      action: 'edit_src',
+      category: 'WORKSPACE_SOURCE_EDIT',
+      mode: 'TURBO',
+      rules: [{ ruleId: 'ALLOW_EDIT', actionPattern: 'edit_src', effect: 'ALLOW' }],
+    }).decision,
+    'ASK',
+  );
+  assert.equal(
+    evaluatePermissionWithSettings(settingsStore, {
+      action: 'deploy_prod',
+      category: 'DEPLOYMENT_OR_PUBLISH',
+      mode: 'TURBO',
+      rules: [{ ruleId: 'DENY_DEPLOY', actionPattern: 'deploy_prod', effect: 'DENY' }],
+    }).decision,
+    'DENY',
+  );
   assert.throws(
     () => settingsStore.setOwnerPermissionCeiling('TURBO', { role: 'OWNER' } as never),
     /OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED/,

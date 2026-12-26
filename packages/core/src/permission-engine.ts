@@ -215,7 +215,7 @@ export function resolveEffectiveMode(requested: PermissionMode, ceiling?: Permis
   return MODE_RANK[requested] <= MODE_RANK[ceiling] ? requested : ceiling;
 }
 
-export function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluationResult {
+function evaluatePermission(input: PolicyEvaluationInput): PolicyEvaluationResult {
   if (!input || !input.action || !input.action.trim()) {
     return { decision: 'DENY', matchedRuleId: 'INVALID_POLICY_INPUT', reason: 'Action must be non-empty' };
   }
@@ -313,6 +313,13 @@ export function evaluatePermissionWithSettings(
   settingsStore: PermissionSettingsStore,
   input: Omit<PolicyEvaluationInput, 'killSwitchActive' | 'ceiling'>,
 ): PolicyEvaluationResult {
+  if (!(settingsStore instanceof PermissionSettingsStore)) {
+    return {
+      decision: 'DENY',
+      matchedRuleId: 'INVALID_SETTINGS_STORE_FAIL_CLOSED',
+      reason: 'PermissionSettingsStore instance required; failing closed',
+    };
+  }
   let settings: GlobalSettings;
   try {
     settings = settingsStore.read();
