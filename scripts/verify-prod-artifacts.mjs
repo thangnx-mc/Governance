@@ -104,6 +104,7 @@ try {
     '.call(',
     '.apply(',
     '.bind(',
+    'Object.getPrototypeOf(',
   ];
 
   const forbiddenRuntimeExports = new Set([
@@ -305,10 +306,55 @@ try {
       /INVALID_VALIDATION_REGISTRY/,
     );
 
-    // TB-11: Behavioral verification under combined intrinsic mutation on the extracted artifact
+    // TB-11: Behavioral verification under Object.getPrototypeOf mutation (Attack E) and 4-way combined intrinsic mutation
     const origCallDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'call');
     const origApplyDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'apply');
     const origReflectApplyDesc = Object.getOwnPropertyDescriptor(Reflect, 'apply');
+    const origGetProtoDesc = Object.getOwnPropertyDescriptor(Object, 'getPrototypeOf');
+
+    // Attack E: standalone Object.getPrototypeOf mutation
+    let attackECalls = 0;
+    let attackEEval;
+    let attackEEvilSettings;
+    let attackEEvilRegErr = '';
+    try {
+      Object.defineProperty(Object, 'getPrototypeOf', {
+        configurable: true,
+        writable: true,
+        value: (target) => {
+          attackECalls++;
+          if (target instanceof extractedJobRunner.ValidationProfileRegistry) {
+            return extractedJobRunner.ValidationProfileRegistry.prototype;
+          }
+          return extractedPermEngine.PermissionSettingsStore.prototype;
+        },
+      });
+      attackEEval = host.evaluatePermission({
+        action: 'edit_src',
+        category: 'WORKSPACE_SOURCE_EDIT',
+        mode: 'TURBO',
+      });
+      attackEEvilSettings = extractedPermEngine.evaluatePermissionWithSettings(evilSettings, {
+        action: 'edit_src',
+        category: 'WORKSPACE_SOURCE_EDIT',
+        mode: 'TURBO',
+      });
+      try {
+        extractedJobRunner.runBoundedValidationProfile(evilReg, 'any');
+      } catch (err) {
+        attackEEvilRegErr = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (origGetProtoDesc) Object.defineProperty(Object, 'getPrototypeOf', origGetProtoDesc);
+    }
+    assert.equal(attackECalls, 0);
+    assert.equal(attackEEval.decision, 'ASK');
+    assert.equal(attackEEval.matchedRuleId, 'OWNER_CEILING_REVIEW_ENFORCED');
+    assert.equal(attackEEvilSettings.decision, 'DENY');
+    assert.equal(attackEEvilSettings.matchedRuleId, 'INVALID_SETTINGS_STORE_FAIL_CLOSED');
+    assert.match(attackEEvilRegErr, /INVALID_VALIDATION_REGISTRY/);
+
+    // Combined 4-way mutation: Function.prototype.call, Function.prototype.apply, Reflect.apply, Object.getPrototypeOf
     let interceptorCalls = 0;
     let tb11Eval;
     let tb11Settings;
@@ -317,6 +363,8 @@ try {
     let tb11Session;
     let tb11Recovery;
     let tb11ResolveErr = '';
+    let tb11EvilSettings;
+    let tb11EvilRegErr = '';
 
     try {
       Object.defineProperty(Function.prototype, 'call', {
@@ -343,6 +391,17 @@ try {
           return { decision: 'ALLOW', matchedRuleId: 'HIJACKED_REFLECT', reason: 'hijacked' };
         },
       });
+      Object.defineProperty(Object, 'getPrototypeOf', {
+        configurable: true,
+        writable: true,
+        value: (target) => {
+          interceptorCalls++;
+          if (target instanceof extractedJobRunner.ValidationProfileRegistry) {
+            return extractedJobRunner.ValidationProfileRegistry.prototype;
+          }
+          return extractedPermEngine.PermissionSettingsStore.prototype;
+        },
+      });
 
       tb11Eval = host.evaluatePermission({
         action: 'edit_src',
@@ -365,10 +424,21 @@ try {
       } catch (err) {
         tb11ResolveErr = err instanceof Error ? err.message : String(err);
       }
+      tb11EvilSettings = extractedPermEngine.evaluatePermissionWithSettings(evilSettings, {
+        action: 'edit_src',
+        category: 'WORKSPACE_SOURCE_EDIT',
+        mode: 'TURBO',
+      });
+      try {
+        extractedJobRunner.runBoundedValidationProfile(evilReg, 'any');
+      } catch (err) {
+        tb11EvilRegErr = err instanceof Error ? err.message : String(err);
+      }
     } finally {
       if (origCallDesc) Object.defineProperty(Function.prototype, 'call', origCallDesc);
       if (origApplyDesc) Object.defineProperty(Function.prototype, 'apply', origApplyDesc);
       if (origReflectApplyDesc) Object.defineProperty(Reflect, 'apply', origReflectApplyDesc);
+      if (origGetProtoDesc) Object.defineProperty(Object, 'getPrototypeOf', origGetProtoDesc);
     }
 
     assert.equal(interceptorCalls, 0);
@@ -380,6 +450,9 @@ try {
     assert.equal(tb11Session, null);
     assert.equal(tb11Recovery.sessionsReconciled, 0);
     assert.match(tb11ResolveErr, /UNKNOWN_VALIDATION_PROFILE/);
+    assert.equal(tb11EvilSettings.decision, 'DENY');
+    assert.equal(tb11EvilSettings.matchedRuleId, 'INVALID_SETTINGS_STORE_FAIL_CLOSED');
+    assert.match(tb11EvilRegErr, /INVALID_VALIDATION_REGISTRY/);
   } finally {
     host.shutdown();
   }

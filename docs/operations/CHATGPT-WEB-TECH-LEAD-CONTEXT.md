@@ -9,7 +9,7 @@
 | **Repository / Branch** | `thangnx-mc/Governance` / `main` |
 | **Architecture / State Baseline Commit** | `69202ed7ba60f1cca56642d8fbfd169093de3b33` (Phase 0 implementation & `TB-08` state used to construct this context document) |
 | **Context Document Creation Commit** | `227129a2925cc782229a0c14dc4d7d9f736cb1c6` |
-| **Previous Context Document Update Commit** | `4fc95d269bbc51b072c07ec9fcfcf10c2c949445` |
+| **Previous Context Document Update Commit** | `9fd2ee578a7f5c5f4079c88b2d763837ef365d84` |
 | **Current Project Status** | `Phase 0 implemented & remediated through TB-11; TB-09, TB-10, and TB-11 pending independent review; Phase 0 NOT accepted; Phases 1–6 NOT authorized` |
 | **Current Next Task** | `Independent Phase 0 security & completion review of TB-09, TB-10, and TB-11 remediation by ChatGPT Web` |
 | **Protected Local File** | `implementation/v2/mcp-cloud/wrangler.toml` (pre-existing local modification — MUST remain untouched, unstaged, and excluded from all commits) |
@@ -105,7 +105,7 @@ Governance is a **single-user, local-first personal desktop AI workspace** under
 |---|---|---|---|---|
 | **`TB-09`** | **Mutable service prototypes:** Exported service classes retained mutable prototypes and facade closures invoked prototype methods dynamically. | Same-process code could mutate `Class.prototype.<method>` or pass subclasses to hijack internal host operations. | Froze prototypes & constructors for all 9 exported classes, moved critical internals to `#private` methods, captured trusted method references, and enforced exact prototype checks; invocation intrinsic dependency closed in `TB-11`. Awaiting independent ChatGPT Web review. | **`REMEDIATED IN IMPLEMENTATION — PENDING INDEPENDENT REVIEW`** |
 | **`TB-10`** | **Caller-controlled liveness probe:** Public `host.storage` facade exposed `reconcileInterruptedOnStartup(livenessProbe)`. | Callers could inject `isPidAlive: () => false` to force active `RUNNING` sessions/commands to be marked `INTERRUPTED_BY_CRASH`. | Removed `reconcileInterruptedOnStartup` from `GovernanceStorageFacade`/`host.storage` and `livenessProbe` from `GovernanceStorage.reconcileInterruptedOnStartup()`; kept `host.reconcileOnStartup()` using internal OS PID checks; restricted `host.auditEvidence` to `AuditLockOptions`. Awaiting independent ChatGPT Web review. | **`REMEDIATED IN IMPLEMENTATION — PENDING INDEPENDENT REVIEW`** |
-| **`TB-11`** | **Mutable `Function.prototype.call` dispatch:** Captured trusted methods in `TB-09` were invoked via `capturedMethod.call(...)` and prototype checks used global `Object.getPrototypeOf(...)`. | Post-load mutation of `Function.prototype.call`, `Function.prototype.apply`, `Reflect.apply`, or `Object.getPrototypeOf` could intercept trusted host invocations. | Captured native `Reflect.apply` and `Object.getPrototypeOf` at module load in `trusted-invocation.internal.ts` (`trustedApply`, `trustedGetPrototypeOf`), froze host method tables, and replaced all 59 `.call()` / `Object.getPrototypeOf()` trust-boundary sites; verified in `trusted-invocation-intrinsic.test.ts` and `verify-prod-artifacts.mjs`. Awaiting independent ChatGPT Web review. | **`OPEN — IMPLEMENTED, PENDING INDEPENDENT REVIEW`** |
+| **`TB-11`** | **Mutable `Function.prototype.call` dispatch:** Captured trusted methods in `TB-09` were invoked via `capturedMethod.call(...)` and prototype checks used global `Object.getPrototypeOf(...)`. | Post-load mutation of `Function.prototype.call`, `Function.prototype.apply`, `Reflect.apply`, or `Object.getPrototypeOf` could intercept trusted host invocations. | Captured native `Reflect.apply` and `Object.getPrototypeOf` at module load in `trusted-invocation.internal.ts` (`trustedApply`, `trustedGetPrototypeOf`), froze host method tables, and replaced all 59 `.call()` / `Object.getPrototypeOf()` trust-boundary sites; verified with Attacks A–E (including `Object.getPrototypeOf` and 4-way combined mutation) and static `Object.getPrototypeOf(` check in `trusted-invocation-intrinsic.test.ts` and `verify-prod-artifacts.mjs`. Awaiting independent ChatGPT Web review. | **`OPEN — IMPLEMENTED, PENDING INDEPENDENT REVIEW`** |
 
 ---
 
@@ -114,7 +114,7 @@ Governance is a **single-user, local-first personal desktop AI workspace** under
 - **Repository / Branch:** `thangnx-mc/Governance` / `main`
 - **Architecture / State Baseline Commit:** `69202ed7ba60f1cca56642d8fbfd169093de3b33`
 - **Context Document Creation Commit:** `227129a2925cc782229a0c14dc4d7d9f736cb1c6`
-- **Previous Context Document Update Commit:** `4fc95d269bbc51b072c07ec9fcfcf10c2c949445`
+- **Previous Context Document Update Commit:** `9fd2ee578a7f5c5f4079c88b2d763837ef365d84`
 - **Phase 0 Status:** Implemented and remediated through `TB-11` (`TB-09`, `TB-10`, and `TB-11` pending independent ChatGPT Web review); **Phase 0 NOT accepted**.
 - **Open Technical Decisions (Delegated to ChatGPT Web — Record Rationale in Canonical Decision Records):**
   1. `Electron vs. Tauri` host container selection (`ODD-01` sub-selection blocking Phase 3 & Phase 6; research and decide when sufficient technical evidence is available).
