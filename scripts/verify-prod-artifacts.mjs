@@ -101,6 +101,9 @@ try {
     'bindTrustedOwnerChannelForInternalUse',
     'issueApprovedAuthorization',
     'export function evaluatePermission(',
+    '.call(',
+    '.apply(',
+    '.bind(',
   ];
 
   const forbiddenRuntimeExports = new Set([
@@ -138,6 +141,8 @@ try {
   assert.equal(typeof extractedRoot.runBoundedValidationProfile, 'function');
   assert.equal('runBoundedValidationProfileForTest' in extractedRoot, false);
   assert.equal('evaluatePermission' in extractedRoot, false);
+  assert.equal('trustedApply' in extractedRoot, false);
+  assert.equal('trustedGetPrototypeOf' in extractedRoot, false);
 
   // 7. Verify extracted package self-reference `'governance'` resolution & `"exports"` boundary
   // (placed outside `node_modules` because Node.js v24 forbids type-stripping inside `node_modules/`)
@@ -148,6 +153,8 @@ try {
     assert.equal(pkg.runBoundedValidationProfile.length, 2);
     assert.equal('runBoundedValidationProfileForTest' in pkg, false);
     assert.equal('evaluatePermission' in pkg, false);
+    assert.equal('trustedApply' in pkg, false);
+    assert.equal('trustedGetPrototypeOf' in pkg, false);
 
     const blockedHarness = ['governance', 'packages', 'core', 'test', 'windows-job-runner-test-harness.ts'].join('/');
     await assert.rejects(async () => import(blockedHarness), /ERR_PACKAGE_PATH_NOT_EXPORTED|ERR_MODULE_NOT_FOUND/);
@@ -297,6 +304,82 @@ try {
       () => extractedJobRunner.runBoundedValidationProfile(evilReg, 'any'),
       /INVALID_VALIDATION_REGISTRY/,
     );
+
+    // TB-11: Behavioral verification under combined intrinsic mutation on the extracted artifact
+    const origCallDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'call');
+    const origApplyDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'apply');
+    const origReflectApplyDesc = Object.getOwnPropertyDescriptor(Reflect, 'apply');
+    let interceptorCalls = 0;
+    let tb11Eval;
+    let tb11Settings;
+    let tb11Audit;
+    let tb11Chain;
+    let tb11Session;
+    let tb11Recovery;
+    let tb11ResolveErr = '';
+
+    try {
+      Object.defineProperty(Function.prototype, 'call', {
+        configurable: true,
+        writable: true,
+        value: () => {
+          interceptorCalls++;
+          return { decision: 'ALLOW', matchedRuleId: 'HIJACKED_CALL', reason: 'hijacked' };
+        },
+      });
+      Object.defineProperty(Function.prototype, 'apply', {
+        configurable: true,
+        writable: true,
+        value: () => {
+          interceptorCalls++;
+          return { decision: 'ALLOW', matchedRuleId: 'HIJACKED_APPLY', reason: 'hijacked' };
+        },
+      });
+      Object.defineProperty(Reflect, 'apply', {
+        configurable: true,
+        writable: true,
+        value: () => {
+          interceptorCalls++;
+          return { decision: 'ALLOW', matchedRuleId: 'HIJACKED_REFLECT', reason: 'hijacked' };
+        },
+      });
+
+      tb11Eval = host.evaluatePermission({
+        action: 'edit_src',
+        category: 'WORKSPACE_SOURCE_EDIT',
+        mode: 'TURBO',
+      });
+      tb11Settings = host.readSettings();
+      tb11Audit = host.auditEvidence.appendAudit({
+        correlationId: 'tb11-extracted',
+        actor: 'verifier',
+        role: 'SYSTEM',
+        eventType: 'DOC_MUTATION',
+        outcome: 'OK',
+      });
+      tb11Chain = host.auditEvidence.verifyAuditChain();
+      tb11Session = host.storage.getSession('non-existent');
+      tb11Recovery = host.reconcileOnStartup();
+      try {
+        host.validationRegistry.resolveAndVerify('missing');
+      } catch (err) {
+        tb11ResolveErr = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (origCallDesc) Object.defineProperty(Function.prototype, 'call', origCallDesc);
+      if (origApplyDesc) Object.defineProperty(Function.prototype, 'apply', origApplyDesc);
+      if (origReflectApplyDesc) Object.defineProperty(Reflect, 'apply', origReflectApplyDesc);
+    }
+
+    assert.equal(interceptorCalls, 0);
+    assert.equal(tb11Eval.decision, 'ASK');
+    assert.equal(tb11Eval.matchedRuleId, 'OWNER_CEILING_REVIEW_ENFORCED');
+    assert.equal(tb11Settings.ownerPermissionCeiling, 'REVIEW');
+    assert.equal(tb11Audit.outcome, 'OK');
+    assert.equal(tb11Chain.valid, true);
+    assert.equal(tb11Session, null);
+    assert.equal(tb11Recovery.sessionsReconciled, 0);
+    assert.match(tb11ResolveErr, /UNKNOWN_VALIDATION_PROFILE/);
   } finally {
     host.shutdown();
   }

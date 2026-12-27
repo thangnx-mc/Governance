@@ -8,6 +8,7 @@ import {
   type CrossProcessLockOptions,
 } from './atomic-file.internal.ts';
 import { SecretRedactor } from './redaction.ts';
+import { trustedApply } from './trusted-invocation.internal.ts';
 import type { AuditEvent, EvidenceRecord } from './types.ts';
 
 export type AuditLockOptions = Pick<CrossProcessLockOptions, 'timeoutMs' | 'staleAfterMs'>;
@@ -93,7 +94,7 @@ export class AuditAndEvidenceStore {
         outcome: event.outcome,
         details: event.details,
       };
-      const sanitized = redactValueTrusted.call(this.#redactor, full) as AuditEvent;
+      const sanitized = trustedApply(redactValueTrusted, this.#redactor, [full]) as AuditEvent;
       const withPrev: AuditEvent = { ...sanitized, prevHash: check.lastHash };
       const entryHash = sha256Hex(JSON.stringify(withPrev));
       const chained: AuditEvent = { ...withPrev, entryHash };
@@ -140,7 +141,7 @@ export class AuditAndEvidenceStore {
       integrityStatus: record.integrityStatus,
       payload: record.payload,
     };
-    const sanitized = redactValueTrusted.call(this.#redactor, full) as EvidenceRecord;
+    const sanitized = trustedApply(redactValueTrusted, this.#redactor, [full]) as EvidenceRecord;
     const tmpPath = path.join(
       this.#evidenceDir,
       `.${evidenceId}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,

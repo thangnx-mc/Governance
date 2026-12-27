@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { AuditAndEvidenceStore } from '../audit-evidence.ts';
 import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from '../owner-authority.ts';
 import { SecretRedactor } from '../redaction.ts';
+import { trustedApply, trustedGetPrototypeOf } from '../trusted-invocation.internal.ts';
 import type { ValidationManifest } from '../types.ts';
 
 const redactStringTrusted = SecretRedactor.prototype.redactString;
@@ -171,28 +172,33 @@ export class ValidationProfileRegistry {
     const approvalChannel = this.#approvalChannel;
     let expiresAtMs: number;
     try {
-      expiresAtMs = verifyApprovalTrusted.call(approvalChannel, authToken, {
-        scope,
-        targetId: manifest.profileId,
-        sessionId: options?.sessionId,
-        nowMs: options?.nowMs,
-      });
+      expiresAtMs = trustedApply(verifyApprovalTrusted, approvalChannel, [
+        authToken,
+        {
+          scope,
+          targetId: manifest.profileId,
+          sessionId: options?.sessionId,
+          nowMs: options?.nowMs,
+        },
+      ]);
     } catch (err) {
       if (this.#auditStore) {
-        appendAuditTrusted.call(this.#auditStore, {
-          correlationId: `profile_${manifest.profileId}`,
-          actor: 'validation-registry',
-          role: 'SYSTEM',
-          eventType: 'OWNER_APPROVAL_DENIED',
-          decision: 'DENY',
-          outcome: err instanceof Error ? err.message : String(err),
-          details: { scope, targetId: manifest.profileId },
-        });
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `profile_${manifest.profileId}`,
+            actor: 'validation-registry',
+            role: 'SYSTEM',
+            eventType: 'OWNER_APPROVAL_DENIED',
+            decision: 'DENY',
+            outcome: err instanceof Error ? err.message : String(err),
+            details: { scope, targetId: manifest.profileId },
+          },
+        ]);
       }
       throw err;
     }
 
-    consumeApprovalTrusted.call(approvalChannel, authToken.tokenId, expiresAtMs, options?.nowMs);
+    trustedApply(consumeApprovalTrusted, approvalChannel, [authToken.tokenId, expiresAtMs, options?.nowMs]);
     const normalized: ValidationManifest = {
       ...manifest,
       manifestHash: expected,
@@ -200,15 +206,17 @@ export class ValidationProfileRegistry {
     this.#manifests.set(manifest.profileId, freezeManifestCopy(normalized));
     this.#approvedHashes.set(manifest.profileId, expected);
     if (this.#auditStore) {
-      appendAuditTrusted.call(this.#auditStore, {
-        correlationId: `profile_${manifest.profileId}`,
-        actor: 'owner-channel',
-        role: 'OWNER',
-        eventType: 'OWNER_APPROVAL_GRANTED',
-        decision: 'ALLOW',
-        outcome: `${scope}:${manifest.profileId}`,
-        details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
-      });
+      trustedApply(appendAuditTrusted, this.#auditStore, [
+        {
+          correlationId: `profile_${manifest.profileId}`,
+          actor: 'owner-channel',
+          role: 'OWNER',
+          eventType: 'OWNER_APPROVAL_GRANTED',
+          decision: 'ALLOW',
+          outcome: `${scope}:${manifest.profileId}`,
+          details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
+        },
+      ]);
     }
   }
 
@@ -1076,8 +1084,8 @@ function executeVerifiedManifestProduction(
     profileVersion: manifest.profileVersion,
     manifestHash: manifest.manifestHash,
     ...parsed,
-    stdout: redactStringTrusted.call(redactor, parsed.stdout),
-    stderr: redactStringTrusted.call(redactor, parsed.stderr),
+    stdout: trustedApply(redactStringTrusted, redactor, [parsed.stdout]),
+    stderr: trustedApply(redactStringTrusted, redactor, [parsed.stderr]),
   };
 }
 
@@ -1087,10 +1095,10 @@ export function runBoundedValidationProfile(
 ): JobRunResult {
   if (
     !(registry instanceof ValidationProfileRegistry) ||
-    Object.getPrototypeOf(registry) !== ValidationProfileRegistry.prototype
+    trustedGetPrototypeOf(registry) !== ValidationProfileRegistry.prototype
   ) {
     throw new Error('INVALID_VALIDATION_REGISTRY');
   }
-  const manifest = resolveAndVerifyTrusted.call(registry, profileId);
+  const manifest = trustedApply(resolveAndVerifyTrusted, registry, [profileId]);
   return executeVerifiedManifestProduction(manifest, registry.redactor);
 }

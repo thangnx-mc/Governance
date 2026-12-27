@@ -11,6 +11,7 @@ import {
 } from './permission-engine.ts';
 import { SecretRedactor } from './redaction.ts';
 import { GovernanceStorage } from './storage.ts';
+import { trustedApply } from './trusted-invocation.internal.ts';
 import type {
   PermissionMode,
   PermissionModeSource,
@@ -24,7 +25,7 @@ import type {
  * public consumers receive separate `Object.freeze()` facade objects with no raw
  * database handles, internal maps, caller-controlled liveness probes, or mutable
  * service references. All facade and host methods invoke captured trusted prototype
- * methods via `.call(this.#service, ...)` (zero dynamic prototype dispatch).
+ * methods via `trustedApply(fn, this.#service, [...])` (zero dynamic prototype dispatch).
  */
 export type GovernanceStorageFacade = Readonly<
   Pick<
@@ -59,13 +60,13 @@ export type GovernanceValidationRegistryFacade = Readonly<
   Pick<ValidationProfileRegistry, 'registerApprovedManifest' | 'resolveAndVerify'>
 >;
 
-const redactorMethods = {
+const redactorMethods = Object.freeze({
   registerSecret: SecretRedactor.prototype.registerSecret,
   redactString: SecretRedactor.prototype.redactString,
   redactValue: SecretRedactor.prototype.redactValue,
-} as const;
+});
 
-const storageMethods = {
+const storageMethods = Object.freeze({
   registerWorkspace: GovernanceStorage.prototype.registerWorkspace,
   getWorkspace: GovernanceStorage.prototype.getWorkspace,
   createSession: GovernanceStorage.prototype.createSession,
@@ -76,37 +77,37 @@ const storageMethods = {
   getCommandExecution: GovernanceStorage.prototype.getCommandExecution,
   reconcileInterruptedOnStartup: GovernanceStorage.prototype.reconcileInterruptedOnStartup,
   close: GovernanceStorage.prototype.close,
-} as const;
+});
 
-const auditMethods = {
+const auditMethods = Object.freeze({
   appendAudit: AuditAndEvidenceStore.prototype.appendAudit,
   readAuditEvents: AuditAndEvidenceStore.prototype.readAuditEvents,
   verifyAuditChain: AuditAndEvidenceStore.prototype.verifyAuditChain,
   writeEvidence: AuditAndEvidenceStore.prototype.writeEvidence,
   getEvidence: AuditAndEvidenceStore.prototype.getEvidence,
-} as const;
+});
 
-const lockMethods = {
+const lockMethods = Object.freeze({
   acquire: FileOwnershipLockManager.prototype.acquire,
   release: FileOwnershipLockManager.prototype.release,
   recoverStaleLock: FileOwnershipLockManager.prototype.recoverStaleLock,
-} as const;
+});
 
-const settingsMethods = {
+const settingsMethods = Object.freeze({
   read: PermissionSettingsStore.prototype.read,
   setGlobalDefaultPermissionMode: PermissionSettingsStore.prototype.setGlobalDefaultPermissionMode,
   setOwnerPermissionCeiling: PermissionSettingsStore.prototype.setOwnerPermissionCeiling,
   setKillSwitch: PermissionSettingsStore.prototype.setKillSwitch,
-} as const;
+});
 
-const validationRegistryMethods = {
+const validationRegistryMethods = Object.freeze({
   registerApprovedManifest: ValidationProfileRegistry.prototype.registerApprovedManifest,
   resolveAndVerify: ValidationProfileRegistry.prototype.resolveAndVerify,
-} as const;
+});
 
-const approvalChannelMethods = {
+const approvalChannelMethods = Object.freeze({
   shutdown: DisabledOwnerApprovalChannel.prototype.shutdown,
-} as const;
+});
 
 /**
  * Application Core composition root (Component 2).
@@ -144,56 +145,58 @@ export class GovernanceCoreHost {
 
     this.dataDir = this.#dataDir;
     this.redactor = Object.freeze({
-      registerSecret: (secret: string) => redactorMethods.registerSecret.call(this.#redactor, secret),
-      redactString: (input: string) => redactorMethods.redactString.call(this.#redactor, input),
-      redactValue: <T>(value: T) => redactorMethods.redactValue.call(this.#redactor, value) as T,
+      registerSecret: (secret: string) => trustedApply(redactorMethods.registerSecret, this.#redactor, [secret]),
+      redactString: (input: string) => trustedApply(redactorMethods.redactString, this.#redactor, [input]),
+      redactValue: <T>(value: T) => trustedApply(redactorMethods.redactValue, this.#redactor, [value]) as T,
     });
     this.storage = Object.freeze({
-      registerWorkspace: (ws) => storageMethods.registerWorkspace.call(this.#storage, ws),
-      getWorkspace: (workspaceId) => storageMethods.getWorkspace.call(this.#storage, workspaceId),
-      createSession: (session) => storageMethods.createSession.call(this.#storage, session),
-      getSession: (sessionId) => storageMethods.getSession.call(this.#storage, sessionId),
+      registerWorkspace: (ws) => trustedApply(storageMethods.registerWorkspace, this.#storage, [ws]),
+      getWorkspace: (workspaceId) => trustedApply(storageMethods.getWorkspace, this.#storage, [workspaceId]),
+      createSession: (session) => trustedApply(storageMethods.createSession, this.#storage, [session]),
+      getSession: (sessionId) => trustedApply(storageMethods.getSession, this.#storage, [sessionId]),
       updateSessionPermissionMode: (sessionId, mode, source) =>
-        storageMethods.updateSessionPermissionMode.call(this.#storage, sessionId, mode, source),
-      recordCommandStart: (cmd) => storageMethods.recordCommandStart.call(this.#storage, cmd),
-      recordCommandFinish: (params) => storageMethods.recordCommandFinish.call(this.#storage, params),
-      getCommandExecution: (executionId) => storageMethods.getCommandExecution.call(this.#storage, executionId),
+        trustedApply(storageMethods.updateSessionPermissionMode, this.#storage, [sessionId, mode, source]),
+      recordCommandStart: (cmd) => trustedApply(storageMethods.recordCommandStart, this.#storage, [cmd]),
+      recordCommandFinish: (params) => trustedApply(storageMethods.recordCommandFinish, this.#storage, [params]),
+      getCommandExecution: (executionId) => trustedApply(storageMethods.getCommandExecution, this.#storage, [executionId]),
     });
     this.auditEvidence = Object.freeze({
       appendAudit: (event, options) =>
-        auditMethods.appendAudit.call(
-          this.#auditEvidence,
+        trustedApply(auditMethods.appendAudit, this.#auditEvidence, [
           event,
           options ? { timeoutMs: options.timeoutMs, staleAfterMs: options.staleAfterMs } : undefined,
-        ),
+        ]),
       readAuditEvents: (options) =>
-        auditMethods.readAuditEvents.call(
-          this.#auditEvidence,
+        trustedApply(auditMethods.readAuditEvents, this.#auditEvidence, [
           options ? { timeoutMs: options.timeoutMs, staleAfterMs: options.staleAfterMs } : undefined,
-        ),
+        ]),
       verifyAuditChain: (options) =>
-        auditMethods.verifyAuditChain.call(
-          this.#auditEvidence,
+        trustedApply(auditMethods.verifyAuditChain, this.#auditEvidence, [
           options ? { timeoutMs: options.timeoutMs, staleAfterMs: options.staleAfterMs } : undefined,
-        ),
-      writeEvidence: (record) => auditMethods.writeEvidence.call(this.#auditEvidence, record),
-      getEvidence: (evidenceId) => auditMethods.getEvidence.call(this.#auditEvidence, evidenceId),
+        ]),
+      writeEvidence: (record) => trustedApply(auditMethods.writeEvidence, this.#auditEvidence, [record]),
+      getEvidence: (evidenceId) => trustedApply(auditMethods.getEvidence, this.#auditEvidence, [evidenceId]),
     });
     this.locks = Object.freeze({
-      acquire: (params) => lockMethods.acquire.call(this.#locks, params),
-      release: (params) => lockMethods.release.call(this.#locks, params),
-      recoverStaleLock: (params) => lockMethods.recoverStaleLock.call(this.#locks, params),
+      acquire: (params) => trustedApply(lockMethods.acquire, this.#locks, [params]),
+      release: (params) => trustedApply(lockMethods.release, this.#locks, [params]),
+      recoverStaleLock: (params) => trustedApply(lockMethods.recoverStaleLock, this.#locks, [params]),
     });
     this.validationRegistry = Object.freeze({
       registerApprovedManifest: (manifest, authToken, options) =>
-        validationRegistryMethods.registerApprovedManifest.call(this.#validationRegistry, manifest, authToken, options),
-      resolveAndVerify: (profileId) => validationRegistryMethods.resolveAndVerify.call(this.#validationRegistry, profileId),
+        trustedApply(validationRegistryMethods.registerApprovedManifest, this.#validationRegistry, [
+          manifest,
+          authToken,
+          options,
+        ]),
+      resolveAndVerify: (profileId) =>
+        trustedApply(validationRegistryMethods.resolveAndVerify, this.#validationRegistry, [profileId]),
     });
     Object.freeze(this);
   }
 
   reconcileOnStartup() {
-    return storageMethods.reconcileInterruptedOnStartup.call(this.#storage);
+    return trustedApply(storageMethods.reconcileInterruptedOnStartup, this.#storage, []);
   }
 
   runValidationProfile(profileId: string): JobRunResult {
@@ -201,11 +204,11 @@ export class GovernanceCoreHost {
   }
 
   readSettings(): GlobalSettings {
-    return settingsMethods.read.call(this.#settings);
+    return trustedApply(settingsMethods.read, this.#settings, []);
   }
 
   setGlobalDefaultPermissionMode(mode: PermissionMode): GlobalSettings {
-    return settingsMethods.setGlobalDefaultPermissionMode.call(this.#settings, mode);
+    return trustedApply(settingsMethods.setGlobalDefaultPermissionMode, this.#settings, [mode]);
   }
 
   setOwnerPermissionCeiling(
@@ -213,7 +216,7 @@ export class GovernanceCoreHost {
     authToken: OwnerAuthorizationToken,
     options?: { nowMs?: number; sessionId?: string },
   ): GlobalSettings {
-    return settingsMethods.setOwnerPermissionCeiling.call(this.#settings, mode, authToken, options);
+    return trustedApply(settingsMethods.setOwnerPermissionCeiling, this.#settings, [mode, authToken, options]);
   }
 
   setKillSwitch(
@@ -221,7 +224,7 @@ export class GovernanceCoreHost {
     authToken: OwnerAuthorizationToken,
     options?: { nowMs?: number; sessionId?: string },
   ): GlobalSettings {
-    return settingsMethods.setKillSwitch.call(this.#settings, active, authToken, options);
+    return trustedApply(settingsMethods.setKillSwitch, this.#settings, [active, authToken, options]);
   }
 
   resetSessionToGlobalDefault(
@@ -242,8 +245,8 @@ export class GovernanceCoreHost {
   }
 
   shutdown(): void {
-    approvalChannelMethods.shutdown.call(this.#approvalChannel);
-    storageMethods.close.call(this.#storage);
+    trustedApply(approvalChannelMethods.shutdown, this.#approvalChannel, []);
+    trustedApply(storageMethods.close, this.#storage, []);
   }
 }
 

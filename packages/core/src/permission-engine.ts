@@ -5,6 +5,7 @@ import { withCrossProcessLockFile } from './atomic-file.internal.ts';
 import { AuditAndEvidenceStore } from './audit-evidence.ts';
 import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from './owner-authority.ts';
 import { GovernanceStorage } from './storage.ts';
+import { trustedApply, trustedGetPrototypeOf } from './trusted-invocation.internal.ts';
 import type {
   ActionCategory,
   PermissionMode,
@@ -105,7 +106,7 @@ export class PermissionSettingsStore {
       throw new Error(`INVALID_PERMISSION_MODE: ${String(mode)}`);
     }
     return withCrossProcessLockFile(this.#settingsLockPath, () => {
-      const current = readSettingsTrusted.call(this);
+      const current = trustedApply(readSettingsTrusted, this, []);
       const updated: GlobalSettings = { ...current, globalDefaultPermissionMode: mode };
       writeFileAtomic(this.#settingsPath, JSON.stringify(updated, null, 2));
       return updated;
@@ -124,42 +125,49 @@ export class PermissionSettingsStore {
     const targetId = `settings:owner_permission_ceiling:${mode}`;
     let expiresAtMs: number;
     try {
-      expiresAtMs = verifyApprovalTrusted.call(approvalChannel, authToken, {
-        scope: 'OWNER_CEILING_UPDATE',
-        targetId,
-        sessionId: options?.sessionId,
-        nowMs: options?.nowMs,
-      });
+      expiresAtMs = trustedApply(verifyApprovalTrusted, approvalChannel, [
+        authToken,
+        {
+          scope: 'OWNER_CEILING_UPDATE',
+          targetId,
+          sessionId: options?.sessionId,
+          nowMs: options?.nowMs,
+        },
+      ]);
     } catch (err) {
       if (this.#auditStore) {
-        appendAuditTrusted.call(this.#auditStore, {
-          correlationId: `ceiling_${mode}`,
-          actor: 'settings-store',
-          role: 'SYSTEM',
-          eventType: 'OWNER_APPROVAL_DENIED',
-          decision: 'DENY',
-          outcome: err instanceof Error ? err.message : String(err),
-          details: { scope: 'OWNER_CEILING_UPDATE', targetId },
-        });
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `ceiling_${mode}`,
+            actor: 'settings-store',
+            role: 'SYSTEM',
+            eventType: 'OWNER_APPROVAL_DENIED',
+            decision: 'DENY',
+            outcome: err instanceof Error ? err.message : String(err),
+            details: { scope: 'OWNER_CEILING_UPDATE', targetId },
+          },
+        ]);
       }
       throw err;
     }
 
     return withCrossProcessLockFile(this.#settingsLockPath, () => {
-      const current = readSettingsTrusted.call(this);
+      const current = trustedApply(readSettingsTrusted, this, []);
       const updated: GlobalSettings = { ...current, ownerPermissionCeiling: mode };
       writeFileAtomic(this.#settingsPath, JSON.stringify(updated, null, 2));
-      consumeApprovalTrusted.call(approvalChannel, authToken.tokenId, expiresAtMs, options?.nowMs);
+      trustedApply(consumeApprovalTrusted, approvalChannel, [authToken.tokenId, expiresAtMs, options?.nowMs]);
       if (this.#auditStore) {
-        appendAuditTrusted.call(this.#auditStore, {
-          correlationId: `ceiling_${mode}`,
-          actor: 'owner-channel',
-          role: 'OWNER',
-          eventType: 'OWNER_APPROVAL_GRANTED',
-          decision: 'ALLOW',
-          outcome: `OWNER_CEILING_UPDATE:${mode}`,
-          details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
-        });
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `ceiling_${mode}`,
+            actor: 'owner-channel',
+            role: 'OWNER',
+            eventType: 'OWNER_APPROVAL_GRANTED',
+            decision: 'ALLOW',
+            outcome: `OWNER_CEILING_UPDATE:${mode}`,
+            details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
+          },
+        ]);
       }
       return updated;
     });
@@ -177,42 +185,49 @@ export class PermissionSettingsStore {
     const targetId = `settings:kill_switch:${active ? 'ACTIVATE' : 'REVOKE'}`;
     let expiresAtMs: number;
     try {
-      expiresAtMs = verifyApprovalTrusted.call(approvalChannel, authToken, {
-        scope: 'KILL_SWITCH_UPDATE',
-        targetId,
-        sessionId: options?.sessionId,
-        nowMs: options?.nowMs,
-      });
+      expiresAtMs = trustedApply(verifyApprovalTrusted, approvalChannel, [
+        authToken,
+        {
+          scope: 'KILL_SWITCH_UPDATE',
+          targetId,
+          sessionId: options?.sessionId,
+          nowMs: options?.nowMs,
+        },
+      ]);
     } catch (err) {
       if (this.#auditStore) {
-        appendAuditTrusted.call(this.#auditStore, {
-          correlationId: `kill_switch_${String(active)}`,
-          actor: 'settings-store',
-          role: 'SYSTEM',
-          eventType: 'OWNER_APPROVAL_DENIED',
-          decision: 'DENY',
-          outcome: err instanceof Error ? err.message : String(err),
-          details: { scope: 'KILL_SWITCH_UPDATE', targetId },
-        });
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `kill_switch_${String(active)}`,
+            actor: 'settings-store',
+            role: 'SYSTEM',
+            eventType: 'OWNER_APPROVAL_DENIED',
+            decision: 'DENY',
+            outcome: err instanceof Error ? err.message : String(err),
+            details: { scope: 'KILL_SWITCH_UPDATE', targetId },
+          },
+        ]);
       }
       throw err;
     }
 
     return withCrossProcessLockFile(this.#settingsLockPath, () => {
-      const current = readSettingsTrusted.call(this);
+      const current = trustedApply(readSettingsTrusted, this, []);
       const updated: GlobalSettings = { ...current, killSwitchActive: active };
       writeFileAtomic(this.#settingsPath, JSON.stringify(updated, null, 2));
-      consumeApprovalTrusted.call(approvalChannel, authToken.tokenId, expiresAtMs, options?.nowMs);
+      trustedApply(consumeApprovalTrusted, approvalChannel, [authToken.tokenId, expiresAtMs, options?.nowMs]);
       if (this.#auditStore) {
-        appendAuditTrusted.call(this.#auditStore, {
-          correlationId: `kill_switch_${String(active)}`,
-          actor: 'owner-channel',
-          role: 'OWNER',
-          eventType: 'OWNER_APPROVAL_GRANTED',
-          decision: 'ALLOW',
-          outcome: `KILL_SWITCH_UPDATE:${String(active)}`,
-          details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
-        });
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `kill_switch_${String(active)}`,
+            actor: 'owner-channel',
+            role: 'OWNER',
+            eventType: 'OWNER_APPROVAL_GRANTED',
+            decision: 'ALLOW',
+            outcome: `KILL_SWITCH_UPDATE:${String(active)}`,
+            details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
+          },
+        ]);
       }
       return updated;
     });
@@ -333,7 +348,7 @@ export function evaluatePermissionWithSettings(
 ): PolicyEvaluationResult {
   if (
     !(settingsStore instanceof PermissionSettingsStore) ||
-    Object.getPrototypeOf(settingsStore) !== PermissionSettingsStore.prototype
+    trustedGetPrototypeOf(settingsStore) !== PermissionSettingsStore.prototype
   ) {
     return {
       decision: 'DENY',
@@ -343,7 +358,7 @@ export function evaluatePermissionWithSettings(
   }
   let settings: GlobalSettings;
   try {
-    settings = readSettingsTrusted.call(settingsStore);
+    settings = trustedApply(readSettingsTrusted, settingsStore, []);
   } catch {
     return {
       decision: 'DENY',
@@ -365,14 +380,14 @@ export function resetSessionToGlobalDefault(
 ): { permissionMode: PermissionMode; permissionModeSource: PermissionModeSource } {
   if (
     !(settingsStore instanceof PermissionSettingsStore) ||
-    Object.getPrototypeOf(settingsStore) !== PermissionSettingsStore.prototype
+    trustedGetPrototypeOf(settingsStore) !== PermissionSettingsStore.prototype
   ) {
     throw new Error('INVALID_SETTINGS_STORE_FAIL_CLOSED');
   }
-  if (!(storage instanceof GovernanceStorage) || Object.getPrototypeOf(storage) !== GovernanceStorage.prototype) {
+  if (!(storage instanceof GovernanceStorage) || trustedGetPrototypeOf(storage) !== GovernanceStorage.prototype) {
     throw new Error('INVALID_STORAGE_INSTANCE');
   }
-  const globalMode = readSettingsTrusted.call(settingsStore).globalDefaultPermissionMode;
-  updateSessionPermissionModeTrusted.call(storage, sessionId, globalMode, 'INHERITED_DEFAULT');
+  const globalMode = trustedApply(readSettingsTrusted, settingsStore, []).globalDefaultPermissionMode;
+  trustedApply(updateSessionPermissionModeTrusted, storage, [sessionId, globalMode, 'INHERITED_DEFAULT']);
   return { permissionMode: globalMode, permissionModeSource: 'INHERITED_DEFAULT' };
 }

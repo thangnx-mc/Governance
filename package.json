@@ -18,9 +18,9 @@
     "typecheck:prod": "tsc -p tsconfig.prod.json --noEmit",
     "verify-prod-artifacts": "node scripts/verify-prod-artifacts.mjs",
     "core-unit-tests": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts",
-    "core-security-tests": "node --test packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts",
+    "core-security-tests": "node --test packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts packages/core/test/trusted-invocation-intrinsic.test.ts",
     "doc-link-check": "node scripts/validate-docs.mjs",
-    "test": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts"
+    "test": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts packages/core/test/trusted-invocation-intrinsic.test.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

@@ -9,9 +9,9 @@
 | **Repository / Branch** | `thangnx-mc/Governance` / `main` |
 | **Architecture / State Baseline Commit** | `69202ed7ba60f1cca56642d8fbfd169093de3b33` (Phase 0 implementation & `TB-08` state used to construct this context document) |
 | **Context Document Creation Commit** | `227129a2925cc782229a0c14dc4d7d9f736cb1c6` |
-| **Previous Context Document Update Commit** | `7a7e7b377766c50fba550901afee5cca7abc5ebf` |
-| **Current Project Status** | `Phase 0 implemented & remediated through TB-10; TB-09 and TB-10 remediated in implementation (pending independent review); Phase 0 NOT accepted; Phases 1–6 NOT authorized` |
-| **Current Next Task** | `Independent Phase 0 security & completion review of TB-09 and TB-10 remediation by ChatGPT Web` |
+| **Previous Context Document Update Commit** | `4fc95d269bbc51b072c07ec9fcfcf10c2c949445` |
+| **Current Project Status** | `Phase 0 implemented & remediated through TB-11; TB-09, TB-10, and TB-11 pending independent review; Phase 0 NOT accepted; Phases 1–6 NOT authorized` |
+| **Current Next Task** | `Independent Phase 0 security & completion review of TB-09, TB-10, and TB-11 remediation by ChatGPT Web` |
 | **Protected Local File** | `implementation/v2/mcp-cloud/wrangler.toml` (pre-existing local modification — MUST remain untouched, unstaged, and excluded from all commits) |
 
 ---
@@ -96,14 +96,16 @@ Governance is a **single-user, local-first personal desktop AI workspace** under
   - **`TB-06`:** Added host-bound `GovernanceCoreHost.evaluatePermission(input)` reading strictly from `#settings` in `#dataDir` (no Phase 0 executor consumes standalone `PolicyEvaluationResult`).
   - **`TB-07` (`d184a0c82dc545d5686da7421ec672f3f44c5dd9` → `be26caa3880f68cbf159599677be4a92b819ab06`):** Removed public `host.settings` (`#settings` ECMAScript private field), froze `GovernanceCoreHost` and `ValidationProfileRegistry` (`Object.freeze(this)`), converted subcomponent internal fields to `#private`.
   - **`TB-08` (`be26caa3880f68cbf159599677be4a92b819ab06` → `69202ed7ba60f1cca56642d8fbfd169093de3b33`):** Isolated `#storage`, `#auditEvidence`, `#locks`, `#redactor`, `#validationRegistry`, and `#settings` in `#private` fields; exposed separate `Object.freeze()` narrow facades on `GovernanceCoreHost` (without `storage.db`, `storage.close`, or `validationRegistry.redactor`); froze standalone service classes and converted `SecretRedactor.#registeredSecrets` to `#private`.
-  - **`TB-09` & `TB-10` (Baseline `7a7e7b377766c50fba550901afee5cca7abc5ebf`, pending independent review):** Froze `Class.prototype` and `Class` constructors for all 9 exported classes, converted security-critical internals to `#private` methods, replaced dynamic facade/cross-service dispatch with captured trusted method references (`.call(...)`) and exact `Object.getPrototypeOf` checks (`TB-09`); removed `reconcileInterruptedOnStartup` from `GovernanceStorageFacade`/`host.storage` and `livenessProbe` from `GovernanceStorage.reconcileInterruptedOnStartup()`, and restricted `AuditAndEvidenceStore`/`host.auditEvidence` to `AuditLockOptions` (`TB-10`).
+  - **`TB-09` & `TB-10` (Baseline `7a7e7b377766c50fba550901afee5cca7abc5ebf`, pending independent review):** Froze `Class.prototype` and `Class` constructors for all 9 exported classes, converted security-critical internals to `#private` methods, replaced dynamic facade/cross-service dispatch with captured trusted method references and exact `Object.getPrototypeOf` checks (`TB-09`); removed `reconcileInterruptedOnStartup` from `GovernanceStorageFacade`/`host.storage` and `livenessProbe` from `GovernanceStorage.reconcileInterruptedOnStartup()`, and restricted `AuditAndEvidenceStore`/`host.auditEvidence` to `AuditLockOptions` (`TB-10`).
+  - **`TB-11` (Baseline `4fc95d269bbc51b072c07ec9fcfcf10c2c949445`, implemented — pending independent review):** Created [trusted-invocation.internal.ts](../../packages/core/src/trusted-invocation.internal.ts) capturing native `Reflect.apply` and `Object.getPrototypeOf` at module initialization; froze host method tables; replaced all 59 `.call()` / `Object.getPrototypeOf()` trust-boundary sites across `packages/core/src/` with `trustedApply` / `trustedGetPrototypeOf`.
 
-### 4.3 Trust-Boundary Findings `TB-09` & `TB-10` (`REMEDIATED IN IMPLEMENTATION — PENDING INDEPENDENT REVIEW`)
+### 4.3 Trust-Boundary Findings `TB-09`, `TB-10` & `TB-11` (`PENDING INDEPENDENT REVIEW`)
 
-| ID | Finding (Post-`69202ed7ba60f1cca56642d8fbfd169093de3b33`) | Security Risk | Implemented Remediation & Next Step | Status |
+| ID | Finding | Security Risk | Implemented Remediation & Next Step | Status |
 |---|---|---|---|---|
-| **`TB-09`** | **Mutable service prototypes:** Exported service classes retained mutable prototypes and facade closures invoked prototype methods dynamically. | Same-process code could mutate `Class.prototype.<method>` or pass subclasses to hijack internal host operations. | Froze prototypes & constructors for all 9 exported classes, moved critical internals to `#private` methods, captured trusted method references, and enforced exact prototype checks; added adversarial tests in `prototype-and-recovery-boundary.test.ts` and `verify-prod-artifacts.mjs`. Awaiting independent ChatGPT Web review. | **`REMEDIATED IN IMPLEMENTATION — PENDING INDEPENDENT REVIEW`** |
+| **`TB-09`** | **Mutable service prototypes:** Exported service classes retained mutable prototypes and facade closures invoked prototype methods dynamically. | Same-process code could mutate `Class.prototype.<method>` or pass subclasses to hijack internal host operations. | Froze prototypes & constructors for all 9 exported classes, moved critical internals to `#private` methods, captured trusted method references, and enforced exact prototype checks; invocation intrinsic dependency closed in `TB-11`. Awaiting independent ChatGPT Web review. | **`REMEDIATED IN IMPLEMENTATION — PENDING INDEPENDENT REVIEW`** |
 | **`TB-10`** | **Caller-controlled liveness probe:** Public `host.storage` facade exposed `reconcileInterruptedOnStartup(livenessProbe)`. | Callers could inject `isPidAlive: () => false` to force active `RUNNING` sessions/commands to be marked `INTERRUPTED_BY_CRASH`. | Removed `reconcileInterruptedOnStartup` from `GovernanceStorageFacade`/`host.storage` and `livenessProbe` from `GovernanceStorage.reconcileInterruptedOnStartup()`; kept `host.reconcileOnStartup()` using internal OS PID checks; restricted `host.auditEvidence` to `AuditLockOptions`. Awaiting independent ChatGPT Web review. | **`REMEDIATED IN IMPLEMENTATION — PENDING INDEPENDENT REVIEW`** |
+| **`TB-11`** | **Mutable `Function.prototype.call` dispatch:** Captured trusted methods in `TB-09` were invoked via `capturedMethod.call(...)` and prototype checks used global `Object.getPrototypeOf(...)`. | Post-load mutation of `Function.prototype.call`, `Function.prototype.apply`, `Reflect.apply`, or `Object.getPrototypeOf` could intercept trusted host invocations. | Captured native `Reflect.apply` and `Object.getPrototypeOf` at module load in `trusted-invocation.internal.ts` (`trustedApply`, `trustedGetPrototypeOf`), froze host method tables, and replaced all 59 `.call()` / `Object.getPrototypeOf()` trust-boundary sites; verified in `trusted-invocation-intrinsic.test.ts` and `verify-prod-artifacts.mjs`. Awaiting independent ChatGPT Web review. | **`OPEN — IMPLEMENTED, PENDING INDEPENDENT REVIEW`** |
 
 ---
 
@@ -112,8 +114,8 @@ Governance is a **single-user, local-first personal desktop AI workspace** under
 - **Repository / Branch:** `thangnx-mc/Governance` / `main`
 - **Architecture / State Baseline Commit:** `69202ed7ba60f1cca56642d8fbfd169093de3b33`
 - **Context Document Creation Commit:** `227129a2925cc782229a0c14dc4d7d9f736cb1c6`
-- **Previous Context Document Update Commit:** `7a7e7b377766c50fba550901afee5cca7abc5ebf`
-- **Phase 0 Status:** Implemented and remediated through `TB-10` (`TB-09` and `TB-10` remediated in implementation, pending independent ChatGPT Web review); **Phase 0 NOT accepted**.
+- **Previous Context Document Update Commit:** `4fc95d269bbc51b072c07ec9fcfcf10c2c949445`
+- **Phase 0 Status:** Implemented and remediated through `TB-11` (`TB-09`, `TB-10`, and `TB-11` pending independent ChatGPT Web review); **Phase 0 NOT accepted**.
 - **Open Technical Decisions (Delegated to ChatGPT Web — Record Rationale in Canonical Decision Records):**
   1. `Electron vs. Tauri` host container selection (`ODD-01` sub-selection blocking Phase 3 & Phase 6; research and decide when sufficient technical evidence is available).
   2. `OD-P0-CEILING-DEFAULT` (resolve technical policy detail for the separate Owner Permission Ceiling security boundary, distinct from the `AUTO` initial Global Default; Phase 0 `PermissionSettingsStore` currently uses a conservative `'REVIEW'` fallback default).
@@ -123,7 +125,7 @@ Governance is a **single-user, local-first personal desktop AI workspace** under
   2. Phase 1 authorization (do **NOT** start Phase 1 until security remediation and required acceptance conditions are satisfied).
 - **Deferred Capabilities:** `DEF-01` (Internal AI Assistant — explicitly deferred).
 - **Immediate Next Steps:**
-  1. Conduct independent ChatGPT Web security & completion review of `TB-09` and `TB-10` remediation (against `packages/core/src/`, `packages/core/test/prototype-and-recovery-boundary.test.ts`, `scripts/verify-prod-artifacts.mjs`, and `reports/GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md`).
+  1. Conduct independent ChatGPT Web security & completion review of `TB-09`, `TB-10`, and `TB-11` remediation (against `packages/core/src/`, `packages/core/test/prototype-and-recovery-boundary.test.ts`, `packages/core/test/trusted-invocation-intrinsic.test.ts`, `scripts/verify-prod-artifacts.mjs`, and `reports/GOV-PHASE-0-POST-REMEDIATION-TRUST-BOUNDARY-AUDIT.md`).
   2. Resolve any review findings or proceed to Owner Phase 0 acceptance decision.
   3. **Do NOT start Phase 1** until required security and acceptance conditions are satisfied.
 

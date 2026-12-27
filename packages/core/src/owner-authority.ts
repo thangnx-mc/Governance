@@ -1,4 +1,7 @@
-import type { AuditAndEvidenceStore } from './audit-evidence.ts';
+import { AuditAndEvidenceStore } from './audit-evidence.ts';
+import { trustedApply } from './trusted-invocation.internal.ts';
+
+const appendAuditTrusted = AuditAndEvidenceStore.prototype.appendAudit;
 
 /**
  * Public read-only / fail-closed Owner approval channel contract (Section 3 & 5).
@@ -122,15 +125,19 @@ export class OwnerTokenReplayGuard {
       throw new Error('OWNER_AUTH_INVALID_CLOCK');
     }
     if (this.#highestSeenNowMs > 0 && nowMs < this.#highestSeenNowMs - CLOCK_SKEW_TOLERANCE_MS) {
-      this.#auditStore?.appendAudit({
-        correlationId: `auth_${this.channelId}`,
-        actor: 'owner-channel',
-        role: 'SYSTEM',
-        eventType: 'OWNER_APPROVAL_DENIED',
-        decision: 'DENY',
-        outcome: 'OWNER_AUTH_CLOCK_ROLLBACK_DETECTED',
-        details: { nowMs, highestSeenNowMs: this.#highestSeenNowMs },
-      });
+      if (this.#auditStore) {
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `auth_${this.channelId}`,
+            actor: 'owner-channel',
+            role: 'SYSTEM',
+            eventType: 'OWNER_APPROVAL_DENIED',
+            decision: 'DENY',
+            outcome: 'OWNER_AUTH_CLOCK_ROLLBACK_DETECTED',
+            details: { nowMs, highestSeenNowMs: this.#highestSeenNowMs },
+          },
+        ]);
+      }
       throw new Error('OWNER_AUTH_CLOCK_ROLLBACK_DETECTED');
     }
     if (nowMs > this.#highestSeenNowMs) {
@@ -150,15 +157,19 @@ export class OwnerTokenReplayGuard {
   #assertReplayCapacity(referenceNowMs: number, context: string): void {
     this.#pruneStrictlyExpired(referenceNowMs);
     if (this.#consumedTokens.size >= this.#maxConsumedTracked) {
-      this.#auditStore?.appendAudit({
-        correlationId: `auth_${this.channelId}`,
-        actor: 'owner-channel',
-        role: 'SYSTEM',
-        eventType: 'OWNER_APPROVAL_DENIED',
-        decision: 'DENY',
-        outcome: `OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED:${context}`,
-        details: { tracked: this.#consumedTokens.size, maxConsumedTracked: this.#maxConsumedTracked },
-      });
+      if (this.#auditStore) {
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `auth_${this.channelId}`,
+            actor: 'owner-channel',
+            role: 'SYSTEM',
+            eventType: 'OWNER_APPROVAL_DENIED',
+            decision: 'DENY',
+            outcome: `OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED:${context}`,
+            details: { tracked: this.#consumedTokens.size, maxConsumedTracked: this.#maxConsumedTracked },
+          },
+        ]);
+      }
       throw new Error('OWNER_AUTH_REPLAY_CAPACITY_EXHAUSTED');
     }
   }
@@ -175,15 +186,19 @@ export class OwnerTokenReplayGuard {
     const refNow = this.#advanceAndValidateClock(nowMs);
     this.#pruneStrictlyExpired(refNow);
     if (this.#consumedTokens.has(tokenId)) {
-      this.#auditStore?.appendAudit({
-        correlationId: `auth_${tokenId}`,
-        actor: 'owner-channel',
-        role: 'SYSTEM',
-        eventType: 'OWNER_APPROVAL_DENIED',
-        decision: 'DENY',
-        outcome: `OWNER_AUTH_REPLAYED:${tokenId}`,
-        details: context ? { scope: context.scope, targetId: context.targetId } : undefined,
-      });
+      if (this.#auditStore) {
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `auth_${tokenId}`,
+            actor: 'owner-channel',
+            role: 'SYSTEM',
+            eventType: 'OWNER_APPROVAL_DENIED',
+            decision: 'DENY',
+            outcome: `OWNER_AUTH_REPLAYED:${tokenId}`,
+            details: context ? { scope: context.scope, targetId: context.targetId } : undefined,
+          },
+        ]);
+      }
       throw new Error(`OWNER_AUTH_REPLAYED: ${tokenId}`);
     }
     this.#assertReplayCapacity(refNow, 'verify');
@@ -197,14 +212,18 @@ export class OwnerTokenReplayGuard {
     const refNow = this.#advanceAndValidateClock(nowMs);
     this.#pruneStrictlyExpired(refNow);
     if (this.#consumedTokens.has(tokenId)) {
-      this.#auditStore?.appendAudit({
-        correlationId: `auth_${tokenId}`,
-        actor: 'owner-channel',
-        role: 'SYSTEM',
-        eventType: 'OWNER_APPROVAL_DENIED',
-        decision: 'DENY',
-        outcome: `OWNER_AUTH_REPLAYED:${tokenId}`,
-      });
+      if (this.#auditStore) {
+        trustedApply(appendAuditTrusted, this.#auditStore, [
+          {
+            correlationId: `auth_${tokenId}`,
+            actor: 'owner-channel',
+            role: 'SYSTEM',
+            eventType: 'OWNER_APPROVAL_DENIED',
+            decision: 'DENY',
+            outcome: `OWNER_AUTH_REPLAYED:${tokenId}`,
+          },
+        ]);
+      }
       throw new Error(`OWNER_AUTH_REPLAYED: ${tokenId}`);
     }
     this.#assertReplayCapacity(refNow, 'consume');

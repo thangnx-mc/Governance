@@ -5,6 +5,7 @@ import { AuditAndEvidenceStore } from './audit-evidence.ts';
 import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from './owner-authority.ts';
 import { resolveConfinedPath } from './path-confinement.ts';
 import { GovernanceStorage } from './storage.ts';
+import { trustedApply } from './trusted-invocation.internal.ts';
 import type { FileOwnershipLock } from './types.ts';
 
 const getWorkspaceTrusted = GovernanceStorage.prototype.getWorkspace;
@@ -77,7 +78,7 @@ export class FileOwnershipLockManager {
   }
 
   #normalizeWorkspaceLockPath(workspaceId: string, requestedPath: string): string {
-    const ws = getWorkspaceTrusted.call(this.#storage, workspaceId);
+    const ws = trustedApply(getWorkspaceTrusted, this.#storage, [workspaceId]);
     if (!ws) {
       throw new Error(`UNKNOWN_WORKSPACE: ${workspaceId}`);
     }
@@ -203,22 +204,27 @@ export class FileOwnershipLockManager {
         const targetId = `${params.workspaceId}:${canonicalPath}`;
         let expiresAtMs: number;
         try {
-          expiresAtMs = verifyApprovalTrusted.call(approvalChannel, params.ownerAuthToken, {
-            scope: 'LOCK_ADMIN_RELEASE',
-            targetId,
-            nowMs: params.nowMs,
-          });
+          expiresAtMs = trustedApply(verifyApprovalTrusted, approvalChannel, [
+            params.ownerAuthToken,
+            {
+              scope: 'LOCK_ADMIN_RELEASE',
+              targetId,
+              nowMs: params.nowMs,
+            },
+          ]);
         } catch (err) {
           if (this.#auditStore) {
-            appendAuditTrusted.call(this.#auditStore, {
-              correlationId: `lock_${existing.lockId}`,
-              actor: params.agentId,
-              role: 'EXECUTOR',
-              eventType: 'OWNER_APPROVAL_DENIED',
-              decision: 'DENY',
-              outcome: err instanceof Error ? err.message : String(err),
-              details: { scope: 'LOCK_ADMIN_RELEASE', targetId },
-            });
+            trustedApply(appendAuditTrusted, this.#auditStore, [
+              {
+                correlationId: `lock_${existing.lockId}`,
+                actor: params.agentId,
+                role: 'EXECUTOR',
+                eventType: 'OWNER_APPROVAL_DENIED',
+                decision: 'DENY',
+                outcome: err instanceof Error ? err.message : String(err),
+                details: { scope: 'LOCK_ADMIN_RELEASE', targetId },
+              },
+            ]);
           }
           throw err;
         }
@@ -228,17 +234,23 @@ export class FileOwnershipLockManager {
       this.#storage.db.exec('COMMIT;');
       if (adminReleaseToken) {
         const approvalChannel = this.#approvalChannel;
-        consumeApprovalTrusted.call(approvalChannel, adminReleaseToken.tokenId, adminReleaseToken.expiresAtMs, params.nowMs);
+        trustedApply(consumeApprovalTrusted, approvalChannel, [
+          adminReleaseToken.tokenId,
+          adminReleaseToken.expiresAtMs,
+          params.nowMs,
+        ]);
         if (this.#auditStore) {
-          appendAuditTrusted.call(this.#auditStore, {
-            correlationId: `lock_${existing.lockId}`,
-            actor: 'owner-channel',
-            role: 'OWNER',
-            eventType: 'OWNER_APPROVAL_GRANTED',
-            decision: 'ALLOW',
-            outcome: `LOCK_ADMIN_RELEASE:${existing.lockId}`,
-            details: { tokenId: adminReleaseToken.tokenId, channelId: approvalChannel.channelId },
-          });
+          trustedApply(appendAuditTrusted, this.#auditStore, [
+            {
+              correlationId: `lock_${existing.lockId}`,
+              actor: 'owner-channel',
+              role: 'OWNER',
+              eventType: 'OWNER_APPROVAL_GRANTED',
+              decision: 'ALLOW',
+              outcome: `LOCK_ADMIN_RELEASE:${existing.lockId}`,
+              details: { tokenId: adminReleaseToken.tokenId, channelId: approvalChannel.channelId },
+            },
+          ]);
         }
       }
       return true;
