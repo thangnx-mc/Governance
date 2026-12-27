@@ -24,11 +24,11 @@ export class GovernanceStorage {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.migrate();
+    this.#migrate();
     Object.freeze(this);
   }
 
-  private migrate(): void {
+  #migrate(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS workspaces (
         workspace_id TEXT PRIMARY KEY,
@@ -259,25 +259,21 @@ export class GovernanceStorage {
     };
   }
 
-  reconcileInterruptedOnStartup(livenessProbe?: {
-    isPidAlive(pid: number): boolean;
-  }): {
+  reconcileInterruptedOnStartup(): {
     sessionsReconciled: number;
     commandsReconciled: number;
     liveCommandsSkipped: number;
     liveSessionsSkipped: number;
   } {
     const now = new Date().toISOString();
-    const isPidAlive =
-      livenessProbe?.isPidAlive ??
-      ((pid: number): boolean => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch (err) {
-          return (err as NodeJS.ErrnoException).code === 'EPERM';
-        }
-      });
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === 'EPERM';
+      }
+    };
 
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -338,3 +334,6 @@ export class GovernanceStorage {
     this.db.close();
   }
 }
+
+Object.freeze(GovernanceStorage.prototype);
+Object.freeze(GovernanceStorage);

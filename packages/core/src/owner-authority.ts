@@ -60,6 +60,10 @@ export interface FutureOwnerChannelIntegrationContract extends OwnerApprovalChan
 export class DisabledOwnerApprovalChannel implements OwnerApprovalChannel {
   readonly channelId = 'disabled-phase0-channel';
 
+  constructor() {
+    Object.freeze(this);
+  }
+
   verify(_token: unknown, _expected: OwnerApprovalVerificationRequest): number {
     throw new Error('OWNER_APPROVAL_CHANNEL_NOT_CONFIGURED: sensitive operation disabled fail-closed in Phase 0');
   }
@@ -104,15 +108,16 @@ export class OwnerTokenReplayGuard {
     }
     this.#maxConsumedTracked = max;
     this.#auditStore = options?.auditStore ?? null;
+    Object.freeze(this);
   }
 
-  private assertOpen(): void {
+  #assertOpen(): void {
     if (this.#closed) {
       throw new Error('OWNER_AUTH_CHANNEL_CLOSED');
     }
   }
 
-  private advanceAndValidateClock(nowMs: number): number {
+  #advanceAndValidateClock(nowMs: number): number {
     if (!Number.isFinite(nowMs) || nowMs <= 0) {
       throw new Error('OWNER_AUTH_INVALID_CLOCK');
     }
@@ -134,7 +139,7 @@ export class OwnerTokenReplayGuard {
     return this.#highestSeenNowMs;
   }
 
-  private pruneStrictlyExpired(referenceNowMs: number): void {
+  #pruneStrictlyExpired(referenceNowMs: number): void {
     for (const [tid, exp] of this.#consumedTokens.entries()) {
       if (exp < referenceNowMs - CLOCK_SKEW_TOLERANCE_MS) {
         this.#consumedTokens.delete(tid);
@@ -142,8 +147,8 @@ export class OwnerTokenReplayGuard {
     }
   }
 
-  private assertReplayCapacity(referenceNowMs: number, context: string): void {
-    this.pruneStrictlyExpired(referenceNowMs);
+  #assertReplayCapacity(referenceNowMs: number, context: string): void {
+    this.#pruneStrictlyExpired(referenceNowMs);
     if (this.#consumedTokens.size >= this.#maxConsumedTracked) {
       this.#auditStore?.appendAudit({
         correlationId: `auth_${this.channelId}`,
@@ -163,12 +168,12 @@ export class OwnerTokenReplayGuard {
     nowMs = Date.now(),
     context?: { scope?: OwnerActionScope; targetId?: string },
   ): void {
-    this.assertOpen();
+    this.#assertOpen();
     if (typeof tokenId !== 'string' || !tokenId.trim()) {
       throw new Error('OWNER_AUTH_INVALID');
     }
-    const refNow = this.advanceAndValidateClock(nowMs);
-    this.pruneStrictlyExpired(refNow);
+    const refNow = this.#advanceAndValidateClock(nowMs);
+    this.#pruneStrictlyExpired(refNow);
     if (this.#consumedTokens.has(tokenId)) {
       this.#auditStore?.appendAudit({
         correlationId: `auth_${tokenId}`,
@@ -181,16 +186,16 @@ export class OwnerTokenReplayGuard {
       });
       throw new Error(`OWNER_AUTH_REPLAYED: ${tokenId}`);
     }
-    this.assertReplayCapacity(refNow, 'verify');
+    this.#assertReplayCapacity(refNow, 'verify');
   }
 
   recordConsumed(tokenId: string, expiresAtMs: number, nowMs = Date.now()): void {
-    this.assertOpen();
+    this.#assertOpen();
     if (typeof tokenId !== 'string' || !tokenId.trim() || !Number.isFinite(expiresAtMs)) {
       throw new Error('OWNER_AUTH_INVALID');
     }
-    const refNow = this.advanceAndValidateClock(nowMs);
-    this.pruneStrictlyExpired(refNow);
+    const refNow = this.#advanceAndValidateClock(nowMs);
+    this.#pruneStrictlyExpired(refNow);
     if (this.#consumedTokens.has(tokenId)) {
       this.#auditStore?.appendAudit({
         correlationId: `auth_${tokenId}`,
@@ -202,7 +207,7 @@ export class OwnerTokenReplayGuard {
       });
       throw new Error(`OWNER_AUTH_REPLAYED: ${tokenId}`);
     }
-    this.assertReplayCapacity(refNow, 'consume');
+    this.#assertReplayCapacity(refNow, 'consume');
     this.#consumedTokens.set(tokenId, expiresAtMs);
   }
 
@@ -216,3 +221,8 @@ export class OwnerTokenReplayGuard {
     this.#consumedTokens.clear();
   }
 }
+
+Object.freeze(DisabledOwnerApprovalChannel.prototype);
+Object.freeze(DisabledOwnerApprovalChannel);
+Object.freeze(OwnerTokenReplayGuard.prototype);
+Object.freeze(OwnerTokenReplayGuard);

@@ -1,9 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import type { AuditAndEvidenceStore } from '../audit-evidence.ts';
+import { AuditAndEvidenceStore } from '../audit-evidence.ts';
 import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from '../owner-authority.ts';
 import { SecretRedactor } from '../redaction.ts';
 import type { ValidationManifest } from '../types.ts';
+
+const redactStringTrusted = SecretRedactor.prototype.redactString;
+const appendAuditTrusted = AuditAndEvidenceStore.prototype.appendAudit;
+const verifyApprovalTrusted = DisabledOwnerApprovalChannel.prototype.verify;
+const consumeApprovalTrusted = DisabledOwnerApprovalChannel.prototype.consume;
 
 /**
  * Scoped Windows native Job Object runner + ODD-07 immutable manifest-hash verifier.
@@ -166,41 +171,45 @@ export class ValidationProfileRegistry {
     const approvalChannel = this.#approvalChannel;
     let expiresAtMs: number;
     try {
-      expiresAtMs = approvalChannel.verify(authToken, {
+      expiresAtMs = verifyApprovalTrusted.call(approvalChannel, authToken, {
         scope,
         targetId: manifest.profileId,
         sessionId: options?.sessionId,
         nowMs: options?.nowMs,
       });
     } catch (err) {
-      this.#auditStore?.appendAudit({
-        correlationId: `profile_${manifest.profileId}`,
-        actor: 'validation-registry',
-        role: 'SYSTEM',
-        eventType: 'OWNER_APPROVAL_DENIED',
-        decision: 'DENY',
-        outcome: err instanceof Error ? err.message : String(err),
-        details: { scope, targetId: manifest.profileId },
-      });
+      if (this.#auditStore) {
+        appendAuditTrusted.call(this.#auditStore, {
+          correlationId: `profile_${manifest.profileId}`,
+          actor: 'validation-registry',
+          role: 'SYSTEM',
+          eventType: 'OWNER_APPROVAL_DENIED',
+          decision: 'DENY',
+          outcome: err instanceof Error ? err.message : String(err),
+          details: { scope, targetId: manifest.profileId },
+        });
+      }
       throw err;
     }
 
-    approvalChannel.consume(authToken.tokenId, expiresAtMs, options?.nowMs);
+    consumeApprovalTrusted.call(approvalChannel, authToken.tokenId, expiresAtMs, options?.nowMs);
     const normalized: ValidationManifest = {
       ...manifest,
       manifestHash: expected,
     };
     this.#manifests.set(manifest.profileId, freezeManifestCopy(normalized));
     this.#approvedHashes.set(manifest.profileId, expected);
-    this.#auditStore?.appendAudit({
-      correlationId: `profile_${manifest.profileId}`,
-      actor: 'owner-channel',
-      role: 'OWNER',
-      eventType: 'OWNER_APPROVAL_GRANTED',
-      decision: 'ALLOW',
-      outcome: `${scope}:${manifest.profileId}`,
-      details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
-    });
+    if (this.#auditStore) {
+      appendAuditTrusted.call(this.#auditStore, {
+        correlationId: `profile_${manifest.profileId}`,
+        actor: 'owner-channel',
+        role: 'OWNER',
+        eventType: 'OWNER_APPROVAL_GRANTED',
+        decision: 'ALLOW',
+        outcome: `${scope}:${manifest.profileId}`,
+        details: { tokenId: authToken.tokenId, channelId: approvalChannel.channelId },
+      });
+    }
   }
 
   resolveAndVerify(profileId: string): Readonly<ValidationManifest> {
@@ -233,6 +242,11 @@ export class ValidationProfileRegistry {
     return freezeManifestCopy(m);
   }
 }
+
+const resolveAndVerifyTrusted = ValidationProfileRegistry.prototype.resolveAndVerify;
+
+Object.freeze(ValidationProfileRegistry.prototype);
+Object.freeze(ValidationProfileRegistry);
 
 function quoteWinArg(arg: string): string {
   if (arg.length > 0 && !/[\s"\\]/.test(arg)) return arg;
@@ -1062,8 +1076,8 @@ function executeVerifiedManifestProduction(
     profileVersion: manifest.profileVersion,
     manifestHash: manifest.manifestHash,
     ...parsed,
-    stdout: redactor.redactString(parsed.stdout),
-    stderr: redactor.redactString(parsed.stderr),
+    stdout: redactStringTrusted.call(redactor, parsed.stdout),
+    stderr: redactStringTrusted.call(redactor, parsed.stderr),
   };
 }
 
@@ -1071,9 +1085,12 @@ export function runBoundedValidationProfile(
   registry: ValidationProfileRegistry,
   profileId: string,
 ): JobRunResult {
-  if (!(registry instanceof ValidationProfileRegistry)) {
+  if (
+    !(registry instanceof ValidationProfileRegistry) ||
+    Object.getPrototypeOf(registry) !== ValidationProfileRegistry.prototype
+  ) {
     throw new Error('INVALID_VALIDATION_REGISTRY');
   }
-  const manifest = registry.resolveAndVerify(profileId);
+  const manifest = resolveAndVerifyTrusted.call(registry, profileId);
   return executeVerifiedManifestProduction(manifest, registry.redactor);
 }

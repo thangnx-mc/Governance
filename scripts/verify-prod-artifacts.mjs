@@ -241,6 +241,62 @@ try {
     });
     assert.equal(evalRes.decision, 'ASK');
     assert.equal(evalRes.matchedRuleId, 'OWNER_CEILING_REVIEW_ENFORCED');
+
+    // TB-10: host.storage must not expose reconcileInterruptedOnStartup; host.reconcileOnStartup() works
+    assert.equal('reconcileInterruptedOnStartup' in host.storage, false);
+    const rec = host.reconcileOnStartup();
+    assert.equal(rec.sessionsReconciled, 0);
+    assert.equal(rec.commandsReconciled, 0);
+
+    // TB-09: All 9 exported service/host classes have frozen prototypes and constructors
+    const exportedClasses = [
+      extractedRoot.GovernanceCoreHost,
+      extractedRoot.GovernanceStorage,
+      extractedRoot.AuditAndEvidenceStore,
+      extractedRoot.FileOwnershipLockManager,
+      extractedRoot.PermissionSettingsStore,
+      extractedRoot.SecretRedactor,
+      extractedRoot.ValidationProfileRegistry,
+      extractedRoot.DisabledOwnerApprovalChannel,
+      extractedRoot.OwnerTokenReplayGuard,
+    ];
+    for (const Cls of exportedClasses) {
+      assert.throws(() => {
+        Cls.prototype.evilInjected = () => 'pwned';
+      }, TypeError);
+      assert.throws(() => {
+        Object.defineProperty(Cls.prototype, 'evilDefined', { value: () => 'pwned' });
+      }, TypeError);
+      assert.throws(() => {
+        Object.setPrototypeOf(Cls.prototype, {});
+      }, TypeError);
+      assert.throws(() => {
+        Object.setPrototypeOf(Cls, {});
+      }, TypeError);
+    }
+
+    // TB-09: Malicious subclasses fail closed
+    class EvilSettings extends extractedPermEngine.PermissionSettingsStore {
+      read() {
+        return { globalDefaultPermissionMode: 'TURBO', ownerPermissionCeiling: 'TURBO', killSwitchActive: false };
+      }
+    }
+    const evilSettings = new EvilSettings(path.join(tmpRoot, 'evil-settings'));
+    assert.equal(
+      extractedPermEngine.evaluatePermissionWithSettings(evilSettings, {
+        action: 'edit_src',
+        category: 'WORKSPACE_SOURCE_EDIT',
+        mode: 'TURBO',
+      }).matchedRuleId,
+      'INVALID_SETTINGS_STORE_FAIL_CLOSED',
+    );
+
+    class EvilRegistry extends extractedJobRunner.ValidationProfileRegistry {}
+    const evilReg = new EvilRegistry();
+    assert.throws(
+      () => extractedJobRunner.runBoundedValidationProfile(evilReg, 'any'),
+      /INVALID_VALIDATION_REGISTRY/,
+    );
   } finally {
     host.shutdown();
   }

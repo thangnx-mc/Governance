@@ -1,11 +1,16 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AuditAndEvidenceStore } from './audit-evidence.ts';
+import { AuditAndEvidenceStore } from './audit-evidence.ts';
 import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from './owner-authority.ts';
 import { resolveConfinedPath } from './path-confinement.ts';
-import type { GovernanceStorage } from './storage.ts';
+import { GovernanceStorage } from './storage.ts';
 import type { FileOwnershipLock } from './types.ts';
+
+const getWorkspaceTrusted = GovernanceStorage.prototype.getWorkspace;
+const appendAuditTrusted = AuditAndEvidenceStore.prototype.appendAudit;
+const verifyApprovalTrusted = DisabledOwnerApprovalChannel.prototype.verify;
+const consumeApprovalTrusted = DisabledOwnerApprovalChannel.prototype.consume;
 
 /**
  * Atomic File Ownership Lock manager (ODD-05).
@@ -71,8 +76,8 @@ export class FileOwnershipLockManager {
     Object.freeze(this);
   }
 
-  private normalizeWorkspaceLockPath(workspaceId: string, requestedPath: string): string {
-    const ws = this.#storage.getWorkspace(workspaceId);
+  #normalizeWorkspaceLockPath(workspaceId: string, requestedPath: string): string {
+    const ws = getWorkspaceTrusted.call(this.#storage, workspaceId);
     if (!ws) {
       throw new Error(`UNKNOWN_WORKSPACE: ${workspaceId}`);
     }
@@ -99,13 +104,13 @@ export class FileOwnershipLockManager {
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) {
       throw new Error(`INVALID_LEASE_MS: ${String(params.leaseMs)}`);
     }
-    const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
+    const canonicalPath = this.#normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     const now = params.nowUtc ?? new Date().toISOString();
     const lockId = `lock_${crypto.randomUUID()}`;
 
     this.#storage.db.exec('BEGIN IMMEDIATE;');
     try {
-      const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
+      const existing = this.#getActiveLockRow(params.workspaceId, canonicalPath);
       if (existing) {
         if (existing.agentId === params.agentId && existing.sessionId === params.sessionId) {
           this.#storage.db.prepare(`
@@ -179,11 +184,11 @@ export class FileOwnershipLockManager {
     ownerAuthToken?: OwnerAuthorizationToken;
     nowMs?: number;
   }): boolean {
-    const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
+    const canonicalPath = this.#normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     let adminReleaseToken: { tokenId: string; expiresAtMs: number } | null = null;
     this.#storage.db.exec('BEGIN IMMEDIATE;');
     try {
-      const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
+      const existing = this.#getActiveLockRow(params.workspaceId, canonicalPath);
       if (!existing) {
         this.#storage.db.exec('COMMIT;');
         return false;
@@ -198,21 +203,23 @@ export class FileOwnershipLockManager {
         const targetId = `${params.workspaceId}:${canonicalPath}`;
         let expiresAtMs: number;
         try {
-          expiresAtMs = approvalChannel.verify(params.ownerAuthToken, {
+          expiresAtMs = verifyApprovalTrusted.call(approvalChannel, params.ownerAuthToken, {
             scope: 'LOCK_ADMIN_RELEASE',
             targetId,
             nowMs: params.nowMs,
           });
         } catch (err) {
-          this.#auditStore?.appendAudit({
-            correlationId: `lock_${existing.lockId}`,
-            actor: params.agentId,
-            role: 'EXECUTOR',
-            eventType: 'OWNER_APPROVAL_DENIED',
-            decision: 'DENY',
-            outcome: err instanceof Error ? err.message : String(err),
-            details: { scope: 'LOCK_ADMIN_RELEASE', targetId },
-          });
+          if (this.#auditStore) {
+            appendAuditTrusted.call(this.#auditStore, {
+              correlationId: `lock_${existing.lockId}`,
+              actor: params.agentId,
+              role: 'EXECUTOR',
+              eventType: 'OWNER_APPROVAL_DENIED',
+              decision: 'DENY',
+              outcome: err instanceof Error ? err.message : String(err),
+              details: { scope: 'LOCK_ADMIN_RELEASE', targetId },
+            });
+          }
           throw err;
         }
         adminReleaseToken = { tokenId: params.ownerAuthToken.tokenId, expiresAtMs };
@@ -221,16 +228,18 @@ export class FileOwnershipLockManager {
       this.#storage.db.exec('COMMIT;');
       if (adminReleaseToken) {
         const approvalChannel = this.#approvalChannel;
-        approvalChannel.consume(adminReleaseToken.tokenId, adminReleaseToken.expiresAtMs, params.nowMs);
-        this.#auditStore?.appendAudit({
-          correlationId: `lock_${existing.lockId}`,
-          actor: 'owner-channel',
-          role: 'OWNER',
-          eventType: 'OWNER_APPROVAL_GRANTED',
-          decision: 'ALLOW',
-          outcome: `LOCK_ADMIN_RELEASE:${existing.lockId}`,
-          details: { tokenId: adminReleaseToken.tokenId, channelId: approvalChannel.channelId },
-        });
+        consumeApprovalTrusted.call(approvalChannel, adminReleaseToken.tokenId, adminReleaseToken.expiresAtMs, params.nowMs);
+        if (this.#auditStore) {
+          appendAuditTrusted.call(this.#auditStore, {
+            correlationId: `lock_${existing.lockId}`,
+            actor: 'owner-channel',
+            role: 'OWNER',
+            eventType: 'OWNER_APPROVAL_GRANTED',
+            decision: 'ALLOW',
+            outcome: `LOCK_ADMIN_RELEASE:${existing.lockId}`,
+            details: { tokenId: adminReleaseToken.tokenId, channelId: approvalChannel.channelId },
+          });
+        }
       }
       return true;
     } catch (err) {
@@ -244,11 +253,11 @@ export class FileOwnershipLockManager {
     canonicalPath: string;
     nowMs?: number;
   }): { recovered: boolean; reason: string; uncommittedChangesPreserved: boolean } {
-    const canonicalPath = this.normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
+    const canonicalPath = this.#normalizeWorkspaceLockPath(params.workspaceId, params.canonicalPath);
     const nowMs = params.nowMs ?? Date.now();
     this.#storage.db.exec('BEGIN IMMEDIATE;');
     try {
-      const existing = this.getActiveLockRow(params.workspaceId, canonicalPath);
+      const existing = this.#getActiveLockRow(params.workspaceId, canonicalPath);
       if (!existing) {
         this.#storage.db.exec('COMMIT;');
         return { recovered: false, reason: 'NO_ACTIVE_LOCK', uncommittedChangesPreserved: true };
@@ -312,7 +321,7 @@ export class FileOwnershipLockManager {
     }
   }
 
-  private getActiveLockRow(workspaceId: string, canonicalPath: string): FileOwnershipLock | null {
+  #getActiveLockRow(workspaceId: string, canonicalPath: string): FileOwnershipLock | null {
     const row = this.#storage.db.prepare(`
       SELECT * FROM file_ownership_locks
       WHERE workspace_id = ? AND canonical_path = ? AND status = 'ACTIVE'
@@ -333,3 +342,6 @@ export class FileOwnershipLockManager {
     };
   }
 }
+
+Object.freeze(FileOwnershipLockManager.prototype);
+Object.freeze(FileOwnershipLockManager);

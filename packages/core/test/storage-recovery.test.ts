@@ -718,7 +718,7 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
     startedAtUtc: '2026-12-25T00:00:00.000Z',
     endedAtUtc: null,
   });
-  const recLive = host.storage.reconcileInterruptedOnStartup();
+  const recLive = host.reconcileOnStartup();
   assert.equal(recLive.liveCommandsSkipped, 1);
   assert.equal(recLive.liveSessionsSkipped, 1);
   assert.equal(host.storage.getCommandExecution('cmd-live')?.status, 'RUNNING');

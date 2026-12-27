@@ -10,6 +10,10 @@ import {
 import { SecretRedactor } from './redaction.ts';
 import type { AuditEvent, EvidenceRecord } from './types.ts';
 
+export type AuditLockOptions = Pick<CrossProcessLockOptions, 'timeoutMs' | 'staleAfterMs'>;
+
+const redactValueTrusted = SecretRedactor.prototype.redactValue;
+
 /**
  * Append-only security audit log (audit/security-audit.jsonl) and
  * immutable no-clobber execution evidence store (evidence/<id>.json) (Component 17).
@@ -34,11 +38,14 @@ export class AuditAndEvidenceStore {
     Object.freeze(this);
   }
 
-  private withAuditLock<T>(fn: () => T, options?: CrossProcessLockOptions): T {
-    return withCrossProcessLockFile(this.#auditLockPath, fn, options);
+  #withAuditLock<T>(fn: () => T, options?: AuditLockOptions): T {
+    const safeOptions: CrossProcessLockOptions | undefined = options
+      ? { timeoutMs: options.timeoutMs, staleAfterMs: options.staleAfterMs }
+      : undefined;
+    return withCrossProcessLockFile(this.#auditLockPath, fn, safeOptions);
   }
 
-  private readAndVerifyAuditUnlocked(): { valid: boolean; count: number; lastHash: string; error?: string } {
+  #readAndVerifyAuditUnlocked(): { valid: boolean; count: number; lastHash: string; error?: string } {
     if (!fs.existsSync(this.#auditFilePath)) {
       return { valid: true, count: 0, lastHash: 'GENESIS' };
     }
@@ -67,10 +74,10 @@ export class AuditAndEvidenceStore {
 
   appendAudit(
     event: Omit<AuditEvent, 'eventId' | 'timestampUtc'> & { eventId?: string; timestampUtc?: string },
-    lockOptions?: CrossProcessLockOptions,
+    lockOptions?: AuditLockOptions,
   ): AuditEvent {
-    return this.withAuditLock(() => {
-      const check = this.readAndVerifyAuditUnlocked();
+    return this.#withAuditLock(() => {
+      const check = this.#readAndVerifyAuditUnlocked();
       if (!check.valid) {
         throw new Error(`AUDIT_CHAIN_CORRUPTED_BEFORE_APPEND: ${check.error}`);
       }
@@ -86,7 +93,7 @@ export class AuditAndEvidenceStore {
         outcome: event.outcome,
         details: event.details,
       };
-      const sanitized = this.#redactor.redactValue(full);
+      const sanitized = redactValueTrusted.call(this.#redactor, full) as AuditEvent;
       const withPrev: AuditEvent = { ...sanitized, prevHash: check.lastHash };
       const entryHash = sha256Hex(JSON.stringify(withPrev));
       const chained: AuditEvent = { ...withPrev, entryHash };
@@ -102,17 +109,17 @@ export class AuditAndEvidenceStore {
     }, lockOptions);
   }
 
-  readAuditEvents(lockOptions?: CrossProcessLockOptions): AuditEvent[] {
-    return this.withAuditLock(() => {
+  readAuditEvents(lockOptions?: AuditLockOptions): AuditEvent[] {
+    return this.#withAuditLock(() => {
       if (!fs.existsSync(this.#auditFilePath)) return [];
       const lines = fs.readFileSync(this.#auditFilePath, 'utf8').split(/\r?\n/).filter(Boolean);
       return lines.map((line) => JSON.parse(line) as AuditEvent);
     }, lockOptions);
   }
 
-  verifyAuditChain(lockOptions?: CrossProcessLockOptions): { valid: boolean; count: number; error?: string } {
-    return this.withAuditLock(() => {
-      const res = this.readAndVerifyAuditUnlocked();
+  verifyAuditChain(lockOptions?: AuditLockOptions): { valid: boolean; count: number; error?: string } {
+    return this.#withAuditLock(() => {
+      const res = this.#readAndVerifyAuditUnlocked();
       return res.error ? { valid: res.valid, count: res.count, error: res.error } : { valid: res.valid, count: res.count };
     }, lockOptions);
   }
@@ -133,7 +140,7 @@ export class AuditAndEvidenceStore {
       integrityStatus: record.integrityStatus,
       payload: record.payload,
     };
-    const sanitized = this.#redactor.redactValue(full);
+    const sanitized = redactValueTrusted.call(this.#redactor, full) as EvidenceRecord;
     const tmpPath = path.join(
       this.#evidenceDir,
       `.${evidenceId}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`,
@@ -171,3 +178,6 @@ export class AuditAndEvidenceStore {
     return JSON.parse(fs.readFileSync(target, 'utf8')) as EvidenceRecord;
   }
 }
+
+Object.freeze(AuditAndEvidenceStore.prototype);
+Object.freeze(AuditAndEvidenceStore);

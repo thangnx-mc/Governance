@@ -27,6 +27,10 @@ export class SecretRedactor {
   }
 
   redactString(input: string): string {
+    return this.#redactString(input);
+  }
+
+  #redactString(input: string): string {
     let out = input;
     const sortedSecrets = [...this.#registeredSecrets].sort((a, b) => b.length - a.length);
     for (const secret of sortedSecrets) {
@@ -41,11 +45,15 @@ export class SecretRedactor {
   }
 
   redactValue<T>(value: T): T {
+    return this.#redactValue(value);
+  }
+
+  #redactValue<T>(value: T): T {
     if (typeof value === 'string') {
-      return this.redactString(value) as unknown as T;
+      return this.#redactString(value) as unknown as T;
     }
     if (Array.isArray(value)) {
-      return value.map((item) => this.redactValue(item)) as unknown as T;
+      return value.map((item) => this.#redactValue(item)) as unknown as T;
     }
     if (value !== null && typeof value === 'object') {
       const result: Record<string, unknown> = {};
@@ -53,7 +61,7 @@ export class SecretRedactor {
         if (/^(?:api_?key|access_?token|refresh_?token|client_?secret|private_?key|tunnel_?token|password|authorization|dpapi_?ciphertext|ciphertext_?base64|secret)$/i.test(k)) {
           result[k] = '[REDACTED]';
         } else {
-          result[k] = this.redactValue(v);
+          result[k] = this.#redactValue(v);
         }
       }
       return result as T;
@@ -61,3 +69,6 @@ export class SecretRedactor {
     return value;
   }
 }
+
+Object.freeze(SecretRedactor.prototype);
+Object.freeze(SecretRedactor);
