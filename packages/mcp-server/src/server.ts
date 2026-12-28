@@ -1,0 +1,150 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { GovernanceCoreHost } from '@governance/core';
+import {
+  getEvidenceTool,
+  inspectGitStateTool,
+  listProjectDocsTool,
+  listWorkspacesTool,
+  readProjectFileTool,
+  searchProjectDocsTool,
+} from './read-tools.ts';
+
+function toToolResult(payload: unknown) {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
+  };
+}
+
+function toToolError(err: unknown) {
+  const message = err instanceof Error ? err.message : String(err);
+  return {
+    isError: true as const,
+    content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: message }) }],
+  };
+}
+
+export function createGovernanceMcpServer(options: {
+  dataDir: string;
+  host?: GovernanceCoreHost;
+}): {
+  server: McpServer;
+  host: GovernanceCoreHost;
+  close: () => Promise<void>;
+} {
+  const ownsHost = !options.host;
+  const host = options.host ?? new GovernanceCoreHost(options.dataDir);
+  const server = new McpServer({
+    name: 'governance-mcp',
+    version: '0.1.0',
+  });
+
+  server.tool(
+    'list_workspaces',
+    'List Owner-approved workspaces registered for Direct MCP access.',
+    {},
+    async () => {
+      try {
+        return toToolResult(listWorkspacesTool(options.dataDir));
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'list_project_docs',
+    'List permitted files under allowedDocRoots (or allowedReadRoots) for an approved workspace.',
+    {
+      workspaceId: z.string().min(1),
+      includeReadRoots: z.boolean().optional(),
+    },
+    async ({ workspaceId, includeReadRoots }) => {
+      try {
+        return toToolResult(
+          listProjectDocsTool({ dataDir: options.dataDir, workspaceId, includeReadRoots }),
+        );
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'read_project_file',
+    'Read a bounded UTF-8 file (<= 128 KB) inside allowedReadRoots/allowedDocRoots with traversal/symlink blocking and secret redaction.',
+    {
+      workspaceId: z.string().min(1),
+      filePath: z.string().min(1),
+    },
+    async ({ workspaceId, filePath }) => {
+      try {
+        return toToolResult(
+          readProjectFileTool(host, { dataDir: options.dataDir, workspaceId, filePath }),
+        );
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'search_project_docs',
+    'Search text inside permitted documentation roots (allowedDocRoots) with secret redaction.',
+    {
+      workspaceId: z.string().min(1),
+      query: z.string().min(1),
+      maxMatches: z.number().int().positive().max(200).optional(),
+    },
+    async ({ workspaceId, query, maxMatches }) => {
+      try {
+        return toToolResult(
+          searchProjectDocsTool(host, { dataDir: options.dataDir, workspaceId, query, maxMatches }),
+        );
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'inspect_git_state',
+    'Read-only Git branch, HEAD SHA, short status, and recent commits for an approved workspace.',
+    {
+      workspaceId: z.string().min(1),
+    },
+    async ({ workspaceId }) => {
+      try {
+        return toToolResult(inspectGitStateTool({ dataDir: options.dataDir, workspaceId }));
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'get_evidence',
+    'Retrieve a persisted evidence record by evidenceId.',
+    {
+      evidenceId: z.string().min(1),
+    },
+    async ({ evidenceId }) => {
+      try {
+        return toToolResult(getEvidenceTool(host, { evidenceId }));
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  return {
+    server,
+    host,
+    close: async () => {
+      await server.close();
+      if (ownsHost) {
+        host.shutdown();
+      }
+    },
+  };
+}

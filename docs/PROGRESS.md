@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2026-12-28 · **Task tiếp theo:** T11
+**Cập nhật:** 2026-12-28 · **Task tiếp theo:** T12
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -12,4 +12,5 @@
 | T00 | DONE | `97d3765` | Thêm cờ `cleaned` cho `withProcessSupervisor` trong `windows-native.test.ts`; `npm ci`, `typecheck`, `typecheck:prod`, `verify-prod-artifacts`, `doc-link-check`, và 2 lần `npm test` liên tiếp (`35/35` pass) đều exit `0`. |
 | T01 | DONE | `27592e7` | Xoá tài liệu cũ (`docs/README.md`, `docs/product`, `docs/architecture`, `docs/engineering`, `docs/planning`, `docs/operations`, `reports`) và áp bộ tài liệu mới từ `_newdocs` + `scripts/validate-docs.mjs`. |
 | T02 | DONE | `a70e710` | Cấu hình npm workspaces (`packages/*`, `apps/*`), build `@governance/core` ra `dist/` kèm `.d.ts` (ADR-26), thêm `PRAGMA user_version = 1` vào `storage.ts`, cập nhật `verify-prod-artifacts.mjs`; mọi lệnh chuẩn và `36/36` test đạt. |
-| T10 | DONE | `pending` | Tạo `packages/owner-cli` (`@governance/owner-cli`): yêu cầu TTY, ký bản phê duyệt workspace/manifest bằng HMAC-SHA256 (khoá DPAPI CurrentUser), loader chỉ đọc không có API tạo phê duyệt; giữ nguyên kênh fail-closed của Phase 0. |
+| T10 | DONE | `29701b2` | Tạo `packages/owner-cli` (`@governance/owner-cli`): yêu cầu TTY, ký bản phê duyệt workspace/manifest bằng HMAC-SHA256 (khoá DPAPI CurrentUser), loader chỉ đọc không có API tạo phê duyệt; giữ nguyên kênh fail-closed của Phase 0. |
+| T11 | DONE | `pending` | Tạo `packages/mcp-server` (`@governance/mcp-server`) dùng `@modelcontextprotocol/sdk` (stdio): 6 tool đọc (`list_workspaces`, `list_project_docs`, `read_project_file`, `search_project_docs`, `inspect_git_state`, `get_evidence`), giới hạn 128 KB, chặn traversal/junction/`.env`, che secret. |
