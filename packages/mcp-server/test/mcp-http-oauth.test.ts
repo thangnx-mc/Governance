@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
-import { approveWorkspaceRoots } from '@governance/owner-cli';
+import { approveWorkspaceRoots, createOAuthPairingCode } from '@governance/owner-cli';
 import { createIsolatedTestDir } from '../../core/test/test-workspace.ts';
 import { computeS256Challenge, createGovernanceHttpMcpServer } from '../src/index.ts';
 
@@ -94,8 +94,31 @@ test('T12: Loopback HTTP MCP + OAuth 2.1 PKCE positive E2E and negative security
     authUrl.searchParams.set('state', 'st-123');
 
     const authRes = await fetch(authUrl.toString(), { redirect: 'manual' });
-    assert.equal(authRes.status, 302);
-    const location = authRes.headers.get('location') ?? '';
+    assert.equal(authRes.status, 200);
+    const consentHtml = await authRes.text();
+    assert.match(consentHtml, /ChatGPT Test/);
+
+    const pairing = createOAuthPairingCode(
+      { dataDir, nowMs: fakeNowMs },
+      { stdinIsTty: true, stdoutIsTty: true },
+    );
+    const approveRes = await fetch(`${srv.baseUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      redirect: 'manual',
+      body: new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'mcp:read',
+        resource: srv.baseUrl,
+        state: 'st-123',
+        pairing_code: pairing.pairingCode,
+      }),
+    });
+    assert.equal(approveRes.status, 302);
+    const location = approveRes.headers.get('location') ?? '';
     const code = new URL(location).searchParams.get('code') ?? '';
     assert.ok(code.startsWith('ac_'));
 
@@ -128,7 +151,25 @@ test('T12: Loopback HTTP MCP + OAuth 2.1 PKCE positive E2E and negative security
     assert.equal(replayRes.status, 400);
 
     // Fresh auth code + valid PKCE -> token pair
-    const authRes2 = await fetch(authUrl.toString(), { redirect: 'manual' });
+    const pairing2 = createOAuthPairingCode(
+      { dataDir, nowMs: fakeNowMs },
+      { stdinIsTty: true, stdoutIsTty: true },
+    );
+    const authRes2 = await fetch(`${srv.baseUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      redirect: 'manual',
+      body: new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'mcp:read',
+        resource: srv.baseUrl,
+        state: 'st-123',
+        pairing_code: pairing2.pairingCode,
+      }),
+    });
     const code2 = new URL(authRes2.headers.get('location') ?? '').searchParams.get('code') ?? '';
     const tokRes = await fetch(`${srv.baseUrl}/oauth/token`, {
       method: 'POST',

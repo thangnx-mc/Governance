@@ -14,7 +14,7 @@ import {
 } from '../src/index.ts';
 import * as loader from '../src/loader.ts';
 
-test('T10: Non-TTY CLI invocation fails closed with OWNER_CLI_TTY_REQUIRED', (t) => {
+test('T10: Non-TTY CLI invocation fails closed with OWNER_CLI_TTY_REQUIRED', async (t) => {
   const dir = createIsolatedTestDir(t, 't10-non-tty');
   const dataDir = path.join(dir, 'data');
 
@@ -26,7 +26,7 @@ test('T10: Non-TTY CLI invocation fails closed with OWNER_CLI_TTY_REQUIRED', (t)
     () => assertInteractiveTty({ stdinIsTty: true, stdoutIsTty: false }),
     /OWNER_CLI_TTY_REQUIRED/,
   );
-  assert.throws(
+  await assert.rejects(
     () => runOwnerCli(['verify', '--data-dir', dataDir], { stdinIsTty: false, stdoutIsTty: false }),
     /OWNER_CLI_TTY_REQUIRED/,
   );

@@ -30,7 +30,8 @@
     "core-unit-tests": "node --test --test-timeout=900000 packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts",
     "core-security-tests": "node --test --test-timeout=900000 packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts packages/core/test/trusted-invocation-intrinsic.test.ts",
     "doc-link-check": "node scripts/validate-docs.mjs",
-    "test": "node --test --test-timeout=900000 packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts packages/core/test/trusted-invocation-intrinsic.test.ts packages/owner-cli/test/owner-cli.test.ts packages/mcp-server/test/mcp-stdio-read.test.ts packages/mcp-server/test/mcp-http-oauth.test.ts packages/mcp-server/test/mcp-doc-mutation.test.ts packages/mcp-server/test/mcp-validation-profile.test.ts packages/mcp-server/test/mcp-mode-a-broker.test.ts"
+    "mcp:http": "node packages/mcp-server/dist/http-cli.js",
+    "test": "node --test --test-timeout=900000 packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts packages/core/test/trusted-invocation-intrinsic.test.ts packages/owner-cli/test/owner-cli.test.ts packages/mcp-server/test/mcp-stdio-read.test.ts packages/mcp-server/test/mcp-http-oauth.test.ts packages/mcp-server/test/mcp-doc-mutation.test.ts packages/mcp-server/test/mcp-validation-profile.test.ts packages/mcp-server/test/mcp-mode-a-broker.test.ts packages/mcp-server/test/t15r-remediation.test.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

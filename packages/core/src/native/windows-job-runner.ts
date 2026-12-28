@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -270,10 +270,9 @@ function quoteWinArg(arg: string): string {
  * Only reachable through `runBoundedValidationProfile(registry, profileId)` after
  * `ValidationProfileRegistry.resolveAndVerify()`.
  */
-function executeVerifiedManifestProduction(
+function prepareVerifiedManifestExecution(
   manifest: Readonly<ValidationManifest>,
-  redactor: SecretRedactor,
-): JobRunResult {
+): { psScript: string; payload: string } {
   const sanitizedEnv = buildSanitizedChildEnv(manifest.envAllowlist, process.env);
 
   const psScript = `
@@ -1071,6 +1070,30 @@ function executeVerifiedManifestProduction(
     maxOutputBytes: manifest.maxOutputBytes,
   });
 
+  return { psScript, payload };
+}
+
+function finalizeJobRunResult(
+  manifest: Readonly<ValidationManifest>,
+  redactor: SecretRedactor,
+  raw: string,
+): JobRunResult {
+  const parsed = JSON.parse(raw.trim()) as Omit<JobRunResult, 'profileId' | 'profileVersion' | 'manifestHash'>;
+  return {
+    profileId: manifest.profileId,
+    profileVersion: manifest.profileVersion,
+    manifestHash: manifest.manifestHash,
+    ...parsed,
+    stdout: trustedApply(redactStringTrusted, redactor, [parsed.stdout]),
+    stderr: trustedApply(redactStringTrusted, redactor, [parsed.stderr]),
+  };
+}
+
+function executeVerifiedManifestProduction(
+  manifest: Readonly<ValidationManifest>,
+  redactor: SecretRedactor,
+): JobRunResult {
+  const { psScript, payload } = prepareVerifiedManifestExecution(manifest);
   const raw = execFileSync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-Command', '-'],
@@ -1081,15 +1104,41 @@ function executeVerifiedManifestProduction(
       windowsHide: true,
     },
   );
-  const parsed = JSON.parse(raw.trim()) as Omit<JobRunResult, 'profileId' | 'profileVersion' | 'manifestHash'>;
-  return {
-    profileId: manifest.profileId,
-    profileVersion: manifest.profileVersion,
-    manifestHash: manifest.manifestHash,
-    ...parsed,
-    stdout: trustedApply(redactStringTrusted, redactor, [parsed.stdout]),
-    stderr: trustedApply(redactStringTrusted, redactor, [parsed.stderr]),
-  };
+  return finalizeJobRunResult(manifest, redactor, raw);
+}
+
+function execFilePowerShellAsync(psScript: string, env: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', '-'],
+      {
+        encoding: 'utf8',
+        env,
+        windowsHide: true,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(stdout);
+      },
+    );
+    if (child.stdin) {
+      child.stdin.end(psScript + '\n');
+    }
+  });
+}
+
+async function executeVerifiedManifestProductionAsync(
+  manifest: Readonly<ValidationManifest>,
+  redactor: SecretRedactor,
+): Promise<JobRunResult> {
+  const { psScript, payload } = prepareVerifiedManifestExecution(manifest);
+  const raw = await execFilePowerShellAsync(psScript, { ...process.env, GOV_JOB_CFG: payload });
+  return finalizeJobRunResult(manifest, redactor, raw);
 }
 
 export function runBoundedValidationProfile(
@@ -1106,15 +1155,7 @@ export function runBoundedValidationProfile(
   return executeVerifiedManifestProduction(manifest, registry.redactor);
 }
 
-/**
- * Executes an Owner-approved validation profile persisted on disk (T14).
- * Reads the DPAPI-protected HMAC key and verifies both HMAC-SHA256 and manifestHash
- * via timingSafeEqual before invoking the Job Object execution engine.
- */
-export function runVerifiedDiskValidationProfile(
-  dataDir: string,
-  profileId: string,
-): JobRunResult {
+function verifyDiskValidationManifest(dataDir: string, profileId: string): Readonly<ValidationManifest> {
   if (!/^[A-Za-z0-9_.-]+$/.test(profileId)) {
     throw new Error(`INVALID_PROFILE_ID: ${profileId}`);
   }
@@ -1191,5 +1232,29 @@ export function runVerifiedDiskValidationProfile(
     throw new Error(`MANIFEST_TAMPERED: ${profileId}`);
   }
 
-  return executeVerifiedManifestProduction(freezeManifestCopy(m), new SecretRedactor());
+  return freezeManifestCopy(m);
+}
+
+/**
+ * Executes an Owner-approved validation profile persisted on disk (T14).
+ * Reads the DPAPI-protected HMAC key and verifies both HMAC-SHA256 and manifestHash
+ * via timingSafeEqual before invoking the Job Object execution engine.
+ */
+export function runVerifiedDiskValidationProfile(
+  dataDir: string,
+  profileId: string,
+): JobRunResult {
+  const m = verifyDiskValidationManifest(dataDir, profileId);
+  return executeVerifiedManifestProduction(m, new SecretRedactor());
+}
+
+/**
+ * Async non-blocking variant of runVerifiedDiskValidationProfile (T15R).
+ */
+export async function runVerifiedDiskValidationProfileAsync(
+  dataDir: string,
+  profileId: string,
+): Promise<JobRunResult> {
+  const m = verifyDiskValidationManifest(dataDir, profileId);
+  return executeVerifiedManifestProductionAsync(m, new SecretRedactor());
 }

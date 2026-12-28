@@ -43,6 +43,20 @@ export interface SignedValidationProfileApproval extends ValidationProfileApprov
   hmacHex: string;
 }
 
+export interface OAuthPairingGrantPayload {
+  schema: typeof APPROVAL_SCHEMA;
+  kind: 'OAUTH_PAIRING';
+  pairingId: string;
+  codeHashHex: string;
+  createdAtMs: number;
+  expiresAtMs: number;
+  maxAttempts: number;
+}
+
+export interface SignedOAuthPairingGrant extends OAuthPairingGrantPayload {
+  hmacHex: string;
+}
+
 export function getApprovalPaths(dataDir: string) {
   const resolved = path.resolve(dataDir);
   return {
@@ -51,19 +65,25 @@ export function getApprovalPaths(dataDir: string) {
     approvalsDir: path.join(resolved, 'approvals'),
     workspacesDir: path.join(resolved, 'approvals', 'workspaces'),
     profilesDir: path.join(resolved, 'approvals', 'profiles'),
+    pairingDir: path.join(resolved, 'approvals', 'pairing'),
   };
 }
 
-export function canonicalApprovalBytes(payload: WorkspaceApprovalPayload | ValidationProfileApprovalPayload): Buffer {
+export type ApprovalPayload =
+  | WorkspaceApprovalPayload
+  | ValidationProfileApprovalPayload
+  | OAuthPairingGrantPayload;
+
+export function canonicalApprovalBytes(payload: ApprovalPayload): Buffer {
   return Buffer.from(JSON.stringify(payload), 'utf8');
 }
 
-function computeHmacHex(keyHex: string, payload: WorkspaceApprovalPayload | ValidationProfileApprovalPayload): string {
+function computeHmacHex(keyHex: string, payload: ApprovalPayload): string {
   const key = Buffer.from(keyHex, 'hex');
   return crypto.createHmac('sha256', key).update(canonicalApprovalBytes(payload)).digest('hex');
 }
 
-function verifyHmacHex(keyHex: string, payload: WorkspaceApprovalPayload | ValidationProfileApprovalPayload, hmacHex: unknown): boolean {
+function verifyHmacHex(keyHex: string, payload: ApprovalPayload, hmacHex: unknown): boolean {
   if (typeof hmacHex !== 'string' || !/^[0-9a-f]{64}$/i.test(hmacHex)) {
     return false;
   }
@@ -190,4 +210,52 @@ export function loadAllVerifiedValidationManifests(dataDir: string): ValidationM
   }
   const files = fs.readdirSync(profilesDir).filter((f) => f.endsWith('.json')).sort();
   return files.map((f) => loadVerifiedValidationManifest(dataDir, f.slice(0, -'.json'.length)));
+}
+
+export function loadVerifiedOAuthPairingGrants(dataDir: string): OAuthPairingGrantPayload[] {
+  const { pairingDir } = getApprovalPaths(dataDir);
+  if (!fs.existsSync(pairingDir)) {
+    return [];
+  }
+  const keyHex = readHmacKey(dataDir);
+  const files = fs.readdirSync(pairingDir).filter((f) => f.endsWith('.json')).sort();
+  const grants: OAuthPairingGrantPayload[] = [];
+  for (const f of files) {
+    const pairingId = f.slice(0, -'.json'.length);
+    if (!/^[A-Za-z0-9_-]+$/.test(pairingId)) {
+      throw new Error(`INVALID_PAIRING_ID: ${pairingId}`);
+    }
+    const raw = JSON.parse(
+      fs.readFileSync(path.join(pairingDir, f), 'utf8'),
+    ) as Partial<SignedOAuthPairingGrant> | null;
+    if (
+      !raw ||
+      raw.schema !== APPROVAL_SCHEMA ||
+      raw.kind !== 'OAUTH_PAIRING' ||
+      raw.pairingId !== pairingId ||
+      typeof raw.codeHashHex !== 'string' ||
+      !/^[0-9a-f]{64}$/i.test(raw.codeHashHex) ||
+      typeof raw.createdAtMs !== 'number' ||
+      typeof raw.expiresAtMs !== 'number' ||
+      typeof raw.maxAttempts !== 'number' ||
+      !Number.isFinite(raw.maxAttempts) ||
+      raw.maxAttempts < 1
+    ) {
+      throw new Error(`OWNER_APPROVAL_MALFORMED: pairing:${pairingId}`);
+    }
+    const payload: OAuthPairingGrantPayload = {
+      schema: raw.schema,
+      kind: raw.kind,
+      pairingId: raw.pairingId,
+      codeHashHex: raw.codeHashHex.toLowerCase(),
+      createdAtMs: raw.createdAtMs,
+      expiresAtMs: raw.expiresAtMs,
+      maxAttempts: raw.maxAttempts,
+    };
+    if (!verifyHmacHex(keyHex, payload, raw.hmacHex)) {
+      throw new Error(`OWNER_APPROVAL_HMAC_INVALID: pairing:${pairingId}`);
+    }
+    grants.push(payload);
+  }
+  return grants;
 }

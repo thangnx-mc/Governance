@@ -1,24 +1,28 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import {
-  runVerifiedDiskValidationProfile,
+  runVerifiedDiskValidationProfileAsync,
   type GovernanceCoreHost,
 } from '@governance/core';
 import { loadVerifiedValidationManifest } from '@governance/owner-cli/loader';
 
-function tryReadCommitSha(cwd: string): string | null {
+const execFileAsync = promisify(execFile);
+
+async function tryReadCommitShaAsync(cwd: string): Promise<string | null> {
   try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], {
+    const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
       cwd,
       encoding: 'utf8',
       windowsHide: true,
-    }).trim();
+    });
+    return stdout.trim();
   } catch {
     return null;
   }
 }
 
-export function runValidationProfileTool(
+export async function runValidationProfileTool(
   host: GovernanceCoreHost,
   params: {
     dataDir: string;
@@ -36,8 +40,10 @@ export function runValidationProfileTool(
   }
 
   const manifest = loadVerifiedValidationManifest(params.dataDir, params.profileId);
-  const run = runVerifiedDiskValidationProfile(params.dataDir, params.profileId);
-  const commitSha = tryReadCommitSha(manifest.cwd);
+  const [run, commitSha] = await Promise.all([
+    runVerifiedDiskValidationProfileAsync(params.dataDir, params.profileId),
+    tryReadCommitShaAsync(manifest.cwd),
+  ]);
   const correlationId = params.correlationId ?? `val_${crypto.randomUUID()}`;
 
   const stdout = host.redactor.redactString(run.stdout);

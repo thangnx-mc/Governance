@@ -61,6 +61,18 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** Broker
 - **Đạt khi:** Không có App thì trả `APP_OFFLINE`; App giả lập chạy được trọn vòng
 
+### T15R · Khắc phục review Phase 1
+- **Người làm:** Agent · **Yêu cầu:** PRD-027, PRD-030, PRD-032, PRD-036, PRD-037, NFR-007
+- **Việc:**
+  1. `/oauth/authorize` không tự cấp code: render trang consent (hiển thị client, `redirect_uri`, `scope`), yêu cầu mã ghép nối từ Owner CLI (TTY, ngẫu nhiên đủ mạnh, 1 lần, TTL 5 phút, giới hạn số lần thử); `redirect_uri` theo allowlist cấu hình; giới hạn số client đăng ký.
+  2. Mỗi request `/mcp` dùng một `McpServer` riêng (dùng chung `host` và `broker`), hỗ trợ request đồng thời.
+  3. Cấu hình `publicBaseUrl` cho issuer/resource/metadata và `Host` allowlist (vẫn chỉ bind `127.0.0.1`); thêm lệnh khởi chạy HTTP server.
+  4. Idempotency (doc tools và broker) gắn hash toàn bộ nội dung yêu cầu; cùng key khác nội dung trả `IDEMPOTENCY_CONFLICT`.
+  5. Owner CLI in tóm tắt và bắt gõ lại `workspaceId`/`profileId` trước khi ghi.
+  6. `run_validation_profile` không chặn event loop; test gọi tool đọc song song khi validation đang chạy.
+- **Đầu ra:** Sửa `packages/owner-cli`, `packages/mcp-server`, `packages/core`, `reports/PHASE-1.md`
+- **Đạt khi:** Từng mục có test TDD đỏ trước khi sửa; sửa test T12; toàn bộ bộ lệnh chuẩn đạt; dừng trước T16 chờ review lại
+
 ### T16 · Tunnel và thử với ChatGPT Web
 - **Người làm:** Owner + Agent · **Yêu cầu:** PRD-024, PRD-030
 - **Việc:** Agent viết runbook. Owner tạo tài khoản/tunnel và kết nối connector.

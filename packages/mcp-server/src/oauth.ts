@@ -1,4 +1,14 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { sha256Hex, writeFileAtomic } from '@governance/core';
+import { loadVerifiedOAuthPairingGrants } from '@governance/owner-cli/loader';
+
+export const DEFAULT_ALLOWED_REDIRECT_URIS = [
+  'https://chatgpt.com/connector_platform_oauth_redirect',
+] as const;
+
+export const DEFAULT_MAX_REGISTERED_CLIENTS = 16;
 
 export const SUPPORTED_SCOPES = [
   'mcp:read',
@@ -76,6 +86,9 @@ export class GovernanceOAuthProvider {
   readonly #signingKey: Buffer;
   readonly #issuer: string;
   readonly #resourceOrigin: string;
+  readonly #dataDir?: string;
+  readonly #allowedRedirectUris: ReadonlySet<string>;
+  readonly #maxRegisteredClients: number;
   readonly #clients = new Map<string, RegisteredClient>();
   readonly #authCodes = new Map<string, AuthCodeRecord>();
   readonly #refreshTokens = new Map<string, RefreshTokenRecord>();
@@ -84,11 +97,19 @@ export class GovernanceOAuthProvider {
   constructor(options: {
     issuer: string;
     resourceOrigin: string;
+    dataDir?: string;
+    allowedRedirectUris?: readonly string[];
+    maxRegisteredClients?: number;
     signingKey?: Buffer;
     nowFn?: () => number;
   }) {
     this.#issuer = options.issuer;
     this.#resourceOrigin = options.resourceOrigin;
+    this.#dataDir = options.dataDir;
+    this.#allowedRedirectUris = new Set(
+      options.allowedRedirectUris ?? DEFAULT_ALLOWED_REDIRECT_URIS,
+    );
+    this.#maxRegisteredClients = options.maxRegisteredClients ?? DEFAULT_MAX_REGISTERED_CLIENTS;
     this.#signingKey = options.signingKey ?? crypto.randomBytes(32);
     this.#nowFn = options.nowFn ?? (() => Date.now());
   }
@@ -117,6 +138,13 @@ export class GovernanceOAuthProvider {
   }
 
   registerClient(body: { client_name?: unknown; redirect_uris?: unknown }): RegisteredClient {
+    if (this.#clients.size >= this.#maxRegisteredClients) {
+      throw new OAuthHttpError(
+        429,
+        'too_many_clients',
+        `Client registration limit (${this.#maxRegisteredClients}) reached`,
+      );
+    }
     if (!body || !Array.isArray(body.redirect_uris) || body.redirect_uris.length === 0) {
       throw new OAuthHttpError(400, 'invalid_client_metadata', 'redirect_uris must be a non-empty array');
     }
@@ -128,6 +156,13 @@ export class GovernanceOAuthProvider {
       const parsed = new URL(u);
       if (parsed.protocol !== 'https:' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
         throw new OAuthHttpError(400, 'invalid_redirect_uri', 'redirect_uri must use https or loopback');
+      }
+      if (!this.#allowedRedirectUris.has(u)) {
+        throw new OAuthHttpError(
+          400,
+          'invalid_redirect_uri',
+          'redirect_uri is not in the configured allowlist',
+        );
       }
       redirectUris.push(u);
     }
@@ -142,14 +177,20 @@ export class GovernanceOAuthProvider {
     return record;
   }
 
-  issueAuthorizationCode(params: {
+  validateAuthorizationRequest(params: {
     clientId: string;
     redirectUri: string;
     codeChallenge: string;
     codeChallengeMethod: string;
     scope: string;
     resource?: string;
-  }): { code: string; redirectUri: string } {
+  }): {
+    client: RegisteredClient;
+    redirectUri: string;
+    codeChallenge: string;
+    scopes: string[];
+    resource: string;
+  } {
     const client = this.#clients.get(params.clientId);
     if (!client) {
       throw new OAuthHttpError(400, 'invalid_client', 'Unknown client_id');
@@ -173,20 +214,105 @@ export class GovernanceOAuthProvider {
         throw new OAuthHttpError(400, 'invalid_scope', `Unsupported scope: ${s}`);
       }
     }
+    return {
+      client,
+      redirectUri: params.redirectUri,
+      codeChallenge: params.codeChallenge,
+      scopes: requestedScopes,
+      resource,
+    };
+  }
+
+  #readPairingState(): Record<string, { consumed: boolean; failedAttempts: number }> {
+    if (!this.#dataDir) return {};
+    const statePath = path.join(path.resolve(this.#dataDir), 'oauth-pairing-state.json');
+    if (!fs.existsSync(statePath)) return {};
+    return JSON.parse(fs.readFileSync(statePath, 'utf8')) as Record<
+      string,
+      { consumed: boolean; failedAttempts: number }
+    >;
+  }
+
+  #writePairingState(state: Record<string, { consumed: boolean; failedAttempts: number }>): void {
+    if (!this.#dataDir) return;
+    const statePath = path.join(path.resolve(this.#dataDir), 'oauth-pairing-state.json');
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    writeFileAtomic(statePath, JSON.stringify(state, null, 2));
+  }
+
+  approveAuthorizationWithPairingCode(params: {
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    codeChallengeMethod: string;
+    scope: string;
+    resource?: string;
+    pairingCode: string;
+  }): { code: string; redirectUri: string } {
+    const validated = this.validateAuthorizationRequest(params);
+    if (!this.#dataDir) {
+      throw new OAuthHttpError(403, 'access_denied', 'Pairing code store not configured');
+    }
+    const providedCode = params.pairingCode?.trim() ?? '';
+    if (!providedCode) {
+      throw new OAuthHttpError(403, 'access_denied', 'Owner pairing code is required');
+    }
+
+    const grants = loadVerifiedOAuthPairingGrants(this.#dataDir);
+    const now = this.#nowFn();
+    const state = this.#readPairingState();
+    const providedHashBuf = Buffer.from(sha256Hex(providedCode), 'hex');
+
+    let matchedGrantId: string | null = null;
+    for (const grant of grants) {
+      const st = state[grant.pairingId] ?? { consumed: false, failedAttempts: 0 };
+      if (st.consumed || st.failedAttempts >= grant.maxAttempts || now >= grant.expiresAtMs) {
+        continue;
+      }
+      const expectedBuf = Buffer.from(grant.codeHashHex, 'hex');
+      if (
+        expectedBuf.length === providedHashBuf.length &&
+        crypto.timingSafeEqual(expectedBuf, providedHashBuf)
+      ) {
+        matchedGrantId = grant.pairingId;
+        break;
+      }
+    }
+
+    if (!matchedGrantId) {
+      let stateChanged = false;
+      for (const grant of grants) {
+        const st = state[grant.pairingId] ?? { consumed: false, failedAttempts: 0 };
+        if (!st.consumed && st.failedAttempts < grant.maxAttempts && now < grant.expiresAtMs) {
+          st.failedAttempts += 1;
+          state[grant.pairingId] = st;
+          stateChanged = true;
+        }
+      }
+      if (stateChanged) {
+        this.#writePairingState(state);
+      }
+      throw new OAuthHttpError(403, 'access_denied', 'Invalid, expired, or locked-out pairing code');
+    }
+
+    const matchedState = state[matchedGrantId] ?? { consumed: false, failedAttempts: 0 };
+    matchedState.consumed = true;
+    state[matchedGrantId] = matchedState;
+    this.#writePairingState(state);
 
     const code = `ac_${base64UrlEncode(crypto.randomBytes(24))}`;
     this.#authCodes.set(code, {
       code,
-      clientId: params.clientId,
-      redirectUri: params.redirectUri,
-      codeChallenge: params.codeChallenge,
+      clientId: validated.client.clientId,
+      redirectUri: validated.redirectUri,
+      codeChallenge: validated.codeChallenge,
       codeChallengeMethod: 'S256',
-      scopes: requestedScopes,
-      resource,
-      expiresAtMs: this.#nowFn() + 5 * 60_000,
+      scopes: validated.scopes,
+      resource: validated.resource,
+      expiresAtMs: now + 5 * 60_000,
       consumed: false,
     });
-    return { code, redirectUri: params.redirectUri };
+    return { code, redirectUri: validated.redirectUri };
   }
 
   exchangeToken(params: Record<string, string | undefined>): {

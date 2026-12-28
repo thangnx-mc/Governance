@@ -25,9 +25,18 @@ function toToolResult(payload: unknown) {
 
 function toToolError(err: unknown) {
   const message = err instanceof Error ? err.message : String(err);
+  const code =
+    err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : undefined;
   return {
     isError: true as const,
-    content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: message }) }],
+    content: [
+      {
+        type: 'text' as const,
+        text: JSON.stringify(code ? { ok: false, code, error: message } : { ok: false, error: message }),
+      },
+    ],
   };
 }
 
@@ -245,7 +254,7 @@ export function createGovernanceMcpServer(options: {
     async ({ profileId, correlationId }) => {
       try {
         return toToolResult(
-          runValidationProfileTool(host, {
+          await runValidationProfileTool(host, {
             dataDir: options.dataDir,
             profileId,
             correlationId,

@@ -3,10 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { createOAuthPairingCode } from '@governance/owner-cli';
 import { createIsolatedTestDir } from '../../core/test/test-workspace.ts';
 import { computeS256Challenge, createGovernanceHttpMcpServer } from '../src/index.ts';
 
-async function getAccessToken(baseUrl: string, scope: string): Promise<string> {
+async function getAccessToken(baseUrl: string, dataDir: string, scope: string): Promise<string> {
   const regRes = await fetch(`${baseUrl}/oauth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -17,14 +18,24 @@ async function getAccessToken(baseUrl: string, scope: string): Promise<string> {
   });
   const reg = (await regRes.json()) as { client_id: string };
   const verifier = crypto.randomBytes(32).toString('base64url');
-  const authUrl = new URL(`${baseUrl}/oauth/authorize`);
-  authUrl.searchParams.set('client_id', reg.client_id);
-  authUrl.searchParams.set('redirect_uri', 'https://chatgpt.com/connector_platform_oauth_redirect');
-  authUrl.searchParams.set('code_challenge', computeS256Challenge(verifier));
-  authUrl.searchParams.set('code_challenge_method', 'S256');
-  authUrl.searchParams.set('scope', scope);
-  authUrl.searchParams.set('resource', baseUrl);
-  const authRes = await fetch(authUrl.toString(), { redirect: 'manual' });
+  const pairing = createOAuthPairingCode(
+    { dataDir },
+    { stdinIsTty: true, stdoutIsTty: true },
+  );
+  const authRes = await fetch(`${baseUrl}/oauth/authorize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    redirect: 'manual',
+    body: new URLSearchParams({
+      client_id: reg.client_id,
+      redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+      code_challenge: computeS256Challenge(verifier),
+      code_challenge_method: 'S256',
+      scope,
+      resource: baseUrl,
+      pairing_code: pairing.pairingCode,
+    }),
+  });
   const code = new URL(authRes.headers.get('location') ?? '').searchParams.get('code') ?? '';
   const tokRes = await fetch(`${baseUrl}/oauth/token`, {
     method: 'POST',
@@ -78,8 +89,8 @@ test('T15: Mode A SQLite WAL broker fails closed APP_OFFLINE, enforces scopes, h
   const httpServer = await createGovernanceHttpMcpServer({ dataDir });
   try {
 
-  const readToken = await getAccessToken(httpServer.baseUrl, 'mcp:read');
-  const appWriteToken = await getAccessToken(httpServer.baseUrl, 'mcp:read mcp:app:write');
+  const readToken = await getAccessToken(httpServer.baseUrl, dataDir, 'mcp:read');
+  const appWriteToken = await getAccessToken(httpServer.baseUrl, dataDir, 'mcp:read mcp:app:write');
 
   // 1. No App registered -> APP_OFFLINE fail-closed
   const offlineWork = await callMcpTool(httpServer.baseUrl, appWriteToken, 1, 'submit_work_request', {

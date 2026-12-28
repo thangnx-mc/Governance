@@ -39,28 +39,64 @@ function getIdempotencyRecordPath(dataDir: string, tool: string, idempotencyKey:
   return path.join(path.resolve(dataDir), 'mcp-idempotency', `${hash}.json`);
 }
 
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => stableJson(v)).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+class IdempotencyConflictError extends Error {
+  readonly code = 'IDEMPOTENCY_CONFLICT';
+  constructor(message: string) {
+    super(message);
+  }
+}
+
+interface StoredIdempotencyRecord {
+  requestHash?: string;
+  result: DocMutationToolResult;
+}
+
 function readCachedIdempotency(
   dataDir: string,
   tool: string,
+  requestHash: string,
   idempotencyKey?: string,
 ): DocMutationToolResult | null {
   if (!idempotencyKey) return null;
   const p = getIdempotencyRecordPath(dataDir, tool, idempotencyKey);
   if (!fs.existsSync(p)) return null;
-  const cached = JSON.parse(fs.readFileSync(p, 'utf8')) as DocMutationToolResult;
-  return { ...cached, replayedIdempotency: true };
+  const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as StoredIdempotencyRecord | DocMutationToolResult;
+  const storedHash = 'requestHash' in raw && typeof raw.requestHash === 'string' ? raw.requestHash : null;
+  const result = 'result' in raw && raw.result ? raw.result : (raw as DocMutationToolResult);
+  if (!storedHash || storedHash.length !== requestHash.length) {
+    throw new IdempotencyConflictError(`IDEMPOTENCY_CONFLICT: ${tool} key ${idempotencyKey} payload mismatch`);
+  }
+  if (!crypto.timingSafeEqual(Buffer.from(storedHash, 'utf8'), Buffer.from(requestHash, 'utf8'))) {
+    throw new IdempotencyConflictError(`IDEMPOTENCY_CONFLICT: ${tool} key ${idempotencyKey} payload mismatch`);
+  }
+  return { ...result, replayedIdempotency: true };
 }
 
 function writeCachedIdempotency(
   dataDir: string,
   tool: string,
+  requestHash: string,
   idempotencyKey: string | undefined,
   result: DocMutationToolResult,
 ): void {
   if (!idempotencyKey) return;
   const p = getIdempotencyRecordPath(dataDir, tool, idempotencyKey);
   fs.mkdirSync(path.dirname(p), { recursive: true });
-  writeFileAtomic(p, JSON.stringify(result, null, 2));
+  const record: StoredIdempotencyRecord = { requestHash, result };
+  writeFileAtomic(p, JSON.stringify(record, null, 2));
 }
 
 function executeBoundedDocMutation(
@@ -70,6 +106,7 @@ function executeBoundedDocMutation(
     dataDir: string;
     workspaceId: string;
     filePath: string;
+    requestPayload: Record<string, unknown>;
     dryRun?: boolean;
     idempotencyKey?: string;
     correlationId?: string;
@@ -77,8 +114,16 @@ function executeBoundedDocMutation(
   },
 ): DocMutationToolResult {
   const dryRun = Boolean(params.dryRun);
+  const requestHash = sha256Hex(
+    stableJson({
+      tool: params.tool,
+      workspaceId: params.workspaceId,
+      filePath: params.filePath,
+      ...params.requestPayload,
+    }),
+  );
   if (!dryRun) {
-    const cached = readCachedIdempotency(params.dataDir, params.tool, params.idempotencyKey);
+    const cached = readCachedIdempotency(params.dataDir, params.tool, requestHash, params.idempotencyKey);
     if (cached) return cached;
   }
 
@@ -181,7 +226,7 @@ function executeBoundedDocMutation(
     backupRef: mut.backupRef,
     evidenceId: ev.evidenceId,
   };
-  writeCachedIdempotency(params.dataDir, params.tool, params.idempotencyKey, result);
+  writeCachedIdempotency(params.dataDir, params.tool, requestHash, params.idempotencyKey, result);
   return result;
 }
 
@@ -202,6 +247,7 @@ export function createDocFileTool(
     dataDir: params.dataDir,
     workspaceId: params.workspaceId,
     filePath: params.filePath,
+    requestPayload: { content: params.content },
     dryRun: params.dryRun,
     idempotencyKey: params.idempotencyKey,
     correlationId: params.correlationId,
@@ -231,6 +277,7 @@ export function updateDocFileTool(
     dataDir: params.dataDir,
     workspaceId: params.workspaceId,
     filePath: params.filePath,
+    requestPayload: { content: params.content },
     dryRun: params.dryRun,
     idempotencyKey: params.idempotencyKey,
     correlationId: params.correlationId,
@@ -261,6 +308,7 @@ export function patchDocFileTool(
     dataDir: params.dataDir,
     workspaceId: params.workspaceId,
     filePath: params.filePath,
+    requestPayload: { oldText: params.oldText, newText: params.newText },
     dryRun: params.dryRun,
     idempotencyKey: params.idempotencyKey,
     correlationId: params.correlationId,

@@ -5,6 +5,7 @@ import {
   computeManifestHash,
   isDeniedSecretEnvKey,
   readSecretDpapiFile,
+  sha256Hex,
   writeFileAtomic,
   writeSecretDpapiFile,
   type ValidationManifest,
@@ -13,6 +14,9 @@ import {
   APPROVAL_SCHEMA,
   canonicalApprovalBytes,
   getApprovalPaths,
+  type ApprovalPayload,
+  type OAuthPairingGrantPayload,
+  type SignedOAuthPairingGrant,
   type SignedValidationProfileApproval,
   type SignedWorkspaceApproval,
   type ValidationProfileApprovalPayload,
@@ -55,7 +59,7 @@ function ensureHmacKey(dataDir: string): string {
   return generated;
 }
 
-function signPayload(keyHex: string, payload: WorkspaceApprovalPayload | ValidationProfileApprovalPayload): string {
+function signPayload(keyHex: string, payload: ApprovalPayload): string {
   const key = Buffer.from(keyHex, 'hex');
   return crypto.createHmac('sha256', key).update(canonicalApprovalBytes(payload)).digest('hex');
 }
@@ -149,4 +153,57 @@ export function approveValidationManifest(
   fs.mkdirSync(profilesDir, { recursive: true });
   writeFileAtomic(path.join(profilesDir, `${fullManifest.profileId}.json`), JSON.stringify(signed, null, 2));
   return signed;
+}
+
+export function createOAuthPairingCode(
+  params: {
+    dataDir: string;
+    ttlMs?: number;
+    maxAttempts?: number;
+    nowMs?: number;
+  },
+  tty?: TtyContext,
+): {
+  pairingId: string;
+  pairingCode: string;
+  expiresAtUtc: string;
+  maxAttempts: number;
+} {
+  assertInteractiveTty(tty);
+  const createdAtMs = params.nowMs ?? Date.now();
+  const ttlMs = params.ttlMs ?? 5 * 60_000;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > 5 * 60_000) {
+    throw new Error('INVALID_PAIRING_TTL_MS');
+  }
+  const maxAttempts = params.maxAttempts ?? 5;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) {
+    throw new Error('INVALID_PAIRING_MAX_ATTEMPTS');
+  }
+  const pairingId = `pair_${crypto.randomUUID()}`;
+  const pairingCode = crypto.randomBytes(24).toString('base64url');
+  const codeHashHex = sha256Hex(pairingCode);
+  const expiresAtMs = createdAtMs + ttlMs;
+  const payload: OAuthPairingGrantPayload = {
+    schema: APPROVAL_SCHEMA,
+    kind: 'OAUTH_PAIRING',
+    pairingId,
+    codeHashHex,
+    createdAtMs,
+    expiresAtMs,
+    maxAttempts,
+  };
+  const keyHex = ensureHmacKey(params.dataDir);
+  const signed: SignedOAuthPairingGrant = {
+    ...payload,
+    hmacHex: signPayload(keyHex, payload),
+  };
+  const { pairingDir } = getApprovalPaths(params.dataDir);
+  fs.mkdirSync(pairingDir, { recursive: true });
+  writeFileAtomic(path.join(pairingDir, `${pairingId}.json`), JSON.stringify(signed, null, 2));
+  return {
+    pairingId,
+    pairingCode,
+    expiresAtUtc: new Date(expiresAtMs).toISOString(),
+    maxAttempts,
+  };
 }

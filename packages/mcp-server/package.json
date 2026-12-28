@@ -10,7 +10,8 @@
     }
   },
   "bin": {
-    "governance-mcp": "./dist/stdio.js"
+    "governance-mcp": "./dist/stdio.js",
+    "governance-mcp-http": "./dist/http-cli.js"
   },
   "files": [
     "dist/**/*.js",

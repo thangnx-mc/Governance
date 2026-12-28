@@ -45,7 +45,7 @@ export type AppBrokerHandler = (
 
 export interface BrokerExecutionRecord {
   ok: boolean;
-  code?: 'APP_OFFLINE' | 'EXPIRED' | 'HANDLER_FAILED' | 'NOT_FOUND';
+  code?: 'APP_OFFLINE' | 'EXPIRED' | 'HANDLER_FAILED' | 'NOT_FOUND' | 'IDEMPOTENCY_CONFLICT';
   requestId: string;
   requestType: BrokerRequestType;
   workspaceId: string;
@@ -65,6 +65,7 @@ interface BrokerRow {
   request_type: BrokerRequestType;
   workspace_id: string;
   payload_json: string;
+  request_hash: string | null;
   idempotency_key: string | null;
   correlation_id: string | null;
   status: BrokerRequestStatus;
@@ -80,6 +81,30 @@ interface BrokerRow {
 }
 
 const DEFAULT_TTL_MS = 30_000;
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => stableJson(v)).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function computeBrokerRequestHash(
+  requestType: BrokerRequestType,
+  workspaceId: string,
+  payload: Record<string, unknown>,
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(stableJson({ requestType, workspaceId, payload }), 'utf8')
+    .digest('hex');
+}
 
 function rowToRecord(row: BrokerRow, deduplicated = false): BrokerExecutionRecord {
   const ok = row.status === 'COMPLETED';
@@ -129,6 +154,7 @@ export class ModeABroker {
           request_type TEXT NOT NULL,
           workspace_id TEXT NOT NULL,
           payload_json TEXT NOT NULL,
+          request_hash TEXT,
           idempotency_key TEXT UNIQUE,
           correlation_id TEXT,
           status TEXT NOT NULL,
@@ -144,8 +170,13 @@ export class ModeABroker {
         );
       `);
       const row = this.db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
-      if (!row || row.user_version < 1) {
-        this.db.exec('PRAGMA user_version = 1;');
+      const version = row?.user_version ?? 0;
+      if (version < 2) {
+        const cols = this.db.prepare('PRAGMA table_info(broker_requests)').all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === 'request_hash')) {
+          this.db.exec('ALTER TABLE broker_requests ADD COLUMN request_hash TEXT;');
+        }
+        this.db.exec('PRAGMA user_version = 2;');
       }
     } catch (err) {
       this.db.close();
@@ -191,16 +222,33 @@ export class ModeABroker {
     workspaceId: string,
     payload: Record<string, unknown>,
     meta: BrokerDispatchInputBase,
-  ): Promise<BrokerExecutionRecord | { ok: false; code: 'APP_OFFLINE'; error: string }> {
+  ): Promise<
+    | BrokerExecutionRecord
+    | { ok: false; code: 'APP_OFFLINE' | 'IDEMPOTENCY_CONFLICT'; requestId?: string; error: string }
+  > {
     if (this.closed) {
       throw new Error('BROKER_CLOSED');
     }
+
+    const requestHash = computeBrokerRequestHash(requestType, workspaceId, payload);
 
     if (meta.idempotencyKey) {
       const existing = this.db
         .prepare('SELECT * FROM broker_requests WHERE idempotency_key = ?')
         .get(meta.idempotencyKey) as unknown as BrokerRow | undefined;
       if (existing) {
+        const existingHash = existing.request_hash ?? '';
+        if (
+          existingHash.length !== requestHash.length ||
+          !crypto.timingSafeEqual(Buffer.from(existingHash, 'utf8'), Buffer.from(requestHash, 'utf8'))
+        ) {
+          return {
+            ok: false,
+            code: 'IDEMPOTENCY_CONFLICT',
+            requestId: existing.request_id,
+            error: `Idempotency key ${meta.idempotencyKey} reused with different request payload`,
+          };
+        }
         const refreshed = this.expireIfNeeded(existing);
         return rowToRecord(refreshed, true);
       }
@@ -223,15 +271,16 @@ export class ModeABroker {
     this.db
       .prepare(
         `INSERT INTO broker_requests (
-          request_id, request_type, workspace_id, payload_json,
+          request_id, request_type, workspace_id, payload_json, request_hash,
           idempotency_key, correlation_id, status, ttl_ms, expires_at_ms, enqueued_at_utc
-        ) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)`,
       )
       .run(
         requestId,
         requestType,
         workspaceId,
         JSON.stringify(payload),
+        requestHash,
         meta.idempotencyKey ?? null,
         meta.correlationId ?? null,
         ttlMs,
@@ -367,7 +416,10 @@ export class ModeABroker {
 
   async submitWorkRequest(
     input: SubmitWorkRequestInput,
-  ): Promise<BrokerExecutionRecord | { ok: false; code: 'APP_OFFLINE'; error: string }> {
+  ): Promise<
+    | BrokerExecutionRecord
+    | { ok: false; code: 'APP_OFFLINE' | 'IDEMPOTENCY_CONFLICT'; requestId?: string; error: string }
+  > {
     return this.dispatch(
       'WORK_REQUEST',
       input.workspaceId,
@@ -382,7 +434,10 @@ export class ModeABroker {
 
   async applyAppCodeChange(
     input: ApplyAppCodeChangeInput,
-  ): Promise<BrokerExecutionRecord | { ok: false; code: 'APP_OFFLINE'; error: string }> {
+  ): Promise<
+    | BrokerExecutionRecord
+    | { ok: false; code: 'APP_OFFLINE' | 'IDEMPOTENCY_CONFLICT'; requestId?: string; error: string }
+  > {
     return this.dispatch(
       'APP_CODE_CHANGE',
       input.workspaceId,
