@@ -73,15 +73,17 @@ test('T11: MCP stdio server exposes 6 read tools, enforces 128 KB bound, blocks 
   await client.connect(transport);
   try {
     const toolsList = await client.listTools();
-    const names = toolsList.tools.map((x) => x.name).sort();
-    assert.deepEqual(names, [
+    const names = toolsList.tools.map((x) => x.name);
+    for (const expected of [
       'get_evidence',
       'inspect_git_state',
       'list_project_docs',
       'list_workspaces',
       'read_project_file',
       'search_project_docs',
-    ]);
+    ]) {
+      assert.ok(names.includes(expected), `Missing read tool: ${expected}`);
+    }
 
     // 1. list_workspaces
     const wsRes = parseToolJson<{ ok: boolean; workspaces: Array<{ workspaceId: string }> }>(

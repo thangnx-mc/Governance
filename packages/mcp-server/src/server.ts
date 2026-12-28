@@ -2,6 +2,11 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { GovernanceCoreHost } from '@governance/core';
 import {
+  createDocFileTool,
+  patchDocFileTool,
+  updateDocFileTool,
+} from './doc-tools.ts';
+import {
   getEvidenceTool,
   inspectGitStateTool,
   listProjectDocsTool,
@@ -131,6 +136,92 @@ export function createGovernanceMcpServer(options: {
     async ({ evidenceId }) => {
       try {
         return toToolResult(getEvidenceTool(host, { evidenceId }));
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'create_doc_file',
+    'Create a new documentation file inside allowedDocRoots (refuses overwrite; supports dryRun and idempotencyKey).',
+    {
+      workspaceId: z.string().min(1),
+      filePath: z.string().min(1),
+      content: z.string(),
+      dryRun: z.boolean().optional(),
+      idempotencyKey: z.string().min(1).optional(),
+    },
+    async ({ workspaceId, filePath, content, dryRun, idempotencyKey }) => {
+      try {
+        return toToolResult(
+          createDocFileTool(host, {
+            dataDir: options.dataDir,
+            workspaceId,
+            filePath,
+            content,
+            dryRun,
+            idempotencyKey,
+          }),
+        );
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'update_doc_file',
+    'Replace an existing documentation file inside allowedDocRoots with atomic write, backup, pre/post SHA-256 hashes, and diff.',
+    {
+      workspaceId: z.string().min(1),
+      filePath: z.string().min(1),
+      content: z.string(),
+      dryRun: z.boolean().optional(),
+      idempotencyKey: z.string().min(1).optional(),
+    },
+    async ({ workspaceId, filePath, content, dryRun, idempotencyKey }) => {
+      try {
+        return toToolResult(
+          updateDocFileTool(host, {
+            dataDir: options.dataDir,
+            workspaceId,
+            filePath,
+            content,
+            dryRun,
+            idempotencyKey,
+          }),
+        );
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'patch_doc_file',
+    'Apply a scoped search/replace patch to an existing documentation file inside allowedDocRoots with backup, hashes, and diff.',
+    {
+      workspaceId: z.string().min(1),
+      filePath: z.string().min(1),
+      oldText: z.string().min(1),
+      newText: z.string(),
+      dryRun: z.boolean().optional(),
+      idempotencyKey: z.string().min(1).optional(),
+    },
+    async ({ workspaceId, filePath, oldText, newText, dryRun, idempotencyKey }) => {
+      try {
+        return toToolResult(
+          patchDocFileTool(host, {
+            dataDir: options.dataDir,
+            workspaceId,
+            filePath,
+            oldText,
+            newText,
+            dryRun,
+            idempotencyKey,
+          }),
+        );
       } catch (err) {
         return toToolError(err);
       }
