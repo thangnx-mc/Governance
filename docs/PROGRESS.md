@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2026-12-29 · **Task tiếp theo:** T20
+**Cập nhật:** 2026-12-29 · **Task tiếp theo:** T21
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -20,4 +20,5 @@
 | T15 | DONE | `b3c8c73` | Thêm `ModeABroker` SQLite WAL (`mcp-broker.db`) và 3 MCP tool (`submit_work_request`, `apply_app_code_change`, `get_execution_status`): fail-closed `APP_OFFLINE` khi không có App, `idempotencyKey`, `ttlMs`, stage timestamps, và test vòng tròn với App giả lập. |
 | T15R | DONE | `6087144` | Khắc phục 6 điểm review Phase 1 (OAuth pairing code + consent + allowlist + client limit, per-request `McpServer`, `publicBaseUrl` + HTTP CLI, idempotency conflict hash, Owner CLI re-type confirm, non-blocking validation) và viết `reports/PHASE-1.md`. |
 | T15S | DONE | `062d811` / `e26637e` | Cho phép Origin của `publicBaseUrl`/`bindUrl`, hỗ trợ RFC 9207 (`iss` + metadata), loại client cũ chưa phê duyệt khi đầy giới hạn, viết `docs/RUNBOOK-T16.md` + link trong `README.md`, và thêm `ToolAnnotations` cho cả 13 tool + test `tools/list` (`e26637e`). |
-| T16 | DONE | `pending` | Xác minh raw MCP trước sửa (lỗi `{}` phía client, nguyên nhân CHƯA XÁC MINH), đổi `content` → `fileText`, retest live trên ChatGPT Web qua Cloudflare Tunnel đạt toàn bộ (OAuth PKCE, `list_workspaces`, `create_doc_file`, `patch_doc_file`, `read_project_file`, `list_project_docs`, `search_project_docs`, `inspect_git_state`, `get_evidence`, chặn `package.json` ngoài read-roots), xoá `docs/_t16_smoke.md`, ghi `reports/T16.md`, bổ sung yêu cầu thư mục tổng vào `PRODUCT.md` và `TASKS.md` (T30–T32). |
+| T16 | DONE | `cc859e8` | Xác minh raw MCP trước sửa (lỗi `{}` phía client, nguyên nhân CHƯA XÁC MINH), đổi `content` → `fileText`, retest live trên ChatGPT Web qua Cloudflare Tunnel đạt toàn bộ (OAuth PKCE, `list_workspaces`, `create_doc_file`, `patch_doc_file`, `read_project_file`, `list_project_docs`, `search_project_docs`, `inspect_git_state`, `get_evidence`, chặn `package.json` ngoài read-roots), xoá `docs/_t16_smoke.md`, ghi `reports/T16.md`, bổ sung yêu cầu thư mục tổng vào `PRODUCT.md` và `TASKS.md` (T30–T32). |
+| T20 | DONE | `pending` | Tạo `packages/providers` (`@governance/providers`): `IProviderAdapter`, capability manifest bất biến (`Object.freeze`), `ProviderRegistry` (đăng ký động không sửa `@governance/core` theo NFR-005), kiểm tra đầu ra không tin cậy (`validateProviderEvent` + `validatedEventStream`), huỷ giữa dòng (`AbortSignal`), và `FakeProviderAdapter`; `59/59` test và toàn bộ bộ lệnh chuẩn đạt. |
