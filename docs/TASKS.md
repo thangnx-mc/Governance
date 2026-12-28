@@ -1,0 +1,203 @@
+# Governance — Tasks
+
+Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` trong PRODUCT.md; hợp đồng chi tiết ở ARCHITECTURE.md. Cuối mỗi phase áp dụng cổng phase trong ENGINEERING.md.
+
+## Phase 0 — Chốt nền móng (code đã có)
+
+### T00 · Xác minh baseline
+- **Người làm:** Agent · **Yêu cầu:** —
+- **Việc:** Xác nhận HEAD là `a567ed3` trên `main` (khác thì ghi lại và xem diff), `npm ci`, chạy bộ lệnh chuẩn trên Windows, Node >= 24. Không sửa code.
+- **Đầu ra:** Kết quả trong PROGRESS.md
+- **Đạt khi:** Mọi lệnh exit 0; nếu không thì DỪNG và báo nguyên văn lỗi
+
+### T01 · Áp bộ tài liệu mới
+- **Người làm:** Agent · **Yêu cầu:** —
+- **Việc:** Chép `README.md`, `docs/*.md`, `scripts/validate-docs.mjs` từ `_newdocs` vào repo. `git rm -r docs/README.md docs/product docs/architecture docs/engineering docs/planning docs/operations reports`. Script cũ bắt buộc có `docs/planning/phases` nên phải thay trong cùng commit.
+- **Đầu ra:** Commit chỉ gồm tài liệu và script kiểm tra link
+- **Đạt khi:** `doc-link-check` đạt; file được bảo vệ không đổi
+
+### T02 · Chuẩn bị monorepo và build
+- **Người làm:** Agent · **Yêu cầu:** NFR-004, NFR-006
+- **Việc:** npm workspaces cho `packages/*`, `apps/*`; build core ra `dist/` kèm type (ADR-26); cập nhật `exports` và `verify-prod-artifacts`; khoá phiên bản trong lockfile. Thêm version schema (`PRAGMA user_version`) vào `storage.ts` trước khi thêm bảng mới. `verify-prod-artifacts` đang cấm `.call(`, `.apply(`, `.bind(`, `Object.getPrototypeOf(` trong `packages/core/src` và chỉ đóng gói source `.ts`: giữ luật cấm, sửa phần đóng gói theo ADR-26.
+- **Đầu ra:** Build lặp lại được
+- **Đạt khi:** Bộ lệnh chuẩn đạt; một script ngoài repo import được gói `.tgz`
+
+
+## Phase 1 — MCP Server, Direct Runtime, Broker
+
+### T10 · Kênh phê duyệt của Owner (CLI)
+- **Người làm:** Agent · **Yêu cầu:** PRD-027, PRD-033
+- **Việc:** Host, `PermissionSettingsStore` và `ValidationProfileRegistry` mỗi nơi đều gắn cứng `DisabledOwnerApprovalChannel`, registry chỉ lưu trong RAM. Giữ nguyên các kênh fail-closed đó. Làm CLI yêu cầu TTY, ghi bản phê duyệt (manifest, `allowedDocRoots`, root) xuống đĩa kèm HMAC bằng khoá bảo vệ bởi DPAPI; tiến trình MCP chỉ nạp bản ghi đã kiểm HMAC, không có API tạo phê duyệt. Ghi rõ giới hạn: tiến trình khác chạy cùng user Windows vẫn giả mạo được.
+- **Đầu ra:** `packages/owner-cli`
+- **Đạt khi:** Không TTY thì từ chối; bản ghi bị sửa thì không nạp; phê duyệt còn hiệu lực sau khởi động lại; test fail-closed cũ vẫn đạt
+
+### T11 · MCP stdio + tool đọc
+- **Người làm:** Agent · **Yêu cầu:** PRD-025, PRD-026, PRD-038
+- **Việc:** MCP SDK chính thức; `list_workspaces`, `list_project_docs`, `read_project_file`, `search_project_docs`, `inspect_git_state`, `get_evidence`.
+- **Đầu ra:** `packages/mcp-server`
+- **Đạt khi:** Đọc tối đa 128 KB; traversal/junction/`.env` bị chặn; secret được che
+
+### T12 · HTTP loopback và OAuth 2.1 + PKCE
+- **Người làm:** Agent · **Yêu cầu:** PRD-027, NFR-007
+- **Việc:** Streamable HTTP chỉ bind `127.0.0.1`; kiểm Origin/Host; scope, audience, hết hạn, replay.
+- **Đầu ra:** HTTP transport + auth
+- **Đạt khi:** Ma trận negative đạt; thiếu scope luôn DENY
+
+### T13 · Tool sửa tài liệu
+- **Người làm:** Agent · **Yêu cầu:** PRD-036, PRD-032
+- **Việc:** `create_doc_file`, `update_doc_file`, `patch_doc_file`, có `dryRun`, backup, hash trước/sau, diff, `idempotencyKey`.
+- **Đầu ra:** 3 tool + evidence
+- **Đạt khi:** Ngoài `allowedDocRoots` bị chặn; retry không ghi hai lần
+
+### T14 · Validation profile
+- **Người làm:** Agent · **Yêu cầu:** PRD-037, PRD-021
+- **Việc:** `run_validation_profile` chỉ nhận `profileId`; dùng runner Job Object sẵn có; server tự kiểm `manifestHash`.
+- **Đầu ra:** Tool + evidence gắn commit SHA
+- **Đạt khi:** Profile bị sửa bị từ chối; timeout/cancel giết cả cây tiến trình
+
+### T15 · Mode A broker
+- **Người làm:** Agent · **Yêu cầu:** PRD-028, PRD-029
+- **Việc:** `submit_work_request`, `apply_app_code_change`, `get_execution_status`; hàng đợi SQLite, TTL, mốc thời gian.
+- **Đầu ra:** Broker
+- **Đạt khi:** Không có App thì trả `APP_OFFLINE`; App giả lập chạy được trọn vòng
+
+### T16 · Tunnel và thử với ChatGPT Web
+- **Người làm:** Owner + Agent · **Yêu cầu:** PRD-024, PRD-030
+- **Việc:** Agent viết runbook. Owner tạo tài khoản/tunnel và kết nối connector.
+- **Đầu ra:** Runbook + báo cáo tương thích
+- **Đạt khi:** ChatGPT đọc và sửa được một tài liệu thử; hoặc ghi rõ lý do không tương thích
+
+
+## Phase 2 — Provider adapter
+
+### T20 · Contract và registry
+- **Người làm:** Agent · **Yêu cầu:** PRD-009, PRD-011, PRD-013
+- **Việc:** `IProviderAdapter`, capability manifest, stream event, cancel, validate output.
+- **Đầu ra:** `packages/providers` + adapter giả
+- **Đạt khi:** Thêm adapter không sửa core (NFR-005)
+
+### T21 · Adapter API
+- **Người làm:** Agent · **Yêu cầu:** PRD-010
+- **Việc:** OpenAI-compatible và Anthropic, SSE; key lấy từ DPAPI.
+- **Đầu ra:** 2 adapter
+- **Đạt khi:** Test bằng server giả loopback; key không lọt log
+
+### T22 · Adapter CLI
+- **Người làm:** Agent · **Yêu cầu:** PRD-010, PRD-013
+- **Việc:** Claude Code CLI, không có thì Codex CLI (ADR-28), chạy có giám sát, env sạch.
+- **Đầu ra:** CLI adapter
+- **Đạt khi:** Cancel không để lại tiến trình mồ côi
+
+### T23 · Adapter MCP client
+- **Người làm:** Agent · **Yêu cầu:** PRD-010
+- **Việc:** Kết nối MCP server bên ngoài; kết quả là dữ liệu không tin cậy.
+- **Đầu ra:** MCP adapter
+- **Đạt khi:** Payload lỗi/injection không kích hoạt tool
+
+
+## Phase 3 — Desktop app (Electron + React)
+
+### T30 · Khung app
+- **Người làm:** Agent · **Yêu cầu:** PRD-001, NFR-001, NFR-009
+- **Việc:** Electron 45.x; core trong `utilityProcess`; `contextIsolation`, `sandbox`, không `nodeIntegration`; IPC có schema.
+- **Đầu ra:** `apps/desktop`
+- **Đạt khi:** Mở thẳng workspace, không login; test Playwright đạt; `node:sqlite` chạy trong app
+
+### T31 · Workspace và session tree
+- **Người làm:** Agent · **Yêu cầu:** PRD-003, PRD-004, PRD-034, NFR-011
+- **Việc:** Migration SQLite; root/nested/fork/archive.
+- **Đầu ra:** Session engine + UI
+- **Đạt khi:** Khởi động lại không mất dữ liệu
+
+### T32 · Settings
+- **Người làm:** Agent · **Yêu cầu:** PRD-002, PRD-031, PRD-033
+- **Việc:** Provider, model, role, permission; Global Default `Auto`; override theo chat.
+- **Đầu ra:** Màn Settings
+- **Đạt khi:** Đổi default không đổi chat cũ; secret bị che, renderer không đọc được
+
+### T33 · Chat với provider
+- **Người làm:** Agent · **Yêu cầu:** PRD-002, NFR-002
+- **Việc:** Composer, streaming, stop; không có card chọn model ở màn chính.
+- **Đầu ra:** Màn chat
+- **Đạt khi:** Chat được qua adapter giả và một provider thật
+
+### T34 · File và diff
+- **Người làm:** Agent · **Yêu cầu:** PRD-007
+- **Việc:** Duyệt file trong root, xem diff.
+- **Đầu ra:** Inspector
+- **Đạt khi:** Không mở được file ngoài root
+
+
+## Phase 4 — Thực thi và điều phối
+
+### T40 · Execution Gateway
+- **Người làm:** Agent · **Yêu cầu:** PRD-016, PRD-022, PRD-033, PRD-035
+- **Việc:** Mọi ghi file/lệnh đi qua Gateway + Permission Engine; thẻ phê duyệt trong UI; Kill Switch.
+- **Đầu ra:** Gateway
+- **Đạt khi:** `Turbo` không vượt được `Deny`; lệnh lạ cần duyệt
+
+### T41 · Terminal và giám sát tiến trình
+- **Người làm:** Agent · **Yêu cầu:** PRD-006, PRD-019, PRD-020, PRD-021, PRD-023, NFR-003, NFR-008
+- **Việc:** Lệnh không tương tác dùng runner sẵn có; terminal tương tác dùng ConPTY (đánh giá `node-pty`, chứng minh tiến trình vào Job Object không bị race).
+- **Đầu ra:** Terminal + UI
+- **Đạt khi:** Thấy stdout/stderr/exit code; đóng app không còn tiến trình con
+
+### T42 · Executor loop
+- **Người làm:** Agent · **Yêu cầu:** PRD-015, PRD-018
+- **Việc:** Nhận `TaskAssignment`, dùng tool qua Gateway, trả `ExecutionReport`; lỗi 2 lần thì `BLOCKED`.
+- **Đầu ra:** Executor
+- **Đạt khi:** Một task sửa code mẫu chạy trọn, có evidence
+
+### T43 · Worktree và khoá file
+- **Người làm:** Agent · **Yêu cầu:** PRD-012
+- **Việc:** Worktree riêng cho Executor song song; lock manager sẵn có; cổng review trước khi merge.
+- **Đầu ra:** Isolation
+- **Đạt khi:** Hai Executor không ghi đè nhau; crash không mất thay đổi
+
+### T44 · Orchestrator
+- **Người làm:** Agent · **Yêu cầu:** PRD-014, PRD-016
+- **Việc:** Lập kế hoạch, giao việc, đánh giá report; không tự phê duyệt thay Owner.
+- **Đầu ra:** Orchestrator
+- **Đạt khi:** Giao 2 task song song bằng 2 adapter giả đạt
+
+### T45 · Nối App với broker
+- **Người làm:** Agent · **Yêu cầu:** PRD-024, PRD-029, NFR-010
+- **Việc:** Kênh cục bộ có xác thực giữa App và broker.
+- **Đầu ra:** Mode A thật
+- **Đạt khi:** Yêu cầu từ MCP client trả về evidence; tắt App trả `APP_OFFLINE`
+
+
+## Phase 5 — Split View
+
+### T50 · Event bus
+- **Người làm:** Agent · **Yêu cầu:** PRD-008, PRD-017, PRD-023
+- **Việc:** Envelope có `seq`, lưu bền, gộp chunk 30–60 Hz; log tìm kiếm được.
+- **Đầu ra:** Router + log view
+- **Đạt khi:** Đúng thứ tự; stream lớn không đơ UI
+
+### T51 · Split View
+- **Người làm:** Agent · **Yêu cầu:** PRD-005, PRD-017
+- **Việc:** Hai session cạnh nhau, thẻ delegation liên kết tới pane con.
+- **Đầu ra:** UI
+- **Đạt khi:** E2E: Orchestrator giao, Executor chạy, report quay về, dữ liệu thật
+
+
+## Phase 6 — Hardening và phát hành
+
+### T60 · Kiểm thử bảo mật
+- **Người làm:** Agent · **Yêu cầu:** NFR-007, NFR-012
+- **Việc:** Chạy lại toàn bộ ma trận negative trên app đóng gói.
+- **Đầu ra:** `reports/PHASE-6.md`
+- **Đạt khi:** Không còn lỗi Critical/High
+
+### T61 · Installer và auto-update
+- **Người làm:** Owner + Agent · **Yêu cầu:** PRD-030
+- **Việc:** electron-builder (NSIS, per-user) và cơ chế update kiểm chữ ký Ed25519 ghim sẵn (tự viết bước kiểm), staging, rollback (ADR-28). Không mua chứng chỉ.
+- **Đầu ra:** `Governance-Setup.exe`
+- **Đạt khi:** Cài, nâng cấp, gói sai chữ ký bị từ chối, rollback trên Windows 11
+
+### T62 · Nghiệm thu
+- **Người làm:** Owner + Agent · **Yêu cầu:** PRD-001..038, NFR-001..012
+- **Việc:** Lập bảng yêu cầu → test → kết quả.
+- **Đầu ra:** Bảng truy vết
+- **Đạt khi:** Yêu cầu nào không có bằng chứng thì ghi CHƯA ĐẠT

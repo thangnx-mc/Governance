@@ -1,4 +1,6 @@
-# Governance — Architecture Decision Records
+# Governance — Decisions & Risks
+
+## Governance — Architecture Decision Records
 
 **Status Legend:**
 - `OWNER DECIDED` — Binding Owner decision incorporated into the greenfield baseline.
@@ -31,3 +33,44 @@
 | `ADR-20` | **Unified Fine-Grained Permission Model (`Review`/`Auto`/`Turbo`) & Two-Level Persistence** | `OWNER DECIDED` | (`ODD-04`) Enforce unified `Allow`/`Ask`/`Deny` rules, Owner ceiling, immutable `Deny`, independent sandbox, Owner Kill Switch, `Turbo` non-bypass invariants, and two-level persistence (Global Default `Auto` in Settings + independent Per-Chat Override per session, never a single shared mutable variable). |
 | `ADR-21` | **Adaptive Workspace Isolation (B+), File Ownership Lock & Progressive Multi-Agent Foundations** | `OWNER DECIDED` | (`ODD-05`) Apply Adaptive Workspace Isolation (Single Executor shared, Read-only Subagent inherit, Write Subagent File Ownership or isolated, Parallel Executors isolated worktree, Swarm ownership + integration gate, crash preservation), File Ownership Lock, review/verify before integration, progressive roadmap Stages 1–4 (V1 foundations only, no full Swarm), and Agent Instance vs. Role Configuration isolation. |
 | `ADR-22` | **Windows EXE Installer (`Governance-Setup.exe`) & User-Controlled In-App Auto Update** | `OWNER DECIDED` | (`ODD-06`) Deliver `Governance-Setup.exe` double-click installation and user-controlled in-app auto-update (superseding Portable ZIP/PowerShell and MSIX/WinGet for V1; WinGet future channel only) with staging, integrity/authenticity verification, `Restart to Update`, rollback, externalized user data, and no forced updates; concrete implementation depends on unresolved `ODD-01` `Electron vs. Tauri` selection. |
+
+---
+
+## Quyết định bổ sung (2026-12-28, Tech Lead quyết theo uỷ quyền của Owner)
+
+### ADR-23 — Desktop host: Electron 45.x
+Core đã là Node.js/TypeScript (ADR-19). Electron chạy thẳng core trong `utilityProcess`; Tauri sẽ cần thêm Rust và một Node sidecar. Electron 45.x đi kèm Node 24, khớp `engines >=24`. Đánh đổi: bộ cài và RAM lớn hơn. Thay thế mọi chỗ còn ghi "Electron vs. Tauri" là đang mở.
+
+### ADR-24 — Giới hạn mô hình đe doạ trong cùng tiến trình
+Mã đã chạy trong cùng tiến trình Node với Core được coi là đáng tin: nó có thể dùng thẳng `fs`/`child_process`, nên đóng băng prototype hay intrinsic không tạo ra ranh giới bảo mật. Giữ nguyên phần cứng hoá TB-01..TB-11 và test của nó, nhưng không mở thêm vòng mới loại này. Adapter/plugin không đáng tin phải chạy ở tiến trình riêng.
+
+### ADR-25 — Vai trò
+Owner: yêu cầu, phê duyệt, nghiệm thu phase. Claude: Tech Lead (kế hoạch, review bằng chứng Owner gửi). Antigravity: Executor. Thay cho phân vai ChatGPT Web trước đây.
+
+### ADR-27 — Cổng phase tự động
+Owner uỷ quyền các lựa chọn cho Tech Lead. Nghiệm thu Phase 0 khi T00 đạt; Phase 1–6 được phép làm lần lượt khi cổng phase đạt (ENGINEERING.md). Chỉ còn 2 điểm review bắt buộc: trước T16 (mở ra Internet) và trước phát hành. Thay các yêu cầu "Independent Review + Owner acceptance" ở mỗi phase.
+
+### ADR-28 — Lựa chọn kỹ thuật còn mở
+Permission ceiling mặc định `REVIEW`. Kênh Owner đóng ở T10. CLI adapter đầu tiên: Claude Code CLI, nếu máy không có thì Codex CLI. Không mua chứng chỉ ký: update được ký bằng khoá Ed25519 ghim sẵn trong app (Windows SmartScreen vẫn sẽ cảnh báo khi cài).
+
+### ADR-26 — Build ra JavaScript
+Sản phẩm đóng gói dùng JavaScript đã biên dịch, không trỏ `exports` vào file `.ts`. Test vẫn có thể chạy trực tiếp `.ts`.
+
+
+---
+
+## Governance — Risk Register
+
+
+---
+
+| Risk ID | Risk Description | Severity | Likelihood | Mitigation | Owner |
+|---|---|---|---|---|---|
+| `RSK-01` | Electron: dung lượng, RAM và bề mặt tấn công của renderer | Medium | Medium | `contextIsolation`, `sandbox`, không `nodeIntegration`, IPC có schema (ADR-23) | Phase 3 & 6 |
+| `RSK-02` | **Prompt injection via untrusted repo files or provider outputs triggers unauthorized tools** | Critical | Medium | Execution Gateway (`9`) validates schemas, canonical paths, allowlists, and Owner approval gates; untrusted text never bypasses policy | Phase 0 & 4 |
+| `RSK-03` | **Orphaned child processes or runaway CLI agents on crash/cancel** | High | Medium | Mandatory Windows Job Objects (`KILL_ON_JOB_CLOSE`), bounded timeouts, startup reconciliation | Phase 4 |
+| `RSK-04` | **Parallel Executors collide on shared files (`ODD-05`)** | High | Medium | Enforce `ODD-05` Adaptive Workspace Isolation (B+): File Ownership Lock for concurrent writers, isolated Git worktrees for parallel Executors, review/verify integration gate (no silent overwrites), and crash preservation | Phase 4 |
+| `RSK-05` | **High-frequency terminal/token streams freeze Desktop UI** | Medium | Medium | Coalesced Event Bus batching (`30–60 Hz`), bounded ring buffers, off-UI-thread I/O | Phase 3 & 5 |
+| `RSK-06` | **Mode A MCP requests time out due to polling/execution mismatch** | Medium | Medium | Enforce `maxAppPollDelay + boundedExec < waitTimeout < requestTtl` positive margin + stage timestamps | Phase 1 / Phase 4 |
+| `RSK-07` | **Cloudflare Tunnel / Access breaks ChatGPT Web OAuth 2.1 or on-demand PC-offline unavailability surprises callers (`ODD-03`)** | Medium | Medium | Verify ChatGPT Web OAuth + MCP SDK + Tunnel/Access compatibility in Phase 1 (Access never substitutes for OAuth; verify metadata/OAuth endpoint passthrough); verify free-plan limits/account requirements; fail closed on offline/interrupted requests; store tunnel credentials in DPAPI with Owner ACLs | Phase 1 |
+| `RSK-08` | **Scope creep from deferred Internal AI Assistant (`DEF-01`)** | Medium | Low | Explicit architectural isolation (`ADR-10`, `REQ-NFR-012`) | Architect |

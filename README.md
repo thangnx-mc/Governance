@@ -1,25 +1,27 @@
 # Governance
 
-**Multi-Provider AI Agent Workspace (Local-First Windows Desktop Platform)**
+Workspace desktop Windows, local-first, một người dùng, điều phối nhiều AI agent/provider (CLI, API, MCP) với hai vai Orchestrator và Executor.
 
-**Status:** `PROPOSED GREENFIELD BASELINE — PENDING INDEPENDENT ARCHITECT REVIEW AND OWNER ACCEPTANCE`
+**Stack:** Node.js >= 24, TypeScript, SQLite WAL, React, Electron.
 
-Governance is a provider-agnostic, local-first Windows desktop workspace where users connect, configure, orchestrate, observe, and collaborate with multiple AI providers and agent runtimes (`CLI`, `API`, `MCP`, and extensible adapters) without vendor lock-in.
+**Trạng thái:** xem [docs/PROGRESS.md](docs/PROGRESS.md).
 
-## Core Product Capabilities
-- **V1 Implementation Stack:** **React + TypeScript** Desktop UI (`ODD-01`; Electron vs. Tauri host container open) and a single **Node.js / TypeScript** Core Runtime (`ODD-02`) with explicitly scoped Windows native helpers (no .NET Core runtime or .NET/Node IPC in V1).
-- **Chat-Centric Minimal Workspace:** Direct launch into active sessions, nested/forked session trees, Git worktree groups, file/diff inspection, unified `Review`/`Auto`/`Turbo` permission modes (`ODD-04`), and Settings-only provider/model/role/Global Default configuration.
-- **Multi-Agent Roles & Live Split View:** Explicit **Orchestrator** and **Executor** separation with side-by-side Split View showing real inter-agent communication and live execution state.
-- **Supervised Terminal & Process Execution:** ConPTY + Windows Job Objects (`KILL_ON_JOB_CLOSE`) for CMD, PowerShell, and build/test runs with streaming stdout/stderr, exit codes, duration, cancellation, and timeouts.
-- **Hybrid MCP Architecture (MCP-First):** Loopback-bound **Local MCP** (reachable on demand via Owner-managed secure tunnel) supporting **Direct MCP Runtime & Validation** (read/search/git-state/evidence, policy-auto-approved bounded doc editing, and immutable hash-verified validation profiles) + **Mode A App-Backed Execution** (routed through the Desktop App Execution Gateway).
-- **Explicitly Excluded / Deferred:** No user account registration, no subscriptions/billing, and the **Internal AI Assistant (`DEF-01`) is explicitly DEFERRED**.
+## Chạy và kiểm tra
+```
+npm ci
+npm run typecheck
+npm run typecheck:prod
+npm test
+npm run verify-prod-artifacts
+npm run doc-link-check
+```
 
-## Canonical Documentation
-- Start here: [Canonical Documentation Index](docs/README.md)
-- Product: [Product Constitution](docs/product/PRODUCT-CONSTITUTION.md) | [Product Requirements](docs/product/PRODUCT-REQUIREMENTS.md) | [UX Principles](docs/product/USER-EXPERIENCE-PRINCIPLES.md) | [Non-Goals & Deferred](docs/product/NON-GOALS-AND-DEFERRED.md)
-- Architecture: [Target Architecture (20 Components)](docs/architecture/TARGET-ARCHITECTURE.md) | [Component Boundaries & Source Replacement](docs/architecture/COMPONENT-BOUNDARIES.md)
-- Engineering: [Development Workflow](docs/engineering/DEVELOPMENT-WORKFLOW.md) | [Testing Strategy](docs/engineering/TESTING-STRATEGY.md) | [Requirements Traceability](docs/engineering/REQUIREMENTS-TRACEABILITY.md)
-- Planning: [Roadmap](docs/planning/ROADMAP.md) | [Phase Plan (Phase 0–6)](docs/planning/PHASE-PLAN.md) | [Architecture Decision Records](docs/planning/ARCHITECTURE-DECISION-RECORDS.md) | [Design Decisions (`ODD-*`)](docs/planning/UNRESOLVED-DESIGN-DECISIONS.md)
-
-## Source-Code Replacement Notice
-During the next Owner-authorized implementation stage, prior code under `implementation/` will be completely removed and rebuilt cleanly from the new greenfield specifications (no compatibility layers unless explicitly approved by the Owner).
+## Tài liệu
+| File | Nội dung |
+|---|---|
+| [docs/PRODUCT.md](docs/PRODUCT.md) | Mục tiêu, yêu cầu, UX, ngoài phạm vi |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Kiến trúc và hợp đồng kỹ thuật |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | Quyết định và rủi ro |
+| [docs/ENGINEERING.md](docs/ENGINEERING.md) | Quy trình, test, Git |
+| [docs/TASKS.md](docs/TASKS.md) | Task tuần tự |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | Tiến độ hiện tại |
