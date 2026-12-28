@@ -117,7 +117,7 @@ export function readProjectFileTool(
   path: string;
   sizeBytes: number;
   truncated: boolean;
-  content: string;
+  fileText: string;
 } {
   const ws = loadVerifiedWorkspaceApproval(params.dataDir, params.workspaceId);
   const canonicalRoot = fs.realpathSync.native(ws.canonicalRootPath);
@@ -156,7 +156,7 @@ export function readProjectFileTool(
     path: path.relative(canonicalRoot, realFile).replace(/\\/g, '/'),
     sizeBytes: stat.size,
     truncated: stat.size > MAX_READ_BYTES,
-    content: redacted,
+    fileText: redacted,
   };
 }
 

@@ -103,7 +103,7 @@ test('T11: MCP stdio server exposes 6 read tools, enforces 128 KB bound, blocks 
     assert.equal(docsRes.files.some((f) => f.includes('.env') || f.includes('escape-junction')), false);
 
     // 3. read_project_file redacts secrets and bounds to 128 KB
-    const guideRes = parseToolJson<{ ok: boolean; content: string; truncated: boolean }>(
+    const guideRes = parseToolJson<{ ok: boolean; fileText: string; truncated: boolean }>(
       (await client.callTool({
         name: 'read_project_file',
         arguments: { workspaceId: 'ws-1', filePath: 'docs/guide.md' },
@@ -111,10 +111,11 @@ test('T11: MCP stdio server exposes 6 read tools, enforces 128 KB bound, blocks 
     );
     assert.equal(guideRes.ok, true);
     assert.equal(guideRes.truncated, false);
-    assert.equal(guideRes.content.includes('sk-test-secret'), false);
-    assert.match(guideRes.content, /\[REDACTED_API_KEY\]/);
+    assert.equal('content' in guideRes, false);
+    assert.equal(guideRes.fileText.includes('sk-test-secret'), false);
+    assert.match(guideRes.fileText, /\[REDACTED_API_KEY\]/);
 
-    const bigRes = parseToolJson<{ ok: boolean; sizeBytes: number; truncated: boolean; content: string }>(
+    const bigRes = parseToolJson<{ ok: boolean; sizeBytes: number; truncated: boolean; fileText: string }>(
       (await client.callTool({
         name: 'read_project_file',
         arguments: { workspaceId: 'ws-1', filePath: 'docs/big.txt' },
@@ -123,7 +124,7 @@ test('T11: MCP stdio server exposes 6 read tools, enforces 128 KB bound, blocks 
     assert.equal(bigRes.ok, true);
     assert.equal(bigRes.sizeBytes, 150 * 1024);
     assert.equal(bigRes.truncated, true);
-    assert.equal(Buffer.byteLength(bigRes.content, 'utf8'), 128 * 1024);
+    assert.equal(Buffer.byteLength(bigRes.fileText, 'utf8'), 128 * 1024);
 
     // 4. Traversal, .env, and junction blocked
     for (const badPath of ['../outside/secret.txt', '.env', 'docs/escape-junction/secret.txt']) {

@@ -120,22 +120,22 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 ## Phase 3 — Desktop app (Electron + React)
 
 ### T30 · Khung app
-- **Người làm:** Agent · **Yêu cầu:** PRD-001, NFR-001, NFR-009
-- **Việc:** Electron 45.x; core trong `utilityProcess`; `contextIsolation`, `sandbox`, không `nodeIntegration`; IPC có schema.
+- **Người làm:** Agent · **Yêu cầu:** PRD-001, PRD-003, NFR-001, NFR-009
+- **Việc:** Electron 45.x; core trong `utilityProcess`; `contextIsolation`, `sandbox`, không `nodeIntegration`; IPC có schema; khoá và dữ liệu app (`dataDir`, SQLite, audit, evidence) đặt **ngoài thư mục tổng**.
 - **Đầu ra:** `apps/desktop`
-- **Đạt khi:** Mở thẳng workspace, không login; test Playwright đạt; `node:sqlite` chạy trong app
+- **Đạt khi:** Mở thẳng workspace, không login; test Playwright đạt; `node:sqlite` chạy trong app; dữ liệu/khoá tách khỏi thư mục tổng
 
 ### T31 · Workspace và session tree
 - **Người làm:** Agent · **Yêu cầu:** PRD-003, PRD-004, PRD-034, NFR-011
-- **Việc:** Migration SQLite; root/nested/fork/archive.
+- **Việc:** Migration SQLite; chọn một **thư mục tổng** (không phải workspace); project tạo mới hoặc bỏ vào thư mục tổng tự hiện thành các nhánh riêng; project mới mặc định chưa được MCP truy cập khi Owner chưa duyệt; root/nested/fork/archive.
 - **Đầu ra:** Session engine + UI
-- **Đạt khi:** Khởi động lại không mất dữ liệu
+- **Đạt khi:** Khởi động lại không mất dữ liệu; thư mục tổng không lộ thành workspace MCP
 
 ### T32 · Settings
-- **Người làm:** Agent · **Yêu cầu:** PRD-002, PRD-031, PRD-033
-- **Việc:** Provider, model, role, permission; Global Default `Auto`; override theo chat.
+- **Người làm:** Agent · **Yêu cầu:** PRD-002, PRD-003, PRD-031, PRD-033
+- **Việc:** Provider, model, role, permission; Global Default `Auto`; override theo chat; **mỗi project có chính sách quyền riêng độc lập** (không kế thừa từ thư mục tổng).
 - **Đầu ra:** Màn Settings
-- **Đạt khi:** Đổi default không đổi chat cũ; secret bị che, renderer không đọc được
+- **Đạt khi:** Đổi default không đổi chat cũ; đổi quyền project A không ảnh hưởng project B; secret bị che, renderer không đọc được
 
 ### T33 · Chat với provider
 - **Người làm:** Agent · **Yêu cầu:** PRD-002, NFR-002

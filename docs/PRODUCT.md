@@ -45,7 +45,10 @@ Governance is **provider-agnostic**. It is not locked to Claude, Codex, Antigrav
 #### 1.1 Desktop Workspace & UX (`REQ-PRD-001` – `REQ-PRD-008`)
 - **`REQ-PRD-001` Direct Launch & Chat-Centric Shell:** Launch directly into a clean, minimal, chat-centric main workspace with no login, account registration, subscription, or blocking startup scan.
 - **`REQ-PRD-002` Settings-Only Provider/Model/Role Configuration:** Provider selection, model configuration, runtime parameters, role assignment, and permission policies live in Settings or contextual configuration drawers — **never** as fixed provider/model selection cards on the primary chat screen.
-- **`REQ-PRD-003` Project & Workspace Navigation:** Support opening, switching, and organizing local workspaces/projects, Git worktrees, and session groups.
+- **`REQ-PRD-003` Project & Workspace Navigation (Thư mục tổng):** Support selecting a single **Projects Root Directory** (thư mục tổng) so any project created inside or placed under it automatically appears as its own separate branch with its own independent permission policy, alongside opening/switching local workspaces, Git worktrees, and session groups.
+  - Thư mục tổng **không phải là workspace**.
+  - Project mới phát hiện trong thư mục tổng **chưa được MCP truy cập** khi Owner chưa phê duyệt riêng.
+  - Khoá (DPAPI/HMAC) và toàn bộ dữ liệu ứng dụng (SQLite, audit, evidence, backups) **nằm ngoài thư mục tổng**.
 - **`REQ-PRD-004` Session Tree, Nested Sessions & Branching/Forking:** Support root sessions, nested child sessions (e.g., Orchestrator-delegated Executor sessions), session branching/forking from any turn, and persistent session history.
 - **`REQ-PRD-005` Split View Multi-Session & Inter-Agent Visibility:** Allow opening multiple sessions side by side, observing messages forwarded from Orchestrator to Executor, Executor responses, live role status, and active tool/terminal activity.
 - **`REQ-PRD-006` Integrated Terminal & Execution Monitor:** Display live CMD/PowerShell/process stdout, stderr, exit code, duration, process status, timeout, and cancellation controls.

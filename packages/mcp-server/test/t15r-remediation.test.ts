@@ -293,7 +293,7 @@ test('T15R-2: Per-request McpServer handles concurrent POST /mcp requests withou
     assert.equal(j1.id, 101);
     assert.equal(j2.id, 102);
     assert.equal(JSON.parse(j1.result.content[0].text).workspaces[0].workspaceId, 'ws-conc');
-    assert.match(JSON.parse(j2.result.content[0].text).content, /# A/);
+    assert.match(JSON.parse(j2.result.content[0].text).fileText, /# A/);
   } finally {
     await srv.close();
   }
