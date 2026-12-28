@@ -25,3 +25,4 @@ npm run doc-link-check
 | [docs/ENGINEERING.md](docs/ENGINEERING.md) | Quy trình, test, Git |
 | [docs/TASKS.md](docs/TASKS.md) | Task tuần tự |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | Tiến độ hiện tại |
+| [docs/RUNBOOK-T16.md](docs/RUNBOOK-T16.md) | Hướng dẫn T16: tunnel & kết nối ChatGPT Web |

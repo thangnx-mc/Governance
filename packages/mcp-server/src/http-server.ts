@@ -218,6 +218,7 @@ export async function createGovernanceHttpMcpServer(options: {
         });
         const redirectTarget = new URL(issued.redirectUri);
         redirectTarget.searchParams.set('code', issued.code);
+        redirectTarget.searchParams.set('iss', issued.issuer);
         if (params.state) redirectTarget.searchParams.set('state', params.state);
         res.writeHead(302, { Location: redirectTarget.toString(), 'Cache-Control': 'no-store' });
         res.end();
@@ -329,6 +330,11 @@ export async function createGovernanceHttpMcpServer(options: {
       }
       boundPort = addr.port;
       const baseUrl = `http://127.0.0.1:${boundPort}`;
+      allowedOrigins.add(baseUrl);
+      allowedOrigins.add(`http://localhost:${boundPort}`);
+      if (normalizedPublicBaseUrl) {
+        allowedOrigins.add(new URL(normalizedPublicBaseUrl).origin);
+      }
       const effectivePublicUrl = normalizedPublicBaseUrl ?? baseUrl;
       oauth = new GovernanceOAuthProvider({
         issuer: effectivePublicUrl,

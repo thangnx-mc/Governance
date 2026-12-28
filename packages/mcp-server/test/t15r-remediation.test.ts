@@ -45,21 +45,47 @@ test('T15R-1: OAuth authorize requires Owner CLI pairing code, renders consent p
     const badRegJson = (await badReg.json()) as { error: string };
     assert.equal(badRegJson.error, 'invalid_redirect_uri');
 
-    // 2. maxRegisteredClients limit (max = 2)
+    // 2. maxRegisteredClients limit (max = 2, only Owner-approved slots are protected)
+    const createPairing = (ownerCli as Record<string, unknown>).createOAuthPairingCode as (
+      p: { dataDir: string; ttlMs?: number; maxAttempts?: number; nowMs?: number },
+      tty: { stdinIsTty: boolean; stdoutIsTty: boolean },
+    ) => { pairingId: string; pairingCode: string };
+    assert.equal(typeof createPairing, 'function');
+
     const reg1 = await registerClient(srv.baseUrl);
     assert.equal(reg1.status, 201);
     const { client_id: clientId } = (await reg1.json()) as { client_id: string };
 
     const reg2 = await registerClient(srv.baseUrl);
     assert.equal(reg2.status, 201);
+    const { client_id: clientId2 } = (await reg2.json()) as { client_id: string };
+
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = computeS256Challenge(verifier);
+    for (const cid of [clientId, clientId2]) {
+      const pApprove = createPairing({ dataDir, nowMs }, TTY);
+      const approveRes = await fetch(`${srv.baseUrl}/oauth/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        redirect: 'manual',
+        body: new URLSearchParams({
+          client_id: cid,
+          redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp:read',
+          resource: srv.baseUrl,
+          pairing_code: pApprove.pairingCode,
+        }),
+      });
+      assert.equal(approveRes.status, 302);
+    }
 
     const reg3 = await registerClient(srv.baseUrl);
     assert.equal(reg3.status, 429);
     const reg3Json = (await reg3.json()) as { error: string };
     assert.equal(reg3Json.error, 'too_many_clients');
 
-    const verifier = crypto.randomBytes(32).toString('base64url');
-    const challenge = computeS256Challenge(verifier);
     const authUrl = new URL(`${srv.baseUrl}/oauth/authorize`);
     authUrl.searchParams.set('client_id', clientId);
     authUrl.searchParams.set('redirect_uri', 'https://chatgpt.com/connector_platform_oauth_redirect');
@@ -78,12 +104,6 @@ test('T15R-1: OAuth authorize requires Owner CLI pairing code, renders consent p
     assert.match(html, /mcp:read mcp:docs:write/);
 
     // 4. POST /oauth/authorize without pairing code or wrong code -> 403
-    const createPairing = (ownerCli as Record<string, unknown>).createOAuthPairingCode as (
-      p: { dataDir: string; ttlMs?: number; maxAttempts?: number; nowMs?: number },
-      tty: { stdinIsTty: boolean; stdoutIsTty: boolean },
-    ) => { pairingId: string; pairingCode: string };
-    assert.equal(typeof createPairing, 'function');
-
     const pairing1 = createPairing({ dataDir, nowMs }, TTY);
     assert.ok(pairing1.pairingCode.length >= 24);
 

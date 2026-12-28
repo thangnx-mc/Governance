@@ -73,6 +73,16 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** Sửa `packages/owner-cli`, `packages/mcp-server`, `packages/core`, `reports/PHASE-1.md`
 - **Đạt khi:** Từng mục có test TDD đỏ trước khi sửa; sửa test T12; toàn bộ bộ lệnh chuẩn đạt; dừng trước T16 chờ review lại
 
+### T15S · Hoàn thiện sau review T15R & Runbook T16
+- **Người làm:** Agent · **Yêu cầu:** PRD-024, PRD-027, PRD-030
+- **Việc:**
+  1. Luôn cho phép `Origin` của `publicBaseUrl` và `bindUrl` trên HTTP server; từ chối `Origin` lạ (`403`).
+  2. Hỗ trợ RFC 9207 (`authorization_response_iss_parameter_supported: true` và `iss` trong redirect `/oauth/authorize`); giữ `--allowed-redirect-uris`.
+  3. Khi đầy giới hạn client, loại client cũ nhất chưa từng được Owner phê duyệt thay vì trả `429` mãi.
+  4. Viết `docs/RUNBOOK-T16.md` và gắn link vào `README.md`.
+- **Đầu ra:** Sửa `packages/mcp-server`, `docs/RUNBOOK-T16.md`, `README.md`
+- **Đạt khi:** Test TDD đỏ → xanh cho mục 1–3; toàn bộ bộ lệnh chuẩn đạt; dừng trước T16
+
 ### T16 · Tunnel và thử với ChatGPT Web
 - **Người làm:** Owner + Agent · **Yêu cầu:** PRD-024, PRD-030
 - **Việc:** Agent viết runbook. Owner tạo tài khoản/tunnel và kết nối connector.

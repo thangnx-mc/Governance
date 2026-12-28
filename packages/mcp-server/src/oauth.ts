@@ -35,6 +35,7 @@ export interface RegisteredClient {
   clientName: string;
   redirectUris: string[];
   createdAtMs: number;
+  approvedByOwner: boolean;
 }
 
 interface AuthCodeRecord {
@@ -134,16 +135,28 @@ export class GovernanceOAuthProvider {
       code_challenge_methods_supported: ['S256'],
       scopes_supported: [...SUPPORTED_SCOPES],
       token_endpoint_auth_methods_supported: ['none'],
+      authorization_response_iss_parameter_supported: true,
     };
   }
 
   registerClient(body: { client_name?: unknown; redirect_uris?: unknown }): RegisteredClient {
     if (this.#clients.size >= this.#maxRegisteredClients) {
-      throw new OAuthHttpError(
-        429,
-        'too_many_clients',
-        `Client registration limit (${this.#maxRegisteredClients}) reached`,
-      );
+      let oldestUnapprovedId: string | null = null;
+      for (const client of this.#clients.values()) {
+        if (!client.approvedByOwner) {
+          oldestUnapprovedId = client.clientId;
+          break;
+        }
+      }
+      if (oldestUnapprovedId !== null) {
+        this.#clients.delete(oldestUnapprovedId);
+      } else {
+        throw new OAuthHttpError(
+          429,
+          'too_many_clients',
+          `Client registration limit (${this.#maxRegisteredClients}) reached`,
+        );
+      }
     }
     if (!body || !Array.isArray(body.redirect_uris) || body.redirect_uris.length === 0) {
       throw new OAuthHttpError(400, 'invalid_client_metadata', 'redirect_uris must be a non-empty array');
@@ -172,6 +185,7 @@ export class GovernanceOAuthProvider {
       clientName: typeof body.client_name === 'string' && body.client_name.trim() ? body.client_name.trim() : 'MCP Client',
       redirectUris,
       createdAtMs: this.#nowFn(),
+      approvedByOwner: false,
     };
     this.#clients.set(clientId, record);
     return record;
@@ -248,7 +262,7 @@ export class GovernanceOAuthProvider {
     scope: string;
     resource?: string;
     pairingCode: string;
-  }): { code: string; redirectUri: string } {
+  }): { code: string; redirectUri: string; issuer: string } {
     const validated = this.validateAuthorizationRequest(params);
     if (!this.#dataDir) {
       throw new OAuthHttpError(403, 'access_denied', 'Pairing code store not configured');
@@ -300,6 +314,8 @@ export class GovernanceOAuthProvider {
     state[matchedGrantId] = matchedState;
     this.#writePairingState(state);
 
+    validated.client.approvedByOwner = true;
+
     const code = `ac_${base64UrlEncode(crypto.randomBytes(24))}`;
     this.#authCodes.set(code, {
       code,
@@ -312,7 +328,7 @@ export class GovernanceOAuthProvider {
       expiresAtMs: now + 5 * 60_000,
       consumed: false,
     });
-    return { code, redirectUri: validated.redirectUri };
+    return { code, redirectUri: validated.redirectUri, issuer: this.#issuer };
   }
 
   exchangeToken(params: Record<string, string | undefined>): {
