@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
+  CURRENT_SCHEMA_VERSION,
   FileOwnershipLockManager,
   GovernanceCoreHost,
   GovernanceStorage,
@@ -733,4 +735,49 @@ test('NEW-06 & Cross-Component: Trusted Owner lock release, live-PID startup rec
   }), /INVALID_COMMAND_STATE_TRANSITION/);
 
   host.shutdown();
+});
+
+test('T02: SQLite PRAGMA user_version schema versioning upgrades v0 and rejects unsupported future versions', (t) => {
+  const dir = createIsolatedTestDir(t, 'schema-version');
+  const wsRoot = path.join(dir, 'repo');
+  fs.mkdirSync(wsRoot, { recursive: true });
+
+  // 1. Fresh DB initializes to CURRENT_SCHEMA_VERSION (1)
+  const freshDbPath = path.join(dir, 'fresh.db');
+  const freshStorage = new GovernanceStorage(freshDbPath);
+  assert.equal(freshStorage.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
+  assert.equal(CURRENT_SCHEMA_VERSION, 1);
+  freshStorage.close();
+
+  // 2. Existing v0 DB (tables present, user_version=0) upgrades cleanly to v1 preserving data
+  const legacyDbPath = path.join(dir, 'legacy.db');
+  const seedStorage = new GovernanceStorage(legacyDbPath);
+  seedStorage.registerWorkspace({
+    workspaceId: 'ws-legacy',
+    name: 'LegacyRepo',
+    canonicalRootPath: wsRoot,
+    allowedReadRoots: ['.'],
+    allowedDocRoots: ['docs'],
+    defaultWorktreeRoot: path.join(dir, 'worktrees'),
+    activePolicyProfileId: 'default',
+    createdAtUtc: '2026-12-27T00:00:00.000Z',
+  });
+  seedStorage.close();
+
+  const rawDb = new DatabaseSync(legacyDbPath);
+  rawDb.exec('PRAGMA user_version = 0;');
+  rawDb.close();
+
+  const upgraded = new GovernanceStorage(legacyDbPath);
+  assert.equal(upgraded.getSchemaVersion(), 1);
+  assert.equal(upgraded.getWorkspace('ws-legacy')?.name, 'LegacyRepo');
+  upgraded.close();
+
+  // 3. Unsupported future schema version fails closed
+  const futureDbPath = path.join(dir, 'future.db');
+  const futureRaw = new DatabaseSync(futureDbPath);
+  futureRaw.exec('PRAGMA user_version = 999;');
+  futureRaw.close();
+
+  assert.throws(() => new GovernanceStorage(futureDbPath), /UNSUPPORTED_SCHEMA_VERSION: 999 > 1/);
 });

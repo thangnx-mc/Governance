@@ -6,15 +6,18 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /**
- * Production Artifact & Surface Verification (TB-05 / Objective A):
- * 1. Packs an actual npm tarball into a fresh temp directory outside the repository.
- * 2. Extracts the tarball using `tar -xzf` into a clean temp directory.
- * 3. Walks and verifies the extracted file inventory (confirming test files/harnesses/internal backdoors are absent).
- * 4. Scans extracted `.ts` files for forbidden test-only execution and internal-binding symbols.
- * 5. Dynamically imports the extracted package root, a `node_modules/governance` consumer install,
- *    and every extracted `packages/core/src/**\/*.ts` module directly from the extracted package.
- * 6. Exercises the extracted `runBoundedValidationProfile`, `ValidationProfileRegistry`,
- *    `permission-engine.ts`, and `GovernanceCoreHost.evaluatePermission()`.
+ * Production Artifact & Surface Verification (TB-05 / TB-09 / TB-10 / TB-11 / ADR-26):
+ * 1. Scans repo `packages/core/src/**\/*.ts` for forbidden patterns (`.call(`, `.apply(`, `.bind(`,
+ *    `Object.getPrototypeOf(`, test-only execution helpers, and internal auth backdoors).
+ * 2. Packs an actual npm tarball (`prepack` builds `packages/core/dist/**`) into a temp dir outside the repo.
+ * 3. Extracts the tarball using `tar -xzf` into a clean temp directory and verifies compiled `.js`/`.d.ts`
+ *    inventory (confirming test files, test harnesses, `.ts` sources, and internal backdoors are absent).
+ * 4. Scans extracted `.js` files for forbidden symbols/patterns and verifies runtime exports.
+ * 5. Installs/copies the extracted package into an external consumer directory outside the repo and
+ *    verifies `import * as pkg from 'governance'` works cleanly and deep imports are blocked.
+ * 6. Exercises the extracted compiled `runBoundedValidationProfile`, `ValidationProfileRegistry`,
+ *    `permission-engine.js`, and `GovernanceCoreHost` (including TB-09, TB-10, and TB-11 Attack E +
+ *    4-way combined intrinsic mutation).
  * 7. Reliably removes all temporary directories and tarballs in `finally`.
  */
 
@@ -35,14 +38,57 @@ const repoRoot = process.cwd();
 const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-prod-artifact-'));
 
+const forbiddenSourcePatterns = [
+  'runBoundedValidationProfileForTest',
+  'executeBoundedValidationProfileInternal',
+  'executeBoundedValidationManifestInternal',
+  'JobRunnerTestFailMode',
+  'TaskkillHelperTestOverride',
+  'taskkillOverride',
+  'testFailMode',
+  'simulateHelper',
+  'InternalAuthenticatedOwnerChannel',
+  'bindTrustedOwnerChannelForInternalUse',
+  'issueApprovedAuthorization',
+  'export function evaluatePermission(',
+  '.call(',
+  '.apply(',
+  '.bind(',
+  'Object.getPrototypeOf(',
+];
+
+const forbiddenRuntimeExports = new Set([
+  'runBoundedValidationProfileForTest',
+  'executeBoundedValidationProfileInternal',
+  'executeBoundedValidationManifestInternal',
+  'executeVerifiedManifestProduction',
+  'InternalAuthenticatedOwnerChannel',
+  'bindTrustedOwnerChannelForInternalUse',
+  'issueApprovedAuthorization',
+  'resolveBoundOwnerChannel',
+  'evaluatePermission',
+]);
+
 try {
+  // 1. Static prohibition check on repo `packages/core/src/**/*.ts`
+  const repoSrcFiles = walkFiles(path.join(repoRoot, 'packages/core/src')).filter((p) => p.endsWith('.ts'));
+  assert.ok(repoSrcFiles.length >= 15, `Expected >=15 repo src modules, got ${repoSrcFiles.length}`);
+  for (const rel of repoSrcFiles) {
+    const content = fs.readFileSync(path.join(repoRoot, 'packages/core/src', rel), 'utf8');
+    for (const pat of forbiddenSourcePatterns) {
+      assert.equal(content.includes(pat), false, `Forbidden pattern "${pat}" found in repo packages/core/src/${rel}`);
+    }
+  }
+
   const tarballDir = path.join(tmpRoot, 'tarball');
   const extractDir = path.join(tmpRoot, 'extracted');
+  const externalConsumerDir = path.join(tmpRoot, 'external-consumer');
   const runtimeDataDir = path.join(tmpRoot, 'runtime-data');
   fs.mkdirSync(tarballDir, { recursive: true });
   fs.mkdirSync(extractDir, { recursive: true });
+  fs.mkdirSync(externalConsumerDir, { recursive: true });
 
-  // 1. Produce an actual npm tarball outside the repository
+  // 2. Produce an actual npm tarball outside the repository (triggers `prepack` -> `npm run build`)
   const packRaw = execFileSync(
     npmCmd,
     ['pack', '--pack-destination', tarballDir, '--json'],
@@ -61,22 +107,22 @@ try {
   assert.equal(fs.existsSync(tarballPath), true, `Expected tarball at ${tarballPath}`);
   const packedManifestPaths = packJson[0].files.map((f) => f.path.replace(/\\/g, '/')).sort();
 
-  // 2. Extract tarball into fresh temporary directory
+  // 3. Extract tarball into fresh temporary directory
   execFileSync('tar', ['-xzf', tarballPath, '-C', extractDir], { windowsHide: true });
   const extractedPkgDir = path.join(extractDir, 'package');
   assert.equal(fs.existsSync(extractedPkgDir), true, 'Expected extracted package/ directory');
 
-  // 3. Verify extracted file inventory matches packed manifest
   const extractedFiles = walkFiles(extractedPkgDir);
   assert.deepEqual(extractedFiles, packedManifestPaths);
 
-  // 4. Verify test files, test harnesses, and removed internal backdoors are absent
+  // 4. Verify test files, test harnesses, `.ts` source files, and internal backdoors are absent
   const excludedChecks = [
     (p) => p.startsWith('packages/core/test/'),
-    (p) => p.endsWith('.test.ts'),
+    (p) => p.startsWith('packages/core/src/'),
+    (p) => p.endsWith('.test.ts') || p.endsWith('.test.js'),
     (p) => p.includes('test-harness'),
-    (p) => p.endsWith('windows-job-runner.internal.ts'),
-    (p) => p.endsWith('owner-authority.internal.ts'),
+    (p) => p.endsWith('windows-job-runner.internal.ts') || p.endsWith('windows-job-runner.internal.js'),
+    (p) => p.endsWith('owner-authority.internal.ts') || p.endsWith('owner-authority.internal.js'),
   ];
   for (const p of extractedFiles) {
     for (const check of excludedChecks) {
@@ -84,42 +130,13 @@ try {
     }
   }
 
-  const srcFiles = extractedFiles.filter((p) => p.startsWith('packages/core/src/') && p.endsWith('.ts'));
-  assert.ok(srcFiles.length >= 10, `Expected >=10 extracted src modules, got ${srcFiles.length}`);
+  const distJsFiles = extractedFiles.filter((p) => p.startsWith('packages/core/dist/') && p.endsWith('.js'));
+  const distDtsFiles = extractedFiles.filter((p) => p.startsWith('packages/core/dist/') && p.endsWith('.d.ts'));
+  assert.ok(distJsFiles.length >= 15, `Expected >=15 extracted dist .js modules, got ${distJsFiles.length}`);
+  assert.ok(distDtsFiles.length >= 15, `Expected >=15 extracted dist .d.ts modules, got ${distDtsFiles.length}`);
 
-  // 5. Scan extracted production source files for forbidden symbols
-  const forbiddenSourcePatterns = [
-    'runBoundedValidationProfileForTest',
-    'executeBoundedValidationProfileInternal',
-    'executeBoundedValidationManifestInternal',
-    'JobRunnerTestFailMode',
-    'TaskkillHelperTestOverride',
-    'taskkillOverride',
-    'testFailMode',
-    'simulateHelper',
-    'InternalAuthenticatedOwnerChannel',
-    'bindTrustedOwnerChannelForInternalUse',
-    'issueApprovedAuthorization',
-    'export function evaluatePermission(',
-    '.call(',
-    '.apply(',
-    '.bind(',
-    'Object.getPrototypeOf(',
-  ];
-
-  const forbiddenRuntimeExports = new Set([
-    'runBoundedValidationProfileForTest',
-    'executeBoundedValidationProfileInternal',
-    'executeBoundedValidationManifestInternal',
-    'executeVerifiedManifestProduction',
-    'InternalAuthenticatedOwnerChannel',
-    'bindTrustedOwnerChannelForInternalUse',
-    'issueApprovedAuthorization',
-    'resolveBoundOwnerChannel',
-    'evaluatePermission',
-  ]);
-
-  for (const rel of srcFiles) {
+  // 5. Scan extracted compiled `.js` files for forbidden symbols and runtime exports
+  for (const rel of distJsFiles) {
     const extractedFilePath = path.join(extractedPkgDir, rel);
     const content = fs.readFileSync(extractedFilePath, 'utf8');
     for (const pat of forbiddenSourcePatterns) {
@@ -135,22 +152,19 @@ try {
     }
   }
 
-  // 6. Dynamically import extracted package root directly
-  const extractedRoot = await import(pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/index.ts')).href);
-  assert.equal(typeof extractedRoot.GovernanceCoreHost, 'function');
-  assert.equal(typeof extractedRoot.ValidationProfileRegistry, 'function');
-  assert.equal(typeof extractedRoot.runBoundedValidationProfile, 'function');
-  assert.equal('runBoundedValidationProfileForTest' in extractedRoot, false);
-  assert.equal('evaluatePermission' in extractedRoot, false);
-  assert.equal('trustedApply' in extractedRoot, false);
-  assert.equal('trustedGetPrototypeOf' in extractedRoot, false);
-
-  // 7. Verify extracted package self-reference `'governance'` resolution & `"exports"` boundary
-  // (placed outside `node_modules` because Node.js v24 forbids type-stripping inside `node_modules/`)
-  const consumerScript = `
+  // 6. Verify external consumer outside the repo can `import 'governance'` from the compiled `.tgz`
+  const externalPkgDir = path.join(externalConsumerDir, 'node_modules', 'governance');
+  fs.mkdirSync(externalPkgDir, { recursive: true });
+  fs.cpSync(extractedPkgDir, externalPkgDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(externalConsumerDir, 'package.json'),
+    JSON.stringify({ name: 'external-consumer-test', private: true, type: 'module' }, null, 2),
+  );
+  const externalCheckScript = `
     import assert from 'node:assert/strict';
     import * as pkg from 'governance';
     assert.equal(typeof pkg.GovernanceCoreHost, 'function');
+    assert.equal(typeof pkg.ValidationProfileRegistry, 'function');
     assert.equal(pkg.runBoundedValidationProfile.length, 2);
     assert.equal('runBoundedValidationProfileForTest' in pkg, false);
     assert.equal('evaluatePermission' in pkg, false);
@@ -160,18 +174,27 @@ try {
     const blockedHarness = ['governance', 'packages', 'core', 'test', 'windows-job-runner-test-harness.ts'].join('/');
     await assert.rejects(async () => import(blockedHarness), /ERR_PACKAGE_PATH_NOT_EXPORTED|ERR_MODULE_NOT_FOUND/);
 
-    const blockedDeep = ['governance', 'packages', 'core', 'src', 'native', 'windows-job-runner.ts'].join('/');
+    const blockedDeep = ['governance', 'packages', 'core', 'dist', 'native', 'windows-job-runner.js'].join('/');
     await assert.rejects(async () => import(blockedDeep), /ERR_PACKAGE_PATH_NOT_EXPORTED/);
   `;
-  execFileSync(process.execPath, ['--input-type=module', '-e', consumerScript], {
-    cwd: extractedPkgDir,
+  execFileSync(process.execPath, ['--input-type=module', '-e', externalCheckScript], {
+    cwd: externalConsumerDir,
     encoding: 'utf8',
     windowsHide: true,
   });
 
-  // 8. Exercise extracted production runner & permission engine directly from extractedPkgDir
+  // 7. Dynamically import extracted compiled package root and exercise security invariants
+  const extractedRoot = await import(pathToFileURL(path.join(extractedPkgDir, 'packages/core/dist/index.js')).href);
+  assert.equal(typeof extractedRoot.GovernanceCoreHost, 'function');
+  assert.equal(typeof extractedRoot.ValidationProfileRegistry, 'function');
+  assert.equal(typeof extractedRoot.runBoundedValidationProfile, 'function');
+  assert.equal('runBoundedValidationProfileForTest' in extractedRoot, false);
+  assert.equal('evaluatePermission' in extractedRoot, false);
+  assert.equal('trustedApply' in extractedRoot, false);
+  assert.equal('trustedGetPrototypeOf' in extractedRoot, false);
+
   const extractedJobRunner = await import(
-    pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/native/windows-job-runner.ts')).href
+    pathToFileURL(path.join(extractedPkgDir, 'packages/core/dist/native/windows-job-runner.js')).href
   );
   assert.equal(extractedJobRunner.runBoundedValidationProfile.length, 2);
   assert.throws(
@@ -200,22 +223,8 @@ try {
     /UNKNOWN_VALIDATION_PROFILE/,
   );
 
-  const overrideMarker = path.join(tmpRoot, 'extracted-override-marker.txt');
-  assert.throws(
-    () =>
-      extractedJobRunner.runBoundedValidationProfile(realReg, 'extracted-self-signed', {
-        failMode: 'ASSIGN_FAILED',
-        taskkillOverride: {
-          executable: process.execPath,
-          args: ['-e', `require('fs').writeFileSync(${JSON.stringify(overrideMarker)}, 'RAN')`],
-        },
-      }),
-    /UNKNOWN_VALIDATION_PROFILE/,
-  );
-  assert.equal(fs.existsSync(overrideMarker), false);
-
   const extractedPermEngine = await import(
-    pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/permission-engine.ts')).href
+    pathToFileURL(path.join(extractedPkgDir, 'packages/core/dist/permission-engine.js')).href
   );
   assert.equal('evaluatePermission' in extractedPermEngine, false);
   const fakePermEval = extractedPermEngine.evaluatePermissionWithSettings(
@@ -306,13 +315,12 @@ try {
       /INVALID_VALIDATION_REGISTRY/,
     );
 
-    // TB-11: Behavioral verification under Object.getPrototypeOf mutation (Attack E) and 4-way combined intrinsic mutation
+    // TB-11: Attack E (Object.getPrototypeOf) and 4-way combined intrinsic mutation
     const origCallDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'call');
     const origApplyDesc = Object.getOwnPropertyDescriptor(Function.prototype, 'apply');
     const origReflectApplyDesc = Object.getOwnPropertyDescriptor(Reflect, 'apply');
     const origGetProtoDesc = Object.getOwnPropertyDescriptor(Object, 'getPrototypeOf');
 
-    // Attack E: standalone Object.getPrototypeOf mutation
     let attackECalls = 0;
     let attackEEval;
     let attackEEvilSettings;
@@ -354,7 +362,6 @@ try {
     assert.equal(attackEEvilSettings.matchedRuleId, 'INVALID_SETTINGS_STORE_FAIL_CLOSED');
     assert.match(attackEEvilRegErr, /INVALID_VALIDATION_REGISTRY/);
 
-    // Combined 4-way mutation: Function.prototype.call, Function.prototype.apply, Reflect.apply, Object.getPrototypeOf
     let interceptorCalls = 0;
     let tb11Eval;
     let tb11Settings;
@@ -458,7 +465,7 @@ try {
   }
 
   console.log(
-    `verify-prod-artifacts: tarball=${tarballName} extractedFiles=${extractedFiles.length} srcModules=${srcFiles.length} forbiddenSymbols=0 cleanup=OK PASS`,
+    `verify-prod-artifacts: tarball=${tarballName} extractedFiles=${extractedFiles.length} distJs=${distJsFiles.length} distDts=${distDtsFiles.length} externalConsumer=OK forbiddenSymbols=0 cleanup=OK PASS`,
   );
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

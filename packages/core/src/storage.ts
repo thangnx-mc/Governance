@@ -15,6 +15,8 @@ import type {
  * SQLite WAL operational persistence & crash recovery (Component 19).
  */
 
+export const CURRENT_SCHEMA_VERSION = 1;
+
 export class GovernanceStorage {
   readonly db: DatabaseSync;
 
@@ -24,12 +26,25 @@ export class GovernanceStorage {
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.#migrate();
+    try {
+      this.#migrate();
+    } catch (err) {
+      try { this.db.close(); } catch { /* ignore */ }
+      throw err;
+    }
     Object.freeze(this);
   }
 
   #migrate(): void {
-    this.db.exec(`
+    const row = this.db.prepare('PRAGMA user_version;').get() as { user_version: number } | undefined;
+    const currentVersion = Number(row?.user_version ?? 0);
+    if (currentVersion > CURRENT_SCHEMA_VERSION) {
+      throw new Error(`UNSUPPORTED_SCHEMA_VERSION: ${currentVersion} > ${CURRENT_SCHEMA_VERSION}`);
+    }
+    if (currentVersion < 1) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`
       CREATE TABLE IF NOT EXISTS workspaces (
         workspace_id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -91,7 +106,20 @@ export class GovernanceStorage {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_active_file_lock
         ON file_ownership_locks(workspace_id, canonical_path)
         WHERE status = 'ACTIVE';
+
+      PRAGMA user_version = 1;
     `);
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try { this.db.exec('ROLLBACK;'); } catch { /* ignore */ }
+        throw err;
+      }
+    }
+  }
+
+  getSchemaVersion(): number {
+    const row = this.db.prepare('PRAGMA user_version;').get() as { user_version: number } | undefined;
+    return Number(row?.user_version ?? 0);
   }
 
   registerWorkspace(ws: Workspace): void {

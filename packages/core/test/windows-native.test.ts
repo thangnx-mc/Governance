@@ -2527,9 +2527,9 @@ test('TB-05: No test-only execution helpers in production source/artifacts, regi
     assert.equal(packedPaths.some((p) => p.endsWith('windows-job-runner.internal.ts')), false);
     assert.equal(fs.existsSync(path.join(extractedPkgDir, 'packages/core/test')), false);
 
-    // 3. Import extracted production modules directly from extractedPkgDir (not repo working tree)
+    // 3. Import extracted compiled production modules directly from extractedPkgDir (not repo working tree)
     const extractedJobRunner = await import(
-      pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/native/windows-job-runner.ts')).href
+      pathToFileURL(path.join(extractedPkgDir, 'packages/core/dist/native/windows-job-runner.js')).href
     );
     assert.equal('runBoundedValidationProfileForTest' in extractedJobRunner, false);
     assert.equal('executeBoundedValidationProfileInternal' in extractedJobRunner, false);
@@ -2584,10 +2584,10 @@ test('TB-05: No test-only execution helpers in production source/artifacts, regi
     );
     assert.equal(fs.existsSync(markerPath), false);
 
-    // 6. Extracted permission-engine.ts does NOT export evaluatePermission, fake settingsStore fails closed,
+    // 6. Extracted permission-engine.js does NOT export evaluatePermission, fake settingsStore fails closed,
     // and extracted GovernanceCoreHost.evaluatePermission() binds strictly to host.settings (TB-06)
     const extractedPermEngine = await import(
-      pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/permission-engine.ts')).href
+      pathToFileURL(path.join(extractedPkgDir, 'packages/core/dist/permission-engine.js')).href
     );
     assert.equal('evaluatePermission' in extractedPermEngine, false);
     const fakeSettingsStore = {
@@ -2605,7 +2605,7 @@ test('TB-05: No test-only execution helpers in production source/artifacts, regi
     assert.equal(fakeEval.decision, 'DENY');
     assert.equal(fakeEval.matchedRuleId, 'INVALID_SETTINGS_STORE_FAIL_CLOSED');
 
-    const extractedRoot = await import(pathToFileURL(path.join(extractedPkgDir, 'packages/core/src/index.ts')).href);
+    const extractedRoot = await import(pathToFileURL(path.join(extractedPkgDir, 'packages/core/dist/index.js')).href);
     const host = new extractedRoot.GovernanceCoreHost(path.join(dir, 'extracted-host-data'));
     try {
       const attackerDir = path.join(dir, 'attacker-settings');

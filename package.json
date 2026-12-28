@@ -3,17 +3,27 @@
   "version": "0.1.0-phase0",
   "private": true,
   "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
   "exports": {
-    ".": "./packages/core/src/index.ts"
+    ".": {
+      "types": "./packages/core/dist/index.d.ts",
+      "default": "./packages/core/dist/index.js"
+    }
   },
   "files": [
-    "packages/core/src/**/*.ts",
+    "packages/core/dist/**/*.js",
+    "packages/core/dist/**/*.d.ts",
     "README.md"
   ],
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
+    "build": "npm run build --workspace=@governance/core",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "typecheck:prod": "tsc -p tsconfig.prod.json --noEmit",
     "verify-prod-artifacts": "node scripts/verify-prod-artifacts.mjs",
