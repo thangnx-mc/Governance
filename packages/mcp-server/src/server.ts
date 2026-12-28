@@ -6,6 +6,7 @@ import {
   patchDocFileTool,
   updateDocFileTool,
 } from './doc-tools.ts';
+import { runValidationProfileTool } from './validation-tools.ts';
 import {
   getEvidenceTool,
   inspectGitStateTool,
@@ -220,6 +221,28 @@ export function createGovernanceMcpServer(options: {
             newText,
             dryRun,
             idempotencyKey,
+          }),
+        );
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'run_validation_profile',
+    'Execute an immutable Owner-approved validation profile by profileId under Windows Job Object supervision.',
+    {
+      profileId: z.string().min(1),
+      correlationId: z.string().min(1).optional(),
+    },
+    async ({ profileId, correlationId }) => {
+      try {
+        return toToolResult(
+          runValidationProfileTool(host, {
+            dataDir: options.dataDir,
+            profileId,
+            correlationId,
           }),
         );
       } catch (err) {

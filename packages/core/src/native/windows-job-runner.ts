@@ -1,10 +1,13 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { AuditAndEvidenceStore } from '../audit-evidence.ts';
 import { DisabledOwnerApprovalChannel, type OwnerApprovalChannel, type OwnerAuthorizationToken } from '../owner-authority.ts';
 import { SecretRedactor } from '../redaction.ts';
 import { trustedApply, trustedGetPrototypeOf } from '../trusted-invocation.internal.ts';
 import type { ValidationManifest } from '../types.ts';
+import { readSecretDpapiFile } from './windows-dpapi-acl.ts';
 
 const redactStringTrusted = SecretRedactor.prototype.redactString;
 const appendAuditTrusted = AuditAndEvidenceStore.prototype.appendAudit;
@@ -1101,4 +1104,92 @@ export function runBoundedValidationProfile(
   }
   const manifest = trustedApply(resolveAndVerifyTrusted, registry, [profileId]);
   return executeVerifiedManifestProduction(manifest, registry.redactor);
+}
+
+/**
+ * Executes an Owner-approved validation profile persisted on disk (T14).
+ * Reads the DPAPI-protected HMAC key and verifies both HMAC-SHA256 and manifestHash
+ * via timingSafeEqual before invoking the Job Object execution engine.
+ */
+export function runVerifiedDiskValidationProfile(
+  dataDir: string,
+  profileId: string,
+): JobRunResult {
+  if (!/^[A-Za-z0-9_.-]+$/.test(profileId)) {
+    throw new Error(`INVALID_PROFILE_ID: ${profileId}`);
+  }
+  const resolvedDir = path.resolve(dataDir);
+  const hmacKeyPath = path.join(resolvedDir, 'secrets', 'owner-approval-hmac.dpapi.json');
+  if (!fs.existsSync(hmacKeyPath)) {
+    throw new Error('OWNER_APPROVAL_KEY_NOT_FOUND');
+  }
+  const keyHex = readSecretDpapiFile(hmacKeyPath).trim();
+  if (!/^[0-9a-f]{64}$/i.test(keyHex)) {
+    throw new Error('OWNER_APPROVAL_KEY_INVALID');
+  }
+
+  const profilePath = path.join(resolvedDir, 'approvals', 'profiles', `${profileId}.json`);
+  if (!fs.existsSync(profilePath)) {
+    throw new Error(`UNKNOWN_VALIDATION_PROFILE: ${profileId}`);
+  }
+  const raw = JSON.parse(fs.readFileSync(profilePath, 'utf8')) as {
+    schema?: string;
+    kind?: string;
+    manifest?: ValidationManifest;
+    approvedAtUtc?: string;
+    hmacHex?: string;
+  } | null;
+  if (
+    !raw ||
+    raw.schema !== 'governance.owner-approval.v1' ||
+    raw.kind !== 'VALIDATION_PROFILE' ||
+    !raw.manifest ||
+    raw.manifest.profileId !== profileId ||
+    typeof raw.approvedAtUtc !== 'string' ||
+    typeof raw.hmacHex !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(raw.hmacHex)
+  ) {
+    throw new Error(`OWNER_APPROVAL_MALFORMED: profile:${profileId}`);
+  }
+
+  const payloadBytes = Buffer.from(
+    JSON.stringify({
+      schema: raw.schema,
+      kind: raw.kind,
+      manifest: raw.manifest,
+      approvedAtUtc: raw.approvedAtUtc,
+    }),
+    'utf8',
+  );
+  const expectedHmac = crypto.createHmac('sha256', Buffer.from(keyHex, 'hex')).update(payloadBytes).digest();
+  const actualHmac = Buffer.from(raw.hmacHex.toLowerCase(), 'hex');
+  if (expectedHmac.length !== actualHmac.length || !crypto.timingSafeEqual(expectedHmac, actualHmac)) {
+    throw new Error(`OWNER_APPROVAL_HMAC_INVALID: profile:${profileId}`);
+  }
+
+  const m = raw.manifest;
+  for (const envKey of m.envAllowlist) {
+    if (isDeniedSecretEnvKey(envKey)) {
+      throw new Error(`SECRET_ENV_KEY_DENIED: ${envKey}`);
+    }
+  }
+  const expectedHash = computeManifestHash({
+    profileId: m.profileId,
+    profileVersion: m.profileVersion,
+    executable: m.executable,
+    args: m.args,
+    cwd: m.cwd,
+    envAllowlist: m.envAllowlist,
+    timeoutMs: m.timeoutMs,
+    maxOutputBytes: m.maxOutputBytes,
+  });
+  if (
+    typeof m.manifestHash !== 'string' ||
+    !/^[0-9a-f]{64}$/i.test(m.manifestHash) ||
+    !crypto.timingSafeEqual(Buffer.from(expectedHash, 'hex'), Buffer.from(m.manifestHash.toLowerCase(), 'hex'))
+  ) {
+    throw new Error(`MANIFEST_TAMPERED: ${profileId}`);
+  }
+
+  return executeVerifiedManifestProduction(freezeManifestCopy(m), new SecretRedactor());
 }
