@@ -11,4 +11,4 @@
 |---|---|---|---|
 | T00 | DONE | `97d3765` | Thêm cờ `cleaned` cho `withProcessSupervisor` trong `windows-native.test.ts`; `npm ci`, `typecheck`, `typecheck:prod`, `verify-prod-artifacts`, `doc-link-check`, và 2 lần `npm test` liên tiếp (`35/35` pass) đều exit `0`. |
 | T01 | DONE | `27592e7` | Xoá tài liệu cũ (`docs/README.md`, `docs/product`, `docs/architecture`, `docs/engineering`, `docs/planning`, `docs/operations`, `reports`) và áp bộ tài liệu mới từ `_newdocs` + `scripts/validate-docs.mjs`. |
-| T02 | DONE | `pending` | Cấu hình npm workspaces (`packages/*`, `apps/*`), build `@governance/core` ra `dist/` kèm `.d.ts` (ADR-26), thêm `PRAGMA user_version = 1` vào `storage.ts`, cập nhật `verify-prod-artifacts.mjs`; mọi lệnh chuẩn và `36/36` test đạt. |
+| T02 | DONE | `a70e710` | Cấu hình npm workspaces (`packages/*`, `apps/*`), build `@governance/core` ra `dist/` kèm `.d.ts` (ADR-26), thêm `PRAGMA user_version = 1` vào `storage.ts`, cập nhật `verify-prod-artifacts.mjs`; mọi lệnh chuẩn và `36/36` test đạt. |
