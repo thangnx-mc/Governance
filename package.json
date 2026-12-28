@@ -22,15 +22,15 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "npm run build --workspace=@governance/core",
+    "build": "npm run build --workspace=@governance/core && npm run build --workspace=@governance/owner-cli",
     "prepack": "npm run build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && npm run typecheck --workspace=@governance/owner-cli",
     "typecheck:prod": "tsc -p tsconfig.prod.json --noEmit",
     "verify-prod-artifacts": "node scripts/verify-prod-artifacts.mjs",
     "core-unit-tests": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts",
     "core-security-tests": "node --test packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts packages/core/test/trusted-invocation-intrinsic.test.ts",
     "doc-link-check": "node scripts/validate-docs.mjs",
-    "test": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts packages/core/test/trusted-invocation-intrinsic.test.ts"
+    "test": "node --test packages/core/test/storage-recovery.test.ts packages/core/test/path-atomic-backup.test.ts packages/core/test/policy-audit-redaction.test.ts packages/core/test/windows-native.test.ts packages/core/test/prototype-and-recovery-boundary.test.ts packages/core/test/trusted-invocation-intrinsic.test.ts packages/owner-cli/test/owner-cli.test.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
