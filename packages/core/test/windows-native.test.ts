@@ -174,6 +174,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
     const runnerPidLogPath = path.join(dir, `runner-pids-${supSeq}.jsonl`);
     const pids = new Set<number>();
     const pidFiles = new Set<string>();
+    let cleaned = false;
     const readRunnerPids = (): Array<{ kind: string; pid: number }> => {
       if (!fs.existsSync(runnerPidLogPath)) return [];
       return fs
@@ -196,6 +197,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       }
     };
     const cleanupAll = () => {
+      if (cleaned) return;
       collectAllPids();
       const errors: string[] = [];
       for (const p of pids) {
@@ -208,6 +210,7 @@ test('Windows Job Object bounded validation profile: profileId-only, tamper fail
       if (errors.length > 0) {
         throw new Error(errors.join('; '));
       }
+      cleaned = true;
     };
     ctx.after(cleanupAll);
     try {
