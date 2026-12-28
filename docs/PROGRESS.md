@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2026-12-28 · **Task tiếp theo:** T15
+**Cập nhật:** 2026-12-28 · **Task tiếp theo:** T16 (DỪNG CHỜ REVIEW)
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -16,4 +16,5 @@
 | T11 | DONE | `80b27df` | Tạo `packages/mcp-server` (`@governance/mcp-server`) dùng `@modelcontextprotocol/sdk` (stdio): 6 tool đọc (`list_workspaces`, `list_project_docs`, `read_project_file`, `search_project_docs`, `inspect_git_state`, `get_evidence`), giới hạn 128 KB, chặn traversal/junction/`.env`, che secret. |
 | T12 | DONE | `48e77f4` | Thêm HTTP loopback (`127.0.0.1`), `Host`/`Origin` guard, OAuth 2.1 + PKCE (`S256`, discovery, DCR, refresh rotation, aud/scope/exp/replay checks) và Streamable HTTP `/mcp`. |
 | T13 | DONE | `f1175ee` | Thêm 3 tool sửa tài liệu (`create_doc_file`, `update_doc_file`, `patch_doc_file`) giới hạn trong `allowedDocRoots`, hỗ trợ `dryRun`, backup, hash trước/sau, diff, audit/evidence, và `idempotencyKey`. |
-| T14 | DONE | `pending` | Thêm `runVerifiedDiskValidationProfile` (DPAPI+HMAC + `manifestHash` + Job Object) và MCP tool `run_validation_profile` (chỉ nhận `profileId`, gắn `commitSha` + `evidenceId`, giết cả cây tiến trình khi timeout). |
+| T14 | DONE | `911ef2d` | Thêm `runVerifiedDiskValidationProfile` (DPAPI+HMAC + `manifestHash` + Job Object) và MCP tool `run_validation_profile` (chỉ nhận `profileId`, gắn `commitSha` + `evidenceId`, giết cả cây tiến trình khi timeout). |
+| T15 | DONE | `pending` | Thêm `ModeABroker` SQLite WAL (`mcp-broker.db`) và 3 MCP tool (`submit_work_request`, `apply_app_code_change`, `get_execution_status`): fail-closed `APP_OFFLINE` khi không có App, `idempotencyKey`, `ttlMs`, stage timestamps, và test vòng tròn với App giả lập. |

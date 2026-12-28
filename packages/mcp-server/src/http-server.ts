@@ -2,6 +2,7 @@ import http from 'node:http';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { GovernanceCoreHost } from '@governance/core';
 import { GovernanceOAuthProvider, OAuthHttpError, type McpScope } from './oauth.ts';
+import type { ModeABroker } from './broker.ts';
 import { createGovernanceMcpServer } from './server.ts';
 
 export const TOOL_REQUIRED_SCOPE: Readonly<Record<string, McpScope>> = {
@@ -51,16 +52,20 @@ export async function createGovernanceHttpMcpServer(options: {
   signingKey?: Buffer;
   nowFn?: () => number;
   host?: GovernanceCoreHost;
+  broker?: ModeABroker;
 }): Promise<{
   baseUrl: string;
   port: number;
   oauth: GovernanceOAuthProvider;
   host: GovernanceCoreHost;
+  broker: ModeABroker;
   close: () => Promise<void>;
 }> {
-  const { server: mcpServer, host, close: closeMcp } = createGovernanceMcpServer({
+  const { server: mcpServer, host, broker, close: closeMcp } = createGovernanceMcpServer({
     dataDir: options.dataDir,
     host: options.host,
+    broker: options.broker,
+    nowFn: options.nowFn,
   });
 
   const allowedOrigins = new Set(options.allowedOrigins ?? []);
@@ -229,8 +234,12 @@ export async function createGovernanceHttpMcpServer(options: {
     port: boundPort,
     oauth,
     host,
+    broker,
     close: async () => {
-      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        httpServer.close(() => resolve());
+        httpServer.closeAllConnections();
+      });
       await closeMcp();
     },
   };

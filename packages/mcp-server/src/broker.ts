@@ -1,0 +1,422 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export type BrokerRequestType = 'WORK_REQUEST' | 'APP_CODE_CHANGE';
+export type BrokerRequestStatus = 'QUEUED' | 'CLAIMED' | 'COMPLETED' | 'FAILED' | 'EXPIRED';
+
+export interface BrokerDispatchInputBase {
+  workspaceId: string;
+  idempotencyKey?: string;
+  ttlMs?: number;
+  correlationId?: string;
+}
+
+export interface SubmitWorkRequestInput extends BrokerDispatchInputBase {
+  title: string;
+  description: string;
+  payload?: Record<string, unknown>;
+}
+
+export interface ApplyAppCodeChangeInput extends BrokerDispatchInputBase {
+  summary: string;
+  files: Array<{ path: string; content?: string; patch?: string }>;
+}
+
+export interface BrokerHandlerRequest {
+  requestId: string;
+  type: BrokerRequestType;
+  workspaceId: string;
+  payload: Record<string, unknown>;
+  correlationId?: string;
+}
+
+export interface BrokerHandlerResponse {
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+  evidenceId?: string;
+}
+
+export type AppBrokerHandler = (
+  req: BrokerHandlerRequest,
+) => Promise<BrokerHandlerResponse> | BrokerHandlerResponse;
+
+export interface BrokerExecutionRecord {
+  ok: boolean;
+  code?: 'APP_OFFLINE' | 'EXPIRED' | 'HANDLER_FAILED' | 'NOT_FOUND';
+  requestId: string;
+  requestType: BrokerRequestType;
+  workspaceId: string;
+  status: BrokerRequestStatus;
+  deduplicated?: boolean;
+  enqueuedAtUtc: string;
+  claimedAtUtc: string | null;
+  completedAtUtc: string | null;
+  respondedAtUtc: string | null;
+  result?: unknown;
+  error?: string;
+  evidenceId: string | null;
+}
+
+interface BrokerRow {
+  request_id: string;
+  request_type: BrokerRequestType;
+  workspace_id: string;
+  payload_json: string;
+  idempotency_key: string | null;
+  correlation_id: string | null;
+  status: BrokerRequestStatus;
+  ttl_ms: number;
+  expires_at_ms: number;
+  enqueued_at_utc: string;
+  claimed_at_utc: string | null;
+  completed_at_utc: string | null;
+  responded_at_utc: string | null;
+  result_json: string | null;
+  error_text: string | null;
+  evidence_id: string | null;
+}
+
+const DEFAULT_TTL_MS = 30_000;
+
+function rowToRecord(row: BrokerRow, deduplicated = false): BrokerExecutionRecord {
+  const ok = row.status === 'COMPLETED';
+  let code: BrokerExecutionRecord['code'];
+  if (row.status === 'EXPIRED') code = 'EXPIRED';
+  else if (row.status === 'FAILED') code = 'HANDLER_FAILED';
+
+  return {
+    ok,
+    ...(code ? { code } : {}),
+    requestId: row.request_id,
+    requestType: row.request_type,
+    workspaceId: row.workspace_id,
+    status: row.status,
+    ...(deduplicated ? { deduplicated: true } : {}),
+    enqueuedAtUtc: row.enqueued_at_utc,
+    claimedAtUtc: row.claimed_at_utc,
+    completedAtUtc: row.completed_at_utc,
+    respondedAtUtc: row.responded_at_utc,
+    ...(row.result_json !== null ? { result: JSON.parse(row.result_json) as unknown } : {}),
+    ...(row.error_text !== null ? { error: row.error_text } : {}),
+    evidenceId: row.evidence_id,
+  };
+}
+
+export class ModeABroker {
+  readonly dbPath: string;
+  private readonly db: DatabaseSync;
+  private readonly nowFn: () => number;
+  private readonly defaultTtlMs: number;
+  private handler: AppBrokerHandler | null = null;
+  private closed = false;
+
+  constructor(options: { dataDir: string; nowFn?: () => number; defaultTtlMs?: number }) {
+    fs.mkdirSync(options.dataDir, { recursive: true });
+    this.dbPath = path.join(options.dataDir, 'mcp-broker.db');
+    this.nowFn = options.nowFn ?? (() => Date.now());
+    this.defaultTtlMs = options.defaultTtlMs ?? DEFAULT_TTL_MS;
+    this.db = new DatabaseSync(this.dbPath);
+    try {
+      this.db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS broker_requests (
+          request_id TEXT PRIMARY KEY,
+          request_type TEXT NOT NULL,
+          workspace_id TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          idempotency_key TEXT UNIQUE,
+          correlation_id TEXT,
+          status TEXT NOT NULL,
+          ttl_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER NOT NULL,
+          enqueued_at_utc TEXT NOT NULL,
+          claimed_at_utc TEXT,
+          completed_at_utc TEXT,
+          responded_at_utc TEXT,
+          result_json TEXT,
+          error_text TEXT,
+          evidence_id TEXT
+        );
+      `);
+      const row = this.db.prepare('PRAGMA user_version').get() as { user_version: number } | undefined;
+      if (!row || row.user_version < 1) {
+        this.db.exec('PRAGMA user_version = 1;');
+      }
+    } catch (err) {
+      this.db.close();
+      this.closed = true;
+      throw err;
+    }
+  }
+
+  registerAppHandler(handler: AppBrokerHandler): void {
+    this.handler = handler;
+  }
+
+  unregisterAppHandler(): void {
+    this.handler = null;
+  }
+
+  isAppOnline(): boolean {
+    return this.handler !== null;
+  }
+
+  private expireIfNeeded(row: BrokerRow): BrokerRow {
+    if ((row.status === 'QUEUED' || row.status === 'CLAIMED') && this.nowFn() > row.expires_at_ms) {
+      const nowIso = new Date(this.nowFn()).toISOString();
+      this.db
+        .prepare(
+          `UPDATE broker_requests
+           SET status = 'EXPIRED',
+               completed_at_utc = COALESCE(completed_at_utc, ?),
+               responded_at_utc = COALESCE(responded_at_utc, ?),
+               error_text = COALESCE(error_text, 'REQUEST_EXPIRED')
+           WHERE request_id = ?`,
+        )
+        .run(nowIso, nowIso, row.request_id);
+      return this.db
+        .prepare('SELECT * FROM broker_requests WHERE request_id = ?')
+        .get(row.request_id) as unknown as BrokerRow;
+    }
+    return row;
+  }
+
+  private async dispatch(
+    requestType: BrokerRequestType,
+    workspaceId: string,
+    payload: Record<string, unknown>,
+    meta: BrokerDispatchInputBase,
+  ): Promise<BrokerExecutionRecord | { ok: false; code: 'APP_OFFLINE'; error: string }> {
+    if (this.closed) {
+      throw new Error('BROKER_CLOSED');
+    }
+
+    if (meta.idempotencyKey) {
+      const existing = this.db
+        .prepare('SELECT * FROM broker_requests WHERE idempotency_key = ?')
+        .get(meta.idempotencyKey) as unknown as BrokerRow | undefined;
+      if (existing) {
+        const refreshed = this.expireIfNeeded(existing);
+        return rowToRecord(refreshed, true);
+      }
+    }
+
+    if (!this.handler) {
+      return {
+        ok: false,
+        code: 'APP_OFFLINE',
+        error: 'Desktop App is offline; Mode A request rejected fail-closed.',
+      };
+    }
+
+    const requestId = `req-${crypto.randomUUID()}`;
+    const ttlMs = meta.ttlMs ?? this.defaultTtlMs;
+    const enqueuedMs = this.nowFn();
+    const expiresAtMs = enqueuedMs + ttlMs;
+    const enqueuedAtUtc = new Date(enqueuedMs).toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO broker_requests (
+          request_id, request_type, workspace_id, payload_json,
+          idempotency_key, correlation_id, status, ttl_ms, expires_at_ms, enqueued_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)`,
+      )
+      .run(
+        requestId,
+        requestType,
+        workspaceId,
+        JSON.stringify(payload),
+        meta.idempotencyKey ?? null,
+        meta.correlationId ?? null,
+        ttlMs,
+        expiresAtMs,
+        enqueuedAtUtc,
+      );
+
+    if (ttlMs <= 0 || this.nowFn() > expiresAtMs) {
+      const expiredIso = new Date(this.nowFn()).toISOString();
+      this.db
+        .prepare(
+          `UPDATE broker_requests
+           SET status = 'EXPIRED', completed_at_utc = ?, responded_at_utc = ?, error_text = 'REQUEST_EXPIRED'
+           WHERE request_id = ?`,
+        )
+        .run(expiredIso, expiredIso, requestId);
+      const row = this.db
+        .prepare('SELECT * FROM broker_requests WHERE request_id = ?')
+        .get(requestId) as unknown as BrokerRow;
+      return rowToRecord(row);
+    }
+
+    const claimedIso = new Date(this.nowFn()).toISOString();
+    this.db
+      .prepare(`UPDATE broker_requests SET status = 'CLAIMED', claimed_at_utc = ? WHERE request_id = ?`)
+      .run(claimedIso, requestId);
+
+    const activeHandler = this.handler;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const handlerPromise = Promise.resolve()
+        .then(() =>
+          activeHandler({
+            requestId,
+            type: requestType,
+            workspaceId,
+            payload,
+            correlationId: meta.correlationId,
+          }),
+        )
+        .then(
+          (response) => ({ timedOut: false as const, response, thrown: undefined }),
+          (thrown: unknown) => ({ timedOut: false as const, response: undefined, thrown }),
+        );
+      const timeoutPromise = new Promise<{ timedOut: true }>((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), ttlMs);
+      });
+
+      const outcome = await Promise.race([handlerPromise, timeoutPromise]);
+
+      if (outcome.timedOut || this.nowFn() > expiresAtMs) {
+        const expiredIso = new Date(this.nowFn()).toISOString();
+        this.db
+          .prepare(
+            `UPDATE broker_requests
+             SET status = 'EXPIRED', completed_at_utc = ?, responded_at_utc = ?, error_text = 'REQUEST_EXPIRED'
+             WHERE request_id = ?`,
+          )
+          .run(expiredIso, expiredIso, requestId);
+      } else if (outcome.thrown !== undefined || outcome.response === undefined) {
+        const failedIso = new Date(this.nowFn()).toISOString();
+        const message =
+          outcome.thrown instanceof Error
+            ? outcome.thrown.message
+            : outcome.thrown !== undefined
+              ? String(outcome.thrown)
+              : 'HANDLER_NO_RESPONSE';
+        this.db
+          .prepare(
+            `UPDATE broker_requests
+             SET status = 'FAILED',
+                 completed_at_utc = ?,
+                 responded_at_utc = ?,
+                 error_text = ?,
+                 evidence_id = ?
+             WHERE request_id = ?`,
+          )
+          .run(failedIso, failedIso, message, `ev-${crypto.randomUUID()}`, requestId);
+      } else {
+        const completedIso = new Date(this.nowFn()).toISOString();
+        const respondedIso = new Date(this.nowFn()).toISOString();
+        const resp = outcome.response;
+        const evidenceId = resp.evidenceId ?? `ev-${crypto.randomUUID()}`;
+        if (resp.ok) {
+          this.db
+            .prepare(
+              `UPDATE broker_requests
+               SET status = 'COMPLETED',
+                   completed_at_utc = ?,
+                   responded_at_utc = ?,
+                   result_json = ?,
+                   evidence_id = ?
+               WHERE request_id = ?`,
+            )
+            .run(completedIso, respondedIso, JSON.stringify(resp.result ?? null), evidenceId, requestId);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE broker_requests
+               SET status = 'FAILED',
+                   completed_at_utc = ?,
+                   responded_at_utc = ?,
+                   error_text = ?,
+                   evidence_id = ?
+               WHERE request_id = ?`,
+            )
+            .run(completedIso, respondedIso, resp.error ?? 'HANDLER_FAILED', evidenceId, requestId);
+        }
+      }
+    } catch (err) {
+      const failedIso = new Date(this.nowFn()).toISOString();
+      const message = err instanceof Error ? err.message : String(err);
+      this.db
+        .prepare(
+          `UPDATE broker_requests
+           SET status = 'FAILED',
+               completed_at_utc = ?,
+               responded_at_utc = ?,
+               error_text = ?,
+               evidence_id = ?
+           WHERE request_id = ?`,
+        )
+        .run(failedIso, failedIso, message, `ev-${crypto.randomUUID()}`, requestId);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+
+    const finalRow = this.db
+      .prepare('SELECT * FROM broker_requests WHERE request_id = ?')
+      .get(requestId) as unknown as BrokerRow;
+    return rowToRecord(finalRow);
+  }
+
+  async submitWorkRequest(
+    input: SubmitWorkRequestInput,
+  ): Promise<BrokerExecutionRecord | { ok: false; code: 'APP_OFFLINE'; error: string }> {
+    return this.dispatch(
+      'WORK_REQUEST',
+      input.workspaceId,
+      {
+        title: input.title,
+        description: input.description,
+        ...(input.payload ? { payload: input.payload } : {}),
+      },
+      input,
+    );
+  }
+
+  async applyAppCodeChange(
+    input: ApplyAppCodeChangeInput,
+  ): Promise<BrokerExecutionRecord | { ok: false; code: 'APP_OFFLINE'; error: string }> {
+    return this.dispatch(
+      'APP_CODE_CHANGE',
+      input.workspaceId,
+      {
+        summary: input.summary,
+        files: input.files,
+      },
+      input,
+    );
+  }
+
+  getExecutionStatus(
+    requestId: string,
+  ): BrokerExecutionRecord | { ok: false; code: 'NOT_FOUND'; requestId: string; error: string } {
+    if (this.closed) {
+      throw new Error('BROKER_CLOSED');
+    }
+    const row = this.db
+      .prepare('SELECT * FROM broker_requests WHERE request_id = ?')
+      .get(requestId) as unknown as BrokerRow | undefined;
+    if (!row) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        requestId,
+        error: `Execution request not found: ${requestId}`,
+      };
+    }
+    return rowToRecord(this.expireIfNeeded(row));
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+}

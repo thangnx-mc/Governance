@@ -7,6 +7,7 @@ import {
   updateDocFileTool,
 } from './doc-tools.ts';
 import { runValidationProfileTool } from './validation-tools.ts';
+import { ModeABroker } from './broker.ts';
 import {
   getEvidenceTool,
   inspectGitStateTool,
@@ -33,13 +34,18 @@ function toToolError(err: unknown) {
 export function createGovernanceMcpServer(options: {
   dataDir: string;
   host?: GovernanceCoreHost;
+  broker?: ModeABroker;
+  nowFn?: () => number;
 }): {
   server: McpServer;
   host: GovernanceCoreHost;
+  broker: ModeABroker;
   close: () => Promise<void>;
 } {
   const ownsHost = !options.host;
   const host = options.host ?? new GovernanceCoreHost(options.dataDir);
+  const ownsBroker = !options.broker;
+  const broker = options.broker ?? new ModeABroker({ dataDir: options.dataDir, nowFn: options.nowFn });
   const server = new McpServer({
     name: 'governance-mcp',
     version: '0.1.0',
@@ -251,11 +257,98 @@ export function createGovernanceMcpServer(options: {
     },
   );
 
+  server.tool(
+    'submit_work_request',
+    'Submit a Mode A work request to the Desktop App via the SQLite WAL broker (fail-closed APP_OFFLINE if Desktop App is offline).',
+    {
+      workspaceId: z.string().min(1),
+      title: z.string().min(1),
+      description: z.string().min(1),
+      payload: z.record(z.string(), z.unknown()).optional(),
+      idempotencyKey: z.string().min(1).optional(),
+      ttlMs: z.number().int().optional(),
+      correlationId: z.string().min(1).optional(),
+    },
+    async ({ workspaceId, title, description, payload, idempotencyKey, ttlMs, correlationId }) => {
+      try {
+        return toToolResult(
+          await broker.submitWorkRequest({
+            workspaceId,
+            title,
+            description,
+            payload,
+            idempotencyKey,
+            ttlMs,
+            correlationId,
+          }),
+        );
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'apply_app_code_change',
+    'Dispatch a Mode A code change request to the Desktop App via the SQLite WAL broker (fail-closed APP_OFFLINE if Desktop App is offline).',
+    {
+      workspaceId: z.string().min(1),
+      summary: z.string().min(1),
+      files: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            content: z.string().optional(),
+            patch: z.string().optional(),
+          }),
+        )
+        .min(1),
+      idempotencyKey: z.string().min(1).optional(),
+      ttlMs: z.number().int().optional(),
+      correlationId: z.string().min(1).optional(),
+    },
+    async ({ workspaceId, summary, files, idempotencyKey, ttlMs, correlationId }) => {
+      try {
+        return toToolResult(
+          await broker.applyAppCodeChange({
+            workspaceId,
+            summary,
+            files,
+            idempotencyKey,
+            ttlMs,
+            correlationId,
+          }),
+        );
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
+  server.tool(
+    'get_execution_status',
+    'Inspect Mode A broker execution status, stage timestamps, and evidenceId for a requestId.',
+    {
+      requestId: z.string().min(1),
+    },
+    async ({ requestId }) => {
+      try {
+        return toToolResult(broker.getExecutionStatus(requestId));
+      } catch (err) {
+        return toToolError(err);
+      }
+    },
+  );
+
   return {
     server,
     host,
+    broker,
     close: async () => {
       await server.close();
+      if (ownsBroker) {
+        broker.close();
+      }
       if (ownsHost) {
         host.shutdown();
       }
