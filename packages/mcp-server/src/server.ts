@@ -64,6 +64,13 @@ export function createGovernanceMcpServer(options: {
     'list_workspaces',
     'List Owner-approved workspaces registered for Direct MCP access.',
     {},
+    {
+      title: 'List Workspaces',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     async () => {
       try {
         return toToolResult(listWorkspacesTool(options.dataDir));
@@ -79,6 +86,13 @@ export function createGovernanceMcpServer(options: {
     {
       workspaceId: z.string().min(1),
       includeReadRoots: z.boolean().optional(),
+    },
+    {
+      title: 'List Project Docs',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
     async ({ workspaceId, includeReadRoots }) => {
       try {
@@ -97,6 +111,13 @@ export function createGovernanceMcpServer(options: {
     {
       workspaceId: z.string().min(1),
       filePath: z.string().min(1),
+    },
+    {
+      title: 'Read Project File',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
     async ({ workspaceId, filePath }) => {
       try {
@@ -117,6 +138,13 @@ export function createGovernanceMcpServer(options: {
       query: z.string().min(1),
       maxMatches: z.number().int().positive().max(200).optional(),
     },
+    {
+      title: 'Search Project Docs',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     async ({ workspaceId, query, maxMatches }) => {
       try {
         return toToolResult(
@@ -134,6 +162,13 @@ export function createGovernanceMcpServer(options: {
     {
       workspaceId: z.string().min(1),
     },
+    {
+      title: 'Inspect Git State',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     async ({ workspaceId }) => {
       try {
         return toToolResult(inspectGitStateTool({ dataDir: options.dataDir, workspaceId }));
@@ -148,6 +183,13 @@ export function createGovernanceMcpServer(options: {
     'Retrieve a persisted evidence record by evidenceId.',
     {
       evidenceId: z.string().min(1),
+    },
+    {
+      title: 'Get Evidence',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
     async ({ evidenceId }) => {
       try {
@@ -167,6 +209,13 @@ export function createGovernanceMcpServer(options: {
       content: z.string(),
       dryRun: z.boolean().optional(),
       idempotencyKey: z.string().min(1).optional(),
+    },
+    {
+      title: 'Create Doc File',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
     },
     async ({ workspaceId, filePath, content, dryRun, idempotencyKey }) => {
       try {
@@ -195,6 +244,13 @@ export function createGovernanceMcpServer(options: {
       content: z.string(),
       dryRun: z.boolean().optional(),
       idempotencyKey: z.string().min(1).optional(),
+    },
+    {
+      title: 'Update Doc File',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
     },
     async ({ workspaceId, filePath, content, dryRun, idempotencyKey }) => {
       try {
@@ -225,6 +281,13 @@ export function createGovernanceMcpServer(options: {
       dryRun: z.boolean().optional(),
       idempotencyKey: z.string().min(1).optional(),
     },
+    {
+      title: 'Patch Doc File',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     async ({ workspaceId, filePath, oldText, newText, dryRun, idempotencyKey }) => {
       try {
         return toToolResult(
@@ -250,6 +313,13 @@ export function createGovernanceMcpServer(options: {
     {
       profileId: z.string().min(1),
       correlationId: z.string().min(1).optional(),
+    },
+    {
+      title: 'Run Validation Profile',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
     },
     async ({ profileId, correlationId }) => {
       try {
@@ -277,6 +347,13 @@ export function createGovernanceMcpServer(options: {
       idempotencyKey: z.string().min(1).optional(),
       ttlMs: z.number().int().optional(),
       correlationId: z.string().min(1).optional(),
+    },
+    {
+      title: 'Submit Work Request',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
     },
     async ({ workspaceId, title, description, payload, idempotencyKey, ttlMs, correlationId }) => {
       try {
@@ -316,6 +393,13 @@ export function createGovernanceMcpServer(options: {
       ttlMs: z.number().int().optional(),
       correlationId: z.string().min(1).optional(),
     },
+    {
+      title: 'Apply App Code Change',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     async ({ workspaceId, summary, files, idempotencyKey, ttlMs, correlationId }) => {
       try {
         return toToolResult(
@@ -339,6 +423,13 @@ export function createGovernanceMcpServer(options: {
     'Inspect Mode A broker execution status, stage timestamps, and evidenceId for a requestId.',
     {
       requestId: z.string().min(1),
+    },
+    {
+      title: 'Get Execution Status',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
     async ({ requestId }) => {
       try {

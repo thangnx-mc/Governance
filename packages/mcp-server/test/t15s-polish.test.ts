@@ -203,3 +203,183 @@ test('T15S-3: Client registration evicts oldest unapproved client when full, but
     await srv.close();
   }
 });
+
+test('T15S-4: tools/list returns accurate MCP annotations for all 13 tools', async (t) => {
+  const dir = createIsolatedTestDir(t, 't15s-4-tool-annotations');
+  const dataDir = path.join(dir, 'data');
+
+  const srv = await createGovernanceHttpMcpServer({ dataDir });
+  try {
+    const reg = (await (await registerClient(srv.baseUrl, 'Annotations Client')).json()) as {
+      client_id: string;
+    };
+    const verifier = crypto.randomBytes(32).toString('base64url');
+    const pairing = createOAuthPairingCode({ dataDir }, TTY);
+
+    const authRes = await fetch(`${srv.baseUrl}/oauth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      redirect: 'manual',
+      body: new URLSearchParams({
+        client_id: reg.client_id,
+        redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+        code_challenge: computeS256Challenge(verifier),
+        code_challenge_method: 'S256',
+        scope: 'mcp:read',
+        resource: srv.baseUrl,
+        pairing_code: pairing.pairingCode,
+      }),
+    });
+    const code = new URL(authRes.headers.get('location') ?? '').searchParams.get('code') ?? '';
+    const tok = (await (
+      await fetch(`${srv.baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code,
+          client_id: reg.client_id,
+          redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+          code_verifier: verifier,
+          resource: srv.baseUrl,
+        }),
+      })
+    ).json()) as { access_token: string };
+
+    const listRes = await fetch(`${srv.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tok.access_token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    assert.equal(listRes.status, 200);
+    const listJson = (await listRes.json()) as {
+      result: {
+        tools: Array<{
+          name: string;
+          annotations?: {
+            title?: string;
+            readOnlyHint?: boolean;
+            destructiveHint?: boolean;
+            idempotentHint?: boolean;
+            openWorldHint?: boolean;
+          };
+        }>;
+      };
+    };
+
+    const byName = new Map(listJson.result.tools.map((tool) => [tool.name, tool.annotations]));
+    const expected: Record<
+      string,
+      {
+        title: string;
+        readOnlyHint: boolean;
+        destructiveHint: boolean;
+        idempotentHint: boolean;
+        openWorldHint: boolean;
+      }
+    > = {
+      list_workspaces: {
+        title: 'List Workspaces',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      list_project_docs: {
+        title: 'List Project Docs',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      read_project_file: {
+        title: 'Read Project File',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      search_project_docs: {
+        title: 'Search Project Docs',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inspect_git_state: {
+        title: 'Inspect Git State',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      get_evidence: {
+        title: 'Get Evidence',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      get_execution_status: {
+        title: 'Get Execution Status',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      create_doc_file: {
+        title: 'Create Doc File',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      update_doc_file: {
+        title: 'Update Doc File',
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      patch_doc_file: {
+        title: 'Patch Doc File',
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      run_validation_profile: {
+        title: 'Run Validation Profile',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      submit_work_request: {
+        title: 'Submit Work Request',
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      apply_app_code_change: {
+        title: 'Apply App Code Change',
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    };
+
+    assert.equal(listJson.result.tools.length, Object.keys(expected).length);
+    for (const [name, exp] of Object.entries(expected)) {
+      assert.deepEqual(byName.get(name), exp, `Annotation mismatch for ${name}`);
+    }
+  } finally {
+    await srv.close();
+  }
+});
