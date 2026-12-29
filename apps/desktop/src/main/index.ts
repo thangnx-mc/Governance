@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, ipcMain, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, utilityProcess, type UtilityProcess } from 'electron';
 import type { z } from 'zod';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import {
@@ -31,8 +31,36 @@ import {
   UpdateProjectPolicyRequestSchema,
   type AppStateResponse,
   type IpcErrorResponse,
+  type PendingApprovalSummary,
+  type PermissionMode,
   type PingCoreResponse,
+  type ProjectPolicyRecord,
+  type SessionRecord,
+  type SettingsSnapshot,
 } from '../shared/ipc-schema.ts';
+
+const MODE_RANK: Record<PermissionMode, number> = {
+  REVIEW: 0,
+  AUTO: 1,
+  TURBO: 2,
+};
+
+async function confirmNativeDialog(title: string, message: string, detail: string): Promise<boolean> {
+  const opts = {
+    type: 'warning' as const,
+    buttons: ['Confirm', 'Cancel'],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    title,
+    message,
+    detail,
+  };
+  const res = mainWindow && !mainWindow.isDestroyed()
+    ? await dialog.showMessageBox(mainWindow, opts)
+    : await dialog.showMessageBox(opts);
+  return res.response === 0;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -280,11 +308,54 @@ function registerIpcHandlers(): void {
       } satisfies IpcErrorResponse;
     }
   });
-  handleValidatedWorkerIpc(
-    IPC_CHANNELS.UPDATE_GLOBAL_SETTINGS,
-    UpdateGlobalSettingsRequestSchema,
-    'update-global-settings',
-  );
+  ipcMain.handle(IPC_CHANNELS.UPDATE_GLOBAL_SETTINGS, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Settings updates must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = UpdateGlobalSettingsRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      if (parsed.data.globalDefaultPermissionMode) {
+        const current = await callCoreWorker<SettingsSnapshot>('get-settings');
+        if (
+          MODE_RANK[parsed.data.globalDefaultPermissionMode] >
+          MODE_RANK[current.globalDefaultPermissionMode]
+        ) {
+          const confirmed = await confirmNativeDialog(
+            'Confirm Global Permission Loosening',
+            `Loosen Global Default permission mode from ${current.globalDefaultPermissionMode} to ${parsed.data.globalDefaultPermissionMode}?`,
+            `Current: ${current.globalDefaultPermissionMode}\nRequested: ${parsed.data.globalDefaultPermissionMode}`,
+          );
+          if (!confirmed) {
+            return {
+              ok: false,
+              code: 'OWNER_DIALOG_CANCELLED',
+              message: 'Owner cancelled native confirmation dialog',
+            } satisfies IpcErrorResponse;
+          }
+        }
+      }
+      return await callCoreWorker('update-global-settings', {
+        payload: parsed.data as Record<string, unknown>,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
   handleValidatedWorkerIpc(
     IPC_CHANNELS.SAVE_PROVIDER_SECRET,
     SaveProviderSecretRequestSchema,
@@ -295,21 +366,168 @@ function registerIpcHandlers(): void {
     GetProjectPolicyRequestSchema,
     'get-project-policy',
   );
-  handleValidatedWorkerIpc(
-    IPC_CHANNELS.UPDATE_PROJECT_POLICY,
-    UpdateProjectPolicyRequestSchema,
-    'update-project-policy',
-  );
-  handleValidatedWorkerIpc(
-    IPC_CHANNELS.SET_SESSION_PERMISSION_MODE,
-    SetSessionPermissionModeRequestSchema,
-    'set-session-permission-mode',
-  );
-  handleValidatedWorkerIpc(
-    IPC_CHANNELS.RESET_SESSION_PERMISSION_MODE,
-    ResetSessionPermissionModeRequestSchema,
-    'reset-session-permission-mode',
-  );
+  ipcMain.handle(IPC_CHANNELS.UPDATE_PROJECT_POLICY, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Policy updates must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = UpdateProjectPolicyRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      const currentRes = await callCoreWorker<{ ok: true; policy: ProjectPolicyRecord } | IpcErrorResponse>(
+        'get-project-policy',
+        { payload: { projectId: parsed.data.projectId } },
+      );
+      if (!currentRes.ok) {
+        return currentRes;
+      }
+      const prev = currentRes.policy;
+      const next = parsed.data;
+      const prevAllow = new Set(prev.allowRules);
+      const nextDeny = new Set(next.denyRules);
+      const nextAsk = new Set(next.askRules);
+      const modeLoosened = MODE_RANK[next.permissionMode] > MODE_RANK[prev.permissionMode];
+      const addedAllow = next.allowRules.some((r) => !prevAllow.has(r));
+      const removedDeny = prev.denyRules.some((r) => !nextDeny.has(r));
+      const removedAsk = prev.askRules.some((r) => !nextAsk.has(r));
+      if (modeLoosened || addedAllow || removedDeny || removedAsk) {
+        const confirmed = await confirmNativeDialog(
+          'Confirm Project Policy Loosening',
+          `Loosen security policy for project ${next.projectId}?`,
+          [
+            `Mode: ${prev.permissionMode} -> ${next.permissionMode}`,
+            `Allow rules: ${JSON.stringify(prev.allowRules)} -> ${JSON.stringify(next.allowRules)}`,
+            `Ask rules: ${JSON.stringify(prev.askRules)} -> ${JSON.stringify(next.askRules)}`,
+            `Deny rules: ${JSON.stringify(prev.denyRules)} -> ${JSON.stringify(next.denyRules)}`,
+          ].join('\n'),
+        );
+        if (!confirmed) {
+          return {
+            ok: false,
+            code: 'OWNER_DIALOG_CANCELLED',
+            message: 'Owner cancelled native confirmation dialog',
+          } satisfies IpcErrorResponse;
+        }
+      }
+      return await callCoreWorker('update-project-policy', {
+        payload: parsed.data as Record<string, unknown>,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  ipcMain.handle(IPC_CHANNELS.SET_SESSION_PERMISSION_MODE, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Session mode updates must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = SetSessionPermissionModeRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      const cur = await callCoreWorker<{ ok: true; session: SessionRecord | null }>('get-session-by-id', {
+        payload: { sessionId: parsed.data.sessionId },
+      });
+      if (
+        cur.session &&
+        MODE_RANK[parsed.data.permissionMode] > MODE_RANK[cur.session.permissionMode]
+      ) {
+        const confirmed = await confirmNativeDialog(
+          'Confirm Session Permission Loosening',
+          `Loosen session ${parsed.data.sessionId} permission mode from ${cur.session.permissionMode} to ${parsed.data.permissionMode}?`,
+          `Current: ${cur.session.permissionMode}\nRequested: ${parsed.data.permissionMode}`,
+        );
+        if (!confirmed) {
+          return {
+            ok: false,
+            code: 'OWNER_DIALOG_CANCELLED',
+            message: 'Owner cancelled native confirmation dialog',
+          } satisfies IpcErrorResponse;
+        }
+      }
+      return await callCoreWorker('set-session-permission-mode', {
+        payload: parsed.data as Record<string, unknown>,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  ipcMain.handle(IPC_CHANNELS.RESET_SESSION_PERMISSION_MODE, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Session mode reset must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = ResetSessionPermissionModeRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      const [cur, settings] = await Promise.all([
+        callCoreWorker<{ ok: true; session: SessionRecord | null }>('get-session-by-id', {
+          payload: { sessionId: parsed.data.sessionId },
+        }),
+        callCoreWorker<SettingsSnapshot>('get-settings'),
+      ]);
+      if (
+        cur.session &&
+        MODE_RANK[settings.globalDefaultPermissionMode] > MODE_RANK[cur.session.permissionMode]
+      ) {
+        const confirmed = await confirmNativeDialog(
+          'Confirm Session Permission Reset',
+          `Reset session ${parsed.data.sessionId} from ${cur.session.permissionMode} to Global Default (${settings.globalDefaultPermissionMode})?`,
+          `Current: ${cur.session.permissionMode}\nGlobal Default: ${settings.globalDefaultPermissionMode}`,
+        );
+        if (!confirmed) {
+          return {
+            ok: false,
+            code: 'OWNER_DIALOG_CANCELLED',
+            message: 'Owner cancelled native confirmation dialog',
+          } satisfies IpcErrorResponse;
+        }
+      }
+      return await callCoreWorker('reset-session-permission-mode', {
+        payload: parsed.data as Record<string, unknown>,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
   handleValidatedWorkerIpc(
     IPC_CHANNELS.GET_SESSION_MESSAGES,
     GetSessionMessagesRequestSchema,
@@ -384,6 +602,26 @@ function registerIpcHandlers(): void {
       } satisfies IpcErrorResponse;
     }
     try {
+      if (parsed.data.approved) {
+        const pendingRes = await callCoreWorker<{ ok: true; approval: PendingApprovalSummary | null }>(
+          'gateway-get-pending-approval',
+          { payload: { approvalId: parsed.data.approvalId } },
+        );
+        if (pendingRes.approval && pendingRes.approval.actionHash === parsed.data.actionHash) {
+          const confirmed = await confirmNativeDialog(
+            'Confirm Action Execution',
+            `Approve ${pendingRes.approval.kind} (${pendingRes.approval.summary})?`,
+            `Action Hash: ${pendingRes.approval.actionHash}\n${pendingRes.approval.detail}`,
+          );
+          if (!confirmed) {
+            return {
+              ok: false,
+              code: 'OWNER_DIALOG_CANCELLED',
+              message: 'Owner cancelled native confirmation dialog',
+            } satisfies IpcErrorResponse;
+          }
+        }
+      }
       return await callCoreWorker('gateway-decide-approval', {
         payload: parsed.data as Record<string, unknown>,
       });
@@ -400,8 +638,27 @@ function registerIpcHandlers(): void {
     GatewayActivateKillSwitchRequestSchema,
     'gateway-activate-kill-switch',
   );
-  ipcMain.handle(IPC_CHANNELS.GATEWAY_RESET_KILL_SWITCH, async () => {
+  ipcMain.handle(IPC_CHANNELS.GATEWAY_RESET_KILL_SWITCH, async (event) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Kill Switch reset must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
     try {
+      const confirmed = await confirmNativeDialog(
+        'Confirm Kill Switch Reset',
+        'Reset Kill Switch and re-enable Execution Gateway?',
+        'This will allow subsequent policy-evaluated actions to run again.',
+      );
+      if (!confirmed) {
+        return {
+          ok: false,
+          code: 'OWNER_DIALOG_CANCELLED',
+          message: 'Owner cancelled native confirmation dialog',
+        } satisfies IpcErrorResponse;
+      }
       return await callCoreWorker('gateway-reset-kill-switch');
     } catch (err) {
       return {

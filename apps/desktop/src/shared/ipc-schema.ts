@@ -186,7 +186,6 @@ export const GatewayWriteFileActionSchema = z
     sessionId: z.string().min(1).max(128),
     relativePath: z.string().min(1).max(1024),
     content: z.string().max(512 * 1024),
-    actor: z.enum(['USER', 'MODEL', 'EXECUTOR']).default('USER'),
   })
   .strict();
 
@@ -199,7 +198,6 @@ export const GatewayRunCommandActionSchema = z
     args: z.array(z.string().max(1024)).max(64).default([]),
     cwdRelative: z.string().max(1024).optional(),
     timeoutMs: z.number().int().min(100).max(120_000).optional(),
-    actor: z.enum(['USER', 'MODEL', 'EXECUTOR']).default('USER'),
   })
   .strict();
 
@@ -342,8 +340,9 @@ export interface PendingApprovalSummary {
   readonly kind: 'WRITE_FILE' | 'RUN_COMMAND';
   readonly projectId: string;
   readonly sessionId: string;
-  readonly actor: 'USER' | 'MODEL' | 'EXECUTOR';
+  readonly actor: 'RENDERER_IPC' | 'MODEL' | 'EXECUTOR' | 'USER';
   readonly summary: string;
+  readonly detail: string;
   readonly expiresAtUtc: string;
 }
 

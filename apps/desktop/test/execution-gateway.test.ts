@@ -43,6 +43,10 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
+  await currentApp.evaluate(({ dialog }) => {
+    dialog.showMessageBox = (async () => ({ response: 0, checkboxChecked: false })) as typeof dialog.showMessageBox;
+  });
+
   const page = await currentApp.firstWindow();
   await page.waitForSelector('[data-testid="project-branch-gw-proj"]', { timeout: 15_000 });
 
@@ -83,7 +87,6 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
         sessionId: sid,
         relativePath: 'forbidden.txt',
         content: 'should-never-exist',
-        actor: 'MODEL',
       }),
     { pid: projId, sid: sessionId },
   );
@@ -102,7 +105,6 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
         sessionId: sid,
         executable: exe,
         args: ['-e', 'console.log("dangerous-cmd")'],
-        actor: 'MODEL',
       }),
     { pid: projId, sid: sessionId, exe: process.execPath },
   );
@@ -118,7 +120,6 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
         sessionId: sid,
         executable: exe,
         args: ['-e', 'console.log("forged")'],
-        actor: 'MODEL',
         approved: true,
       } as unknown as Parameters<typeof window.governance.gatewayRequestAction>[0]),
     { pid: projId, sid: sessionId, exe: process.execPath },
@@ -135,7 +136,6 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
         sessionId: sid,
         executable: exe,
         args: ['-e', 'console.log("hello-approved")'],
-        actor: 'MODEL',
       }),
     { pid: projId, sid: sessionId, exe: process.execPath },
   );
@@ -198,7 +198,6 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
         sessionId: sid,
         executable: exe,
         args: ['-e', 'console.log("expire-me")'],
-        actor: 'MODEL',
       }),
     { pid: projId, sid: sessionId, exe: process.execPath },
   );
@@ -219,19 +218,32 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
   assert.equal(expiredApprove.ok, false);
   assert.equal(expiredApprove.code, 'APPROVAL_EXPIRED');
 
-  // 5. Kill Switch with a real running child process (allowlisted command)
-  const runningPromise = page.evaluate(
+  // 5. Kill Switch with a real running child process (approved node.exe long-running process)
+  const longAsk = await page.evaluate(
     ({ pid, sid, exe }) =>
       window.governance.gatewayRequestAction({
         kind: 'RUN_COMMAND',
         projectId: pid,
         sessionId: sid,
         executable: exe,
-        args: ['-e', '/* allowed-script */ setInterval(() => {}, 1000)'],
+        args: ['-e', 'setInterval(() => {}, 1000)'],
         timeoutMs: 30_000,
-        actor: 'EXECUTOR',
       }),
     { pid: projId, sid: sessionId, exe: process.execPath },
+  );
+  assert.equal(longAsk.code, 'APPROVAL_REQUIRED');
+  if (!('approvalId' in longAsk) || !longAsk.approvalId || !longAsk.actionHash) {
+    throw new Error('expected approvalId for long-running process');
+  }
+
+  const runningPromise = page.evaluate(
+    ({ approvalId, actionHash }) =>
+      window.governance.gatewayDecideApproval({
+        approvalId,
+        actionHash,
+        approved: true,
+      }),
+    { approvalId: longAsk.approvalId, actionHash: longAsk.actionHash },
   );
 
   // Poll Gateway status until real child PID is active
@@ -263,7 +275,6 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
         sessionId: sid,
         relativePath: 'after-kill.txt',
         content: 'blocked',
-        actor: 'USER',
       }),
     { pid: projId, sid: sessionId },
   );
@@ -281,7 +292,6 @@ test('T40: Execution Gateway enforces Turbo!=Deny, action-bound single-use expir
         sessionId: sid,
         relativePath: 'allowed.txt',
         content: 'hello-gateway',
-        actor: 'USER',
       }),
     { pid: projId, sid: sessionId },
   );

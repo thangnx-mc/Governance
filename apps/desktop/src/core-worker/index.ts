@@ -33,10 +33,12 @@ interface WorkerRequest {
     | 'get-project-diff'
     | 'gateway-request-action'
     | 'gateway-list-pending-approvals'
+    | 'gateway-get-pending-approval'
     | 'gateway-decide-approval'
     | 'gateway-activate-kill-switch'
     | 'gateway-reset-kill-switch'
-    | 'gateway-get-status';
+    | 'gateway-get-status'
+    | 'get-session-by-id';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -50,7 +52,9 @@ const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
 const chatRuntime = new ChatRuntime(desktopStore);
-const executionGateway = new ExecutionGateway(desktopStore);
+const executionGateway = new ExecutionGateway(desktopStore, {
+  onKillSwitchActivated: () => chatRuntime.stopAllTurns(),
+});
 
 if (
   process.env.GOVERNANCE_PROJECTS_ROOT &&
@@ -297,8 +301,12 @@ parentPort.on('message', (event) => {
     }
 
     if (msg.type === 'gateway-request-action') {
+      const payload = (msg.payload ?? {}) as Record<string, unknown>;
       void executionGateway
-        .requestAction(msg.payload as unknown as Parameters<ExecutionGateway['requestAction']>[0])
+        .requestAction({
+          ...(payload as unknown as Parameters<ExecutionGateway['requestAction']>[0]),
+          actor: 'RENDERER_IPC',
+        })
         .then((res) => parentPort.postMessage({ id: msg.id, ...res }))
         .catch((err) => {
           const message = err instanceof Error ? err.message : String(err);
@@ -313,6 +321,18 @@ parentPort.on('message', (event) => {
         ok: true,
         approvals: executionGateway.listPendingApprovals(),
       });
+      return;
+    }
+
+    if (msg.type === 'gateway-get-pending-approval') {
+      const approval = executionGateway.getPendingApproval(String(msg.payload?.approvalId ?? ''));
+      parentPort.postMessage({ id: msg.id, ok: true, approval });
+      return;
+    }
+
+    if (msg.type === 'get-session-by-id') {
+      const session = desktopStore.getSessionById(String(msg.payload?.sessionId ?? ''));
+      parentPort.postMessage({ id: msg.id, ok: true, session });
       return;
     }
 

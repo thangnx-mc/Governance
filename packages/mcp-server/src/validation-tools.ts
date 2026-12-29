@@ -1,21 +1,14 @@
-import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
-import { promisify } from 'node:util';
 import {
   runVerifiedDiskValidationProfileAsync,
   type GovernanceCoreHost,
 } from '@governance/core';
 import { loadVerifiedValidationManifest } from '@governance/owner-cli/loader';
-
-const execFileAsync = promisify(execFile);
+import { runSafeGitAsync } from './safe-git.ts';
 
 async function tryReadCommitShaAsync(cwd: string): Promise<string | null> {
   try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
-      cwd,
-      encoding: 'utf8',
-      windowsHide: true,
-    });
+    const stdout = await runSafeGitAsync(cwd, ['rev-parse', 'HEAD']);
     return stdout.trim();
   } catch {
     return null;

@@ -158,6 +158,18 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** Gateway
 - **Đạt khi:** `Turbo` không vượt được `Deny`; lệnh lạ cần duyệt
 
+### T40R · Khắc phục review T40 (Execution Gateway)
+- **Người làm:** Agent · **Yêu cầu:** PRD-016, PRD-022, PRD-033, PRD-035
+- **Việc:**
+  1. Bỏ so chuỗi con cho `allowRules`; khớp theo executable (đường dẫn tuyệt đối đã resolve) và từng token `args`; shell, trình thông dịch chạy mã (`cmd`, `powershell`, `pwsh`, `sh`, `bash`, `node`, `python`...) và `.bat`/`.cmd` luôn `ASK`; không tìm executable trong `cwd`/thư mục project.
+  2. `sessionId` phải tồn tại và thuộc đúng `projectId`, sai thì `DENY`.
+  3. Luật đường dẫn so trên đường dẫn đã chuẩn hoá (sau `resolveConfinedPath`, dùng `/`, không phân biệt hoa thường); lỗi confinement trả `DENY`, không ném exception.
+  4. Duyệt hành động, nới policy hoặc permission mode, và reset Kill Switch phải xác nhận bằng hộp thoại native do main process mở; hiển thị đủ lệnh hoặc diff nội dung sẽ ghi; `actor` do main/core gán, không nhận từ renderer.
+  5. Kill Switch huỷ mọi phê duyệt đang chờ và dừng cả chat turn đang chạy.
+  6. Mọi lệnh git trên project (`diff`, `status`; cả MCP) tắt external diff, textconv, fsmonitor, hooks và filter.
+- **Đầu ra:** Sửa `apps/desktop`, `packages/mcp-server`, `reports/T40.md`
+- **Đạt khi:** Từng mục có test TDD đỏ → xanh; bộ lệnh chuẩn đạt; dừng chờ review lại trước T41
+
 > **ĐIỂM REVIEW BẮT BUỘC:** Dừng sau T40 (Execution Gateway), trước T41 để Tech Lead review.
 
 ### T41 · Terminal và giám sát tiến trình

@@ -17,14 +17,21 @@ import type {
 } from '../shared/ipc-schema.ts';
 import type { DesktopStore } from './desktop-store.ts';
 
+export type GatewayActor = 'RENDERER_IPC' | 'MODEL' | 'EXECUTOR' | 'USER';
+export type GatewayInternalAction = GatewayRequestAction & { readonly actor: GatewayActor };
+
 interface PendingApprovalRecord {
   readonly approvalId: string;
   readonly actionHash: string;
-  readonly action: GatewayRequestAction;
+  readonly action: GatewayInternalAction;
+  readonly resolvedExecutable: string | null;
+  readonly confinedCwd: string | null;
   readonly summary: string;
+  readonly detail: string;
   readonly expiresAtMs: number;
   readonly expiresAtUtc: string;
   consumed: boolean;
+  cancelledByKillSwitch: boolean;
 }
 
 interface ActiveProcessEntry {
@@ -37,16 +44,245 @@ const DEFAULT_APPROVAL_TTL_MS = 60_000;
 const MAX_OUTPUT_BYTES = 128 * 1024;
 const SAFE_PATH_ENV = ['PATH', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP'];
 
-function matchesRule(target: string, rules: readonly string[]): string | null {
-  const lowerTarget = target.toLowerCase();
+const ALWAYS_ASK_EXTENSIONS = new Set([
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.psm1',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.wsf',
+  '.wsh',
+  '.sh',
+]);
+
+const ALWAYS_ASK_BASENAMES = new Set([
+  'cmd',
+  'powershell',
+  'pwsh',
+  'sh',
+  'bash',
+  'zsh',
+  'fish',
+  'dash',
+  'ash',
+  'wsl',
+  'node',
+  'deno',
+  'bun',
+  'python',
+  'python3',
+  'py',
+  'perl',
+  'ruby',
+  'php',
+  'lua',
+  'cscript',
+  'wscript',
+  'mshta',
+  'rundll32',
+  'regsvr32',
+  'certutil',
+  'bitsadmin',
+  'curl',
+  'wget',
+]);
+
+function normalizePathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isWithinDir(dirCanonical: string, targetCanonical: string): boolean {
+  const dirKey = normalizePathKey(dirCanonical);
+  const targetKey = normalizePathKey(targetCanonical);
+  if (targetKey === dirKey) return true;
+  const prefix = dirKey.endsWith(path.sep) ? dirKey : dirKey + path.sep;
+  return targetKey.startsWith(prefix);
+}
+
+function normalizeRelPathForRule(relPath: string): string {
+  return relPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '').toLowerCase();
+}
+
+function matchesNormalizedPathRule(normRelPath: string, rules: readonly string[]): string | null {
+  const baseName = normRelPath.split('/').pop() ?? normRelPath;
   for (const rawRule of rules) {
-    const r = rawRule.trim().toLowerCase();
-    if (!r) continue;
-    if (lowerTarget === r || lowerTarget.includes(r)) {
+    const normRule = normalizeRelPathForRule(rawRule.trim());
+    if (!normRule) continue;
+    if (normRelPath === normRule || normRelPath.startsWith(`${normRule}/`)) {
+      return rawRule;
+    }
+    if (!normRule.includes('/') && baseName === normRule) {
       return rawRule;
     }
   }
   return null;
+}
+
+function isAlwaysAskExecutable(resolvedExe: string): boolean {
+  const ext = path.extname(resolvedExe).toLowerCase();
+  if (ALWAYS_ASK_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  const baseNoExt = path.basename(resolvedExe, ext).toLowerCase();
+  return ALWAYS_ASK_BASENAMES.has(baseNoExt);
+}
+
+function resolveExecutableFromSystemPath(
+  executable: string,
+  projectRootCanonical: string,
+): { resolved: string | null; reason?: string; insideProjectRoot?: boolean } {
+  const trimmed = executable.trim();
+  if (!trimmed) {
+    return { resolved: null, reason: 'EMPTY_EXECUTABLE' };
+  }
+
+  // Reject relative paths (e.g. ./foo, dir/foo, ../foo): never resolve from cwd or project root.
+  if (!path.isAbsolute(trimmed) && (trimmed.includes('/') || trimmed.includes('\\') || trimmed.startsWith('.'))) {
+    return { resolved: null, reason: 'RELATIVE_EXECUTABLE_BLOCKED' };
+  }
+
+  if (path.isAbsolute(trimmed)) {
+    try {
+      const st = fs.lstatSync(trimmed);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return { resolved: null, reason: 'EXECUTABLE_NOT_REGULAR_FILE' };
+      }
+      const real = fs.realpathSync(trimmed);
+      const insideProjectRoot = isWithinDir(projectRootCanonical, real);
+      return { resolved: real, insideProjectRoot };
+    } catch {
+      return { resolved: null, reason: 'EXECUTABLE_NOT_FOUND' };
+    }
+  }
+
+  // Bare command name: search ONLY system PATH directories, explicitly skipping cwd/projectRoot.
+  const pathDirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  const pathExts =
+    process.platform === 'win32'
+      ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+      : [''];
+  const hasExt = path.extname(trimmed).length > 0;
+  const candidateNames = hasExt ? [trimmed] : pathExts.map((ext) => `${trimmed}${ext}`);
+
+  for (const dir of pathDirs) {
+    if (dir === '.' || dir === '..') continue;
+    let realDir: string;
+    try {
+      realDir = fs.realpathSync(dir);
+    } catch {
+      continue;
+    }
+    if (isWithinDir(projectRootCanonical, realDir)) {
+      continue;
+    }
+    for (const name of candidateNames) {
+      const full = path.join(realDir, name);
+      try {
+        const st = fs.lstatSync(full);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        const realExe = fs.realpathSync(full);
+        if (isWithinDir(projectRootCanonical, realExe)) continue;
+        return { resolved: realExe, insideProjectRoot: false };
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  return { resolved: null, reason: 'EXECUTABLE_NOT_FOUND' };
+}
+
+function parseAllowRuleTokens(rawRule: string): string[] | null {
+  const trimmed = rawRule.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed) && parsed.length > 0 && parsed.every((x) => typeof x === 'string')) {
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return trimmed.split(/\s+/).filter(Boolean);
+}
+
+function matchesCommandAllowRule(
+  resolvedExe: string,
+  args: readonly string[],
+  allowRules: readonly string[],
+  projectRootCanonical: string,
+): boolean {
+  if (isAlwaysAskExecutable(resolvedExe)) {
+    return false;
+  }
+  const exeKey = normalizePathKey(resolvedExe);
+
+  for (const rawRule of allowRules) {
+    const tokens = parseAllowRuleTokens(rawRule);
+    if (!tokens || tokens.length === 0) continue;
+    const ruleExeRes = resolveExecutableFromSystemPath(tokens[0]!, projectRootCanonical);
+    if (!ruleExeRes.resolved || ruleExeRes.insideProjectRoot || isAlwaysAskExecutable(ruleExeRes.resolved)) {
+      continue;
+    }
+    if (normalizePathKey(ruleExeRes.resolved) !== exeKey) {
+      continue;
+    }
+    const ruleArgs = tokens.slice(1);
+    if (ruleArgs.length !== args.length) {
+      continue;
+    }
+    if (ruleArgs.every((tok, idx) => tok === args[idx])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesCommandDenyRule(
+  resolvedExe: string | null,
+  rawExecutable: string,
+  args: readonly string[],
+  denyRules: readonly string[],
+): string | null {
+  const exeBase = (resolvedExe ? path.basename(resolvedExe) : path.basename(rawExecutable)).toLowerCase();
+  const exeFull = (resolvedExe ?? rawExecutable).toLowerCase();
+  for (const rawRule of denyRules) {
+    const tokens = parseAllowRuleTokens(rawRule);
+    if (!tokens || tokens.length === 0) continue;
+    const ruleExe = tokens[0]!.toLowerCase();
+    if (exeFull === ruleExe || exeBase === ruleExe) {
+      if (tokens.length === 1) return rawRule;
+      const ruleArgs = tokens.slice(1);
+      if (ruleArgs.length === args.length && ruleArgs.every((t, i) => t === args[i])) {
+        return rawRule;
+      }
+    }
+    // Also match exact arg token if deny rule is a single token (e.g. 'dangerous-cmd')
+    if (tokens.length === 1 && args.some((a) => a.toLowerCase().includes(ruleExe))) {
+      return rawRule;
+    }
+  }
+  return null;
+}
+
+function buildLineDiff(oldText: string, newText: string): string {
+  const oldLines = oldText === '' ? [] : oldText.split(/\r?\n/);
+  const newLines = newText === '' ? [] : newText.split(/\r?\n/);
+  const out: string[] = [];
+  for (const line of oldLines) {
+    out.push(`-${line}`);
+  }
+  for (const line of newLines) {
+    out.push(`+${line}`);
+  }
+  return out.join('\n');
 }
 
 function isPidAlive(pid: number): boolean {
@@ -66,7 +302,7 @@ function killProcessTreeWindows(pid: number, child: ChildProcess): void {
         stdio: 'ignore',
       });
     } catch {
-      // Fallback below if already exiting or taskkill fails
+      // Fallback below
     }
   }
   if (isPidAlive(pid)) {
@@ -79,10 +315,7 @@ function killProcessTreeWindows(pid: number, child: ChildProcess): void {
 }
 
 /**
- * Single Execution Gateway choke point for desktop file writes and command executions (T40).
- * - Enforces Kill Switch (terminates active process trees + blocks subsequent actions fail-closed).
- * - Enforces independent per-project policies + per-session permission modes (`Turbo` NEVER bypasses `Deny`; unknown commands always require approval).
- * - Requires non-forgeable, single-use, expiring, action-hash-bound Owner approval for `ASK` actions.
+ * Single Execution Gateway choke point for desktop file writes and command executions (T40/T40R).
  */
 export class ExecutionGateway {
   readonly #store: DesktopStore;
@@ -90,11 +323,13 @@ export class ExecutionGateway {
   readonly #redactor = new SecretRedactor();
   readonly #pendingApprovals = new Map<string, PendingApprovalRecord>();
   readonly #activeProcesses = new Map<string, ActiveProcessEntry>();
+  readonly #onKillSwitchActivated?: () => string[];
   #killSwitchActive = false;
 
-  constructor(store: DesktopStore) {
+  constructor(store: DesktopStore, options?: { onKillSwitchActivated?: () => string[] }) {
     this.#store = store;
     this.#audit = new AuditAndEvidenceStore(store.dataDir, this.#redactor);
+    this.#onKillSwitchActivated = options?.onKillSwitchActivated;
   }
 
   getStatus(): GatewayStatusResponse {
@@ -132,10 +367,29 @@ export class ExecutionGateway {
         sessionId: p.action.sessionId,
         actor: p.action.actor,
         summary: p.summary,
+        detail: p.detail,
         expiresAtUtc: p.expiresAtUtc,
       });
     }
     return list;
+  }
+
+  getPendingApproval(approvalId: string): PendingApprovalSummary | null {
+    const p = this.#pendingApprovals.get(approvalId);
+    if (!p || p.consumed || p.expiresAtMs < Date.now()) {
+      return null;
+    }
+    return {
+      approvalId: p.approvalId,
+      actionHash: p.actionHash,
+      kind: p.action.kind,
+      projectId: p.action.projectId,
+      sessionId: p.action.sessionId,
+      actor: p.action.actor,
+      summary: p.summary,
+      detail: p.detail,
+      expiresAtUtc: p.expiresAtUtc,
+    };
   }
 
   activateKillSwitch(reason: string): GatewayStatusResponse {
@@ -148,6 +402,17 @@ export class ExecutionGateway {
       this.#activeProcesses.delete(execId);
     }
 
+    let cancelledApprovals = 0;
+    for (const pending of this.#pendingApprovals.values()) {
+      if (!pending.consumed) {
+        pending.consumed = true;
+        pending.cancelledByKillSwitch = true;
+        cancelledApprovals++;
+      }
+    }
+
+    const stoppedChatSessions = this.#onKillSwitchActivated ? this.#onKillSwitchActivated() : [];
+
     this.#audit.appendAudit({
       correlationId: `kill_${crypto.randomUUID()}`,
       actor: 'OWNER',
@@ -155,7 +420,12 @@ export class ExecutionGateway {
       eventType: 'COMMAND_CANCELLED',
       decision: 'DENY',
       outcome: 'KILL_SWITCH_ACTIVATED',
-      details: { reason: this.#redactor.redactString(reason), killedPids },
+      details: {
+        reason: this.#redactor.redactString(reason),
+        killedPids,
+        cancelledApprovals,
+        stoppedChatSessions,
+      },
     });
 
     return this.getStatus();
@@ -174,7 +444,7 @@ export class ExecutionGateway {
     return this.getStatus();
   }
 
-  #computeActionHash(action: GatewayRequestAction): string {
+  #computeActionHash(action: GatewayInternalAction): string {
     const canonical =
       action.kind === 'WRITE_FILE'
         ? {
@@ -198,93 +468,218 @@ export class ExecutionGateway {
     return crypto.createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
   }
 
-  #summarizeAction(action: GatewayRequestAction): string {
-    if (action.kind === 'WRITE_FILE') {
-      return this.#redactor.redactString(
-        `WRITE_FILE ${action.relativePath} (${Buffer.byteLength(action.content, 'utf8')} bytes)`,
-      );
-    }
-    return this.#redactor.redactString(
-      `RUN_COMMAND ${action.executable} ${(action.args ?? []).join(' ')}`.trim(),
-    );
-  }
-
-  #evaluatePolicy(action: GatewayRequestAction): {
+  #evaluateAndPrepare(action: GatewayInternalAction): {
     decision: 'ALLOW' | 'ASK' | 'DENY';
     code: string;
     reason: string;
+    resolvedExecutable: string | null;
+    confinedCwd: string | null;
+    summary: string;
+    detail: string;
   } {
+    const fallbackSummary =
+      action.kind === 'WRITE_FILE'
+        ? this.#redactor.redactString(`WRITE_FILE ${action.relativePath}`)
+        : this.#redactor.redactString(`RUN_COMMAND ${action.executable}`);
+
     if (this.#killSwitchActive) {
       return {
         decision: 'DENY',
         code: 'KILL_SWITCH_ACTIVE',
         reason: 'Execution blocked: Kill Switch is active',
+        resolvedExecutable: null,
+        confinedCwd: null,
+        summary: fallbackSummary,
+        detail: fallbackSummary,
       };
     }
 
     const project = this.#store.getProjectById(action.projectId);
     if (!project) {
-      return { decision: 'DENY', code: 'PROJECT_NOT_FOUND', reason: `Project not found: ${action.projectId}` };
+      return {
+        decision: 'DENY',
+        code: 'PROJECT_NOT_FOUND',
+        reason: `Project not found: ${action.projectId}`,
+        resolvedExecutable: null,
+        confinedCwd: null,
+        summary: fallbackSummary,
+        detail: fallbackSummary,
+      };
     }
 
-    const policy = this.#store.getProjectPolicy(action.projectId);
+    // Item 2: sessionId must exist and belong to projectId
     const session = this.#store.getSessionById(action.sessionId);
-    const effectiveMode = session ? session.permissionMode : policy.permissionMode;
+    if (!session) {
+      return {
+        decision: 'DENY',
+        code: 'SESSION_NOT_FOUND',
+        reason: `Session not found: ${action.sessionId}`,
+        resolvedExecutable: null,
+        confinedCwd: null,
+        summary: fallbackSummary,
+        detail: fallbackSummary,
+      };
+    }
+    if (session.projectId !== action.projectId) {
+      return {
+        decision: 'DENY',
+        code: 'SESSION_PROJECT_MISMATCH',
+        reason: `Session ${action.sessionId} does not belong to project ${action.projectId}`,
+        resolvedExecutable: null,
+        confinedCwd: null,
+        summary: fallbackSummary,
+        detail: fallbackSummary,
+      };
+    }
 
-    const targetString =
-      action.kind === 'WRITE_FILE'
-        ? action.relativePath
-        : `${action.executable} ${(action.args ?? []).join(' ')}`.trim();
+    const canonicalRoot = fs.realpathSync(project.canonicalPath);
+    const policy = this.#store.getProjectPolicy(action.projectId);
+    const effectiveMode = session.permissionMode;
 
-    // Deny rules are absolute and can NEVER be bypassed even in TURBO mode.
-    const matchedDeny = matchesRule(targetString, policy.denyRules);
+    if (action.kind === 'WRITE_FILE') {
+      // Item 3: confine path safely; confinement errors return DENY instead of throwing
+      let confinedTarget: string;
+      try {
+        confinedTarget = resolveConfinedPath(action.relativePath, {
+          canonicalRootPath: canonicalRoot,
+          mustExist: false,
+        });
+      } catch (err) {
+        return {
+          decision: 'DENY',
+          code: 'PATH_CONFINEMENT_DENIED',
+          reason: err instanceof Error ? err.message : String(err),
+          resolvedExecutable: null,
+          confinedCwd: null,
+          summary: fallbackSummary,
+          detail: fallbackSummary,
+        };
+      }
+
+      const relForward = path.relative(canonicalRoot, confinedTarget).replace(/\\/g, '/');
+      const normRel = normalizeRelPathForRule(relForward);
+      const existingContent = fs.existsSync(confinedTarget)
+        ? fs.readFileSync(confinedTarget, 'utf8')
+        : '';
+      const diffText = this.#redactor.redactString(buildLineDiff(existingContent, action.content));
+      const summary = this.#redactor.redactString(
+        `WRITE_FILE ${relForward} (${Buffer.byteLength(action.content, 'utf8')} bytes)`,
+      );
+      const detail = `Target: ${relForward}\nDiff:\n${diffText}`;
+
+      const matchedDeny = matchesNormalizedPathRule(normRel, policy.denyRules);
+      if (matchedDeny) {
+        return {
+          decision: 'DENY',
+          code: 'DENIED_BY_POLICY',
+          reason: `Blocked by immutable project deny rule: ${matchedDeny}`,
+          resolvedExecutable: null,
+          confinedCwd: null,
+          summary,
+          detail,
+        };
+      }
+
+      const matchedAsk = matchesNormalizedPathRule(normRel, policy.askRules);
+      if (matchedAsk || effectiveMode === 'REVIEW') {
+        return {
+          decision: 'ASK',
+          code: 'APPROVAL_REQUIRED',
+          reason: matchedAsk
+            ? `Project ask rule requires Owner approval: ${matchedAsk}`
+            : 'REVIEW mode requires Owner approval before writing files',
+          resolvedExecutable: null,
+          confinedCwd: null,
+          summary,
+          detail,
+        };
+      }
+
+      return {
+        decision: 'ALLOW',
+        code: 'ALLOWED_BY_POLICY',
+        reason: `Workspace file write allowed in ${effectiveMode} mode`,
+        resolvedExecutable: null,
+        confinedCwd: null,
+        summary,
+        detail,
+      };
+    }
+
+    // RUN_COMMAND
+    let confinedCwd = canonicalRoot;
+    if (action.cwdRelative && action.cwdRelative.trim().length > 0) {
+      try {
+        confinedCwd = resolveConfinedPath(action.cwdRelative, {
+          canonicalRootPath: canonicalRoot,
+          mustExist: true,
+        });
+      } catch (err) {
+        return {
+          decision: 'DENY',
+          code: 'PATH_CONFINEMENT_DENIED',
+          reason: err instanceof Error ? err.message : String(err),
+          resolvedExecutable: null,
+          confinedCwd: null,
+          summary: fallbackSummary,
+          detail: fallbackSummary,
+        };
+      }
+    }
+
+    const args = action.args ?? [];
+    const exeRes = resolveExecutableFromSystemPath(action.executable, canonicalRoot);
+    const resolvedExe = exeRes.resolved;
+    const summary = this.#redactor.redactString(
+      `RUN_COMMAND ${resolvedExe ?? action.executable} ${args.join(' ')}`.trim(),
+    );
+    const detail = this.#redactor.redactString(
+      `Executable: ${resolvedExe ?? action.executable}\nArgs: ${JSON.stringify(args)}\nCwd: ${confinedCwd}`,
+    );
+
+    if (!resolvedExe) {
+      return {
+        decision: 'DENY',
+        code: exeRes.reason ?? 'EXECUTABLE_BLOCKED',
+        reason: `Executable rejected (${exeRes.reason ?? 'UNRESOLVED'}): ${action.executable}`,
+        resolvedExecutable: null,
+        confinedCwd,
+        summary,
+        detail,
+      };
+    }
+
+    const matchedDeny = matchesCommandDenyRule(resolvedExe, action.executable, args, policy.denyRules);
     if (matchedDeny) {
       return {
         decision: 'DENY',
         code: 'DENIED_BY_POLICY',
         reason: `Blocked by immutable project deny rule: ${matchedDeny}`,
+        resolvedExecutable: resolvedExe,
+        confinedCwd,
+        summary,
+        detail,
       };
     }
 
-    const matchedAsk = matchesRule(targetString, policy.askRules);
-    if (matchedAsk) {
+    if (
+      exeRes.insideProjectRoot ||
+      isAlwaysAskExecutable(resolvedExe) ||
+      !matchesCommandAllowRule(resolvedExe, args, policy.allowRules, canonicalRoot) ||
+      effectiveMode === 'REVIEW'
+    ) {
       return {
         decision: 'ASK',
         code: 'APPROVAL_REQUIRED',
-        reason: `Project ask rule requires Owner approval: ${matchedAsk}`,
-      };
-    }
-
-    if (action.kind === 'WRITE_FILE') {
-      if (effectiveMode === 'REVIEW') {
-        return {
-          decision: 'ASK',
-          code: 'APPROVAL_REQUIRED',
-          reason: 'REVIEW mode requires Owner approval before writing files',
-        };
-      }
-      return {
-        decision: 'ALLOW',
-        code: 'ALLOWED_BY_POLICY',
-        reason: `Workspace file write allowed in ${effectiveMode} mode`,
-      };
-    }
-
-    // RUN_COMMAND: unknown commands ALWAYS require approval (even in TURBO mode).
-    const isAllowlisted = matchesRule(targetString, policy.allowRules) !== null;
-    if (!isAllowlisted) {
-      return {
-        decision: 'ASK',
-        code: 'APPROVAL_REQUIRED',
-        reason: 'Unknown command is not in project allowRules and requires Owner approval',
-      };
-    }
-
-    if (effectiveMode === 'REVIEW') {
-      return {
-        decision: 'ASK',
-        code: 'APPROVAL_REQUIRED',
-        reason: 'REVIEW mode requires Owner approval before executing commands',
+        reason: isAlwaysAskExecutable(resolvedExe)
+          ? 'Shells, script interpreters, and .bat/.cmd files always require Owner approval'
+          : exeRes.insideProjectRoot
+            ? 'Project-local executables always require Owner approval'
+            : 'Command does not exactly match an approved allowRule (executable + args)',
+        resolvedExecutable: resolvedExe,
+        confinedCwd,
+        summary,
+        detail,
       };
     }
 
@@ -292,12 +687,16 @@ export class ExecutionGateway {
       decision: 'ALLOW',
       code: 'ALLOWED_BY_POLICY',
       reason: `Allowlisted command permitted in ${effectiveMode} mode`,
+      resolvedExecutable: resolvedExe,
+      confinedCwd,
+      summary,
+      detail,
     };
   }
 
-  async requestAction(action: GatewayRequestAction): Promise<GatewayExecutionResponse> {
+  async requestAction(action: GatewayInternalAction): Promise<GatewayExecutionResponse> {
     const correlationId = `gw_${crypto.randomUUID()}`;
-    const evalRes = this.#evaluatePolicy(action);
+    const evalRes = this.#evaluateAndPrepare(action);
 
     this.#audit.appendAudit({
       correlationId,
@@ -310,7 +709,7 @@ export class ExecutionGateway {
         kind: action.kind,
         projectId: action.projectId,
         sessionId: action.sessionId,
-        summary: this.#summarizeAction(action),
+        summary: evalRes.summary,
       },
     });
 
@@ -330,16 +729,19 @@ export class ExecutionGateway {
       const actionHash = this.#computeActionHash(action);
       const expiresAtMs = Date.now() + ttlMs;
       const expiresAtUtc = new Date(expiresAtMs).toISOString();
-      const summary = this.#summarizeAction(action);
 
       this.#pendingApprovals.set(approvalId, {
         approvalId,
         actionHash,
         action,
-        summary,
+        resolvedExecutable: evalRes.resolvedExecutable,
+        confinedCwd: evalRes.confinedCwd,
+        summary: evalRes.summary,
+        detail: evalRes.detail,
         expiresAtMs,
         expiresAtUtc,
         consumed: false,
+        cancelledByKillSwitch: false,
       });
 
       this.#audit.appendAudit({
@@ -349,7 +751,7 @@ export class ExecutionGateway {
         eventType: 'OWNER_APPROVAL_REQUESTED',
         decision: 'ASK',
         outcome: 'APPROVAL_REQUIRED',
-        details: { approvalId, actionHash, expiresAtUtc, summary },
+        details: { approvalId, actionHash, expiresAtUtc, summary: evalRes.summary },
       });
 
       return {
@@ -360,11 +762,11 @@ export class ExecutionGateway {
         approvalId,
         actionHash,
         expiresAtUtc,
-        summary,
+        summary: evalRes.summary,
       };
     }
 
-    return this.#executeAction(action, correlationId);
+    return this.#executeAction(action, evalRes.resolvedExecutable, evalRes.confinedCwd, correlationId);
   }
 
   async decideApproval(input: {
@@ -389,6 +791,15 @@ export class ExecutionGateway {
         decision: 'DENY',
         code: 'APPROVAL_NOT_FOUND',
         message: `Approval request not found: ${input.approvalId}`,
+      };
+    }
+
+    if (pending.cancelledByKillSwitch) {
+      return {
+        ok: false,
+        decision: 'DENY',
+        code: 'APPROVAL_CANCELLED_BY_KILL_SWITCH',
+        message: `Approval request was cancelled by Kill Switch: ${input.approvalId}`,
       };
     }
 
@@ -422,7 +833,6 @@ export class ExecutionGateway {
       };
     }
 
-    // Consume atomically BEFORE executing (single-use guarantee)
     pending.consumed = true;
 
     if (!input.approved) {
@@ -443,8 +853,7 @@ export class ExecutionGateway {
       };
     }
 
-    // Re-check deny rules in case policy changed while waiting for approval
-    const recheck = this.#evaluatePolicy(pending.action);
+    const recheck = this.#evaluateAndPrepare(pending.action);
     if (recheck.decision === 'DENY') {
       return {
         ok: false,
@@ -464,11 +873,18 @@ export class ExecutionGateway {
       details: { approvalId: input.approvalId, actionHash: input.actionHash },
     });
 
-    return this.#executeAction(pending.action, correlationId);
+    return this.#executeAction(
+      pending.action,
+      recheck.resolvedExecutable,
+      recheck.confinedCwd,
+      correlationId,
+    );
   }
 
   async #executeAction(
-    action: GatewayRequestAction,
+    action: GatewayInternalAction,
+    resolvedExecutable: string | null,
+    confinedCwd: string | null,
     correlationId: string,
   ): Promise<GatewayExecutionResponse> {
     if (this.#killSwitchActive) {
@@ -492,10 +908,20 @@ export class ExecutionGateway {
     const canonicalRoot = fs.realpathSync(project.canonicalPath);
 
     if (action.kind === 'WRITE_FILE') {
-      const confined = resolveConfinedPath(action.relativePath, {
-        canonicalRootPath: canonicalRoot,
-        mustExist: false,
-      });
+      let confined: string;
+      try {
+        confined = resolveConfinedPath(action.relativePath, {
+          canonicalRootPath: canonicalRoot,
+          mustExist: false,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          decision: 'DENY',
+          code: 'PATH_CONFINEMENT_DENIED',
+          message: err instanceof Error ? err.message : String(err),
+        };
+      }
       writeFileAtomic(confined, action.content);
       const rel = path.relative(canonicalRoot, confined).replace(/\\/g, '/');
       this.#audit.appendAudit({
@@ -516,16 +942,23 @@ export class ExecutionGateway {
       };
     }
 
-    // RUN_COMMAND
-    const cwd = action.cwdRelative?.trim()
-      ? resolveConfinedPath(action.cwdRelative, { canonicalRootPath: canonicalRoot, mustExist: true })
-      : canonicalRoot;
+    const cwd = confinedCwd ?? canonicalRoot;
+    const exeToSpawn = resolvedExecutable;
+    if (!exeToSpawn) {
+      return {
+        ok: false,
+        decision: 'DENY',
+        code: 'EXECUTABLE_BLOCKED',
+        message: `Executable not resolved: ${action.executable}`,
+      };
+    }
+
     const timeoutMs = action.timeoutMs ?? 30_000;
     const sanitizedEnv = buildSanitizedChildEnv(SAFE_PATH_ENV);
 
     const execId = `exec_${crypto.randomUUID()}`;
     return new Promise<GatewayExecutionResponse>((resolve) => {
-      const child = spawn(action.executable, action.args ?? [], {
+      const child = spawn(exeToSpawn, action.args ?? [], {
         cwd,
         env: sanitizedEnv,
         shell: false,
@@ -547,7 +980,7 @@ export class ExecutionGateway {
         eventType: 'COMMAND_STARTED',
         decision: 'ALLOW',
         outcome: 'COMMAND_STARTED',
-        details: { execId, pid, executable: action.executable },
+        details: { execId, pid, executable: exeToSpawn },
       });
 
       const outChunks: Buffer[] = [];

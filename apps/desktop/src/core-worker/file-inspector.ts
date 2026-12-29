@@ -1,8 +1,8 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveConfinedPath, SecretRedactor } from '@governance/core';
 import type { ProjectFileEntry } from '../shared/ipc-schema.ts';
+import { runSafeGitSync } from './safe-git.ts';
 
 const MAX_READ_BYTES = 128 * 1024;
 const redactor = new SecretRedactor();
@@ -123,11 +123,8 @@ export function getProjectDiff(
     if (confinedRel) {
       args.push('--', confinedRel);
     }
-    const stdout = execFileSync('git', args, {
-      cwd: canonicalRoot,
-      encoding: 'utf8',
+    const stdout = runSafeGitSync(canonicalRoot, args, {
       maxBuffer: 512 * 1024,
-      windowsHide: true,
     });
     return {
       ok: true,

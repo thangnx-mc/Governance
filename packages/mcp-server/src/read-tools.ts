@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -11,6 +10,7 @@ import {
   loadVerifiedWorkspaceApproval,
   type WorkspaceApprovalPayload,
 } from '@governance/owner-cli/loader';
+import { runSafeGitSync } from './safe-git.ts';
 
 export const MAX_READ_BYTES = 128 * 1024;
 const MAX_SEARCH_FILE_BYTES = 128 * 1024;
@@ -225,8 +225,7 @@ export function inspectGitStateTool(params: {
 } {
   const ws = loadVerifiedWorkspaceApproval(params.dataDir, params.workspaceId);
   const cwd = fs.realpathSync.native(ws.canonicalRootPath);
-  const runGit = (args: string[]) =>
-    execFileSync('git', args, { cwd, encoding: 'utf8', windowsHide: true }).trim();
+  const runGit = (args: string[]) => runSafeGitSync(cwd, args).trim();
 
   const branch = runGit(['branch', '--show-current']);
   const headSha = runGit(['rev-parse', 'HEAD']);

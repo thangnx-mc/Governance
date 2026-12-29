@@ -34,6 +34,10 @@ test('T32: Global Default AUTO, per-chat override isolation, independent per-pro
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
+  await currentApp.evaluate(({ dialog }) => {
+    dialog.showMessageBox = (async () => ({ response: 0, checkboxChecked: false })) as typeof dialog.showMessageBox;
+  });
+
   const page = await currentApp.firstWindow();
   await page.waitForSelector('[data-testid="project-branch-proj-a"]', { timeout: 15_000 });
   await page.waitForSelector('[data-testid="project-branch-proj-b"]', { timeout: 15_000 });

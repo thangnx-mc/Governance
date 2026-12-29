@@ -252,4 +252,13 @@ export class ChatRuntime {
     active.controller.abort();
     return { stopped: true, messageId: active.messageId };
   }
+
+  stopAllTurns(): string[] {
+    const stoppedSessions: string[] = [];
+    for (const [sessionId, active] of this.#activeTurns.entries()) {
+      active.controller.abort();
+      stoppedSessions.push(sessionId);
+    }
+    return stoppedSessions;
+  }
 }
