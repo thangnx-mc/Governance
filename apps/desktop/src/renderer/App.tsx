@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
   AppStateResponse,
+  PermissionMode,
   PingCoreResponse,
+  ProjectPolicyRecord,
   ProjectRecord,
   SessionRecord,
+  SettingsSnapshot,
 } from '../shared/ipc-schema.ts';
 
 export function App() {
@@ -12,6 +15,15 @@ export function App() {
   const [projects, setProjects] = useState<readonly ProjectRecord[]>([]);
   const [sessions, setSessions] = useState<readonly SessionRecord[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [secretProviderId, setSecretProviderId] = useState('openai-compatible');
+  const [secretInput, setSecretInput] = useState('');
+  const [secretStatusMsg, setSecretStatusMsg] = useState<string | null>(null);
+  const [policyProjectId, setPolicyProjectId] = useState<string>('');
+  const [projectPolicy, setProjectPolicy] = useState<ProjectPolicyRecord | null>(null);
+  const [denyRulesInput, setDenyRulesInput] = useState('');
+  const [allowRulesInput, setAllowRulesInput] = useState('');
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -19,8 +31,20 @@ export function App() {
     if (tree.ok) {
       setProjects(tree.projects);
       setSessions(tree.sessions);
+      if (!policyProjectId && tree.projects.length > 0) {
+        setPolicyProjectId(tree.projects[0]!.projectId);
+      }
     } else {
       setError(`${tree.code}: ${tree.message}`);
+    }
+  }, [policyProjectId]);
+
+  const refreshSettings = useCallback(async () => {
+    const s = await window.governance.getSettings();
+    if (s.ok) {
+      setSettings(s);
+    } else {
+      setError(`${s.code}: ${s.message}`);
     }
   }, []);
 
@@ -28,9 +52,12 @@ export function App() {
     let active = true;
     async function boot() {
       try {
-        const state = await window.governance.getAppState();
-        const ping = await window.governance.pingCore({ nonce: 'boot' });
-        const tree = await window.governance.getWorkspaceTree();
+        const [state, ping, tree, s] = await Promise.all([
+          window.governance.getAppState(),
+          window.governance.pingCore({ nonce: 'boot' }),
+          window.governance.getWorkspaceTree(),
+          window.governance.getSettings(),
+        ]);
         if (!active) return;
         setAppState(state);
         if (ping.ok) {
@@ -41,6 +68,12 @@ export function App() {
         if (tree.ok) {
           setProjects(tree.projects);
           setSessions(tree.sessions);
+          if (tree.projects.length > 0) {
+            setPolicyProjectId(tree.projects[0]!.projectId);
+          }
+        }
+        if (s.ok) {
+          setSettings(s);
         }
       } catch (err) {
         if (active) {
@@ -53,6 +86,72 @@ export function App() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!policyProjectId) return;
+    let active = true;
+    void window.governance.getProjectPolicy({ projectId: policyProjectId }).then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setProjectPolicy(res.policy);
+        setAllowRulesInput(res.policy.allowRules.join(', '));
+        setDenyRulesInput(res.policy.denyRules.join(', '));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [policyProjectId]);
+
+  const selectedSession = sessions.find((s) => s.sessionId === selectedSessionId) ?? null;
+
+  async function handleSaveSecret() {
+    if (!secretInput.trim()) return;
+    const res = await window.governance.saveProviderSecret({
+      providerId: secretProviderId,
+      apiKey: secretInput,
+    });
+    setSecretInput('');
+    if (res.ok) {
+      setSecretStatusMsg(`Saved ${res.providerId} (${res.maskedPreview})`);
+      await refreshSettings();
+    } else {
+      setError(`${res.code}: ${res.message}`);
+    }
+  }
+
+  async function handleUpdateGlobalMode(mode: PermissionMode) {
+    const res = await window.governance.updateGlobalSettings({ globalDefaultPermissionMode: mode });
+    if (res.ok) {
+      setSettings(res);
+    } else {
+      setError(`${res.code}: ${res.message}`);
+    }
+  }
+
+  async function handleSaveProjectPolicy(mode: PermissionMode) {
+    if (!policyProjectId) return;
+    const allowRules = allowRulesInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const denyRules = denyRulesInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const res = await window.governance.updateProjectPolicy({
+      projectId: policyProjectId,
+      permissionMode: mode,
+      allowRules,
+      askRules: projectPolicy?.askRules ? [...projectPolicy.askRules] : [],
+      denyRules,
+    });
+    if (res.ok) {
+      setProjectPolicy(res.policy);
+    } else {
+      setError(`${res.code}: ${res.message}`);
+    }
+  }
 
   return (
     <div
@@ -76,24 +175,42 @@ export function App() {
           overflowY: 'auto',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
           <span style={{ fontWeight: 700, fontSize: '18px' }}>Governance</span>
-          <button
-            type="button"
-            data-testid="refresh-projects-btn"
-            onClick={() => void refreshTree()}
-            style={{
-              fontSize: '11px',
-              background: '#1e293b',
-              color: '#cbd5e1',
-              border: '1px solid #334155',
-              borderRadius: '4px',
-              padding: '4px 8px',
-              cursor: 'pointer',
-            }}
-          >
-            Refresh
-          </button>
+          <div style={{ display: 'flex', gap: '6px' }}>
+            <button
+              type="button"
+              data-testid="open-settings-btn"
+              onClick={() => setShowSettings((prev) => !prev)}
+              style={{
+                fontSize: '11px',
+                background: showSettings ? '#2563eb' : '#1e293b',
+                color: '#cbd5e1',
+                border: '1px solid #334155',
+                borderRadius: '4px',
+                padding: '4px 8px',
+                cursor: 'pointer',
+              }}
+            >
+              Settings
+            </button>
+            <button
+              type="button"
+              data-testid="refresh-projects-btn"
+              onClick={() => void refreshTree()}
+              style={{
+                fontSize: '11px',
+                background: '#1e293b',
+                color: '#cbd5e1',
+                border: '1px solid #334155',
+                borderRadius: '4px',
+                padding: '4px 8px',
+                cursor: 'pointer',
+              }}
+            >
+              Refresh
+            </button>
+          </div>
         </div>
 
         <div data-testid="projects-root-status" style={{ fontSize: '12px', color: '#94a3b8' }}>
@@ -103,7 +220,15 @@ export function App() {
           App DataDir: {appState?.dataDir ?? 'Loading...'}
         </div>
 
-        <div style={{ borderTop: '1px solid #1e293b', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+        <div
+          style={{
+            borderTop: '1px solid #1e293b',
+            paddingTop: '10px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+          }}
+        >
           {projects.map((proj) => {
             const projSessions = sessions.filter((s) => s.projectId === proj.projectId);
             return (
@@ -117,7 +242,15 @@ export function App() {
                   padding: '8px',
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '13px', fontWeight: 600 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    fontSize: '13px',
+                    fontWeight: 600,
+                  }}
+                >
                   <span>{proj.name}</span>
                   <span style={{ fontSize: '10px', color: proj.mcpApproved ? '#4ade80' : '#fbbf24' }}>
                     {proj.mcpApproved ? 'MCP: Approved' : 'MCP: Unapproved'}
@@ -154,12 +287,215 @@ export function App() {
         </div>
       </aside>
 
-      <main style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '20px' }}>
+      <main style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '20px', overflowY: 'auto' }}>
         <section>
-          <h1 style={{ margin: '0 0 8px 0', fontSize: '20px' }}>Workspace</h1>
-          <p style={{ margin: 0, color: '#94a3b8', fontSize: '14px' }}>
-            Local-first Governance workspace shell. Ready without login.
-          </p>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <h1 style={{ margin: '0 0 8px 0', fontSize: '20px' }}>Workspace</h1>
+              <p style={{ margin: 0, color: '#94a3b8', fontSize: '14px' }}>
+                Local-first Governance workspace shell. Ready without login.
+              </p>
+            </div>
+            {selectedSession ? (
+              <div data-testid="session-permission-bar" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <span style={{ fontSize: '12px', color: '#94a3b8' }}>
+                  Chat Mode ({selectedSession.permissionModeSource}):
+                </span>
+                <select
+                  data-testid="session-permission-select"
+                  value={selectedSession.permissionMode}
+                  onChange={async (e) => {
+                    const res = await window.governance.setSessionPermissionMode({
+                      sessionId: selectedSession.sessionId,
+                      permissionMode: e.target.value as PermissionMode,
+                    });
+                    if (res.ok) await refreshTree();
+                  }}
+                  style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
+                >
+                  <option value="REVIEW">REVIEW</option>
+                  <option value="AUTO">AUTO</option>
+                  <option value="TURBO">TURBO</option>
+                </select>
+                <button
+                  type="button"
+                  data-testid="reset-session-permission-btn"
+                  onClick={async () => {
+                    const res = await window.governance.resetSessionPermissionMode({
+                      sessionId: selectedSession.sessionId,
+                    });
+                    if (res.ok) await refreshTree();
+                  }}
+                  style={{
+                    fontSize: '11px',
+                    background: '#1e293b',
+                    color: '#cbd5e1',
+                    border: '1px solid #334155',
+                    borderRadius: '4px',
+                    padding: '4px 8px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Reset to Default
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {showSettings && settings ? (
+            <div
+              data-testid="settings-panel"
+              style={{
+                marginTop: '16px',
+                padding: '16px',
+                background: '#111827',
+                border: '1px solid #334155',
+                borderRadius: '8px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '14px',
+              }}
+            >
+              <h2 style={{ margin: 0, fontSize: '16px' }}>Settings</h2>
+
+              <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                <label style={{ fontSize: '13px' }}>Global Default Permission Mode:</label>
+                <select
+                  data-testid="global-permission-select"
+                  value={settings.globalDefaultPermissionMode}
+                  onChange={(e) => void handleUpdateGlobalMode(e.target.value as PermissionMode)}
+                  style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
+                >
+                  <option value="REVIEW">REVIEW</option>
+                  <option value="AUTO">AUTO</option>
+                  <option value="TURBO">TURBO</option>
+                </select>
+              </div>
+
+              <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+                <label style={{ fontSize: '13px' }}>Provider:</label>
+                <select
+                  data-testid="settings-provider-select"
+                  value={settings.activeProviderId}
+                  onChange={async (e) => {
+                    const res = await window.governance.updateGlobalSettings({ activeProviderId: e.target.value });
+                    if (res.ok) setSettings(res);
+                  }}
+                  style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
+                >
+                  <option value="antigravity-cli">antigravity-cli (agy plan-only)</option>
+                  <option value="openai-compatible">openai-compatible</option>
+                  <option value="anthropic">anthropic</option>
+                  <option value="fake">fake</option>
+                </select>
+                <label style={{ fontSize: '13px' }}>Model:</label>
+                <input
+                  data-testid="settings-model-input"
+                  value={settings.activeModelId}
+                  onChange={async (e) => {
+                    const res = await window.governance.updateGlobalSettings({ activeModelId: e.target.value });
+                    if (res.ok) setSettings(res);
+                  }}
+                  style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px' }}
+                />
+              </div>
+
+              <div style={{ borderTop: '1px solid #1e293b', paddingTop: '10px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+                  Provider API Key (Write-only DPAPI)
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <select
+                    data-testid="secret-provider-select"
+                    value={secretProviderId}
+                    onChange={(e) => setSecretProviderId(e.target.value)}
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
+                  >
+                    <option value="openai-compatible">openai-compatible</option>
+                    <option value="anthropic">anthropic</option>
+                  </select>
+                  <input
+                    type="password"
+                    data-testid="secret-apikey-input"
+                    placeholder="Enter API key (never readable back)"
+                    value={secretInput}
+                    onChange={(e) => setSecretInput(e.target.value)}
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px', width: '240px' }}
+                  />
+                  <button
+                    type="button"
+                    data-testid="save-secret-btn"
+                    onClick={() => void handleSaveSecret()}
+                    style={{ background: '#2563eb', color: '#fff', border: 'none', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer' }}
+                  >
+                    Save Secret
+                  </button>
+                  {secretStatusMsg ? (
+                    <span data-testid="secret-status-msg" style={{ fontSize: '12px', color: '#4ade80' }}>
+                      {secretStatusMsg}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+
+              <div style={{ borderTop: '1px solid #1e293b', paddingTop: '10px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>
+                  Independent Project Permission Policy
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <select
+                    data-testid="policy-project-select"
+                    value={policyProjectId}
+                    onChange={(e) => setPolicyProjectId(e.target.value)}
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
+                  >
+                    {projects.map((p) => (
+                      <option key={p.projectId} value={p.projectId}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                  {projectPolicy ? (
+                    <>
+                      <select
+                        data-testid="project-policy-mode-select"
+                        value={projectPolicy.permissionMode}
+                        onChange={(e) => void handleSaveProjectPolicy(e.target.value as PermissionMode)}
+                        style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
+                      >
+                        <option value="REVIEW">REVIEW</option>
+                        <option value="AUTO">AUTO</option>
+                        <option value="TURBO">TURBO</option>
+                      </select>
+                      <input
+                        data-testid="project-allow-rules-input"
+                        placeholder="Allow rules (comma separated)"
+                        value={allowRulesInput}
+                        onChange={(e) => setAllowRulesInput(e.target.value)}
+                        style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px' }}
+                      />
+                      <input
+                        data-testid="project-deny-rules-input"
+                        placeholder="Deny rules (comma separated)"
+                        value={denyRulesInput}
+                        onChange={(e) => setDenyRulesInput(e.target.value)}
+                        style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px' }}
+                      />
+                      <button
+                        type="button"
+                        data-testid="save-project-policy-btn"
+                        onClick={() => void handleSaveProjectPolicy(projectPolicy.permissionMode)}
+                        style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: '4px', padding: '4px 10px', cursor: 'pointer' }}
+                      >
+                        Save Policy
+                      </button>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
           {error ? (
             <div data-testid="boot-error" style={{ color: '#f87171', marginTop: '12px' }}>
               {error}

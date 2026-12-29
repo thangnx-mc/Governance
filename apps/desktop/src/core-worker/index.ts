@@ -13,7 +13,14 @@ interface WorkerRequest {
     | 'create-root-session'
     | 'create-nested-session'
     | 'fork-session'
-    | 'archive-session';
+    | 'archive-session'
+    | 'get-settings'
+    | 'update-global-settings'
+    | 'save-provider-secret'
+    | 'get-project-policy'
+    | 'update-project-policy'
+    | 'set-session-permission-mode'
+    | 'reset-session-permission-mode';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -129,6 +136,74 @@ parentPort.on('message', (event) => {
         sessionId: String(msg.payload?.sessionId ?? ''),
         archived: Boolean(msg.payload?.archived),
       });
+      parentPort.postMessage({ id: msg.id, ok: true, session });
+      return;
+    }
+
+    if (msg.type === 'get-settings') {
+      parentPort.postMessage({ id: msg.id, ...desktopStore.getSettings() });
+      return;
+    }
+
+    if (msg.type === 'update-global-settings') {
+      const snapshot = desktopStore.updateGlobalSettings({
+        globalDefaultPermissionMode: msg.payload?.globalDefaultPermissionMode as
+          | 'REVIEW'
+          | 'AUTO'
+          | 'TURBO'
+          | undefined,
+        activeProviderId:
+          typeof msg.payload?.activeProviderId === 'string' ? msg.payload.activeProviderId : undefined,
+        activeModelId:
+          typeof msg.payload?.activeModelId === 'string' ? msg.payload.activeModelId : undefined,
+        roleBindings: msg.payload?.roleBindings as
+          | { ORCHESTRATOR: string; EXECUTOR: string }
+          | undefined,
+      });
+      parentPort.postMessage({ id: msg.id, ...snapshot });
+      return;
+    }
+
+    if (msg.type === 'save-provider-secret') {
+      const res = desktopStore.saveProviderSecret(
+        String(msg.payload?.providerId ?? ''),
+        String(msg.payload?.apiKey ?? ''),
+      );
+      parentPort.postMessage({ id: msg.id, ...res });
+      return;
+    }
+
+    if (msg.type === 'get-project-policy') {
+      const policy = desktopStore.getProjectPolicy(String(msg.payload?.projectId ?? ''));
+      parentPort.postMessage({ id: msg.id, ok: true, policy });
+      return;
+    }
+
+    if (msg.type === 'update-project-policy') {
+      const policy = desktopStore.updateProjectPolicy({
+        projectId: String(msg.payload?.projectId ?? ''),
+        permissionMode: (msg.payload?.permissionMode as 'REVIEW' | 'AUTO' | 'TURBO') ?? 'AUTO',
+        allowRules: Array.isArray(msg.payload?.allowRules)
+          ? (msg.payload.allowRules as string[])
+          : [],
+        askRules: Array.isArray(msg.payload?.askRules) ? (msg.payload.askRules as string[]) : [],
+        denyRules: Array.isArray(msg.payload?.denyRules) ? (msg.payload.denyRules as string[]) : [],
+      });
+      parentPort.postMessage({ id: msg.id, ok: true, policy });
+      return;
+    }
+
+    if (msg.type === 'set-session-permission-mode') {
+      const session = desktopStore.setSessionPermissionMode(
+        String(msg.payload?.sessionId ?? ''),
+        (msg.payload?.permissionMode as 'REVIEW' | 'AUTO' | 'TURBO') ?? 'AUTO',
+      );
+      parentPort.postMessage({ id: msg.id, ok: true, session });
+      return;
+    }
+
+    if (msg.type === 'reset-session-permission-mode') {
+      const session = desktopStore.resetSessionPermissionMode(String(msg.payload?.sessionId ?? ''));
       parentPort.postMessage({ id: msg.id, ok: true, session });
       return;
     }

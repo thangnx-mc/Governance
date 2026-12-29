@@ -9,7 +9,24 @@ export const IPC_CHANNELS = {
   CREATE_NESTED_SESSION: 'gov:create-nested-session',
   FORK_SESSION: 'gov:fork-session',
   ARCHIVE_SESSION: 'gov:archive-session',
+  GET_SETTINGS: 'gov:get-settings',
+  UPDATE_GLOBAL_SETTINGS: 'gov:update-global-settings',
+  SAVE_PROVIDER_SECRET: 'gov:save-provider-secret',
+  GET_PROJECT_POLICY: 'gov:get-project-policy',
+  UPDATE_PROJECT_POLICY: 'gov:update-project-policy',
+  SET_SESSION_PERMISSION_MODE: 'gov:set-session-permission-mode',
+  RESET_SESSION_PERMISSION_MODE: 'gov:reset-session-permission-mode',
 } as const;
+
+export const PermissionModeSchema = z.enum(['REVIEW', 'AUTO', 'TURBO']);
+export type PermissionMode = z.infer<typeof PermissionModeSchema>;
+
+export const RoleBindingsSchema = z
+  .object({
+    ORCHESTRATOR: z.string().min(1).max(64),
+    EXECUTOR: z.string().min(1).max(64),
+  })
+  .strict();
 
 export const PingCoreRequestSchema = z
   .object({
@@ -62,6 +79,51 @@ export const ArchiveSessionRequestSchema = z
   })
   .strict();
 
+export const UpdateGlobalSettingsRequestSchema = z
+  .object({
+    globalDefaultPermissionMode: PermissionModeSchema.optional(),
+    activeProviderId: z.string().min(1).max(64).optional(),
+    activeModelId: z.string().min(1).max(128).optional(),
+    roleBindings: RoleBindingsSchema.optional(),
+  })
+  .strict();
+
+export const SaveProviderSecretRequestSchema = z
+  .object({
+    providerId: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+    apiKey: z.string().min(1).max(4096),
+  })
+  .strict();
+
+export const GetProjectPolicyRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+  })
+  .strict();
+
+export const UpdateProjectPolicyRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    permissionMode: PermissionModeSchema,
+    allowRules: z.array(z.string().min(1).max(256)).max(100),
+    askRules: z.array(z.string().min(1).max(256)).max(100),
+    denyRules: z.array(z.string().min(1).max(256)).max(100),
+  })
+  .strict();
+
+export const SetSessionPermissionModeRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    permissionMode: PermissionModeSchema,
+  })
+  .strict();
+
+export const ResetSessionPermissionModeRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+  })
+  .strict();
+
 export const AppStateResponseSchema = z.object({
   ok: z.literal(true),
   dataDir: z.string(),
@@ -93,8 +155,44 @@ export interface SessionRecord {
   readonly forkedFromTurnId: string | null;
   readonly title: string;
   readonly role: 'ORCHESTRATOR' | 'EXECUTOR';
+  readonly permissionMode: PermissionMode;
+  readonly permissionModeSource: 'INHERITED_DEFAULT' | 'EXPLICIT_OVERRIDE';
   readonly archived: boolean;
   readonly createdAtUtc: string;
+  readonly updatedAtUtc: string;
+}
+
+export interface ProviderSecretStatus {
+  readonly providerId: string;
+  readonly configured: boolean;
+  readonly maskedPreview: string | null;
+}
+
+export interface SettingsSnapshot {
+  readonly ok: true;
+  readonly globalDefaultPermissionMode: PermissionMode;
+  readonly activeProviderId: string;
+  readonly activeModelId: string;
+  readonly roleBindings: {
+    readonly ORCHESTRATOR: string;
+    readonly EXECUTOR: string;
+  };
+  readonly providerSecrets: readonly ProviderSecretStatus[];
+}
+
+export interface SaveProviderSecretResponse {
+  readonly ok: true;
+  readonly providerId: string;
+  readonly configured: true;
+  readonly maskedPreview: '****';
+}
+
+export interface ProjectPolicyRecord {
+  readonly projectId: string;
+  readonly permissionMode: PermissionMode;
+  readonly allowRules: readonly string[];
+  readonly askRules: readonly string[];
+  readonly denyRules: readonly string[];
   readonly updatedAtUtc: string;
 }
 
@@ -112,6 +210,12 @@ export type CreateRootSessionRequest = z.infer<typeof CreateRootSessionRequestSc
 export type CreateNestedSessionRequest = z.infer<typeof CreateNestedSessionRequestSchema>;
 export type ForkSessionRequest = z.infer<typeof ForkSessionRequestSchema>;
 export type ArchiveSessionRequest = z.infer<typeof ArchiveSessionRequestSchema>;
+export type UpdateGlobalSettingsRequest = z.infer<typeof UpdateGlobalSettingsRequestSchema>;
+export type SaveProviderSecretRequest = z.infer<typeof SaveProviderSecretRequestSchema>;
+export type GetProjectPolicyRequest = z.infer<typeof GetProjectPolicyRequestSchema>;
+export type UpdateProjectPolicyRequest = z.infer<typeof UpdateProjectPolicyRequestSchema>;
+export type SetSessionPermissionModeRequest = z.infer<typeof SetSessionPermissionModeRequestSchema>;
+export type ResetSessionPermissionModeRequest = z.infer<typeof ResetSessionPermissionModeRequestSchema>;
 export type AppStateResponse = z.infer<typeof AppStateResponseSchema>;
 
 export interface IpcErrorResponse {

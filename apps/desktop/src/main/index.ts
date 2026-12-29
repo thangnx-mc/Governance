@@ -11,9 +11,15 @@ import {
   CreateNestedSessionRequestSchema,
   CreateRootSessionRequestSchema,
   ForkSessionRequestSchema,
+  GetProjectPolicyRequestSchema,
   IPC_CHANNELS,
   PingCoreRequestSchema,
+  ResetSessionPermissionModeRequestSchema,
+  SaveProviderSecretRequestSchema,
   SetProjectsRootRequestSchema,
+  SetSessionPermissionModeRequestSchema,
+  UpdateGlobalSettingsRequestSchema,
+  UpdateProjectPolicyRequestSchema,
   type AppStateResponse,
   type IpcErrorResponse,
   type PingCoreResponse,
@@ -109,7 +115,11 @@ function startCoreWorker(): void {
   });
 }
 
-async function callCoreWorker<T>(type: string, extra: Record<string, unknown> = {}): Promise<T> {
+async function callCoreWorker<T>(
+  type: string,
+  extra: Record<string, unknown> = {},
+  timeoutMs = 30_000,
+): Promise<T> {
   await readyPromise;
   if (!worker) {
     throw new Error('CORE_WORKER_NOT_RUNNING');
@@ -119,7 +129,7 @@ async function callCoreWorker<T>(type: string, extra: Record<string, unknown> = 
     const timer = setTimeout(() => {
       pendingRequests.delete(id);
       reject(new Error('CORE_WORKER_TIMEOUT'));
-    }, 5000);
+    }, timeoutMs);
     pendingRequests.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
     worker!.postMessage({ id, type, ...extra });
   });
@@ -241,6 +251,47 @@ function registerIpcHandlers(): void {
   );
   handleValidatedWorkerIpc(IPC_CHANNELS.FORK_SESSION, ForkSessionRequestSchema, 'fork-session');
   handleValidatedWorkerIpc(IPC_CHANNELS.ARCHIVE_SESSION, ArchiveSessionRequestSchema, 'archive-session');
+  ipcMain.handle(IPC_CHANNELS.GET_SETTINGS, async () => {
+    try {
+      return await callCoreWorker('get-settings');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.UPDATE_GLOBAL_SETTINGS,
+    UpdateGlobalSettingsRequestSchema,
+    'update-global-settings',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.SAVE_PROVIDER_SECRET,
+    SaveProviderSecretRequestSchema,
+    'save-provider-secret',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.GET_PROJECT_POLICY,
+    GetProjectPolicyRequestSchema,
+    'get-project-policy',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.UPDATE_PROJECT_POLICY,
+    UpdateProjectPolicyRequestSchema,
+    'update-project-policy',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.SET_SESSION_PERMISSION_MODE,
+    SetSessionPermissionModeRequestSchema,
+    'set-session-permission-mode',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.RESET_SESSION_PERMISSION_MODE,
+    ResetSessionPermissionModeRequestSchema,
+    'reset-session-permission-mode',
+  );
 }
 
 function createMainWindow(): BrowserWindow {

@@ -2,10 +2,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { writeSecretDpapiFile } from '@governance/core';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
-import type { ProjectRecord, SessionRecord, WorkspaceTreeResponse } from '../shared/ipc-schema.ts';
+import type {
+  PermissionMode,
+  ProjectPolicyRecord,
+  ProjectRecord,
+  SaveProviderSecretResponse,
+  SessionRecord,
+  SettingsSnapshot,
+  WorkspaceTreeResponse,
+} from '../shared/ipc-schema.ts';
 
-export const DESKTOP_SCHEMA_VERSION = 1;
+export const DESKTOP_SCHEMA_VERSION = 2;
 
 function normalizeCompare(p: string): string {
   const resolved = path.resolve(p);
@@ -79,6 +88,46 @@ export class DesktopStore {
           );
 
           PRAGMA user_version = 1;
+        `);
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+
+    if (currentVersion < 2) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`
+          ALTER TABLE sessions ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'AUTO';
+          ALTER TABLE sessions ADD COLUMN permission_mode_source TEXT NOT NULL DEFAULT 'INHERITED_DEFAULT';
+
+          CREATE TABLE IF NOT EXISTS project_policies (
+            project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+            permission_mode TEXT NOT NULL DEFAULT 'AUTO',
+            allow_rules_json TEXT NOT NULL DEFAULT '[]',
+            ask_rules_json TEXT NOT NULL DEFAULT '[]',
+            deny_rules_json TEXT NOT NULL DEFAULT '[]',
+            updated_at_utc TEXT NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS provider_secrets_meta (
+            provider_id TEXT PRIMARY KEY,
+            configured INTEGER NOT NULL DEFAULT 1,
+            updated_at_utc TEXT NOT NULL
+          );
+
+          INSERT OR IGNORE INTO app_config (key, value) VALUES ('global_default_permission_mode', 'AUTO');
+          INSERT OR IGNORE INTO app_config (key, value) VALUES ('active_provider_id', 'antigravity-cli');
+          INSERT OR IGNORE INTO app_config (key, value) VALUES ('active_model_id', 'agy-plan-only');
+          INSERT OR IGNORE INTO app_config (key, value) VALUES ('role_bindings_json', '{"ORCHESTRATOR":"antigravity-cli","EXECUTOR":"fake"}');
+
+          PRAGMA user_version = 2;
         `);
         this.db.exec('COMMIT;');
       } catch (err) {
@@ -190,10 +239,221 @@ export class DesktopStore {
       forkedFromTurnId: r.forked_from_turn_id ? String(r.forked_from_turn_id) : null,
       title: String(r.title),
       role: String(r.role) as 'ORCHESTRATOR' | 'EXECUTOR',
+      permissionMode: (r.permission_mode ? String(r.permission_mode) : 'AUTO') as PermissionMode,
+      permissionModeSource: (r.permission_mode_source
+        ? String(r.permission_mode_source)
+        : 'INHERITED_DEFAULT') as 'INHERITED_DEFAULT' | 'EXPLICIT_OVERRIDE',
       archived: Number(r.archived) === 1,
       createdAtUtc: String(r.created_at_utc),
       updatedAtUtc: String(r.updated_at_utc),
     };
+  }
+
+  #getConfigValue(key: string, fallback: string): string {
+    const row = this.db.prepare('SELECT value FROM app_config WHERE key = ?').get(key) as
+      | { value: string }
+      | undefined;
+    return row ? row.value : fallback;
+  }
+
+  #setConfigValue(key: string, value: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_config (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(key, value);
+  }
+
+  getGlobalDefaultPermissionMode(): PermissionMode {
+    const val = this.#getConfigValue('global_default_permission_mode', 'AUTO');
+    return val === 'REVIEW' || val === 'AUTO' || val === 'TURBO' ? val : 'AUTO';
+  }
+
+  getSettings(): SettingsSnapshot {
+    const globalDefaultPermissionMode = this.getGlobalDefaultPermissionMode();
+    const activeProviderId = this.#getConfigValue('active_provider_id', 'antigravity-cli');
+    const activeModelId = this.#getConfigValue('active_model_id', 'agy-plan-only');
+    let roleBindings = { ORCHESTRATOR: 'antigravity-cli', EXECUTOR: 'fake' };
+    try {
+      const parsed = JSON.parse(
+        this.#getConfigValue('role_bindings_json', JSON.stringify(roleBindings)),
+      ) as Partial<{ ORCHESTRATOR: string; EXECUTOR: string }>;
+      if (parsed.ORCHESTRATOR && parsed.EXECUTOR) {
+        roleBindings = { ORCHESTRATOR: parsed.ORCHESTRATOR, EXECUTOR: parsed.EXECUTOR };
+      }
+    } catch {
+      // keep default
+    }
+
+    const metaRows = this.db
+      .prepare('SELECT provider_id, configured FROM provider_secrets_meta ORDER BY provider_id ASC')
+      .all() as Array<{ provider_id: string; configured: number }>;
+    const configuredMap = new Map<string, boolean>();
+    for (const r of metaRows) {
+      configuredMap.set(r.provider_id, Number(r.configured) === 1);
+    }
+    const knownProviders = Array.from(
+      new Set(['antigravity-cli', 'openai-compatible', 'anthropic', 'fake', ...configuredMap.keys()]),
+    );
+    const providerSecrets = knownProviders.map((providerId) => {
+      const secretPath = path.join(this.dataDir, 'secrets', `${providerId}.dpapi.json`);
+      const configured = Boolean(configuredMap.get(providerId)) && fs.existsSync(secretPath);
+      return {
+        providerId,
+        configured,
+        maskedPreview: configured ? '****' : null,
+      };
+    });
+
+    return {
+      ok: true,
+      globalDefaultPermissionMode,
+      activeProviderId,
+      activeModelId,
+      roleBindings,
+      providerSecrets,
+    };
+  }
+
+  updateGlobalSettings(input: {
+    globalDefaultPermissionMode?: PermissionMode;
+    activeProviderId?: string;
+    activeModelId?: string;
+    roleBindings?: { ORCHESTRATOR: string; EXECUTOR: string };
+  }): SettingsSnapshot {
+    if (input.globalDefaultPermissionMode) {
+      this.#setConfigValue('global_default_permission_mode', input.globalDefaultPermissionMode);
+    }
+    if (input.activeProviderId) {
+      this.#setConfigValue('active_provider_id', input.activeProviderId);
+    }
+    if (input.activeModelId) {
+      this.#setConfigValue('active_model_id', input.activeModelId);
+    }
+    if (input.roleBindings) {
+      this.#setConfigValue('role_bindings_json', JSON.stringify(input.roleBindings));
+    }
+    return this.getSettings();
+  }
+
+  saveProviderSecret(providerId: string, apiKey: string): SaveProviderSecretResponse {
+    const secretPath = path.join(this.dataDir, 'secrets', `${providerId}.dpapi.json`);
+    writeSecretDpapiFile(secretPath, apiKey);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO provider_secrets_meta (provider_id, configured, updated_at_utc)
+         VALUES (?, 1, ?)
+         ON CONFLICT(provider_id) DO UPDATE SET configured = 1, updated_at_utc = excluded.updated_at_utc`,
+      )
+      .run(providerId, now);
+    return {
+      ok: true,
+      providerId,
+      configured: true,
+      maskedPreview: '****',
+    };
+  }
+
+  getProjectPolicy(projectId: string): ProjectPolicyRecord {
+    const proj = this.db
+      .prepare('SELECT project_id FROM projects WHERE project_id = ?')
+      .get(projectId) as { project_id: string } | undefined;
+    if (!proj) {
+      throw new Error(`PROJECT_NOT_FOUND: ${projectId}`);
+    }
+    const row = this.db
+      .prepare('SELECT * FROM project_policies WHERE project_id = ?')
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        projectId,
+        permissionMode: 'AUTO',
+        allowRules: [],
+        askRules: [],
+        denyRules: [],
+        updatedAtUtc: new Date(0).toISOString(),
+      };
+    }
+    return {
+      projectId,
+      permissionMode: String(row.permission_mode) as PermissionMode,
+      allowRules: JSON.parse(String(row.allow_rules_json)) as string[],
+      askRules: JSON.parse(String(row.ask_rules_json)) as string[],
+      denyRules: JSON.parse(String(row.deny_rules_json)) as string[],
+      updatedAtUtc: String(row.updated_at_utc),
+    };
+  }
+
+  updateProjectPolicy(input: {
+    projectId: string;
+    permissionMode: PermissionMode;
+    allowRules: string[];
+    askRules: string[];
+    denyRules: string[];
+  }): ProjectPolicyRecord {
+    const proj = this.db
+      .prepare('SELECT project_id FROM projects WHERE project_id = ?')
+      .get(input.projectId) as { project_id: string } | undefined;
+    if (!proj) {
+      throw new Error(`PROJECT_NOT_FOUND: ${input.projectId}`);
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO project_policies (
+          project_id, permission_mode, allow_rules_json, ask_rules_json, deny_rules_json, updated_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_id) DO UPDATE SET
+          permission_mode = excluded.permission_mode,
+          allow_rules_json = excluded.allow_rules_json,
+          ask_rules_json = excluded.ask_rules_json,
+          deny_rules_json = excluded.deny_rules_json,
+          updated_at_utc = excluded.updated_at_utc`,
+      )
+      .run(
+        input.projectId,
+        input.permissionMode,
+        JSON.stringify(input.allowRules),
+        JSON.stringify(input.askRules),
+        JSON.stringify(input.denyRules),
+        now,
+      );
+    return this.getProjectPolicy(input.projectId);
+  }
+
+  setSessionPermissionMode(sessionId: string, mode: PermissionMode): SessionRecord {
+    const existing = this.#getSessionRow(sessionId);
+    if (!existing) {
+      throw new Error(`SESSION_NOT_FOUND: ${sessionId}`);
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE sessions
+         SET permission_mode = ?, permission_mode_source = 'EXPLICIT_OVERRIDE', updated_at_utc = ?
+         WHERE session_id = ?`,
+      )
+      .run(mode, now, sessionId);
+    return this.#mapSessionRow(this.#getSessionRow(sessionId)!);
+  }
+
+  resetSessionPermissionMode(sessionId: string): SessionRecord {
+    const existing = this.#getSessionRow(sessionId);
+    if (!existing) {
+      throw new Error(`SESSION_NOT_FOUND: ${sessionId}`);
+    }
+    const globalDefault = this.getGlobalDefaultPermissionMode();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE sessions
+         SET permission_mode = ?, permission_mode_source = 'INHERITED_DEFAULT', updated_at_utc = ?
+         WHERE session_id = ?`,
+      )
+      .run(globalDefault, now, sessionId);
+    return this.#mapSessionRow(this.#getSessionRow(sessionId)!);
   }
 
   createRootSession(input: {
@@ -209,14 +469,16 @@ export class DesktopStore {
     }
     const sessionId = `sess_${crypto.randomUUID()}`;
     const now = new Date().toISOString();
+    const defaultMode = this.getGlobalDefaultPermissionMode();
     this.db
       .prepare(
         `INSERT INTO sessions (
           session_id, project_id, parent_session_id, root_session_id,
-          forked_from_session_id, forked_from_turn_id, title, role, archived, created_at_utc, updated_at_utc
-        ) VALUES (?, ?, NULL, ?, NULL, NULL, ?, ?, 0, ?, ?)`,
+          forked_from_session_id, forked_from_turn_id, title, role, permission_mode, permission_mode_source,
+          archived, created_at_utc, updated_at_utc
+        ) VALUES (?, ?, NULL, ?, NULL, NULL, ?, ?, ?, 'INHERITED_DEFAULT', 0, ?, ?)`,
       )
-      .run(sessionId, input.projectId, sessionId, input.title, input.role, now, now);
+      .run(sessionId, input.projectId, sessionId, input.title, input.role, defaultMode, now, now);
     return this.#mapSessionRow(this.#getSessionRow(sessionId)!);
   }
 
@@ -231,12 +493,14 @@ export class DesktopStore {
     }
     const sessionId = `sess_${crypto.randomUUID()}`;
     const now = new Date().toISOString();
+    const defaultMode = this.getGlobalDefaultPermissionMode();
     this.db
       .prepare(
         `INSERT INTO sessions (
           session_id, project_id, parent_session_id, root_session_id,
-          forked_from_session_id, forked_from_turn_id, title, role, archived, created_at_utc, updated_at_utc
-        ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, 0, ?, ?)`,
+          forked_from_session_id, forked_from_turn_id, title, role, permission_mode, permission_mode_source,
+          archived, created_at_utc, updated_at_utc
+        ) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, 'INHERITED_DEFAULT', 0, ?, ?)`,
       )
       .run(
         sessionId,
@@ -245,6 +509,7 @@ export class DesktopStore {
         String(parent.root_session_id),
         input.title,
         input.role,
+        defaultMode,
         now,
         now,
       );
@@ -262,12 +527,14 @@ export class DesktopStore {
     }
     const sessionId = `sess_${crypto.randomUUID()}`;
     const now = new Date().toISOString();
+    const inheritedMode = (source.permission_mode ? String(source.permission_mode) : this.getGlobalDefaultPermissionMode()) as PermissionMode;
     this.db
       .prepare(
         `INSERT INTO sessions (
           session_id, project_id, parent_session_id, root_session_id,
-          forked_from_session_id, forked_from_turn_id, title, role, archived, created_at_utc, updated_at_utc
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+          forked_from_session_id, forked_from_turn_id, title, role, permission_mode, permission_mode_source,
+          archived, created_at_utc, updated_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'INHERITED_DEFAULT', 0, ?, ?)`,
       )
       .run(
         sessionId,
@@ -278,6 +545,7 @@ export class DesktopStore {
         input.fromTurnId ?? null,
         input.title,
         String(source.role),
+        inheritedMode,
         now,
         now,
       );
