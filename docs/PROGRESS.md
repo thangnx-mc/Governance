@@ -5,6 +5,7 @@
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
 - Phase 1 (T10–T16): đã hoàn thành và kiểm thử live với ChatGPT Web qua Cloudflare Tunnel; sẵn sàng chuyển Phase 2 (`T20`).
+- Phase 2 (T20–T23): đã hoàn thành (`reports/PHASE-2.md`, tag `phase-2`); phần chạy thật `agy` CLI cần Owner đăng nhập ghi `WAITING_OWNER`; sẵn sàng chuyển Phase 3 (`T30`).
 - Điểm chính sách Phase 0: đã quyết ở ADR-28.
 
 | Task | Trạng thái | Commit | Ghi chú |
@@ -24,4 +25,4 @@
 | T20 | DONE | `f8951cb` | Tạo `packages/providers` (`@governance/providers`): `IProviderAdapter`, capability manifest bất biến (`Object.freeze`), `ProviderRegistry` (đăng ký động không sửa `@governance/core` theo NFR-005), kiểm tra đầu ra không tin cậy (`validateProviderEvent` + `validatedEventStream`), huỷ giữa dòng (`AbortSignal`), và `FakeProviderAdapter`; `59/59` test và toàn bộ bộ lệnh chuẩn đạt. |
 | T21 | DONE | `3395ff4` | Thêm `parseSseStream`, `OpenAiCompatibleAdapter` và `AnthropicApiAdapter` trong `packages/providers` (nạp key từ DPAPI, streaming SSE, che secret khỏi log/event, fail-closed khi thiếu DPAPI secret, huỷ qua `AbortController`); test qua server giả lập loopback, `64/64` test và toàn bộ bộ lệnh chuẩn đạt. |
 | T22 | DONE | `a263e94` | Cập nhật `ADR-28` (`docs/DECISIONS.md`) và `TASKS.md` sang Antigravity CLI (`agy`) miễn phí theo tài liệu chính thức; thêm `SupervisedCliAdapter` và `createAntigravityCliAdapter` (env sạch, che secret stderr, diệt cây tiến trình không để lại tiến trình mồ côi khi cancel); test bằng CLI giả lập đạt `69/69`. Phần chạy thật với `agy` CLI cần Owner đăng nhập: `WAITING_OWNER`. |
-| T23 | DONE | `pending` | Thêm `McpClientProviderAdapter` trong `packages/providers` kết nối MCP server ngoài qua `@modelcontextprotocol/sdk` (`toolCalling: false`, kết quả hoàn toàn là dữ liệu không tin cậy `TEXT_DELTA`, không bao giờ kích hoạt tool cục bộ hay prototype pollution, che secret và fail-closed khi offline/`isError`); `72/72` test và toàn bộ bộ lệnh chuẩn đạt. |
+| T23 | DONE | `7ed2053` | Thêm `McpClientProviderAdapter` trong `packages/providers` kết nối MCP server ngoài qua `@modelcontextprotocol/sdk` (`toolCalling: false`, kết quả hoàn toàn là dữ liệu không tin cậy `TEXT_DELTA`, không bao giờ kích hoạt tool cục bộ hay prototype pollution, che secret và fail-closed khi offline/`isError`); `72/72` test và toàn bộ bộ lệnh chuẩn đạt. |
