@@ -221,3 +221,41 @@ test('T22-5: createAntigravityCliAdapter exposes frozen antigravity-cli manifest
   assert.equal(manifest.kind, 'CLI');
   assert.equal(Object.isFrozen(manifest), true);
 });
+
+test('T22-6: standard ProviderEvent JSON objects from CLI pass through redaction', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-redact-std-'));
+  const scriptPath = path.join(tempDir, 'std-secret-cli.mjs');
+  const apiKey = 'sk-cli-std-secret-999999990000';
+  const bearer = 'Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload.sig';
+  fs.writeFileSync(
+    scriptPath,
+    `
+console.log(JSON.stringify({ type: 'TEXT_DELTA', delta: 'Leak ${apiKey}', timestampUtc: new Date().toISOString() }));
+console.log(JSON.stringify({ type: 'TOOL_INTENT', toolCallId: 'tc_sec', toolName: 'http_call', arguments: { header: '${bearer}' }, timestampUtc: new Date().toISOString() }));
+console.log(JSON.stringify({ type: 'ERROR', code: 'CLI_ERR', message: 'Failed with ${apiKey}', retryable: false, timestampUtc: new Date().toISOString() }));
+console.log(JSON.stringify({ type: 'TURN_COMPLETE', finishReason: 'STOP', timestampUtc: new Date().toISOString() }));
+`,
+    'utf8',
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'std-secret-cli',
+      displayName: 'Std Secret CLI',
+      executable: process.execPath,
+      cwd: tempDir,
+      buildArgs: () => [scriptPath],
+    }),
+  );
+
+  const events: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('std-secret-cli', SESSION, 'secret', POLICY)) {
+    events.push(ev);
+  }
+
+  const serialized = JSON.stringify(events);
+  assert.equal(serialized.includes(apiKey), false);
+  assert.equal(serialized.includes('secretpayload'), false);
+});

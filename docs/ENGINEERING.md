@@ -9,7 +9,7 @@
 ## Cổng phase (tự động)
 Qua phase khi đủ cả: mọi task đạt, bộ lệnh chuẩn exit 0, không test bị skip mới, không lỗi bảo mật đã biết mức High trở lên, có `reports/PHASE-<n>.md`. Đạt thì gắn tag `phase-<n>`, push, làm tiếp.
 
-Dừng chờ review của Tech Lead ở 2 điểm: trước T16 và trước khi phát hành (sau T62).
+Dừng chờ review của Tech Lead ở 3 điểm: trước T16, sau T40 (Execution Gateway, trước T41), và trước khi phát hành (sau T62).
 
 Task cần thao tác của Owner: ghi `WAITING_OWNER` vào PROGRESS.md, làm tiếp task không phụ thuộc nó.
 

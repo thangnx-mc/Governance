@@ -234,7 +234,7 @@ export class SupervisedCliAdapter implements IProviderAdapter {
           parsed.type === 'ERROR' ||
           parsed.type === 'TURN_COMPLETE'
         ) {
-          push(parsed as unknown as ProviderEvent);
+          push(this.redactor.redactValue(parsed) as unknown as ProviderEvent);
           return;
         }
         if ((parsed.type === 'text' || parsed.type === 'message') && typeof (parsed.delta ?? parsed.text ?? parsed.content) === 'string') {
@@ -396,6 +396,11 @@ export class SupervisedCliAdapter implements IProviderAdapter {
   }
 }
 
+/**
+ * Factory for Antigravity CLI (`agy`) adapter.
+ * LUU Y: Co lenh (`-p`, `--output-format stream-json`) va dinh dang output cua `agy`
+ * CHUA KIEM CHUNG voi ban that; chi coi la gia dinh cho toi khi Owner chay thu.
+ */
 export function createAntigravityCliAdapter(options: {
   readonly cwd: string;
   readonly executable?: string;

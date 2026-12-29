@@ -21,7 +21,7 @@
 
 - Owner không có gói Claude trả phí; theo tài liệu chính thức OpenAI (`learn.chatgpt.com/docs/pricing`), Codex CLI đầy đủ yêu cầu gói ChatGPT trả phí hoặc API key trả phí; `@google/gemini-cli` gốc đã ngừng hỗ trợ tài khoản Google cá nhân miễn phí (`geminicli.com`).
 - `ADR-28` đã cập nhật sang **Antigravity CLI (`agy`)** — hỗ trợ miễn phí cho tài khoản Google cá nhân, có sẵn trên máy Owner, hỗ trợ chế độ không tương tác `-p ... --output-format stream-json|json|text`.
-- **Hạng mục `WAITING_OWNER`:** chạy thật `agy` CLI với tài khoản đăng nhập của Owner chưa thực hiện trong Phase 2; mọi kiểm thử tự động của `T22` đã chạy trên CLI giả lập (bao gồm kiểm tra diệt cây tiến trình con/cháu).
+- **Hạng mục `WAITING_OWNER`:** chạy thật `agy` CLI với tài khoản đăng nhập của Owner chưa thực hiện trong Phase 2; mọi kiểm thử tự động của `T22` đã chạy trên CLI giả lập (bao gồm kiểm tra diệt cây tiến trình con/cháu). Cờ lệnh và định dạng output của `createAntigravityCliAdapter` (`agy`) **chưa kiểm chứng với bản thật** cho tới khi Owner chạy thử.
 
 ---
 

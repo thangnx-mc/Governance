@@ -106,7 +106,7 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 
 ### T22 · Adapter CLI
 - **Người làm:** Agent · **Yêu cầu:** PRD-010, PRD-013
-- **Việc:** Antigravity CLI (`agy`, ADR-28), chạy có giám sát, env sạch; test bằng CLI giả lập; phần chạy thật cần Owner đăng nhập ghi `WAITING_OWNER`.
+- **Việc:** Antigravity CLI (`agy`, ADR-28), chạy có giám sát, env sạch; mọi event từ CLI (kể cả đúng định dạng chuẩn) phải qua redaction; test bằng CLI giả lập; phần chạy thật cần Owner đăng nhập ghi `WAITING_OWNER`. `createAntigravityCliAdapter`: cờ lệnh và định dạng output của `agy` chưa kiểm chứng với bản thật cho tới khi Owner chạy thử.
 - **Đầu ra:** CLI adapter
 - **Đạt khi:** Cancel không để lại tiến trình mồ côi
 
@@ -158,11 +158,19 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** Gateway
 - **Đạt khi:** `Turbo` không vượt được `Deny`; lệnh lạ cần duyệt
 
+> **ĐIỂM REVIEW BẮT BUỘC:** Dừng sau T40 (Execution Gateway), trước T41 để Tech Lead review.
+
 ### T41 · Terminal và giám sát tiến trình
 - **Người làm:** Agent · **Yêu cầu:** PRD-006, PRD-019, PRD-020, PRD-021, PRD-023, NFR-003, NFR-008
 - **Việc:** Lệnh không tương tác dùng runner sẵn có; terminal tương tác dùng ConPTY (đánh giá `node-pty`, chứng minh tiến trình vào Job Object không bị race).
 - **Đầu ra:** Terminal + UI
 - **Đạt khi:** Thấy stdout/stderr/exit code; đóng app không còn tiến trình con
+
+### T41B · Chính sách thực thi CLI agent (bắt buộc trước T42)
+- **Người làm:** Agent · **Yêu cầu:** PRD-010, PRD-012, PRD-016, PRD-033
+- **Việc:** CLI agent không được sửa file hay chạy lệnh ngoài Execution Gateway. Tra tài liệu chính thức của `agy` về chế độ chỉ đọc, sandbox, cấm tự phê duyệt. Nếu không ép được bằng cơ chế kiểm chứng được thì chỉ cho chạy trong worktree tách riêng, hiện cảnh báo, cần Owner duyệt từng lần, và ghi rõ **worktree không phải sandbox**. Ghi quyết định vào `docs/DECISIONS.md`.
+- **Đầu ra:** Cập nhật `docs/DECISIONS.md` + cấu hình/ràng buộc CLI adapter
+- **Đạt khi:** Có bằng chứng tài liệu chính thức hoặc cơ chế chặn/worktree + cảnh báo + duyệt từng lần trước khi vào T42
 
 ### T42 · Executor loop
 - **Người làm:** Agent · **Yêu cầu:** PRD-015, PRD-018
