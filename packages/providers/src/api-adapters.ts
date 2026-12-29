@@ -1,0 +1,610 @@
+import { readSecretDpapiFile, SecretRedactor } from '@governance/core';
+import { parseSseStream } from './sse.ts';
+import {
+  ProviderError,
+  type IProviderAdapter,
+  type ProviderCapabilityManifest,
+  type ProviderEvent,
+  type ProviderFinishReason,
+  type ProviderHealthStatus,
+  type ProviderPolicyContext,
+  type ProviderSessionContext,
+} from './types.ts';
+import { validateCapabilityManifest } from './validation.ts';
+
+function redactWithKey(text: string, apiKey: string, redactor: SecretRedactor): string {
+  const withoutKey = apiKey.length > 0 ? text.split(apiKey).join('[REDACTED]') : text;
+  return redactor.redactString(withoutKey);
+}
+
+function loadDpapiApiKey(secretPath: string): string {
+  try {
+    const key = readSecretDpapiFile(secretPath).trim();
+    if (!key) {
+      throw new ProviderError('INVALID_MANIFEST', 'DPAPI secret is empty');
+    }
+    return key;
+  } catch (err) {
+    if (err instanceof ProviderError) {
+      throw err;
+    }
+    throw new ProviderError(
+      'INVALID_MANIFEST',
+      `Unable to load DPAPI secret: ${err instanceof Error ? err.message : 'unknown error'}`,
+    );
+  }
+}
+
+function safeParseJsonObject(raw: string): Record<string, unknown> {
+  if (!raw.trim()) {
+    return {};
+  }
+  const parsed = JSON.parse(raw) as unknown;
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new ProviderError('INVALID_PROVIDER_OUTPUT', 'Tool call arguments must be a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function buildMessages(sessionContext: ProviderSessionContext, prompt: string): Array<{ role: string; content: string }> {
+  const messages: Array<{ role: string; content: string }> = [];
+  if (sessionContext.systemPrompt) {
+    messages.push({ role: 'system', content: sessionContext.systemPrompt });
+  }
+  if (sessionContext.history) {
+    for (const msg of sessionContext.history) {
+      messages.push({ role: msg.role, content: msg.content });
+    }
+  }
+  messages.push({ role: 'user', content: prompt });
+  return messages;
+}
+
+export interface OpenAiCompatibleAdapterOptions {
+  readonly adapterId: string;
+  readonly displayName: string;
+  readonly baseUrl: string;
+  readonly defaultModel: string;
+  readonly apiKeySecretPath: string;
+  readonly version?: string;
+  readonly healthPath?: string;
+  readonly chatPath?: string;
+  readonly logger?: (line: string) => void;
+}
+
+/**
+ * OpenAI-compatible HTTP + SSE provider adapter with DPAPI key storage.
+ */
+export class OpenAiCompatibleAdapter implements IProviderAdapter {
+  private readonly manifest: ProviderCapabilityManifest;
+  private readonly baseUrl: string;
+  private readonly defaultModel: string;
+  private readonly apiKeySecretPath: string;
+  private readonly healthPath: string;
+  private readonly chatPath: string;
+  private readonly logger?: (line: string) => void;
+  private readonly redactor = new SecretRedactor();
+
+  constructor(options: OpenAiCompatibleAdapterOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.defaultModel = options.defaultModel;
+    this.apiKeySecretPath = options.apiKeySecretPath;
+    this.healthPath = options.healthPath ?? '/v1/models';
+    this.chatPath = options.chatPath ?? '/v1/chat/completions';
+    this.logger = options.logger;
+    this.manifest = validateCapabilityManifest({
+      adapterId: options.adapterId,
+      displayName: options.displayName,
+      kind: 'API',
+      version: options.version ?? '1.0.0',
+      health: 'READY',
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        nativeSessions: false,
+        sessionResume: false,
+        fileEdit: false,
+        shellExec: false,
+        mcpClient: false,
+        structuredOutput: true,
+        cancellation: true,
+        usageTelemetry: true,
+      },
+    });
+  }
+
+  getManifest(): ProviderCapabilityManifest {
+    return this.manifest;
+  }
+
+  async checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus> {
+    let apiKey: string;
+    try {
+      apiKey = loadDpapiApiKey(this.apiKeySecretPath);
+    } catch {
+      return 'MISCONFIGURED';
+    }
+    try {
+      const resp = await fetch(`${this.baseUrl}${this.healthPath}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+        },
+        signal,
+      });
+      return resp.ok ? 'READY' : 'UNAVAILABLE';
+    } catch {
+      return 'UNAVAILABLE';
+    }
+  }
+
+  async *startTurn(
+    sessionContext: ProviderSessionContext,
+    prompt: string,
+    policyContext: ProviderPolicyContext,
+    signal?: AbortSignal,
+  ): AsyncIterable<ProviderEvent> {
+    let apiKey: string;
+    try {
+      apiKey = loadDpapiApiKey(this.apiKeySecretPath);
+    } catch (err) {
+      const msg = this.redactor.redactString(err instanceof Error ? err.message : String(err));
+      this.logger?.(`[${this.manifest.adapterId}] misconfigured: ${msg}`);
+      yield {
+        type: 'ERROR',
+        code: 'MISCONFIGURED',
+        message: msg,
+        retryable: false,
+        timestampUtc: new Date().toISOString(),
+      };
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: 'ERROR',
+        timestampUtc: new Date().toISOString(),
+      };
+      return;
+    }
+
+    const model = sessionContext.modelId ?? this.defaultModel;
+    const payload: Record<string, unknown> = {
+      model,
+      messages: buildMessages(sessionContext, prompt),
+      stream: true,
+      ...(policyContext.maxOutputTokens !== undefined ? { max_tokens: policyContext.maxOutputTokens } : {}),
+    };
+
+    const response = await fetch(`${this.baseUrl}${this.chatPath}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+    if (!response.ok) {
+      const rawError = await response.text().catch(() => '');
+      const redacted = redactWithKey(rawError || `HTTP ${response.status}`, apiKey, this.redactor);
+      this.logger?.(`[${this.manifest.adapterId}] HTTP ${response.status}: ${redacted}`);
+      yield {
+        type: 'ERROR',
+        code: `HTTP_${response.status}`,
+        message: redacted,
+        retryable: response.status >= 500 || response.status === 429,
+        timestampUtc: new Date().toISOString(),
+      };
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: 'ERROR',
+        timestampUtc: new Date().toISOString(),
+      };
+      return;
+    }
+
+    if (!response.body) {
+      yield {
+        type: 'ERROR',
+        code: 'EMPTY_RESPONSE_BODY',
+        message: 'Response body is missing',
+        retryable: true,
+        timestampUtc: new Date().toISOString(),
+      };
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: 'ERROR',
+        timestampUtc: new Date().toISOString(),
+      };
+      return;
+    }
+
+    const pendingToolCalls = new Map<number, { id: string; name: string; argsRaw: string }>();
+    let emittedComplete = false;
+    let lastFinishReason: ProviderFinishReason = 'STOP';
+
+    const flushToolCalls = async function* (redactor: SecretRedactor, key: string): AsyncGenerator<ProviderEvent> {
+      const entries = Array.from(pendingToolCalls.entries()).sort((a, b) => a[0] - b[0]);
+      pendingToolCalls.clear();
+      for (const [index, tc] of entries) {
+        const parsedArgs = safeParseJsonObject(tc.argsRaw);
+        yield {
+          type: 'TOOL_INTENT',
+          toolCallId: tc.id || `tc_${index}`,
+          toolName: tc.name,
+          arguments: parsedArgs,
+          timestampUtc: new Date().toISOString(),
+        };
+      }
+      void redactor;
+      void key;
+    };
+
+    for await (const sse of parseSseStream(response.body, signal)) {
+      if (signal?.aborted) {
+        return;
+      }
+      const trimmed = sse.data.trim();
+      if (!trimmed) {
+        continue;
+      }
+      if (trimmed === '[DONE]') {
+        if (pendingToolCalls.size > 0) {
+          yield* flushToolCalls(this.redactor, apiKey);
+        }
+        if (!emittedComplete) {
+          emittedComplete = true;
+          yield {
+            type: 'TURN_COMPLETE',
+            finishReason: lastFinishReason,
+            timestampUtc: new Date().toISOString(),
+          };
+        }
+        return;
+      }
+
+      const chunk = JSON.parse(trimmed) as {
+        choices?: Array<{
+          delta?: {
+            content?: string;
+            tool_calls?: Array<{
+              index?: number;
+              id?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+          finish_reason?: string | null;
+        }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
+      };
+
+      const choice = chunk.choices?.[0];
+      if (choice?.delta?.content) {
+        yield {
+          type: 'TEXT_DELTA',
+          delta: redactWithKey(choice.delta.content, apiKey, this.redactor),
+          timestampUtc: new Date().toISOString(),
+        };
+      }
+
+      if (choice?.delta?.tool_calls) {
+        for (const tc of choice.delta.tool_calls) {
+          const idx = tc.index ?? 0;
+          const existing = pendingToolCalls.get(idx) ?? { id: '', name: '', argsRaw: '' };
+          if (tc.id) existing.id = tc.id;
+          if (tc.function?.name) existing.name += tc.function.name;
+          if (tc.function?.arguments) existing.argsRaw += tc.function.arguments;
+          pendingToolCalls.set(idx, existing);
+        }
+      }
+
+      if (chunk.usage && typeof chunk.usage.prompt_tokens === 'number' && typeof chunk.usage.completion_tokens === 'number') {
+        const inputTokens = chunk.usage.prompt_tokens;
+        const outputTokens = chunk.usage.completion_tokens;
+        const totalTokens = chunk.usage.total_tokens ?? inputTokens + outputTokens;
+        yield {
+          type: 'USAGE',
+          inputTokens,
+          outputTokens,
+          totalTokens,
+          timestampUtc: new Date().toISOString(),
+        };
+      }
+
+      if (choice?.finish_reason) {
+        if (choice.finish_reason === 'tool_calls') {
+          lastFinishReason = 'TOOL_CALLS';
+          if (pendingToolCalls.size > 0) {
+            yield* flushToolCalls(this.redactor, apiKey);
+          }
+        } else if (choice.finish_reason === 'length') {
+          lastFinishReason = 'LENGTH';
+        } else {
+          lastFinishReason = 'STOP';
+        }
+      }
+    }
+
+    if (pendingToolCalls.size > 0) {
+      yield* flushToolCalls(this.redactor, apiKey);
+    }
+    if (!emittedComplete) {
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: lastFinishReason,
+        timestampUtc: new Date().toISOString(),
+      };
+    }
+  }
+}
+
+export interface AnthropicApiAdapterOptions {
+  readonly adapterId: string;
+  readonly displayName: string;
+  readonly baseUrl: string;
+  readonly defaultModel: string;
+  readonly apiKeySecretPath: string;
+  readonly version?: string;
+  readonly anthropicVersion?: string;
+  readonly logger?: (line: string) => void;
+}
+
+/**
+ * Anthropic Messages HTTP + SSE provider adapter with DPAPI key storage.
+ */
+export class AnthropicApiAdapter implements IProviderAdapter {
+  private readonly manifest: ProviderCapabilityManifest;
+  private readonly baseUrl: string;
+  private readonly defaultModel: string;
+  private readonly apiKeySecretPath: string;
+  private readonly anthropicVersion: string;
+  private readonly logger?: (line: string) => void;
+  private readonly redactor = new SecretRedactor();
+
+  constructor(options: AnthropicApiAdapterOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, '');
+    this.defaultModel = options.defaultModel;
+    this.apiKeySecretPath = options.apiKeySecretPath;
+    this.anthropicVersion = options.anthropicVersion ?? '2023-06-01';
+    this.logger = options.logger;
+    this.manifest = validateCapabilityManifest({
+      adapterId: options.adapterId,
+      displayName: options.displayName,
+      kind: 'API',
+      version: options.version ?? '1.0.0',
+      health: 'READY',
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        nativeSessions: false,
+        sessionResume: false,
+        fileEdit: false,
+        shellExec: false,
+        mcpClient: false,
+        structuredOutput: true,
+        cancellation: true,
+        usageTelemetry: true,
+      },
+    });
+  }
+
+  getManifest(): ProviderCapabilityManifest {
+    return this.manifest;
+  }
+
+  async checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus> {
+    let apiKey: string;
+    try {
+      apiKey = loadDpapiApiKey(this.apiKeySecretPath);
+    } catch {
+      return 'MISCONFIGURED';
+    }
+    try {
+      const resp = await fetch(`${this.baseUrl}/v1/models`, {
+        method: 'GET',
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': this.anthropicVersion,
+        },
+        signal,
+      });
+      return resp.ok ? 'READY' : 'UNAVAILABLE';
+    } catch {
+      return 'UNAVAILABLE';
+    }
+  }
+
+  async *startTurn(
+    sessionContext: ProviderSessionContext,
+    prompt: string,
+    policyContext: ProviderPolicyContext,
+    signal?: AbortSignal,
+  ): AsyncIterable<ProviderEvent> {
+    let apiKey: string;
+    try {
+      apiKey = loadDpapiApiKey(this.apiKeySecretPath);
+    } catch (err) {
+      const msg = this.redactor.redactString(err instanceof Error ? err.message : String(err));
+      this.logger?.(`[${this.manifest.adapterId}] misconfigured: ${msg}`);
+      yield {
+        type: 'ERROR',
+        code: 'MISCONFIGURED',
+        message: msg,
+        retryable: false,
+        timestampUtc: new Date().toISOString(),
+      };
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: 'ERROR',
+        timestampUtc: new Date().toISOString(),
+      };
+      return;
+    }
+
+    const historyMessages = (sessionContext.history ?? [])
+      .filter((m) => m.role === 'user' || m.role === 'assistant')
+      .map((m) => ({ role: m.role, content: m.content }));
+    historyMessages.push({ role: 'user', content: prompt });
+
+    const payload: Record<string, unknown> = {
+      model: sessionContext.modelId ?? this.defaultModel,
+      max_tokens: policyContext.maxOutputTokens ?? 1024,
+      messages: historyMessages,
+      stream: true,
+      ...(sessionContext.systemPrompt ? { system: sessionContext.systemPrompt } : {}),
+    };
+
+    const response = await fetch(`${this.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': this.anthropicVersion,
+      },
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+    if (!response.ok) {
+      const rawError = await response.text().catch(() => '');
+      const redacted = redactWithKey(rawError || `HTTP ${response.status}`, apiKey, this.redactor);
+      this.logger?.(`[${this.manifest.adapterId}] HTTP ${response.status}: ${redacted}`);
+      yield {
+        type: 'ERROR',
+        code: `HTTP_${response.status}`,
+        message: redacted,
+        retryable: response.status >= 500 || response.status === 429,
+        timestampUtc: new Date().toISOString(),
+      };
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: 'ERROR',
+        timestampUtc: new Date().toISOString(),
+      };
+      return;
+    }
+
+    if (!response.body) {
+      yield {
+        type: 'ERROR',
+        code: 'EMPTY_RESPONSE_BODY',
+        message: 'Response body is missing',
+        retryable: true,
+        timestampUtc: new Date().toISOString(),
+      };
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: 'ERROR',
+        timestampUtc: new Date().toISOString(),
+      };
+      return;
+    }
+
+    const toolBlocks = new Map<number, { id: string; name: string; inputRaw: string }>();
+    let inputTokens = 0;
+    let finishReason: ProviderFinishReason = 'STOP';
+    let emittedComplete = false;
+
+    for await (const sse of parseSseStream(response.body, signal)) {
+      if (signal?.aborted) {
+        return;
+      }
+      const trimmed = sse.data.trim();
+      if (!trimmed) {
+        continue;
+      }
+
+      const data = JSON.parse(trimmed) as {
+        type?: string;
+        index?: number;
+        message?: { usage?: { input_tokens?: number } };
+        content_block?: { type?: string; id?: string; name?: string };
+        delta?: {
+          type?: string;
+          text?: string;
+          partial_json?: string;
+          stop_reason?: string;
+        };
+        usage?: { output_tokens?: number };
+      };
+      const evType = sse.event ?? data.type;
+
+      if (evType === 'message_start') {
+        if (typeof data.message?.usage?.input_tokens === 'number') {
+          inputTokens = data.message.usage.input_tokens;
+        }
+      } else if (evType === 'content_block_start') {
+        const idx = data.index ?? 0;
+        if (data.content_block?.type === 'tool_use') {
+          toolBlocks.set(idx, {
+            id: data.content_block.id ?? `tc_${idx}`,
+            name: data.content_block.name ?? '',
+            inputRaw: '',
+          });
+        }
+      } else if (evType === 'content_block_delta') {
+        const idx = data.index ?? 0;
+        if (data.delta?.type === 'text_delta' && typeof data.delta.text === 'string') {
+          yield {
+            type: 'TEXT_DELTA',
+            delta: redactWithKey(data.delta.text, apiKey, this.redactor),
+            timestampUtc: new Date().toISOString(),
+          };
+        } else if (data.delta?.type === 'input_json_delta' && typeof data.delta.partial_json === 'string') {
+          const block = toolBlocks.get(idx);
+          if (block) {
+            block.inputRaw += data.delta.partial_json;
+          }
+        }
+      } else if (evType === 'content_block_stop') {
+        const idx = data.index ?? 0;
+        const block = toolBlocks.get(idx);
+        if (block) {
+          toolBlocks.delete(idx);
+          yield {
+            type: 'TOOL_INTENT',
+            toolCallId: block.id,
+            toolName: block.name,
+            arguments: safeParseJsonObject(block.inputRaw),
+            timestampUtc: new Date().toISOString(),
+          };
+        }
+      } else if (evType === 'message_delta') {
+        if (data.delta?.stop_reason === 'tool_use') {
+          finishReason = 'TOOL_CALLS';
+        } else if (data.delta?.stop_reason === 'max_tokens') {
+          finishReason = 'LENGTH';
+        }
+        if (typeof data.usage?.output_tokens === 'number') {
+          const outputTokens = data.usage.output_tokens;
+          yield {
+            type: 'USAGE',
+            inputTokens,
+            outputTokens,
+            totalTokens: inputTokens + outputTokens,
+            timestampUtc: new Date().toISOString(),
+          };
+        }
+      } else if (evType === 'message_stop') {
+        emittedComplete = true;
+        yield {
+          type: 'TURN_COMPLETE',
+          finishReason,
+          timestampUtc: new Date().toISOString(),
+        };
+        return;
+      }
+    }
+
+    if (!emittedComplete) {
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason,
+        timestampUtc: new Date().toISOString(),
+      };
+    }
+  }
+}
