@@ -46,4 +46,13 @@ contextBridge.exposeInMainWorld('governance', {
     ipcRenderer.on('gov:terminal-event', listener);
     return () => ipcRenderer.removeListener('gov:terminal-event', listener);
   },
+  orchestratorRunTask: (req) => ipcRenderer.invoke('gov:orchestrator-run-task', req),
+  orchestratorListRuns: () => ipcRenderer.invoke('gov:orchestrator-list-runs'),
+  orchestratorStop: (req) => ipcRenderer.invoke('gov:orchestrator-stop', req),
+  worktreeApproveMerge: (req) => ipcRenderer.invoke('gov:worktree-approve-merge', req),
+  onOrchestratorEvent: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('gov:orchestrator-event', listener);
+    return () => ipcRenderer.removeListener('gov:orchestrator-event', listener);
+  },
 });

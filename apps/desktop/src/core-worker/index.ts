@@ -2,11 +2,16 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AuditAndEvidenceStore, GovernanceStorage } from '@governance/core';
+import type { OrchestratorRunSummary } from '../shared/ipc-schema.ts';
+import { DesktopBrokerBridge } from './broker-bridge.ts';
 import { ChatRuntime } from './chat-runtime.ts';
 import { TerminalManager } from './conpty-terminal.ts';
 import { DesktopStore } from './desktop-store.ts';
 import { ExecutionGateway } from './execution-gateway.ts';
+import { ExecutorLoop } from './executor-loop.ts';
 import { getProjectDiff, listProjectFiles, readProjectFile } from './file-inspector.ts';
+import { Orchestrator } from './orchestrator.ts';
+import { WorktreeIsolationManager } from './worktree-isolation.ts';
 
 interface WorkerRequest {
   readonly id: string;
@@ -47,7 +52,13 @@ interface WorkerRequest {
     | 'terminal-close'
     | 'terminal-list'
     | 'terminal-record-denied'
-    | 'cli-audit-event';
+    | 'cli-audit-event'
+    | 'broker-approval-decision'
+    | 'orchestrator-run-task'
+    | 'orchestrator-list-runs'
+    | 'orchestrator-stop'
+    | 'worktree-get-pending-merge'
+    | 'worktree-approve-merge';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -72,6 +83,73 @@ executionGateway = new ExecutionGateway(desktopStore, {
     return chatRuntime.stopAllTurns();
   },
 });
+const worktreeManager = new WorktreeIsolationManager({
+  dataDir,
+  storage,
+  audit: workerAudit,
+});
+const executorLoop = new ExecutorLoop({
+  store: desktopStore,
+  gateway: executionGateway,
+  audit: workerAudit,
+});
+const orchestrator = new Orchestrator({
+  store: desktopStore,
+  gateway: executionGateway,
+  worktrees: worktreeManager,
+  audit: workerAudit,
+});
+const orchestratorRuns = new Map<string, OrchestratorRunSummary>();
+const orchestratorControllers = new Map<string, AbortController>();
+const pendingBrokerApprovals = new Map<string, (approved: boolean) => void>();
+
+let brokerBridge: DesktopBrokerBridge | null = null;
+function getOrCreateBrokerBridge(): DesktopBrokerBridge {
+  if (brokerBridge) return brokerBridge;
+  brokerBridge = new DesktopBrokerBridge({
+    store: desktopStore,
+    gateway: executionGateway,
+    audit: workerAudit,
+    onOwnerApproval: (prompt) => {
+      if (!parentPort) return Promise.resolve(false);
+      return new Promise<boolean>((resolve) => {
+        pendingBrokerApprovals.set(prompt.request.requestId, resolve);
+        parentPort.postMessage({
+          type: 'broker-approval-request',
+          requestId: prompt.request.requestId,
+          summary: `External MCP ${prompt.request.type} for project ${prompt.matchedProjectName} (${prompt.matchedProjectId})`,
+          detail: prompt.diffPreview,
+        });
+      });
+    },
+    onWorkRequestRun: async ({ projectId, sessionId, request }) => {
+      const title = typeof request.payload.title === 'string' ? request.payload.title : request.requestId;
+      const desc = typeof request.payload.description === 'string' ? request.payload.description : '';
+      const adapter = chatRuntime.getAdapter('fake');
+      if (!adapter) {
+        throw new Error('NO_EXECUTOR_ADAPTER_AVAILABLE');
+      }
+      const taskId = `mcp_task_${request.requestId.slice(0, 12)}`;
+      const report = await executorLoop.runTask(
+        {
+          taskId,
+          projectId,
+          sessionId,
+          goal: `${title}\n${desc}`.trim(),
+        },
+        adapter,
+      );
+      return {
+        ok: report.status === 'COMPLETED',
+        status: report.status,
+        summary: report.summary,
+        evidenceId: report.evidenceId,
+        taskId,
+      };
+    },
+  });
+  return brokerBridge;
+}
 
 if (
   process.env.GOVERNANCE_PROJECTS_ROOT &&
@@ -110,11 +188,15 @@ parentPort.on('message', (event) => {
     return;
   }
   if (msg.type === 'shutdown') {
-    terminalManager.closeAll();
-    executionGateway.closeAll();
-    desktopStore.close();
-    storage.close();
-    process.exit(0);
+    const stopBridge = brokerBridge ? brokerBridge.stop() : Promise.resolve();
+    void stopBridge.finally(() => {
+      terminalManager.closeAll();
+      executionGateway.closeAll();
+      desktopStore.close();
+      storage.close();
+      process.exit(0);
+    });
+    return;
   }
 
   try {
@@ -428,6 +510,150 @@ parentPort.on('message', (event) => {
       return;
     }
 
+    if (msg.type === 'broker-approval-decision') {
+      const reqId = String(msg.payload?.requestId ?? '');
+      const approved = Boolean(msg.payload?.approved);
+      const resolver = pendingBrokerApprovals.get(reqId);
+      if (resolver) {
+        pendingBrokerApprovals.delete(reqId);
+        resolver(approved);
+      }
+      return;
+    }
+
+    if (msg.type === 'orchestrator-list-runs') {
+      parentPort.postMessage({
+        id: msg.id,
+        ok: true,
+        runs: Array.from(orchestratorRuns.values()).reverse(),
+      });
+      return;
+    }
+
+    if (msg.type === 'orchestrator-stop') {
+      const runId = String(msg.payload?.runId ?? '');
+      const ctrl = orchestratorControllers.get(runId);
+      if (ctrl) {
+        ctrl.abort();
+        parentPort.postMessage({ id: msg.id, ok: true, stopped: true });
+      } else {
+        parentPort.postMessage({ id: msg.id, ok: true, stopped: false });
+      }
+      return;
+    }
+
+    if (msg.type === 'orchestrator-run-task') {
+      const projectId = String(msg.payload?.projectId ?? '');
+      const parentSessionId = String(msg.payload?.parentSessionId ?? '');
+      const goal = String(msg.payload?.goal ?? '');
+      const providerId = typeof msg.payload?.providerId === 'string' ? msg.payload.providerId : 'fake';
+      const project = desktopStore.getProjectById(projectId);
+      if (!project) {
+        throw new Error(`PROJECT_NOT_FOUND: ${projectId}`);
+      }
+      const adapter = chatRuntime.getAdapter(providerId) ?? chatRuntime.getAdapter('fake');
+      if (!adapter) {
+        throw new Error(`ADAPTER_NOT_FOUND: ${providerId}`);
+      }
+      const runId = `run_${crypto.randomUUID()}`;
+      const controller = new AbortController();
+      orchestratorControllers.set(runId, controller);
+
+      const initialSummary: OrchestratorRunSummary = {
+        runId,
+        projectId,
+        parentSessionId,
+        goal,
+        status: 'RUNNING',
+        pendingMerges: [],
+        evidenceIds: [],
+      };
+      orchestratorRuns.set(runId, initialSummary);
+      parentPort.postMessage({ type: 'orchestrator-event', event: { runId, summary: initialSummary } });
+      parentPort.postMessage({ id: msg.id, ok: true, run: initialSummary });
+
+      void orchestrator
+        .runDelegatedPlan({
+          projectId,
+          projectRoot: project.canonicalPath,
+          parentSessionId,
+          assignments: [{ taskId: `task_${runId.slice(4, 12)}`, goal, adapter }],
+          signal: controller.signal,
+        })
+        .then((res) => {
+          const finalSummary: OrchestratorRunSummary = {
+            runId,
+            projectId,
+            parentSessionId,
+            goal,
+            status: controller.signal.aborted ? 'CANCELLED' : res.status,
+            pendingMerges: res.pendingMerges.map((m) => ({
+              mergeId: m.mergeId,
+              worktreeId: m.worktreeId,
+              projectId: m.projectId,
+              branchName: m.branchName,
+              targetBranch: m.targetBranch,
+              diffText: m.diffText,
+              filesChanged: m.filesChanged,
+              mergeHash: m.mergeHash,
+              requiresOwnerApproval: true,
+              consumed: m.consumed,
+            })),
+            evidenceIds: res.evidenceIds,
+            orchestratorEvidenceId: res.orchestratorEvidenceId,
+          };
+          orchestratorRuns.set(runId, finalSummary);
+          orchestratorControllers.delete(runId);
+          parentPort.postMessage({ type: 'orchestrator-event', event: { runId, summary: finalSummary } });
+        })
+        .catch((err) => {
+          const failedSummary: OrchestratorRunSummary = {
+            runId,
+            projectId,
+            parentSessionId,
+            goal,
+            status: controller.signal.aborted ? 'CANCELLED' : 'FAILED',
+            pendingMerges: [],
+            evidenceIds: [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+          orchestratorRuns.set(runId, failedSummary);
+          orchestratorControllers.delete(runId);
+          parentPort.postMessage({ type: 'orchestrator-event', event: { runId, summary: failedSummary } });
+        });
+      return;
+    }
+
+    if (msg.type === 'worktree-get-pending-merge') {
+      const mergeId = String(msg.payload?.mergeId ?? '');
+      const review = worktreeManager.getPendingMerge(mergeId);
+      parentPort.postMessage({ id: msg.id, ok: true, review });
+      return;
+    }
+
+    if (msg.type === 'worktree-approve-merge') {
+      const mergeId = String(msg.payload?.mergeId ?? '');
+      const mergeHash = String(msg.payload?.mergeHash ?? '');
+      const ownerApproved = Boolean(msg.payload?.ownerApproved);
+      const res = worktreeManager.executeMerge({ mergeId, mergeHash, ownerApproved });
+      if (res.ok) {
+        for (const [rId, r] of orchestratorRuns.entries()) {
+          if (r.pendingMerges.some((m) => m.mergeId === mergeId)) {
+            const updated: OrchestratorRunSummary = {
+              ...r,
+              pendingMerges: r.pendingMerges.map((m) =>
+                m.mergeId === mergeId ? { ...m, consumed: true } : m,
+              ),
+            };
+            orchestratorRuns.set(rId, updated);
+            parentPort.postMessage({ type: 'orchestrator-event', event: { runId: rId, summary: updated } });
+          }
+        }
+      }
+      parentPort.postMessage({ id: msg.id, ...res });
+      return;
+    }
+
     if (msg.type === 'cli-audit-event') {
       const approved = Boolean(msg.payload?.approved);
       workerAudit.appendAudit({
@@ -494,10 +720,17 @@ parentPort.postMessage({
   projectsRootDir: desktopStore.getProjectsRootDir(),
 });
 
+setImmediate(() => {
+  void getOrCreateBrokerBridge().start(0);
+});
+
 process.on('SIGTERM', () => {
-  terminalManager.closeAll();
-  executionGateway.closeAll();
-  desktopStore.close();
-  storage.close();
-  process.exit(0);
+  const stopBridge = brokerBridge ? brokerBridge.stop() : Promise.resolve();
+  void stopBridge.finally(() => {
+    terminalManager.closeAll();
+    executionGateway.closeAll();
+    desktopStore.close();
+    storage.close();
+    process.exit(0);
+  });
 });

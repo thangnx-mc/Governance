@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type {
   AppStateResponse,
   ChatMessageRecord,
+  OrchestratorRunSummary,
   PendingApprovalSummary,
   PermissionMode,
   PingCoreResponse,
@@ -41,6 +42,8 @@ export function App() {
   const [activeTerminal, setActiveTerminal] = useState<TerminalSessionSummary | null>(null);
   const [terminalOutput, setTerminalOutput] = useState('');
   const [terminalInput, setTerminalInput] = useState('');
+  const [orchestratorGoal, setOrchestratorGoal] = useState('');
+  const [orchestratorRuns, setOrchestratorRuns] = useState<readonly OrchestratorRunSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -155,6 +158,19 @@ export function App() {
       active = false;
     };
   }, [selectedSessionId]);
+
+  useEffect(() => {
+    void window.governance.orchestratorListRuns().then((res) => {
+      if (res.ok) setOrchestratorRuns(res.runs);
+    });
+    const unsub = window.governance.onOrchestratorEvent((ev) => {
+      setOrchestratorRuns((prev) => {
+        const rest = prev.filter((r) => r.runId !== ev.runId);
+        return [ev.summary, ...rest];
+      });
+    });
+    return () => unsub();
+  }, []);
 
   useEffect(() => {
     const unsubscribe = window.governance.onChatStreamEvent((ev) => {
@@ -1082,6 +1098,157 @@ export function App() {
               </div>
             </div>
           ) : null}
+
+          <div
+            data-testid="orchestrator-panel"
+            style={{
+              marginTop: '16px',
+              padding: '12px',
+              background: '#0b1220',
+              border: '1px solid #334155',
+              borderRadius: '6px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+            }}
+          >
+            <div style={{ fontWeight: 600, fontSize: '13px' }}>Orchestrator & Worktree Merge</div>
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <input
+                data-testid="orchestrator-goal-input"
+                placeholder="Delegate task goal to isolated worktree..."
+                value={orchestratorGoal}
+                onChange={(e) => setOrchestratorGoal(e.target.value)}
+                style={{
+                  flex: 1,
+                  background: '#1e293b',
+                  color: '#e2e8f0',
+                  border: '1px solid #334155',
+                  borderRadius: '4px',
+                  padding: '6px 8px',
+                }}
+              />
+              <button
+                type="button"
+                data-testid="delegate-task-btn"
+                disabled={!selectedSessionId || !orchestratorGoal.trim()}
+                onClick={async () => {
+                  const sess = sessions.find((s) => s.sessionId === selectedSessionId);
+                  if (!sess || !orchestratorGoal.trim()) return;
+                  const goal = orchestratorGoal.trim();
+                  setOrchestratorGoal('');
+                  const res = await window.governance.orchestratorRunTask({
+                    projectId: sess.projectId,
+                    parentSessionId: sess.sessionId,
+                    goal,
+                  });
+                  if (!res.ok) setError(`${res.code}: ${res.message}`);
+                }}
+                style={{
+                  background: '#2563eb',
+                  color: '#fff',
+                  border: 'none',
+                  borderRadius: '4px',
+                  padding: '6px 12px',
+                  cursor: 'pointer',
+                }}
+              >
+                Delegate Task
+              </button>
+            </div>
+            <div data-testid="orchestrator-runs" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {orchestratorRuns.map((run) => (
+                <div
+                  key={run.runId}
+                  data-testid={`orchestrator-run-${run.runId}`}
+                  style={{
+                    padding: '8px',
+                    background: '#0f172a',
+                    border: '1px solid #1e293b',
+                    borderRadius: '4px',
+                    fontSize: '12px',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>
+                      <strong>{run.status}</strong> — {run.goal}
+                    </span>
+                    {run.status === 'RUNNING' ? (
+                      <button
+                        type="button"
+                        data-testid="stop-task-btn"
+                        onClick={async () => {
+                          await window.governance.orchestratorStop({ runId: run.runId });
+                        }}
+                        style={{
+                          background: '#dc2626',
+                          color: '#fff',
+                          border: 'none',
+                          borderRadius: '4px',
+                          padding: '4px 8px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Stop Task
+                      </button>
+                    ) : null}
+                  </div>
+                  {run.pendingMerges.map((m) => (
+                    <div
+                      key={m.mergeId}
+                      style={{
+                        marginTop: '6px',
+                        padding: '6px',
+                        background: '#020617',
+                        border: '1px solid #334155',
+                        borderRadius: '4px',
+                      }}
+                    >
+                      <div>
+                        Branch: <code>{m.branchName}</code> → <code>{m.targetBranch}</code> ({m.consumed ? 'MERGED' : 'PENDING OWNER MERGE'})
+                      </div>
+                      <pre
+                        data-testid="merge-diff-preview"
+                        style={{
+                          margin: '6px 0',
+                          padding: '6px',
+                          background: '#0f172a',
+                          maxHeight: '140px',
+                          overflow: 'auto',
+                          whiteSpace: 'pre-wrap',
+                        }}
+                      >
+                        {m.diffText || '(no diff)'}
+                      </pre>
+                      {!m.consumed ? (
+                        <button
+                          type="button"
+                          data-testid="approve-merge-btn"
+                          onClick={async () => {
+                            const res = await window.governance.worktreeApproveMerge({
+                              mergeId: m.mergeId,
+                              mergeHash: m.mergeHash,
+                            });
+                            if (!res.ok) setError(`${res.code}: ${res.message}`);
+                          }}
+                          style={{
+                            background: '#16a34a',
+                            color: '#fff',
+                            border: 'none',
+                            borderRadius: '4px',
+                            padding: '4px 10px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Approve Merge
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          </div>
 
           {error ? (
             <div data-testid="boot-error" style={{ color: '#f87171', marginTop: '12px' }}>

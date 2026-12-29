@@ -228,6 +228,18 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** Mode A thật
 - **Đạt khi:** Yêu cầu từ MCP client trả về evidence; tắt App trả `APP_OFFLINE`
 
+### T45W · Nối dây thật Phase 4 vào App và MCP server
+- **Người làm:** Agent · **Yêu cầu:** PRD-014, PRD-015, PRD-016, PRD-024, PRD-029
+- **Việc:**
+  1. Áp dụng quy tắc `ENGINEERING.md`: chỉ `DONE` khi có E2E đi qua tiến trình thật.
+  2. Nối `ExecutorLoop`, `Orchestrator`, `WorktreeIsolationManager` vào `core-worker`, IPC và giao diện (giao việc, xem tiến trình, xem diff, duyệt merge, dừng).
+  3. App khởi động/tắt `DesktopBrokerBridge`; MCP server gọi `enableAuthenticatedLocalBridge`; hai bên dùng chung thư mục bridge dưới `%LOCALAPPDATA%\Governance\bridge` (test dùng biến môi trường tạm).
+  4. Ánh xạ `workspaceId` với `projectId` theo đường dẫn chuẩn đã được Owner duyệt; không khớp thì từ chối.
+  5. Yêu cầu từ ngoài trả `requestId` ngay (`QUEUED`), không giữ kết nối chờ Owner; theo dõi bằng `get_execution_status`; hộp thoại native hiện đủ diff trước khi duyệt.
+  6. `WORK_REQUEST` được duyệt phải tạo task thật trong app; không ghi `VERIFIED` khi chưa làm gì.
+- **Đầu ra:** `apps/desktop`, `packages/mcp-server`, `apps/desktop/test/t45w-e2e-wiring.test.ts`, `reports/T45W.md`
+- **Đạt khi:** E2E thật qua Electron App + MCP server đạt (duyệt, từ chối, `WORK_REQUEST`, lệch đường dẫn, App tắt); bộ lệnh chuẩn đạt; dừng trước T50
+
 
 ## Phase 5 — Split View
 

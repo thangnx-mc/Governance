@@ -16,6 +16,10 @@ import type {
   GetSessionMessagesRequest,
   IpcErrorResponse,
   ListProjectFilesRequest,
+  OrchestratorPushEvent,
+  OrchestratorRunSummary,
+  OrchestratorRunTaskRequest,
+  OrchestratorStopRequest,
   PendingApprovalSummary,
   PingCoreRequest,
   PingCoreResponse,
@@ -41,6 +45,7 @@ import type {
   UpdateGlobalSettingsRequest,
   UpdateProjectPolicyRequest,
   WorkspaceTreeResponse,
+  WorktreeApproveMergeRequest,
 } from '../shared/ipc-schema.ts';
 
 export interface GovernanceBridge {
@@ -129,6 +134,17 @@ export interface GovernanceBridge {
   terminalClose(req: TerminalCloseRequest): Promise<{ ok: true } | IpcErrorResponse>;
   terminalList(): Promise<{ ok: true; terminals: readonly TerminalSessionSummary[] } | IpcErrorResponse>;
   onTerminalEvent(cb: (ev: TerminalPushEvent) => void): () => void;
+  orchestratorRunTask(
+    req: OrchestratorRunTaskRequest,
+  ): Promise<{ ok: true; run: OrchestratorRunSummary } | IpcErrorResponse>;
+  orchestratorListRuns(): Promise<
+    { ok: true; runs: readonly OrchestratorRunSummary[] } | IpcErrorResponse
+  >;
+  orchestratorStop(req: OrchestratorStopRequest): Promise<{ ok: true; stopped: boolean } | IpcErrorResponse>;
+  worktreeApproveMerge(
+    req: WorktreeApproveMergeRequest,
+  ): Promise<{ ok: true; mergeCommitSha?: string; evidenceId?: string } | IpcErrorResponse>;
+  onOrchestratorEvent(cb: (ev: OrchestratorPushEvent) => void): () => void;
 }
 
 declare global {

@@ -9,12 +9,15 @@ import { DesktopBrokerBridge } from '../src/core-worker/broker-bridge.ts';
 import { DesktopStore } from '../src/core-worker/desktop-store.ts';
 import { ExecutionGateway } from '../src/core-worker/execution-gateway.ts';
 
-test('T45-1, 2 & 3: Authenticated App-Broker bridge requires Owner approval, rejects unauthenticated/forged/replayed calls, and fails closed APP_OFFLINE when stopped', async (t) => {
+test('T45-1, 2 & 3: Authenticated App-Broker bridge validates canonical path, returns QUEUED immediately, requires Owner approval, and fails closed APP_OFFLINE when stopped', async (t) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t45-bridge-'));
   const dataDir = path.join(tempRoot, 'data');
+  const bridgeDir = path.join(tempRoot, 'bridge');
   const projectsRoot = path.join(tempRoot, 'projects');
   const projDir = path.join(projectsRoot, 'bridge-proj');
+  const otherDir = path.join(tempRoot, 'unregistered-dir');
   fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(otherDir, { recursive: true });
 
   const store = new DesktopStore(dataDir);
   store.setProjectsRootDir(projectsRoot);
@@ -24,19 +27,22 @@ test('T45-1, 2 & 3: Authenticated App-Broker bridge requires Owner approval, rej
 
   let allowOwnerApproval = false;
   let ownerPromptCount = 0;
+  let lastDiffPreview = '';
   const bridge = new DesktopBrokerBridge({
     store,
     gateway,
+    bridgeDir,
     audit,
-    onOwnerApproval: async () => {
+    onOwnerApproval: async (prompt) => {
       ownerPromptCount++;
+      lastDiffPreview = prompt.diffPreview;
       return allowOwnerApproval;
     },
   });
   const bridgeUrl = await bridge.start(0);
 
   const broker = new ModeABroker({ dataDir });
-  broker.enableAuthenticatedLocalBridge(dataDir);
+  broker.enableAuthenticatedLocalBridge(bridgeDir);
 
   t.after(async () => {
     await bridge.stop();
@@ -57,27 +63,60 @@ test('T45-1, 2 & 3: Authenticated App-Broker bridge requires Owner approval, rej
   assert.equal(unauthResp.status, 401);
   assert.equal(ownerPromptCount, 0);
 
-  // 1b. Authenticated request when Owner denies -> OWNER_APPROVAL_DENIED, file NOT created
-  allowOwnerApproval = false;
-  const deniedRes = await broker.applyAppCodeChange({
+  // 1b. Canonical path mismatch rejected immediately without prompting Owner
+  const mismatchRes = await broker.applyAppCodeChange({
     workspaceId: project.projectId,
+    canonicalRootPath: otherDir,
+    summary: 'Mismatched path',
+    files: [{ path: 'bad.txt', content: 'no\n' }],
+  });
+  assert.equal(mismatchRes.ok, false);
+  assert.equal(mismatchRes.code, 'WORKSPACE_PROJECT_MISMATCH');
+  assert.equal(ownerPromptCount, 0);
+
+  // 1c. Authenticated request when Owner denies -> returns QUEUED immediately, then status becomes FAILED (OWNER_APPROVAL_DENIED)
+  allowOwnerApproval = false;
+  const deniedDispatch = await broker.applyAppCodeChange({
+    workspaceId: project.projectId,
+    canonicalRootPath: projDir,
     summary: 'Denied change',
     files: [{ path: 'from-mcp.txt', content: 'should-not-exist\n' }],
   });
-  assert.equal(deniedRes.ok, false);
+  assert.equal(deniedDispatch.ok, true, JSON.stringify(deniedDispatch));
+  assert.equal(deniedDispatch.status, 'QUEUED');
+
+  let deniedStatus = await broker.getExecutionStatusAsync(deniedDispatch.requestId);
+  for (let i = 0; i < 30 && (deniedStatus.ok && (deniedStatus.status === 'QUEUED' || deniedStatus.status === 'CLAIMED')); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    deniedStatus = await broker.getExecutionStatusAsync(deniedDispatch.requestId);
+  }
+  assert.equal(deniedStatus.ok, false);
   assert.equal(fs.existsSync(path.join(projDir, 'from-mcp.txt')), false);
   assert.equal(ownerPromptCount, 1);
+  assert.match(lastDiffPreview, /\+ should-not-exist/);
 
-  // 1c. Authenticated request when Owner approves -> writes file via ExecutionGateway and returns evidenceId
+  // 1d. Authenticated request when Owner approves -> writes file via ExecutionGateway and returns evidenceId via status poll
   allowOwnerApproval = true;
-  const approvedRes = await broker.applyAppCodeChange({
+  const approvedDispatch = await broker.applyAppCodeChange({
     workspaceId: project.projectId,
+    canonicalRootPath: projDir,
     summary: 'Approved change',
     files: [{ path: 'from-mcp.txt', content: 'approved-content\n' }],
   });
-  assert.equal(approvedRes.ok, true);
-  assert.ok(approvedRes.evidenceId);
-  assert.ok(audit.getEvidence(approvedRes.evidenceId!));
+  assert.equal(approvedDispatch.ok, true);
+  assert.equal(approvedDispatch.status, 'QUEUED');
+
+  let approvedStatus = await broker.getExecutionStatusAsync(approvedDispatch.requestId);
+  for (let i = 0; i < 30 && (approvedStatus.ok && (approvedStatus.status === 'QUEUED' || approvedStatus.status === 'CLAIMED')); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    approvedStatus = await broker.getExecutionStatusAsync(approvedDispatch.requestId);
+  }
+  assert.equal(approvedStatus.ok, true);
+  if (approvedStatus.ok) {
+    assert.equal(approvedStatus.status, 'COMPLETED');
+    assert.ok(approvedStatus.evidenceId);
+    assert.ok(audit.getEvidence(approvedStatus.evidenceId));
+  }
   assert.equal(fs.readFileSync(path.join(projDir, 'from-mcp.txt'), 'utf8'), 'approved-content\n');
 
   // 3. Stopping bridge -> ModeABroker returns APP_OFFLINE
@@ -85,6 +124,7 @@ test('T45-1, 2 & 3: Authenticated App-Broker bridge requires Owner approval, rej
   assert.equal(broker.isAppOnline(), false);
   const offlineRes = await broker.submitWorkRequest({
     workspaceId: project.projectId,
+    canonicalRootPath: projDir,
     title: 'After stop',
     description: 'Should fail closed',
   });

@@ -3,6 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { GovernanceCoreHost } from '@governance/core';
 import { GovernanceOAuthProvider, OAuthHttpError, type McpScope } from './oauth.ts';
 import { ModeABroker } from './broker.ts';
+import { resolveBridgeDir } from './broker-auth.ts';
 import { createGovernanceMcpServer } from './server.ts';
 
 export const TOOL_REQUIRED_SCOPE: Readonly<Record<string, McpScope>> = {
@@ -112,6 +113,9 @@ export async function createGovernanceHttpMcpServer(options: {
   const host = options.host ?? new GovernanceCoreHost(options.dataDir);
   const ownsBroker = !options.broker;
   const broker = options.broker ?? new ModeABroker({ dataDir: options.dataDir, nowFn: options.nowFn });
+  if (ownsBroker) {
+    broker.enableAuthenticatedLocalBridge(resolveBridgeDir(options.dataDir));
+  }
 
   const normalizedPublicBaseUrl = options.publicBaseUrl
     ? options.publicBaseUrl.trim().replace(/\/+$/, '')

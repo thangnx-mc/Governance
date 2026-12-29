@@ -36,6 +36,11 @@ export const IPC_CHANNELS = {
   TERMINAL_CLOSE: 'gov:terminal-close',
   TERMINAL_LIST: 'gov:terminal-list',
   TERMINAL_EVENT: 'gov:terminal-event',
+  ORCHESTRATOR_RUN_TASK: 'gov:orchestrator-run-task',
+  ORCHESTRATOR_LIST_RUNS: 'gov:orchestrator-list-runs',
+  ORCHESTRATOR_STOP: 'gov:orchestrator-stop',
+  WORKTREE_APPROVE_MERGE: 'gov:worktree-approve-merge',
+  ORCHESTRATOR_EVENT: 'gov:orchestrator-event',
 } as const;
 
 export const PermissionModeSchema = z.enum(['REVIEW', 'AUTO', 'TURBO']);
@@ -256,6 +261,28 @@ export const TerminalCloseRequestSchema = z
   })
   .strict();
 
+export const OrchestratorRunTaskRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    parentSessionId: z.string().min(1).max(128),
+    goal: z.string().min(1).max(4000),
+    providerId: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+
+export const OrchestratorStopRequestSchema = z
+  .object({
+    runId: z.string().min(1).max(128),
+  })
+  .strict();
+
+export const WorktreeApproveMergeRequestSchema = z
+  .object({
+    mergeId: z.string().min(1).max(128),
+    mergeHash: z.string().min(1).max(128),
+  })
+  .strict();
+
 export const AppStateResponseSchema = z.object({
   ok: z.literal(true),
   dataDir: z.string(),
@@ -423,6 +450,36 @@ export interface TerminalPushEvent {
   readonly exitCode?: number | null;
 }
 
+export interface OrchestratorPendingMergeSummary {
+  readonly mergeId: string;
+  readonly worktreeId: string;
+  readonly projectId: string;
+  readonly branchName: string;
+  readonly targetBranch: string;
+  readonly diffText: string;
+  readonly filesChanged: readonly string[];
+  readonly mergeHash: string;
+  readonly requiresOwnerApproval: true;
+  readonly consumed: boolean;
+}
+
+export interface OrchestratorRunSummary {
+  readonly runId: string;
+  readonly projectId: string;
+  readonly parentSessionId: string;
+  readonly goal: string;
+  readonly status: 'RUNNING' | 'COMPLETED_PENDING_OWNER_MERGE' | 'WAITING_OWNER_APPROVAL' | 'BLOCKED' | 'PARTIAL' | 'CANCELLED' | 'FAILED';
+  readonly pendingMerges: readonly OrchestratorPendingMergeSummary[];
+  readonly evidenceIds: readonly string[];
+  readonly orchestratorEvidenceId?: string;
+  readonly error?: string;
+}
+
+export interface OrchestratorPushEvent {
+  readonly runId: string;
+  readonly summary: OrchestratorRunSummary;
+}
+
 export interface WorkspaceTreeResponse {
   readonly ok: true;
   readonly projectsRootDir: string | null;
@@ -456,6 +513,9 @@ export type TerminalCreateRequest = z.infer<typeof TerminalCreateRequestSchema>;
 export type TerminalWriteRequest = z.infer<typeof TerminalWriteRequestSchema>;
 export type TerminalResizeRequest = z.infer<typeof TerminalResizeRequestSchema>;
 export type TerminalCloseRequest = z.infer<typeof TerminalCloseRequestSchema>;
+export type OrchestratorRunTaskRequest = z.infer<typeof OrchestratorRunTaskRequestSchema>;
+export type OrchestratorStopRequest = z.infer<typeof OrchestratorStopRequestSchema>;
+export type WorktreeApproveMergeRequest = z.infer<typeof WorktreeApproveMergeRequestSchema>;
 export type AppStateResponse = z.infer<typeof AppStateResponseSchema>;
 
 export interface IpcErrorResponse {

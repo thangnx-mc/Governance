@@ -19,6 +19,8 @@ import {
   GetSessionMessagesRequestSchema,
   IPC_CHANNELS,
   ListProjectFilesRequestSchema,
+  OrchestratorRunTaskRequestSchema,
+  OrchestratorStopRequestSchema,
   PingCoreRequestSchema,
   ReadProjectFileRequestSchema,
   ResetSessionPermissionModeRequestSchema,
@@ -33,6 +35,7 @@ import {
   TerminalWriteRequestSchema,
   UpdateGlobalSettingsRequestSchema,
   UpdateProjectPolicyRequestSchema,
+  WorktreeApproveMergeRequestSchema,
   type AppStateResponse,
   type IpcErrorResponse,
   type PendingApprovalSummary,
@@ -147,6 +150,33 @@ function startCoreWorker(): void {
           win.webContents.send(IPC_CHANNELS.TERMINAL_EVENT, msg.event);
         }
       }
+      return;
+    }
+    if (msg.type === 'orchestrator-event') {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(IPC_CHANNELS.ORCHESTRATOR_EVENT, msg.event);
+        }
+      }
+      return;
+    }
+    if (msg.type === 'broker-approval-request') {
+      const requestId = String(msg.requestId ?? '');
+      const summary = String(msg.summary ?? 'Approve external MCP request?');
+      const detail = String(msg.detail ?? '');
+      void confirmNativeDialog('Confirm External MCP Request', summary, detail)
+        .then((approved) => {
+          worker?.postMessage({
+            type: 'broker-approval-decision',
+            payload: { requestId, approved },
+          });
+        })
+        .catch(() => {
+          worker?.postMessage({
+            type: 'broker-approval-decision',
+            payload: { requestId, approved: false },
+          });
+        });
       return;
     }
     const id = typeof msg.id === 'string' ? msg.id : '';
@@ -816,6 +846,90 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.TERMINAL_LIST, async () => {
     try {
       return await callCoreWorker('terminal-list');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.ORCHESTRATOR_RUN_TASK,
+    OrchestratorRunTaskRequestSchema,
+    'orchestrator-run-task',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.ORCHESTRATOR_STOP,
+    OrchestratorStopRequestSchema,
+    'orchestrator-stop',
+  );
+  ipcMain.handle(IPC_CHANNELS.ORCHESTRATOR_LIST_RUNS, async () => {
+    try {
+      return await callCoreWorker('orchestrator-list-runs');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  ipcMain.handle(IPC_CHANNELS.WORKTREE_APPROVE_MERGE, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Worktree merge must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = WorktreeApproveMergeRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      const pendingRes = await callCoreWorker<{
+        ok: true;
+        review: {
+          mergeId: string;
+          branchName: string;
+          targetBranch: string;
+          diffText: string;
+          filesChanged: string[];
+          mergeHash: string;
+        } | null;
+      }>('worktree-get-pending-merge', { payload: { mergeId: parsed.data.mergeId } });
+      if (!pendingRes.review) {
+        return {
+          ok: false,
+          code: 'MERGE_REVIEW_NOT_FOUND',
+          message: `Pending merge review not found: ${parsed.data.mergeId}`,
+        } satisfies IpcErrorResponse;
+      }
+      const r = pendingRes.review;
+      const confirmed = await confirmNativeDialog(
+        'Confirm Worktree Merge to Main Branch',
+        `Merge ${r.branchName} into ${r.targetBranch}?`,
+        `Files: ${r.filesChanged.join(', ') || '(none)'}\n\nDiff:\n${r.diffText}`,
+      );
+      if (!confirmed) {
+        return {
+          ok: false,
+          code: 'OWNER_DIALOG_CANCELLED',
+          message: 'Owner cancelled worktree merge dialog',
+        } satisfies IpcErrorResponse;
+      }
+      return await callCoreWorker('worktree-approve-merge', {
+        payload: {
+          mergeId: parsed.data.mergeId,
+          mergeHash: parsed.data.mergeHash,
+          ownerApproved: true,
+        },
+      });
     } catch (err) {
       return {
         ok: false,

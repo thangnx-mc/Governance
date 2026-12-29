@@ -1,6 +1,8 @@
+import fs from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { GovernanceCoreHost } from '@governance/core';
+import { loadVerifiedWorkspaceApproval } from '@governance/owner-cli';
 import {
   createDocFileTool,
   patchDocFileTool,
@@ -8,6 +10,7 @@ import {
 } from './doc-tools.ts';
 import { runValidationProfileTool } from './validation-tools.ts';
 import { ModeABroker } from './broker.ts';
+import { resolveBridgeDir } from './broker-auth.ts';
 import {
   getEvidenceTool,
   inspectGitStateTool,
@@ -55,6 +58,9 @@ export function createGovernanceMcpServer(options: {
   const host = options.host ?? new GovernanceCoreHost(options.dataDir);
   const ownsBroker = !options.broker;
   const broker = options.broker ?? new ModeABroker({ dataDir: options.dataDir, nowFn: options.nowFn });
+  if (ownsBroker) {
+    broker.enableAuthenticatedLocalBridge(resolveBridgeDir(options.dataDir));
+  }
   const server = new McpServer({
     name: 'governance-mcp',
     version: '0.1.0',
@@ -357,9 +363,15 @@ export function createGovernanceMcpServer(options: {
     },
     async ({ workspaceId, title, description, payload, idempotencyKey, ttlMs, correlationId }) => {
       try {
+        let canonicalRootPath: string | undefined;
+        if (!broker.hasInProcessHandler() && broker.isAppOnline()) {
+          const ws = loadVerifiedWorkspaceApproval(options.dataDir, workspaceId);
+          canonicalRootPath = fs.realpathSync.native(ws.canonicalRootPath);
+        }
         return toToolResult(
           await broker.submitWorkRequest({
             workspaceId,
+            canonicalRootPath,
             title,
             description,
             payload,
@@ -402,9 +414,15 @@ export function createGovernanceMcpServer(options: {
     },
     async ({ workspaceId, summary, files, idempotencyKey, ttlMs, correlationId }) => {
       try {
+        let canonicalRootPath: string | undefined;
+        if (!broker.hasInProcessHandler() && broker.isAppOnline()) {
+          const ws = loadVerifiedWorkspaceApproval(options.dataDir, workspaceId);
+          canonicalRootPath = fs.realpathSync.native(ws.canonicalRootPath);
+        }
         return toToolResult(
           await broker.applyAppCodeChange({
             workspaceId,
+            canonicalRootPath,
             summary,
             files,
             idempotencyKey,
@@ -433,7 +451,7 @@ export function createGovernanceMcpServer(options: {
     },
     async ({ requestId }) => {
       try {
-        return toToolResult(broker.getExecutionStatus(requestId));
+        return toToolResult(await broker.getExecutionStatusAsync(requestId));
       } catch (err) {
         return toToolError(err);
       }

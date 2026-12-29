@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { readSecretDpapiFile, writeFileAtomic, writeSecretDpapiFile } from '@governance/core';
 
@@ -12,6 +13,29 @@ export interface BrokerBridgeDescriptor {
 const BRIDGE_SECRET_REL = path.join('secrets', 'broker-bridge.dpapi.json');
 const BRIDGE_DESCRIPTOR_NAME = 'broker-app-bridge.json';
 const MAX_CLOCK_SKEW_MS = 30_000;
+
+/**
+ * Resolves the shared App<->Broker bridge directory.
+ * Production defaults to %LOCALAPPDATA%\Governance\bridge so Desktop App and MCP Server share one channel.
+ * Tests using os.tmpdir() or GOVERNANCE_BRIDGE_DIR stay isolated from live %LOCALAPPDATA%\Governance.
+ */
+export function resolveBridgeDir(dataDir?: string): string {
+  const override = process.env.GOVERNANCE_BRIDGE_DIR?.trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  if (dataDir) {
+    const resolved = path.resolve(dataDir);
+    const tmp = path.resolve(os.tmpdir());
+    const cmpResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    const cmpTmp = process.platform === 'win32' ? tmp.toLowerCase() : tmp;
+    if (cmpResolved.startsWith(cmpTmp)) {
+      return path.join(resolved, 'bridge');
+    }
+  }
+  const localAppData = process.env.LOCALAPPDATA || process.cwd();
+  return path.join(localAppData, 'Governance', 'bridge');
+}
 
 export function getBridgeSecretPath(dataDir: string): string {
   return path.join(path.resolve(dataDir), BRIDGE_SECRET_REL);

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { AuditAndEvidenceStore, type EvidenceRecord } from '@governance/core';
 import { readBridgeDescriptor, readBridgeSecret, signBridgeRequest } from './broker-auth.ts';
 
 export type BrokerRequestType = 'WORK_REQUEST' | 'APP_CODE_CHANGE';
@@ -9,6 +10,7 @@ export type BrokerRequestStatus = 'QUEUED' | 'CLAIMED' | 'COMPLETED' | 'FAILED' 
 
 export interface BrokerDispatchInputBase {
   workspaceId: string;
+  canonicalRootPath?: string;
   idempotencyKey?: string;
   ttlMs?: number;
   correlationId?: string;
@@ -29,6 +31,7 @@ export interface BrokerHandlerRequest {
   requestId: string;
   type: BrokerRequestType;
   workspaceId: string;
+  canonicalRootPath?: string;
   payload: Record<string, unknown>;
   correlationId?: string;
 }
@@ -46,7 +49,7 @@ export type AppBrokerHandler = (
 
 export interface BrokerExecutionRecord {
   ok: boolean;
-  code?: 'APP_OFFLINE' | 'EXPIRED' | 'HANDLER_FAILED' | 'NOT_FOUND' | 'IDEMPOTENCY_CONFLICT';
+  code?: 'APP_OFFLINE' | 'EXPIRED' | 'HANDLER_FAILED' | 'NOT_FOUND' | 'IDEMPOTENCY_CONFLICT' | 'WORKSPACE_PROJECT_MISMATCH';
   requestId: string;
   requestType: BrokerRequestType;
   workspaceId: string;
@@ -108,7 +111,7 @@ function computeBrokerRequestHash(
 }
 
 function rowToRecord(row: BrokerRow, deduplicated = false): BrokerExecutionRecord {
-  const ok = row.status === 'COMPLETED';
+  const ok = row.status === 'COMPLETED' || row.status === 'QUEUED' || row.status === 'CLAIMED';
   let code: BrokerExecutionRecord['code'];
   if (row.status === 'EXPIRED') code = 'EXPIRED';
   else if (row.status === 'FAILED') code = 'HANDLER_FAILED';
@@ -211,6 +214,10 @@ export class ModeABroker {
     return false;
   }
 
+  hasInProcessHandler(): boolean {
+    return this.handler !== null;
+  }
+
   private expireIfNeeded(row: BrokerRow): BrokerRow {
     if ((row.status === 'QUEUED' || row.status === 'CLAIMED') && this.nowFn() > row.expires_at_ms) {
       const nowIso = new Date(this.nowFn()).toISOString();
@@ -268,47 +275,18 @@ export class ModeABroker {
       }
     }
 
-    let activeHandler = this.handler;
-    if (!activeHandler && this.bridgeDataDir) {
-      const descriptor = readBridgeDescriptor(this.bridgeDataDir);
-      if (descriptor) {
-        const bridgeDir = this.bridgeDataDir;
-        activeHandler = async (req): Promise<BrokerHandlerResponse> => {
-          const secret = readBridgeSecret(bridgeDir);
-          const bodyStr = JSON.stringify(req);
-          const ts = Date.now();
-          const nonce = crypto.randomBytes(16).toString('hex');
-          const sig = signBridgeRequest(secret, ts, nonce, bodyStr);
-          let resp: Response;
-          try {
-            resp = await fetch(descriptor.url, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-Gov-Timestamp': String(ts),
-                'X-Gov-Nonce': nonce,
-                'X-Gov-Signature': sig,
-              },
-              body: bodyStr,
-            });
-          } catch (err) {
-            throw new Error(`BRIDGE_OFFLINE: ${err instanceof Error ? err.message : String(err)}`);
-          }
-          if (!resp.ok) {
-            const errText = await resp.text().catch(() => '');
-            throw new Error(`BRIDGE_HTTP_${resp.status}: ${errText}`);
-          }
-          return (await resp.json()) as BrokerHandlerResponse;
+    let bridgeDescriptor: ReturnType<typeof readBridgeDescriptor> = null;
+    if (!this.handler) {
+      if (this.bridgeDataDir) {
+        bridgeDescriptor = readBridgeDescriptor(this.bridgeDataDir);
+      }
+      if (!bridgeDescriptor) {
+        return {
+          ok: false,
+          code: 'APP_OFFLINE',
+          error: 'Desktop App is offline; Mode A request rejected fail-closed.',
         };
       }
-    }
-
-    if (!activeHandler) {
-      return {
-        ok: false,
-        code: 'APP_OFFLINE',
-        error: 'Desktop App is offline; Mode A request rejected fail-closed.',
-      };
     }
 
     const requestId = `req-${crypto.randomUUID()}`;
@@ -352,6 +330,73 @@ export class ModeABroker {
       return rowToRecord(row);
     }
 
+    // Remote authenticated local bridge: non-blocking dispatch returning requestId immediately (QUEUED)
+    if (!this.handler && bridgeDescriptor && this.bridgeDataDir) {
+      const secret = readBridgeSecret(this.bridgeDataDir);
+      const reqBody: BrokerHandlerRequest = {
+        requestId,
+        type: requestType,
+        workspaceId,
+        ...(meta.canonicalRootPath ? { canonicalRootPath: meta.canonicalRootPath } : {}),
+        payload,
+        correlationId: meta.correlationId,
+      };
+      const bodyStr = JSON.stringify(reqBody);
+      const ts = Date.now();
+      const nonce = crypto.randomBytes(16).toString('hex');
+      const sig = signBridgeRequest(secret, ts, nonce, bodyStr);
+      let resp: Response;
+      try {
+        resp = await fetch(bridgeDescriptor.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Gov-Timestamp': String(ts),
+            'X-Gov-Nonce': nonce,
+            'X-Gov-Signature': sig,
+          },
+          body: bodyStr,
+        });
+      } catch {
+        this.db.prepare('DELETE FROM broker_requests WHERE request_id = ?').run(requestId);
+        return {
+          ok: false,
+          code: 'APP_OFFLINE',
+          error: 'Desktop App bridge is unreachable; Mode A request rejected fail-closed.',
+        };
+      }
+
+      const respJson = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean;
+        accepted?: boolean;
+        code?: string;
+        error?: string;
+      };
+      if (!resp.ok || !respJson.ok) {
+        const failedIso = new Date(this.nowFn()).toISOString();
+        const errText = respJson.error || `BRIDGE_HTTP_${resp.status}`;
+        this.db
+          .prepare(
+            `UPDATE broker_requests
+             SET status = 'FAILED', completed_at_utc = ?, responded_at_utc = ?, error_text = ?
+             WHERE request_id = ?`,
+          )
+          .run(failedIso, failedIso, errText, requestId);
+        return {
+          ok: false,
+          code: (respJson.code === 'WORKSPACE_PROJECT_MISMATCH' ? 'WORKSPACE_PROJECT_MISMATCH' : 'HANDLER_FAILED') as 'APP_OFFLINE',
+          requestId,
+          error: errText,
+        };
+      }
+
+      const queuedRow = this.db
+        .prepare('SELECT * FROM broker_requests WHERE request_id = ?')
+        .get(requestId) as unknown as BrokerRow;
+      return rowToRecord(queuedRow);
+    }
+
+    const activeHandler = this.handler!;
     const claimedIso = new Date(this.nowFn()).toISOString();
     this.db
       .prepare(`UPDATE broker_requests SET status = 'CLAIMED', claimed_at_utc = ? WHERE request_id = ?`)
@@ -365,6 +410,7 @@ export class ModeABroker {
             requestId,
             type: requestType,
             workspaceId,
+            ...(meta.canonicalRootPath ? { canonicalRootPath: meta.canonicalRootPath } : {}),
             payload,
             correlationId: meta.correlationId,
           }),
@@ -515,6 +561,102 @@ export class ModeABroker {
       };
     }
     return rowToRecord(this.expireIfNeeded(row));
+  }
+
+  async getExecutionStatusAsync(
+    requestId: string,
+  ): Promise<BrokerExecutionRecord | { ok: false; code: 'NOT_FOUND'; requestId: string; error: string }> {
+    if (this.closed) {
+      throw new Error('BROKER_CLOSED');
+    }
+    const row = this.db
+      .prepare('SELECT * FROM broker_requests WHERE request_id = ?')
+      .get(requestId) as unknown as BrokerRow | undefined;
+    if (!row) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        requestId,
+        error: `Execution request not found: ${requestId}`,
+      };
+    }
+    let current = this.expireIfNeeded(row);
+    if ((current.status === 'QUEUED' || current.status === 'CLAIMED') && this.bridgeDataDir) {
+      const descriptor = readBridgeDescriptor(this.bridgeDataDir);
+      if (descriptor) {
+        try {
+          const secret = readBridgeSecret(this.bridgeDataDir);
+          const statusUrl = descriptor.url.replace(/\/bridge\/dispatch$/, '/bridge/status');
+          const bodyStr = JSON.stringify({ requestId });
+          const ts = Date.now();
+          const nonce = crypto.randomBytes(16).toString('hex');
+          const sig = signBridgeRequest(secret, ts, nonce, bodyStr);
+          const resp = await fetch(statusUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Gov-Timestamp': String(ts),
+              'X-Gov-Nonce': nonce,
+              'X-Gov-Signature': sig,
+            },
+            body: bodyStr,
+          });
+          if (resp.ok) {
+            const remote = (await resp.json()) as {
+              status?: BrokerRequestStatus;
+              result?: unknown;
+              error?: string;
+              evidenceId?: string;
+              evidenceRecord?: EvidenceRecord;
+            };
+            const nowIso = new Date(this.nowFn()).toISOString();
+            if (remote.status === 'CLAIMED' && current.status === 'QUEUED') {
+              this.db
+                .prepare(`UPDATE broker_requests SET status = 'CLAIMED', claimed_at_utc = COALESCE(claimed_at_utc, ?) WHERE request_id = ?`)
+                .run(nowIso, requestId);
+            } else if (remote.status === 'COMPLETED') {
+              if (remote.evidenceRecord && remote.evidenceRecord.evidenceId) {
+                const localAudit = new AuditAndEvidenceStore(path.dirname(this.dbPath));
+                if (!localAudit.getEvidence(remote.evidenceRecord.evidenceId)) {
+                  localAudit.writeEvidence(remote.evidenceRecord);
+                }
+              }
+              this.db
+                .prepare(
+                  `UPDATE broker_requests
+                   SET status = 'COMPLETED',
+                       claimed_at_utc = COALESCE(claimed_at_utc, ?),
+                       completed_at_utc = COALESCE(completed_at_utc, ?),
+                       responded_at_utc = COALESCE(responded_at_utc, ?),
+                       result_json = ?,
+                       evidence_id = ?
+                   WHERE request_id = ?`,
+                )
+                .run(nowIso, nowIso, nowIso, JSON.stringify(remote.result ?? null), remote.evidenceId ?? null, requestId);
+            } else if (remote.status === 'FAILED') {
+              this.db
+                .prepare(
+                  `UPDATE broker_requests
+                   SET status = 'FAILED',
+                       claimed_at_utc = COALESCE(claimed_at_utc, ?),
+                       completed_at_utc = COALESCE(completed_at_utc, ?),
+                       responded_at_utc = COALESCE(responded_at_utc, ?),
+                       error_text = ?,
+                       evidence_id = ?
+                   WHERE request_id = ?`,
+                )
+                .run(nowIso, nowIso, nowIso, remote.error ?? 'HANDLER_FAILED', remote.evidenceId ?? null, requestId);
+            }
+            current = this.db
+              .prepare('SELECT * FROM broker_requests WHERE request_id = ?')
+              .get(requestId) as unknown as BrokerRow;
+          }
+        } catch {
+          // Bridge unreachable during poll; return current SQLite state.
+        }
+      }
+    }
+    return rowToRecord(current);
   }
 
   close(): void {

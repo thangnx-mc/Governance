@@ -27,7 +27,25 @@ export class ChatRuntime {
         adapterId: 'fake',
         displayName: 'Fake Provider Adapter',
         delayMs: Number.isFinite(chunkDelayMs) && chunkDelayMs > 0 ? chunkDelayMs : 0,
-        onTurn: async function* (_ctx, prompt, _policy, signal) {
+        onTurn: async function* (ctx, prompt, _policy, signal) {
+          const writeMatch = /\[WRITE_FILE:([^:\]]+):([^\]]*)\]/.exec(prompt);
+          const alreadyWrote = ctx.history?.some((m) => m.content.includes('[UNTRUSTED_TOOL_OUTPUT tool="write_file"]'));
+          if (writeMatch && !alreadyWrote) {
+            yield {
+              type: 'TOOL_INTENT',
+              toolCallId: `tc_${Date.now()}`,
+              toolName: 'write_file',
+              arguments: { relativePath: writeMatch[1]!, content: writeMatch[2]! },
+              timestampUtc: new Date().toISOString(),
+            };
+            yield {
+              type: 'TURN_COMPLETE',
+              finishReason: 'TOOL_CALLS',
+              seq: 1,
+              timestampUtc: new Date().toISOString(),
+            };
+            return;
+          }
           const words = [
             `[fake] `,
             `Response `,
@@ -94,6 +112,10 @@ export class ChatRuntime {
         cancellation: m.capabilities.cancellation,
       },
     }));
+  }
+
+  getAdapter(providerId: string) {
+    return this.#registry.get(providerId);
   }
 
   sendMessage(
