@@ -21,6 +21,9 @@ export const IPC_CHANNELS = {
   STOP_CHAT_TURN: 'gov:stop-chat-turn',
   LIST_REGISTERED_PROVIDERS: 'gov:list-registered-providers',
   CHAT_STREAM_EVENT: 'gov:chat-stream-event',
+  LIST_PROJECT_FILES: 'gov:list-project-files',
+  READ_PROJECT_FILE: 'gov:read-project-file',
+  GET_PROJECT_DIFF: 'gov:get-project-diff',
 } as const;
 
 export const PermissionModeSchema = z.enum(['REVIEW', 'AUTO', 'TURBO']);
@@ -149,6 +152,27 @@ export const StopChatTurnRequestSchema = z
   })
   .strict();
 
+export const ListProjectFilesRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    relativeDir: z.string().max(1024).optional(),
+  })
+  .strict();
+
+export const ReadProjectFileRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    relativePath: z.string().min(1).max(1024),
+  })
+  .strict();
+
+export const GetProjectDiffRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    relativePath: z.string().max(1024).optional(),
+  })
+  .strict();
+
 export const AppStateResponseSchema = z.object({
   ok: z.literal(true),
   dataDir: z.string(),
@@ -256,6 +280,13 @@ export interface RegisteredProviderSummary {
   };
 }
 
+export interface ProjectFileEntry {
+  readonly name: string;
+  readonly relativePath: string;
+  readonly kind: 'file' | 'dir';
+  readonly sizeBytes: number;
+}
+
 export interface WorkspaceTreeResponse {
   readonly ok: true;
   readonly projectsRootDir: string | null;
@@ -279,6 +310,9 @@ export type ResetSessionPermissionModeRequest = z.infer<typeof ResetSessionPermi
 export type GetSessionMessagesRequest = z.infer<typeof GetSessionMessagesRequestSchema>;
 export type SendChatMessageRequest = z.infer<typeof SendChatMessageRequestSchema>;
 export type StopChatTurnRequest = z.infer<typeof StopChatTurnRequestSchema>;
+export type ListProjectFilesRequest = z.infer<typeof ListProjectFilesRequestSchema>;
+export type ReadProjectFileRequest = z.infer<typeof ReadProjectFileRequestSchema>;
+export type GetProjectDiffRequest = z.infer<typeof GetProjectDiffRequestSchema>;
 export type AppStateResponse = z.infer<typeof AppStateResponseSchema>;
 
 export interface IpcErrorResponse {

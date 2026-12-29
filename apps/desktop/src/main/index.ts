@@ -11,10 +11,13 @@ import {
   CreateNestedSessionRequestSchema,
   CreateRootSessionRequestSchema,
   ForkSessionRequestSchema,
+  GetProjectDiffRequestSchema,
   GetProjectPolicyRequestSchema,
   GetSessionMessagesRequestSchema,
   IPC_CHANNELS,
+  ListProjectFilesRequestSchema,
   PingCoreRequestSchema,
+  ReadProjectFileRequestSchema,
   ResetSessionPermissionModeRequestSchema,
   SaveProviderSecretRequestSchema,
   SendChatMessageRequestSchema,
@@ -329,6 +332,21 @@ function registerIpcHandlers(): void {
       } satisfies IpcErrorResponse;
     }
   });
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.LIST_PROJECT_FILES,
+    ListProjectFilesRequestSchema,
+    'list-project-files',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.READ_PROJECT_FILE,
+    ReadProjectFileRequestSchema,
+    'read-project-file',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.GET_PROJECT_DIFF,
+    GetProjectDiffRequestSchema,
+    'get-project-diff',
+  );
 }
 
 function createMainWindow(): BrowserWindow {

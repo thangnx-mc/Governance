@@ -27,4 +27,7 @@ contextBridge.exposeInMainWorld('governance', {
     ipcRenderer.on('gov:chat-stream-event', listener);
     return () => ipcRenderer.removeListener('gov:chat-stream-event', listener);
   },
+  listProjectFiles: (req) => ipcRenderer.invoke('gov:list-project-files', req),
+  readProjectFile: (req) => ipcRenderer.invoke('gov:read-project-file', req),
+  getProjectDiff: (req) => ipcRenderer.invoke('gov:get-project-diff', req),
 });

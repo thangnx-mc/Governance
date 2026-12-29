@@ -6,12 +6,16 @@ import type {
   CreateNestedSessionRequest,
   CreateRootSessionRequest,
   ForkSessionRequest,
+  GetProjectDiffRequest,
   GetProjectPolicyRequest,
   GetSessionMessagesRequest,
   IpcErrorResponse,
+  ListProjectFilesRequest,
   PingCoreRequest,
   PingCoreResponse,
+  ProjectFileEntry,
   ProjectPolicyRecord,
+  ReadProjectFileRequest,
   RegisteredProviderSummary,
   ResetSessionPermissionModeRequest,
   SaveProviderSecretRequest,
@@ -80,6 +84,17 @@ export interface GovernanceBridge {
     { ok: true; providers: readonly RegisteredProviderSummary[] } | IpcErrorResponse
   >;
   onChatStreamEvent(cb: (ev: ChatStreamPushEvent) => void): () => void;
+  listProjectFiles(
+    req: ListProjectFilesRequest,
+  ): Promise<{ ok: true; relativeDir: string; entries: readonly ProjectFileEntry[] } | IpcErrorResponse>;
+  readProjectFile(
+    req: ReadProjectFileRequest,
+  ): Promise<
+    { ok: true; relativePath: string; fileText: string; truncated: boolean; bytesRead: number } | IpcErrorResponse
+  >;
+  getProjectDiff(
+    req: GetProjectDiffRequest,
+  ): Promise<{ ok: true; isGitRepo: boolean; diffText: string } | IpcErrorResponse>;
 }
 
 declare global {

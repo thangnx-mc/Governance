@@ -584,6 +584,21 @@ export class DesktopStore {
     return this.#mapSessionRow(this.#getSessionRow(sessionId)!);
   }
 
+  getProjectById(projectId: string): ProjectRecord | null {
+    const r = this.db
+      .prepare('SELECT * FROM projects WHERE project_id = ?')
+      .get(projectId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      projectId: String(r.project_id),
+      name: String(r.name),
+      canonicalPath: String(r.canonical_path),
+      mcpApproved: Number(r.mcp_approved) === 1,
+      createdAtUtc: String(r.created_at_utc),
+      updatedAtUtc: String(r.updated_at_utc),
+    };
+  }
+
   getSessionById(sessionId: string): SessionRecord | null {
     const row = this.#getSessionRow(sessionId);
     return row ? this.#mapSessionRow(row) : null;

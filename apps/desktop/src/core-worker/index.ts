@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { GovernanceStorage } from '@governance/core';
 import { ChatRuntime } from './chat-runtime.ts';
 import { DesktopStore } from './desktop-store.ts';
+import { getProjectDiff, listProjectFiles, readProjectFile } from './file-inspector.ts';
 
 interface WorkerRequest {
   readonly id: string;
@@ -25,7 +26,10 @@ interface WorkerRequest {
     | 'get-session-messages'
     | 'send-chat-message'
     | 'stop-chat-turn'
-    | 'list-registered-providers';
+    | 'list-registered-providers'
+    | 'list-project-files'
+    | 'read-project-file'
+    | 'get-project-diff';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -245,6 +249,42 @@ parentPort.on('message', (event) => {
     if (msg.type === 'stop-chat-turn') {
       const res = chatRuntime.stopTurn(String(msg.payload?.sessionId ?? ''));
       parentPort.postMessage({ id: msg.id, ok: true, ...res });
+      return;
+    }
+
+    if (msg.type === 'list-project-files') {
+      const proj = desktopStore.getProjectById(String(msg.payload?.projectId ?? ''));
+      if (!proj) {
+        throw new Error(`PROJECT_NOT_FOUND: ${String(msg.payload?.projectId ?? '')}`);
+      }
+      const res = listProjectFiles(
+        proj.canonicalPath,
+        typeof msg.payload?.relativeDir === 'string' ? msg.payload.relativeDir : undefined,
+      );
+      parentPort.postMessage({ id: msg.id, ...res });
+      return;
+    }
+
+    if (msg.type === 'read-project-file') {
+      const proj = desktopStore.getProjectById(String(msg.payload?.projectId ?? ''));
+      if (!proj) {
+        throw new Error(`PROJECT_NOT_FOUND: ${String(msg.payload?.projectId ?? '')}`);
+      }
+      const res = readProjectFile(proj.canonicalPath, String(msg.payload?.relativePath ?? ''));
+      parentPort.postMessage({ id: msg.id, ...res });
+      return;
+    }
+
+    if (msg.type === 'get-project-diff') {
+      const proj = desktopStore.getProjectById(String(msg.payload?.projectId ?? ''));
+      if (!proj) {
+        throw new Error(`PROJECT_NOT_FOUND: ${String(msg.payload?.projectId ?? '')}`);
+      }
+      const res = getProjectDiff(
+        proj.canonicalPath,
+        typeof msg.payload?.relativePath === 'string' ? msg.payload.relativePath : undefined,
+      );
+      parentPort.postMessage({ id: msg.id, ...res });
       return;
     }
   } catch (err) {

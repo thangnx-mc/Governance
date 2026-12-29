@@ -4,6 +4,7 @@ import type {
   ChatMessageRecord,
   PermissionMode,
   PingCoreResponse,
+  ProjectFileEntry,
   ProjectPolicyRecord,
   ProjectRecord,
   SessionRecord,
@@ -28,6 +29,10 @@ export function App() {
   const [messages, setMessages] = useState<readonly ChatMessageRecord[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
+  const [showInspector, setShowInspector] = useState(false);
+  const [inspectorEntries, setInspectorEntries] = useState<readonly ProjectFileEntry[]>([]);
+  const [inspectorFileText, setInspectorFileText] = useState<string>('');
+  const [inspectorDiffText, setInspectorDiffText] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -173,6 +178,31 @@ export function App() {
     await window.governance.stopChatTurn({ sessionId: selectedSessionId });
   }
 
+  async function handleOpenInspector(projectId: string) {
+    setShowInspector(true);
+    const [filesRes, diffRes] = await Promise.all([
+      window.governance.listProjectFiles({ projectId }),
+      window.governance.getProjectDiff({ projectId }),
+    ]);
+    if (filesRes.ok) {
+      setInspectorEntries(filesRes.entries);
+    } else {
+      setError(`${filesRes.code}: ${filesRes.message}`);
+    }
+    if (diffRes.ok) {
+      setInspectorDiffText(diffRes.diffText);
+    }
+  }
+
+  async function handleReadInspectorFile(projectId: string, relativePath: string) {
+    const res = await window.governance.readProjectFile({ projectId, relativePath });
+    if (res.ok) {
+      setInspectorFileText(res.fileText);
+    } else {
+      setError(`${res.code}: ${res.message}`);
+    }
+  }
+
   async function handleSaveSecret() {
     if (!secretInput.trim()) return;
     const res = await window.governance.saveProviderSecret({
@@ -261,6 +291,29 @@ export function App() {
               }}
             >
               Settings
+            </button>
+            <button
+              type="button"
+              data-testid="open-inspector-btn"
+              onClick={() => {
+                const targetProjId = selectedSession?.projectId ?? policyProjectId ?? projects[0]?.projectId;
+                if (showInspector) {
+                  setShowInspector(false);
+                } else if (targetProjId) {
+                  void handleOpenInspector(targetProjId);
+                }
+              }}
+              style={{
+                fontSize: '11px',
+                background: showInspector ? '#2563eb' : '#1e293b',
+                color: '#cbd5e1',
+                border: '1px solid #334155',
+                borderRadius: '4px',
+                padding: '4px 8px',
+                cursor: 'pointer',
+              }}
+            >
+              Files
             </button>
             <button
               type="button"
@@ -659,6 +712,82 @@ export function App() {
                 >
                   Stop
                 </button>
+              </div>
+            </div>
+          ) : null}
+
+          {showInspector ? (
+            <div
+              data-testid="file-inspector-panel"
+              style={{
+                marginTop: '16px',
+                padding: '14px',
+                background: '#111827',
+                border: '1px solid #334155',
+                borderRadius: '8px',
+                display: 'grid',
+                gridTemplateColumns: '220px 1fr',
+                gap: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600, marginBottom: '4px' }}>Project Files</div>
+                {inspectorEntries.map((entry) => (
+                  <button
+                    key={entry.relativePath}
+                    type="button"
+                    data-testid={`inspector-entry-${entry.name}`}
+                    onClick={() => {
+                      const targetProjId = selectedSession?.projectId ?? policyProjectId ?? projects[0]?.projectId;
+                      if (targetProjId && entry.kind === 'file') {
+                        void handleReadInspectorFile(targetProjId, entry.relativePath);
+                      }
+                    }}
+                    style={{
+                      textAlign: 'left',
+                      fontSize: '12px',
+                      background: '#1e293b',
+                      color: '#e2e8f0',
+                      border: 'none',
+                      borderRadius: '4px',
+                      padding: '4px 6px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {entry.kind === 'dir' ? '[D] ' : ''}
+                    {entry.name}
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <pre
+                  data-testid="file-preview"
+                  style={{
+                    margin: 0,
+                    padding: '8px',
+                    background: '#0b1220',
+                    borderRadius: '4px',
+                    fontSize: '12px',
+                    maxHeight: '180px',
+                    overflow: 'auto',
+                  }}
+                >
+                  {inspectorFileText || 'Select a file to preview.'}
+                </pre>
+                <pre
+                  data-testid="diff-preview"
+                  style={{
+                    margin: 0,
+                    padding: '8px',
+                    background: '#0b1220',
+                    borderRadius: '4px',
+                    fontSize: '12px',
+                    maxHeight: '180px',
+                    overflow: 'auto',
+                  }}
+                >
+                  {inspectorDiffText || 'No uncommitted diff.'}
+                </pre>
               </div>
             </div>
           ) : null}
