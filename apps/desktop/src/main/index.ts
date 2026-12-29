@@ -545,11 +545,68 @@ function registerIpcHandlers(): void {
     GetSessionMessagesRequestSchema,
     'get-session-messages',
   );
-  handleValidatedWorkerIpc(
-    IPC_CHANNELS.SEND_CHAT_MESSAGE,
-    SendChatMessageRequestSchema,
-    'send-chat-message',
-  );
+  ipcMain.handle(IPC_CHANNELS.SEND_CHAT_MESSAGE, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Chat message must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = SendChatMessageRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      const [settings, providersRes] = await Promise.all([
+        callCoreWorker<SettingsSnapshot>('get-settings'),
+        callCoreWorker<{
+          ok: true;
+          providers: Array<{ adapterId: string; displayName: string; kind: string }>;
+        }>('list-registered-providers'),
+      ]);
+      const effectiveProviderId =
+        parsed.data.providerId ??
+        (process.env.GOVERNANCE_DEFAULT_PROVIDER === 'fake' ? 'fake' : settings.activeProviderId);
+      const provider = providersRes.providers.find((p) => p.adapterId === effectiveProviderId);
+
+      if (provider?.kind === 'CLI') {
+        const confirmed = await confirmNativeDialog(
+          'Confirm CLI Agent Turn (NOT a Sandbox)',
+          `Allow CLI agent (${provider.displayName}) to run a plan/advisory turn?`,
+          'WARNING: Git worktree and --sandbox are NOT a security sandbox. CLI agent runs with --mode plan --sandbox --disable-slash-commands in isolated app dataDir and is restricted to planning/advisory only (never Executor).',
+        );
+        await callCoreWorker('cli-audit-event', {
+          payload: {
+            sessionId: parsed.data.sessionId,
+            providerId: effectiveProviderId,
+            approved: confirmed,
+          },
+        }).catch(() => {});
+        if (!confirmed) {
+          return {
+            ok: false,
+            code: 'OWNER_DIALOG_CANCELLED',
+            message: 'Owner cancelled CLI agent confirmation dialog',
+          } satisfies IpcErrorResponse;
+        }
+      }
+
+      return await callCoreWorker('send-chat-message', {
+        payload: parsed.data as Record<string, unknown>,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
   handleValidatedWorkerIpc(
     IPC_CHANNELS.STOP_CHAT_TURN,
     StopChatTurnRequestSchema,

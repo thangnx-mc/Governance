@@ -1,6 +1,7 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { GovernanceStorage } from '@governance/core';
+import { AuditAndEvidenceStore, GovernanceStorage } from '@governance/core';
 import { ChatRuntime } from './chat-runtime.ts';
 import { TerminalManager } from './conpty-terminal.ts';
 import { DesktopStore } from './desktop-store.ts';
@@ -45,7 +46,8 @@ interface WorkerRequest {
     | 'terminal-resize'
     | 'terminal-close'
     | 'terminal-list'
-    | 'terminal-record-denied';
+    | 'terminal-record-denied'
+    | 'cli-audit-event';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -58,6 +60,7 @@ if (!dataDir) {
 const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
+const workerAudit = new AuditAndEvidenceStore(dataDir);
 const chatRuntime = new ChatRuntime(desktopStore);
 let executionGateway!: ExecutionGateway;
 const terminalManager = new TerminalManager(desktopStore, {
@@ -420,6 +423,24 @@ parentPort.on('message', (event) => {
         projectId: typeof msg.payload?.projectId === 'string' ? msg.payload.projectId : undefined,
         terminalId: typeof msg.payload?.terminalId === 'string' ? msg.payload.terminalId : undefined,
         reason: String(msg.payload?.reason ?? 'DENIED'),
+      });
+      parentPort.postMessage({ id: msg.id, ok: true });
+      return;
+    }
+
+    if (msg.type === 'cli-audit-event') {
+      const approved = Boolean(msg.payload?.approved);
+      workerAudit.appendAudit({
+        correlationId: `cli_turn_${crypto.randomUUID()}`,
+        actor: 'OWNER',
+        role: 'OWNER',
+        eventType: approved ? 'CLI_AGENT_TURN_APPROVED' : 'CLI_AGENT_TURN_DENIED',
+        decision: approved ? 'ALLOW' : 'DENY',
+        outcome: approved ? 'OWNER_APPROVED' : 'OWNER_DIALOG_CANCELLED',
+        details: {
+          sessionId: String(msg.payload?.sessionId ?? ''),
+          providerId: String(msg.payload?.providerId ?? ''),
+        },
       });
       parentPort.postMessage({ id: msg.id, ok: true });
       return;

@@ -61,6 +61,15 @@ Permission ceiling mặc định `REVIEW`. Kênh Owner đóng ở T10. CLI adapt
 ### ADR-26 — Build ra JavaScript
 Sản phẩm đóng gói dùng JavaScript đã biên dịch, không trỏ `exports` vào file `.ts`. Test vẫn có thể chạy trực tiếp `.ts`.
 
+### ADR-30 — Chính sách thực thi CLI agent trước T42 (T41B)
+- **Bằng chứng tài liệu & thực nghiệm (`agy 1.5.25`):**
+  - Theo `agy --help` tại máy Owner: `--mode` nhận `(accept-edits, auto, plan)`, `--sandbox` mô tả *"Run in a sandbox with terminal restrictions enabled"*, `--disable-slash-commands` tắt slash command/skill trong print mode, và `--dangerously-skip-permissions` tự phê duyệt mọi yêu cầu quyền tool.
+  - Theo 2 lần chạy `agy 1.5.25 --mode plan --sandbox` thực tế của Owner (ADR-29): `run_command` bị từ chối (`request-review`), `probe.txt` không được tạo, nhưng `agy` vẫn ghi `implementation_plan.md` vào `~/.gemini/antigravity-cli/brain/`. Không có bằng chứng cưỡng chế cấp hệ điều hành để coi `--sandbox` là sandbox an toàn.
+- **Quyết định ràng buộc cho V1 (trước `T42`):**
+  1. CLI agent (`antigravity-cli` / `agy`) chỉ dùng để lập kế hoạch/tư vấn (`toolCalling=false`, `fileEdit=false`, `shellExec=false`, `mcpClient=false`), **không làm Executor**, không được sửa file dự án hay chạy lệnh ngoài `ExecutionGateway`.
+  2. Khi chạy từ Desktop, `agy` **không được** đặt `cwd` vào cây làm việc chính của project (dùng `dataDir` tách biệt hoặc worktree riêng). Phải ghi rõ và cảnh báo cho Owner rằng **Git worktree và `--sandbox` KHÔNG phải sandbox bảo mật**.
+  3. Mọi lượt chạy CLI agent (`kind === 'CLI'`) bắt buộc phải qua hộp thoại xác nhận native của main process (`dialog.showMessageBox`) hiển thị cảnh báo trên trước từng lượt chạy, và được ghi vào `AuditAndEvidenceStore` (`CLI_AGENT_TURN_APPROVED` / `CLI_AGENT_TURN_DENIED`).
+
 
 ---
 
