@@ -30,4 +30,10 @@ contextBridge.exposeInMainWorld('governance', {
   listProjectFiles: (req) => ipcRenderer.invoke('gov:list-project-files', req),
   readProjectFile: (req) => ipcRenderer.invoke('gov:read-project-file', req),
   getProjectDiff: (req) => ipcRenderer.invoke('gov:get-project-diff', req),
+  gatewayRequestAction: (req) => ipcRenderer.invoke('gov:gateway-request-action', req),
+  gatewayListPendingApprovals: () => ipcRenderer.invoke('gov:gateway-list-pending-approvals'),
+  gatewayDecideApproval: (req) => ipcRenderer.invoke('gov:gateway-decide-approval', req),
+  gatewayActivateKillSwitch: (req) => ipcRenderer.invoke('gov:gateway-activate-kill-switch', req),
+  gatewayResetKillSwitch: () => ipcRenderer.invoke('gov:gateway-reset-kill-switch'),
+  gatewayGetStatus: () => ipcRenderer.invoke('gov:gateway-get-status'),
 });

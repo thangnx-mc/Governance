@@ -11,6 +11,9 @@ import {
   CreateNestedSessionRequestSchema,
   CreateRootSessionRequestSchema,
   ForkSessionRequestSchema,
+  GatewayActivateKillSwitchRequestSchema,
+  GatewayDecideApprovalRequestSchema,
+  GatewayRequestActionSchema,
   GetProjectDiffRequestSchema,
   GetProjectPolicyRequestSchema,
   GetSessionMessagesRequestSchema,
@@ -49,6 +52,7 @@ if (process.env.GOVERNANCE_PROJECTS_ROOT && process.env.GOVERNANCE_PROJECTS_ROOT
 }
 
 let worker: UtilityProcess | null = null;
+let mainWindow: BrowserWindow | null = null;
 let coreReady = false;
 let sqliteSchemaVersion: number | null = null;
 
@@ -347,6 +351,77 @@ function registerIpcHandlers(): void {
     GetProjectDiffRequestSchema,
     'get-project-diff',
   );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.GATEWAY_REQUEST_ACTION,
+    GatewayRequestActionSchema,
+    'gateway-request-action',
+  );
+  ipcMain.handle(IPC_CHANNELS.GATEWAY_LIST_PENDING_APPROVALS, async () => {
+    try {
+      return await callCoreWorker('gateway-list-pending-approvals');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  ipcMain.handle(IPC_CHANNELS.GATEWAY_DECIDE_APPROVAL, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_APPROVAL_SENDER',
+        message: 'Approval decisions must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = GatewayDecideApprovalRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      return await callCoreWorker('gateway-decide-approval', {
+        payload: parsed.data as Record<string, unknown>,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.GATEWAY_ACTIVATE_KILL_SWITCH,
+    GatewayActivateKillSwitchRequestSchema,
+    'gateway-activate-kill-switch',
+  );
+  ipcMain.handle(IPC_CHANNELS.GATEWAY_RESET_KILL_SWITCH, async () => {
+    try {
+      return await callCoreWorker('gateway-reset-kill-switch');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  ipcMain.handle(IPC_CHANNELS.GATEWAY_GET_STATUS, async () => {
+    try {
+      return await callCoreWorker('gateway-get-status');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
 }
 
 function createMainWindow(): BrowserWindow {
@@ -365,6 +440,7 @@ function createMainWindow(): BrowserWindow {
     },
   });
   void win.loadFile(rendererHtml);
+  mainWindow = win;
   return win;
 }
 

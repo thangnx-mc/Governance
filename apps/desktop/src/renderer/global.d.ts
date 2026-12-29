@@ -6,11 +6,17 @@ import type {
   CreateNestedSessionRequest,
   CreateRootSessionRequest,
   ForkSessionRequest,
+  GatewayActivateKillSwitchRequest,
+  GatewayDecideApprovalRequest,
+  GatewayExecutionResponse,
+  GatewayRequestAction,
+  GatewayStatusResponse,
   GetProjectDiffRequest,
   GetProjectPolicyRequest,
   GetSessionMessagesRequest,
   IpcErrorResponse,
   ListProjectFilesRequest,
+  PendingApprovalSummary,
   PingCoreRequest,
   PingCoreResponse,
   ProjectFileEntry,
@@ -95,6 +101,20 @@ export interface GovernanceBridge {
   getProjectDiff(
     req: GetProjectDiffRequest,
   ): Promise<{ ok: true; isGitRepo: boolean; diffText: string } | IpcErrorResponse>;
+  gatewayRequestAction(
+    req: GatewayRequestAction,
+  ): Promise<GatewayExecutionResponse | IpcErrorResponse>;
+  gatewayListPendingApprovals(): Promise<
+    { ok: true; approvals: readonly PendingApprovalSummary[] } | IpcErrorResponse
+  >;
+  gatewayDecideApproval(
+    req: GatewayDecideApprovalRequest,
+  ): Promise<GatewayExecutionResponse | IpcErrorResponse>;
+  gatewayActivateKillSwitch(
+    req: GatewayActivateKillSwitchRequest,
+  ): Promise<GatewayStatusResponse | IpcErrorResponse>;
+  gatewayResetKillSwitch(): Promise<GatewayStatusResponse | IpcErrorResponse>;
+  gatewayGetStatus(): Promise<GatewayStatusResponse | IpcErrorResponse>;
 }
 
 declare global {

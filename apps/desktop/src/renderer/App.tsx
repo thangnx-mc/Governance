@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type {
   AppStateResponse,
   ChatMessageRecord,
+  PendingApprovalSummary,
   PermissionMode,
   PingCoreResponse,
   ProjectFileEntry,
@@ -33,6 +34,8 @@ export function App() {
   const [inspectorEntries, setInspectorEntries] = useState<readonly ProjectFileEntry[]>([]);
   const [inspectorFileText, setInspectorFileText] = useState<string>('');
   const [inspectorDiffText, setInspectorDiffText] = useState<string>('');
+  const [killSwitchActive, setKillSwitchActive] = useState(false);
+  const [pendingApprovals, setPendingApprovals] = useState<readonly PendingApprovalSummary[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -57,15 +60,26 @@ export function App() {
     }
   }, []);
 
+  const refreshGateway = useCallback(async () => {
+    const [st, list] = await Promise.all([
+      window.governance.gatewayGetStatus(),
+      window.governance.gatewayListPendingApprovals(),
+    ]);
+    if (st.ok) setKillSwitchActive(st.killSwitchActive);
+    if (list.ok) setPendingApprovals(list.approvals);
+  }, []);
+
   useEffect(() => {
     let active = true;
     async function boot() {
       try {
-        const [state, ping, tree, s] = await Promise.all([
+        const [state, ping, tree, s, gwSt, gwList] = await Promise.all([
           window.governance.getAppState(),
           window.governance.pingCore({ nonce: 'boot' }),
           window.governance.getWorkspaceTree(),
           window.governance.getSettings(),
+          window.governance.gatewayGetStatus(),
+          window.governance.gatewayListPendingApprovals(),
         ]);
         if (!active) return;
         setAppState(state);
@@ -83,6 +97,12 @@ export function App() {
         }
         if (s.ok) {
           setSettings(s);
+        }
+        if (gwSt.ok) {
+          setKillSwitchActive(gwSt.killSwitchActive);
+        }
+        if (gwList.ok) {
+          setPendingApprovals(gwList.approvals);
         }
       } catch (err) {
         if (active) {
@@ -417,6 +437,46 @@ export function App() {
                 Local-first Governance workspace shell. Ready without login.
               </p>
             </div>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+              <button
+                type="button"
+                data-testid="kill-switch-btn"
+                onClick={async () => {
+                  const res = killSwitchActive
+                    ? await window.governance.gatewayResetKillSwitch()
+                    : await window.governance.gatewayActivateKillSwitch({ reason: 'UI_OWNER_CLICK' });
+                  if (res.ok) setKillSwitchActive(res.killSwitchActive);
+                }}
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  background: killSwitchActive ? '#dc2626' : '#7f1d1d',
+                  color: '#fff',
+                  border: '1px solid #ef4444',
+                  borderRadius: '4px',
+                  padding: '5px 10px',
+                  cursor: 'pointer',
+                }}
+              >
+                {killSwitchActive ? 'KILL SWITCH ACTIVE (Reset)' : 'Kill Switch'}
+              </button>
+              <button
+                type="button"
+                data-testid="refresh-gateway-btn"
+                onClick={() => void refreshGateway()}
+                style={{
+                  fontSize: '11px',
+                  background: '#1e293b',
+                  color: '#cbd5e1',
+                  border: '1px solid #334155',
+                  borderRadius: '4px',
+                  padding: '5px 8px',
+                  cursor: 'pointer',
+                }}
+              >
+                Approvals ({pendingApprovals.length})
+              </button>
+            </div>
             {selectedSession ? (
               <div data-testid="session-permission-bar" style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                 <span style={{ fontSize: '12px', color: '#94a3b8' }}>
@@ -462,6 +522,81 @@ export function App() {
               </div>
             ) : null}
           </div>
+
+          {pendingApprovals.length > 0 ? (
+            <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {pendingApprovals.map((apr) => (
+                <div
+                  key={apr.approvalId}
+                  data-testid="approval-card"
+                  style={{
+                    padding: '10px 12px',
+                    background: '#1e1b4b',
+                    border: '1px solid #6366f1',
+                    borderRadius: '6px',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '12px',
+                  }}
+                >
+                  <div style={{ fontSize: '12px' }}>
+                    <div style={{ fontWeight: 600 }}>Approval Required ({apr.actor})</div>
+                    <div>{apr.summary}</div>
+                    <div style={{ fontSize: '11px', color: '#94a3b8' }}>
+                      Hash: {apr.actionHash.slice(0, 16)}... | Expires: {apr.expiresAtUtc}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button
+                      type="button"
+                      data-testid="approve-action-btn"
+                      onClick={async () => {
+                        await window.governance.gatewayDecideApproval({
+                          approvalId: apr.approvalId,
+                          actionHash: apr.actionHash,
+                          approved: true,
+                        });
+                        await refreshGateway();
+                      }}
+                      style={{
+                        background: '#16a34a',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '4px',
+                        padding: '5px 10px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="deny-action-btn"
+                      onClick={async () => {
+                        await window.governance.gatewayDecideApproval({
+                          approvalId: apr.approvalId,
+                          actionHash: apr.actionHash,
+                          approved: false,
+                        });
+                        await refreshGateway();
+                      }}
+                      style={{
+                        background: '#dc2626',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '4px',
+                        padding: '5px 10px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Deny
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
 
           {showSettings && settings ? (
             <div

@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { GovernanceStorage } from '@governance/core';
 import { ChatRuntime } from './chat-runtime.ts';
 import { DesktopStore } from './desktop-store.ts';
+import { ExecutionGateway } from './execution-gateway.ts';
 import { getProjectDiff, listProjectFiles, readProjectFile } from './file-inspector.ts';
 
 interface WorkerRequest {
@@ -29,7 +30,13 @@ interface WorkerRequest {
     | 'list-registered-providers'
     | 'list-project-files'
     | 'read-project-file'
-    | 'get-project-diff';
+    | 'get-project-diff'
+    | 'gateway-request-action'
+    | 'gateway-list-pending-approvals'
+    | 'gateway-decide-approval'
+    | 'gateway-activate-kill-switch'
+    | 'gateway-reset-kill-switch'
+    | 'gateway-get-status';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -43,6 +50,7 @@ const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
 const chatRuntime = new ChatRuntime(desktopStore);
+const executionGateway = new ExecutionGateway(desktopStore);
 
 if (
   process.env.GOVERNANCE_PROJECTS_ROOT &&
@@ -285,6 +293,59 @@ parentPort.on('message', (event) => {
         typeof msg.payload?.relativePath === 'string' ? msg.payload.relativePath : undefined,
       );
       parentPort.postMessage({ id: msg.id, ...res });
+      return;
+    }
+
+    if (msg.type === 'gateway-request-action') {
+      void executionGateway
+        .requestAction(msg.payload as unknown as Parameters<ExecutionGateway['requestAction']>[0])
+        .then((res) => parentPort.postMessage({ id: msg.id, ...res }))
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          parentPort.postMessage({ id: msg.id, ok: false, decision: 'DENY', code: 'GATEWAY_ERROR', message });
+        });
+      return;
+    }
+
+    if (msg.type === 'gateway-list-pending-approvals') {
+      parentPort.postMessage({
+        id: msg.id,
+        ok: true,
+        approvals: executionGateway.listPendingApprovals(),
+      });
+      return;
+    }
+
+    if (msg.type === 'gateway-decide-approval') {
+      void executionGateway
+        .decideApproval({
+          approvalId: String(msg.payload?.approvalId ?? ''),
+          actionHash: String(msg.payload?.actionHash ?? ''),
+          approved: Boolean(msg.payload?.approved),
+        })
+        .then((res) => parentPort.postMessage({ id: msg.id, ...res }))
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          parentPort.postMessage({ id: msg.id, ok: false, decision: 'DENY', code: 'GATEWAY_ERROR', message });
+        });
+      return;
+    }
+
+    if (msg.type === 'gateway-activate-kill-switch') {
+      parentPort.postMessage({
+        id: msg.id,
+        ...executionGateway.activateKillSwitch(String(msg.payload?.reason ?? 'OWNER_TRIGGERED')),
+      });
+      return;
+    }
+
+    if (msg.type === 'gateway-reset-kill-switch') {
+      parentPort.postMessage({ id: msg.id, ...executionGateway.resetKillSwitch() });
+      return;
+    }
+
+    if (msg.type === 'gateway-get-status') {
+      parentPort.postMessage({ id: msg.id, ...executionGateway.getStatus() });
       return;
     }
   } catch (err) {

@@ -24,6 +24,12 @@ export const IPC_CHANNELS = {
   LIST_PROJECT_FILES: 'gov:list-project-files',
   READ_PROJECT_FILE: 'gov:read-project-file',
   GET_PROJECT_DIFF: 'gov:get-project-diff',
+  GATEWAY_REQUEST_ACTION: 'gov:gateway-request-action',
+  GATEWAY_LIST_PENDING_APPROVALS: 'gov:gateway-list-pending-approvals',
+  GATEWAY_DECIDE_APPROVAL: 'gov:gateway-decide-approval',
+  GATEWAY_ACTIVATE_KILL_SWITCH: 'gov:gateway-activate-kill-switch',
+  GATEWAY_RESET_KILL_SWITCH: 'gov:gateway-reset-kill-switch',
+  GATEWAY_GET_STATUS: 'gov:gateway-get-status',
 } as const;
 
 export const PermissionModeSchema = z.enum(['REVIEW', 'AUTO', 'TURBO']);
@@ -173,6 +179,49 @@ export const GetProjectDiffRequestSchema = z
   })
   .strict();
 
+export const GatewayWriteFileActionSchema = z
+  .object({
+    kind: z.literal('WRITE_FILE'),
+    projectId: z.string().min(1).max(128),
+    sessionId: z.string().min(1).max(128),
+    relativePath: z.string().min(1).max(1024),
+    content: z.string().max(512 * 1024),
+    actor: z.enum(['USER', 'MODEL', 'EXECUTOR']).default('USER'),
+  })
+  .strict();
+
+export const GatewayRunCommandActionSchema = z
+  .object({
+    kind: z.literal('RUN_COMMAND'),
+    projectId: z.string().min(1).max(128),
+    sessionId: z.string().min(1).max(128),
+    executable: z.string().min(1).max(512),
+    args: z.array(z.string().max(1024)).max(64).default([]),
+    cwdRelative: z.string().max(1024).optional(),
+    timeoutMs: z.number().int().min(100).max(120_000).optional(),
+    actor: z.enum(['USER', 'MODEL', 'EXECUTOR']).default('USER'),
+  })
+  .strict();
+
+export const GatewayRequestActionSchema = z.discriminatedUnion('kind', [
+  GatewayWriteFileActionSchema,
+  GatewayRunCommandActionSchema,
+]);
+
+export const GatewayDecideApprovalRequestSchema = z
+  .object({
+    approvalId: z.string().min(1).max(128),
+    actionHash: z.string().regex(/^[a-f0-9]{64}$/),
+    approved: z.boolean(),
+  })
+  .strict();
+
+export const GatewayActivateKillSwitchRequestSchema = z
+  .object({
+    reason: z.string().min(1).max(500).default('OWNER_TRIGGERED'),
+  })
+  .strict();
+
 export const AppStateResponseSchema = z.object({
   ok: z.literal(true),
   dataDir: z.string(),
@@ -287,6 +336,40 @@ export interface ProjectFileEntry {
   readonly sizeBytes: number;
 }
 
+export interface PendingApprovalSummary {
+  readonly approvalId: string;
+  readonly actionHash: string;
+  readonly kind: 'WRITE_FILE' | 'RUN_COMMAND';
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly actor: 'USER' | 'MODEL' | 'EXECUTOR';
+  readonly summary: string;
+  readonly expiresAtUtc: string;
+}
+
+export interface GatewayExecutionResponse {
+  readonly ok: boolean;
+  readonly decision: 'ALLOW' | 'ASK' | 'DENY';
+  readonly code: string;
+  readonly message: string;
+  readonly approvalId?: string;
+  readonly actionHash?: string;
+  readonly expiresAtUtc?: string;
+  readonly summary?: string;
+  readonly relativePath?: string;
+  readonly exitCode?: number | null;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly pid?: number | null;
+}
+
+export interface GatewayStatusResponse {
+  readonly ok: true;
+  readonly killSwitchActive: boolean;
+  readonly activePids: readonly number[];
+  readonly pendingApprovalsCount: number;
+}
+
 export interface WorkspaceTreeResponse {
   readonly ok: true;
   readonly projectsRootDir: string | null;
@@ -313,6 +396,9 @@ export type StopChatTurnRequest = z.infer<typeof StopChatTurnRequestSchema>;
 export type ListProjectFilesRequest = z.infer<typeof ListProjectFilesRequestSchema>;
 export type ReadProjectFileRequest = z.infer<typeof ReadProjectFileRequestSchema>;
 export type GetProjectDiffRequest = z.infer<typeof GetProjectDiffRequestSchema>;
+export type GatewayRequestAction = z.infer<typeof GatewayRequestActionSchema>;
+export type GatewayDecideApprovalRequest = z.infer<typeof GatewayDecideApprovalRequestSchema>;
+export type GatewayActivateKillSwitchRequest = z.infer<typeof GatewayActivateKillSwitchRequestSchema>;
 export type AppStateResponse = z.infer<typeof AppStateResponseSchema>;
 
 export interface IpcErrorResponse {
