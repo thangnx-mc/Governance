@@ -30,6 +30,12 @@ export const IPC_CHANNELS = {
   GATEWAY_ACTIVATE_KILL_SWITCH: 'gov:gateway-activate-kill-switch',
   GATEWAY_RESET_KILL_SWITCH: 'gov:gateway-reset-kill-switch',
   GATEWAY_GET_STATUS: 'gov:gateway-get-status',
+  TERMINAL_CREATE: 'gov:terminal-create',
+  TERMINAL_WRITE: 'gov:terminal-write',
+  TERMINAL_RESIZE: 'gov:terminal-resize',
+  TERMINAL_CLOSE: 'gov:terminal-close',
+  TERMINAL_LIST: 'gov:terminal-list',
+  TERMINAL_EVENT: 'gov:terminal-event',
 } as const;
 
 export const PermissionModeSchema = z.enum(['REVIEW', 'AUTO', 'TURBO']);
@@ -220,6 +226,36 @@ export const GatewayActivateKillSwitchRequestSchema = z
   })
   .strict();
 
+export const TerminalCreateRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    cwdRelative: z.string().max(1024).optional(),
+    cols: z.number().int().min(20).max(400).default(100),
+    rows: z.number().int().min(5).max(200).default(30),
+  })
+  .strict();
+
+export const TerminalWriteRequestSchema = z
+  .object({
+    terminalId: z.string().min(1).max(128),
+    data: z.string().min(1).max(64 * 1024),
+  })
+  .strict();
+
+export const TerminalResizeRequestSchema = z
+  .object({
+    terminalId: z.string().min(1).max(128),
+    cols: z.number().int().min(20).max(400),
+    rows: z.number().int().min(5).max(200),
+  })
+  .strict();
+
+export const TerminalCloseRequestSchema = z
+  .object({
+    terminalId: z.string().min(1).max(128),
+  })
+  .strict();
+
 export const AppStateResponseSchema = z.object({
   ok: z.literal(true),
   dataDir: z.string(),
@@ -369,6 +405,24 @@ export interface GatewayStatusResponse {
   readonly pendingApprovalsCount: number;
 }
 
+export interface TerminalSessionSummary {
+  readonly terminalId: string;
+  readonly projectId: string;
+  readonly cwd: string;
+  readonly pid: number;
+  readonly jobAssignedBeforeResume: boolean;
+  readonly isProcessInJob: boolean;
+  readonly status: 'RUNNING' | 'EXITED';
+  readonly exitCode: number | null;
+}
+
+export interface TerminalPushEvent {
+  readonly terminalId: string;
+  readonly eventType: 'OUTPUT' | 'EXITED';
+  readonly data?: string;
+  readonly exitCode?: number | null;
+}
+
 export interface WorkspaceTreeResponse {
   readonly ok: true;
   readonly projectsRootDir: string | null;
@@ -398,6 +452,10 @@ export type GetProjectDiffRequest = z.infer<typeof GetProjectDiffRequestSchema>;
 export type GatewayRequestAction = z.infer<typeof GatewayRequestActionSchema>;
 export type GatewayDecideApprovalRequest = z.infer<typeof GatewayDecideApprovalRequestSchema>;
 export type GatewayActivateKillSwitchRequest = z.infer<typeof GatewayActivateKillSwitchRequestSchema>;
+export type TerminalCreateRequest = z.infer<typeof TerminalCreateRequestSchema>;
+export type TerminalWriteRequest = z.infer<typeof TerminalWriteRequestSchema>;
+export type TerminalResizeRequest = z.infer<typeof TerminalResizeRequestSchema>;
+export type TerminalCloseRequest = z.infer<typeof TerminalCloseRequestSchema>;
 export type AppStateResponse = z.infer<typeof AppStateResponseSchema>;
 
 export interface IpcErrorResponse {

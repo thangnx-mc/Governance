@@ -32,6 +32,12 @@ import type {
   SetSessionPermissionModeRequest,
   SettingsSnapshot,
   StopChatTurnRequest,
+  TerminalCloseRequest,
+  TerminalCreateRequest,
+  TerminalPushEvent,
+  TerminalResizeRequest,
+  TerminalSessionSummary,
+  TerminalWriteRequest,
   UpdateGlobalSettingsRequest,
   UpdateProjectPolicyRequest,
   WorkspaceTreeResponse,
@@ -115,6 +121,14 @@ export interface GovernanceBridge {
   ): Promise<GatewayStatusResponse | IpcErrorResponse>;
   gatewayResetKillSwitch(): Promise<GatewayStatusResponse | IpcErrorResponse>;
   gatewayGetStatus(): Promise<GatewayStatusResponse | IpcErrorResponse>;
+  terminalCreate(
+    req: TerminalCreateRequest,
+  ): Promise<{ ok: true; terminal: TerminalSessionSummary } | IpcErrorResponse>;
+  terminalWrite(req: TerminalWriteRequest): Promise<{ ok: true } | IpcErrorResponse>;
+  terminalResize(req: TerminalResizeRequest): Promise<{ ok: true } | IpcErrorResponse>;
+  terminalClose(req: TerminalCloseRequest): Promise<{ ok: true } | IpcErrorResponse>;
+  terminalList(): Promise<{ ok: true; terminals: readonly TerminalSessionSummary[] } | IpcErrorResponse>;
+  onTerminalEvent(cb: (ev: TerminalPushEvent) => void): () => void;
 }
 
 declare global {

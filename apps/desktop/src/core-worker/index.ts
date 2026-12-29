@@ -2,6 +2,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { GovernanceStorage } from '@governance/core';
 import { ChatRuntime } from './chat-runtime.ts';
+import { TerminalManager } from './conpty-terminal.ts';
 import { DesktopStore } from './desktop-store.ts';
 import { ExecutionGateway } from './execution-gateway.ts';
 import { getProjectDiff, listProjectFiles, readProjectFile } from './file-inspector.ts';
@@ -38,7 +39,12 @@ interface WorkerRequest {
     | 'gateway-activate-kill-switch'
     | 'gateway-reset-kill-switch'
     | 'gateway-get-status'
-    | 'get-session-by-id';
+    | 'get-session-by-id'
+    | 'terminal-create'
+    | 'terminal-write'
+    | 'terminal-resize'
+    | 'terminal-close'
+    | 'terminal-list';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -52,8 +58,12 @@ const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
 const chatRuntime = new ChatRuntime(desktopStore);
+const terminalManager = new TerminalManager(desktopStore);
 const executionGateway = new ExecutionGateway(desktopStore, {
-  onKillSwitchActivated: () => chatRuntime.stopAllTurns(),
+  onKillSwitchActivated: () => {
+    terminalManager.closeAll();
+    return chatRuntime.stopAllTurns();
+  },
 });
 
 if (
@@ -93,6 +103,8 @@ parentPort.on('message', (event) => {
     return;
   }
   if (msg.type === 'shutdown') {
+    terminalManager.closeAll();
+    executionGateway.closeAll();
     desktopStore.close();
     storage.close();
     process.exit(0);
@@ -336,6 +348,68 @@ parentPort.on('message', (event) => {
       return;
     }
 
+    if (msg.type === 'terminal-create') {
+      void terminalManager
+        .createTerminal(
+          {
+            projectId: String(msg.payload?.projectId ?? ''),
+            cwdRelative:
+              typeof msg.payload?.cwdRelative === 'string' ? msg.payload.cwdRelative : undefined,
+            cols: Number(msg.payload?.cols ?? 100),
+            rows: Number(msg.payload?.rows ?? 30),
+          },
+          (ev) => {
+            parentPort.postMessage({ type: 'terminal-event', event: ev });
+          },
+        )
+        .then((terminal) => parentPort.postMessage({ id: msg.id, ok: true, terminal }))
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          parentPort.postMessage({ id: msg.id, ok: false, code: 'TERMINAL_CREATE_ERROR', message });
+        });
+      return;
+    }
+
+    if (msg.type === 'terminal-write') {
+      parentPort.postMessage({
+        id: msg.id,
+        ...terminalManager.write(
+          String(msg.payload?.terminalId ?? ''),
+          String(msg.payload?.data ?? ''),
+        ),
+      });
+      return;
+    }
+
+    if (msg.type === 'terminal-resize') {
+      parentPort.postMessage({
+        id: msg.id,
+        ...terminalManager.resize(
+          String(msg.payload?.terminalId ?? ''),
+          Number(msg.payload?.cols ?? 100),
+          Number(msg.payload?.rows ?? 30),
+        ),
+      });
+      return;
+    }
+
+    if (msg.type === 'terminal-close') {
+      parentPort.postMessage({
+        id: msg.id,
+        ...terminalManager.close(String(msg.payload?.terminalId ?? '')),
+      });
+      return;
+    }
+
+    if (msg.type === 'terminal-list') {
+      parentPort.postMessage({
+        id: msg.id,
+        ok: true,
+        terminals: terminalManager.listTerminals(),
+      });
+      return;
+    }
+
     if (msg.type === 'gateway-decide-approval') {
       void executionGateway
         .decideApproval({
@@ -385,6 +459,8 @@ parentPort.postMessage({
 });
 
 process.on('SIGTERM', () => {
+  terminalManager.closeAll();
+  executionGateway.closeAll();
   desktopStore.close();
   storage.close();
   process.exit(0);

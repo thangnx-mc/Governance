@@ -472,6 +472,14 @@ export class ExecutionGateway {
     return this.getStatus();
   }
 
+  closeAll(): void {
+    for (const [execId, entry] of this.#activeProcesses.entries()) {
+      entry.terminatedByKillSwitch = true;
+      killProcessTreeWindows(entry.pid, entry.child);
+      this.#activeProcesses.delete(execId);
+    }
+  }
+
   #computeActionHash(action: GatewayInternalAction): string {
     const canonical =
       action.kind === 'WRITE_FILE'

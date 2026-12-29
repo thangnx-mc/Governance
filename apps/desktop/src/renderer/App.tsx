@@ -10,6 +10,7 @@ import type {
   ProjectRecord,
   SessionRecord,
   SettingsSnapshot,
+  TerminalSessionSummary,
 } from '../shared/ipc-schema.ts';
 
 export function App() {
@@ -36,6 +37,10 @@ export function App() {
   const [inspectorDiffText, setInspectorDiffText] = useState<string>('');
   const [killSwitchActive, setKillSwitchActive] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState<readonly PendingApprovalSummary[]>([]);
+  const [showTerminal, setShowTerminal] = useState(false);
+  const [activeTerminal, setActiveTerminal] = useState<TerminalSessionSummary | null>(null);
+  const [terminalOutput, setTerminalOutput] = useState('');
+  const [terminalInput, setTerminalInput] = useState('');
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -173,6 +178,22 @@ export function App() {
     });
     return unsubscribe;
   }, [selectedSessionId]);
+
+  useEffect(() => {
+    const unsub = window.governance.onTerminalEvent((ev) => {
+      setActiveTerminal((prev) => {
+        if (!prev || prev.terminalId !== ev.terminalId) return prev;
+        if (ev.eventType === 'EXITED') {
+          return { ...prev, status: 'EXITED', exitCode: ev.exitCode ?? null };
+        }
+        return prev;
+      });
+      if (ev.eventType === 'OUTPUT' && ev.data) {
+        setTerminalOutput((prev) => `${prev}${ev.data}`);
+      }
+    });
+    return unsub;
+  }, []);
 
   const selectedSession = sessions.find((s) => s.sessionId === selectedSessionId) ?? null;
 
@@ -334,6 +355,22 @@ export function App() {
               }}
             >
               Files
+            </button>
+            <button
+              type="button"
+              data-testid="open-terminal-btn"
+              onClick={() => setShowTerminal((prev) => !prev)}
+              style={{
+                fontSize: '11px',
+                background: showTerminal ? '#2563eb' : '#1e293b',
+                color: '#cbd5e1',
+                border: '1px solid #334155',
+                borderRadius: '4px',
+                padding: '4px 8px',
+                cursor: 'pointer',
+              }}
+            >
+              Terminal
             </button>
             <button
               type="button"
@@ -923,6 +960,125 @@ export function App() {
                 >
                   {inspectorDiffText || 'No uncommitted diff.'}
                 </pre>
+              </div>
+            </div>
+          ) : null}
+
+          {showTerminal ? (
+            <div
+              data-testid="terminal-panel"
+              style={{
+                marginTop: '16px',
+                padding: '14px',
+                background: '#0b1220',
+                border: '1px solid #334155',
+                borderRadius: '8px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: '13px', fontWeight: 600 }}>
+                  Interactive ConPTY Terminal
+                  {activeTerminal
+                    ? ` (PID ${activeTerminal.pid} | Job=${String(activeTerminal.isProcessInJob)} | ${activeTerminal.status})`
+                    : ''}
+                </span>
+                <div style={{ display: 'flex', gap: '6px' }}>
+                  <button
+                    type="button"
+                    data-testid="start-terminal-btn"
+                    onClick={async () => {
+                      const targetProjId = selectedSession?.projectId ?? policyProjectId ?? projects[0]?.projectId;
+                      if (!targetProjId) return;
+                      setTerminalOutput('');
+                      const res = await window.governance.terminalCreate({
+                        projectId: targetProjId,
+                        cols: 100,
+                        rows: 30,
+                      });
+                      if (res.ok) {
+                        setActiveTerminal(res.terminal);
+                      } else {
+                        setError(`${res.code}: ${res.message}`);
+                      }
+                    }}
+                    style={{
+                      fontSize: '11px',
+                      background: '#2563eb',
+                      color: '#fff',
+                      border: 'none',
+                      borderRadius: '4px',
+                      padding: '4px 8px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Start Shell
+                  </button>
+                  {activeTerminal ? (
+                    <span data-testid="terminal-exit-code" style={{ fontSize: '12px', color: '#94a3b8' }}>
+                      Exit: {activeTerminal.exitCode ?? 'running'}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              <pre
+                data-testid="terminal-output"
+                style={{
+                  margin: 0,
+                  padding: '8px',
+                  background: '#020617',
+                  color: '#e2e8f0',
+                  borderRadius: '4px',
+                  fontSize: '12px',
+                  minHeight: '140px',
+                  maxHeight: '220px',
+                  overflow: 'auto',
+                  whiteSpace: 'pre-wrap',
+                }}
+              >
+                {terminalOutput || 'Terminal not started.'}
+              </pre>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <input
+                  data-testid="terminal-input"
+                  placeholder="Enter command..."
+                  value={terminalInput}
+                  onChange={(e) => setTerminalInput(e.target.value)}
+                  style={{
+                    flex: 1,
+                    background: '#1e293b',
+                    color: '#e2e8f0',
+                    border: '1px solid #334155',
+                    borderRadius: '4px',
+                    padding: '6px 8px',
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="terminal-send-btn"
+                  disabled={!activeTerminal || activeTerminal.status !== 'RUNNING'}
+                  onClick={async () => {
+                    if (!activeTerminal || !terminalInput) return;
+                    const cmd = `${terminalInput}\r\n`;
+                    setTerminalInput('');
+                    await window.governance.terminalWrite({
+                      terminalId: activeTerminal.terminalId,
+                      data: cmd,
+                    });
+                  }}
+                  style={{
+                    background: '#1e293b',
+                    color: '#e2e8f0',
+                    border: '1px solid #334155',
+                    borderRadius: '4px',
+                    padding: '6px 12px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Run
+                </button>
               </div>
             </div>
           ) : null}

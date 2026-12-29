@@ -27,6 +27,10 @@ import {
   SetProjectsRootRequestSchema,
   SetSessionPermissionModeRequestSchema,
   StopChatTurnRequestSchema,
+  TerminalCloseRequestSchema,
+  TerminalCreateRequestSchema,
+  TerminalResizeRequestSchema,
+  TerminalWriteRequestSchema,
   UpdateGlobalSettingsRequestSchema,
   UpdateProjectPolicyRequestSchema,
   type AppStateResponse,
@@ -133,6 +137,14 @@ function startCoreWorker(): void {
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) {
           win.webContents.send(IPC_CHANNELS.CHAT_STREAM_EVENT, msg.event);
+        }
+      }
+      return;
+    }
+    if (msg.type === 'terminal-event') {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(IPC_CHANNELS.TERMINAL_EVENT, msg.event);
         }
       }
       return;
@@ -671,6 +683,60 @@ function registerIpcHandlers(): void {
   ipcMain.handle(IPC_CHANNELS.GATEWAY_GET_STATUS, async () => {
     try {
       return await callCoreWorker('gateway-get-status');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  ipcMain.handle(IPC_CHANNELS.TERMINAL_CREATE, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Terminal creation must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = TerminalCreateRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    const confirmed = await confirmNativeDialog(
+      'Confirm Interactive Terminal',
+      `Start supervised ConPTY terminal (cmd.exe) for project ${parsed.data.projectId}?`,
+      `Project: ${parsed.data.projectId}\nCwd: ${parsed.data.cwdRelative || '<project root>'}\nSize: ${parsed.data.cols}x${parsed.data.rows}`,
+    );
+    if (!confirmed) {
+      return {
+        ok: false,
+        code: 'OWNER_DIALOG_CANCELLED',
+        message: 'Owner cancelled native confirmation dialog',
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      return await callCoreWorker('terminal-create', {
+        payload: parsed.data as Record<string, unknown>,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+  handleValidatedWorkerIpc(IPC_CHANNELS.TERMINAL_WRITE, TerminalWriteRequestSchema, 'terminal-write');
+  handleValidatedWorkerIpc(IPC_CHANNELS.TERMINAL_RESIZE, TerminalResizeRequestSchema, 'terminal-resize');
+  handleValidatedWorkerIpc(IPC_CHANNELS.TERMINAL_CLOSE, TerminalCloseRequestSchema, 'terminal-close');
+  ipcMain.handle(IPC_CHANNELS.TERMINAL_LIST, async () => {
+    try {
+      return await callCoreWorker('terminal-list');
     } catch (err) {
       return {
         ok: false,

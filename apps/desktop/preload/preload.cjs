@@ -36,4 +36,14 @@ contextBridge.exposeInMainWorld('governance', {
   gatewayActivateKillSwitch: (req) => ipcRenderer.invoke('gov:gateway-activate-kill-switch', req),
   gatewayResetKillSwitch: () => ipcRenderer.invoke('gov:gateway-reset-kill-switch'),
   gatewayGetStatus: () => ipcRenderer.invoke('gov:gateway-get-status'),
+  terminalCreate: (req) => ipcRenderer.invoke('gov:terminal-create', req),
+  terminalWrite: (req) => ipcRenderer.invoke('gov:terminal-write', req),
+  terminalResize: (req) => ipcRenderer.invoke('gov:terminal-resize', req),
+  terminalClose: (req) => ipcRenderer.invoke('gov:terminal-close', req),
+  terminalList: () => ipcRenderer.invoke('gov:terminal-list'),
+  onTerminalEvent: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('gov:terminal-event', listener);
+    return () => ipcRenderer.removeListener('gov:terminal-event', listener);
+  },
 });
