@@ -216,12 +216,16 @@ process.exit(2);
   assert.equal(JSON.stringify(events).includes(fakeToken), false);
 });
 
-test('T22-5: createAntigravityCliAdapter exposes frozen antigravity-cli manifest', () => {
+test('T22-5: createAntigravityCliAdapter exposes frozen plan-only manifest', () => {
   const adapter = createAntigravityCliAdapter({ cwd: process.cwd() });
   const manifest = adapter.getManifest();
   assert.equal(manifest.adapterId, 'antigravity-cli');
   assert.equal(manifest.kind, 'CLI');
   assert.equal(Object.isFrozen(manifest), true);
+  assert.equal(manifest.capabilities.toolCalling, false);
+  assert.equal(manifest.capabilities.fileEdit, false);
+  assert.equal(manifest.capabilities.shellExec, false);
+  assert.equal(manifest.capabilities.mcpClient, false);
 });
 
 test('T22-6: standard ProviderEvent JSON objects from CLI pass through redaction', async (t) => {
@@ -493,4 +497,109 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
     (err: unknown) => err instanceof ProviderError && err.code === 'INVALID_MANIFEST',
   );
   assert.equal(fs.existsSync(markerFile), false);
+});
+
+test('T22-11: post-hoc detection aborts process tree on disallowed non-ERROR tool steps while allowing brain writes and read tools', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-agy-posthoc-'));
+  const brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+  const allowedPlanPath = path.join(brainDir, 'conv-test', 'implementation_plan.md');
+  const secret = 'sk-agy-posthoc-secret-111122223333';
+
+  const makeScript = (name: string, body: string): string => {
+    const p = path.join(tempDir, name);
+    fs.writeFileSync(p, body, 'utf8');
+    return p;
+  };
+
+  const runCmdScript = makeScript(
+    'disallowed-cmd.mjs',
+    `
+console.log(JSON.stringify({ event: 'init', init: { cwd: process.cwd(), tools: ['run_command'], permission_mode: 'request-review' } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'run_command', tool_info: { parameters: { cmd: 'echo ${secret}' } } } }));
+setInterval(() => {}, 60000);
+`,
+  );
+  const writeOutsideScript = makeScript(
+    'disallowed-write.mjs',
+    `
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'write_file', tool_info: { parameters: { path: 'C:\\\\PROJECT\\\\Governance\\\\probe.txt' } } } }));
+setInterval(() => {}, 60000);
+`,
+  );
+  const mcpBrowserScript = makeScript(
+    'disallowed-mcp.mjs',
+    `
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'call_mcp_tool', tool_info: { parameters: {} } } }));
+setInterval(() => {}, 60000);
+`,
+  );
+  const browserScript = makeScript(
+    'disallowed-browser.mjs',
+    `
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'browser_navigate', tool_info: { parameters: { url: 'https://example.com' } } } }));
+setInterval(() => {}, 60000);
+`,
+  );
+  const allowedScript = makeScript(
+    'allowed-plan.mjs',
+    `
+console.log(JSON.stringify({ event: 'init', init: { cwd: process.cwd(), tools: ['read_file', 'write_file'], permission_mode: 'request-review' } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'read_file', tool_info: { parameters: { path: 'README.md' } } } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'write_file', tool_info: { parameters: { path: ${JSON.stringify(allowedPlanPath)} } } } }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Plan ready', denied_actions: [] } }));
+`,
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const registry = new ProviderRegistry();
+  const registerWithPlanPolicy = (id: string, script: string) => {
+    registry.register(
+      new SupervisedCliAdapter({
+        adapterId: id,
+        displayName: id,
+        executable: process.execPath,
+        cwd: tempDir,
+        restrictPlanToolSteps: true,
+        buildArgs: () => [script],
+      }),
+    );
+  };
+
+  registerWithPlanPolicy('agy-disallowed-cmd', runCmdScript);
+  registerWithPlanPolicy('agy-disallowed-write', writeOutsideScript);
+  registerWithPlanPolicy('agy-disallowed-mcp', mcpBrowserScript);
+  registerWithPlanPolicy('agy-disallowed-browser', browserScript);
+  registerWithPlanPolicy('agy-allowed-plan', allowedScript);
+
+  for (const id of [
+    'agy-disallowed-cmd',
+    'agy-disallowed-write',
+    'agy-disallowed-mcp',
+    'agy-disallowed-browser',
+  ]) {
+    const events: ProviderEvent[] = [];
+    for await (const ev of registry.runTurn(id, SESSION, 'plan', POLICY)) {
+      events.push(ev);
+    }
+    const errEv = events.find((e): e is Extract<ProviderEvent, { type: 'ERROR' }> => e.type === 'ERROR');
+    assert.ok(errEv, `${id} must emit ERROR`);
+    assert.equal(errEv.code, 'CLI_UNEXPECTED_TOOL_ACTIVITY');
+    const last = events[events.length - 1];
+    assert.equal(last?.type, 'TURN_COMPLETE');
+    if (last?.type === 'TURN_COMPLETE') {
+      assert.equal(last.finishReason, 'ERROR');
+    }
+    assert.equal(JSON.stringify(events).includes(secret), false);
+  }
+
+  const allowedEvents: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('agy-allowed-plan', SESSION, 'plan', POLICY)) {
+    allowedEvents.push(ev);
+  }
+  assert.equal(allowedEvents.some((e) => e.type === 'ERROR'), false);
+  const allowedLast = allowedEvents[allowedEvents.length - 1];
+  assert.equal(allowedLast?.type, 'TURN_COMPLETE');
+  if (allowedLast?.type === 'TURN_COMPLETE') {
+    assert.equal(allowedLast.finishReason, 'STOP');
+  }
 });

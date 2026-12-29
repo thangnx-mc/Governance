@@ -106,7 +106,7 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 
 ### T22 · Adapter CLI
 - **Người làm:** Agent · **Yêu cầu:** PRD-010, PRD-013
-- **Việc:** Antigravity CLI (`agy 1.5.25`, ADR-28), chạy có giám sát, env sạch; mọi event từ CLI phải qua redaction; luôn truyền `--mode plan --sandbox`, cấm `--dangerously-skip-permissions`; parse đúng `stream-json` (`init`, `step_update`, `result`, `denied_actions`); test bằng fixture `agy 1.5.25` giả lập.
+- **Việc:** Antigravity CLI (`agy 1.5.25`, ADR-28, ADR-29), V1 chỉ lập kế hoạch/tư vấn (`toolCalling`/`fileEdit`/`shellExec` = `false`, không làm Executor); chạy có giám sát, env sạch; mọi event từ CLI phải qua redaction; luôn truyền `--mode plan --sandbox`, cấm `--dangerously-skip-permissions`; parse đúng `stream-json` (`init`, `step_update`, `result`, `denied_actions`); phát hiện sau và huỷ tiến trình nếu có tool step ghi ngoài brain/chạy lệnh/MCP/trình duyệt không `ERROR`; test bằng fixture `agy 1.5.25` giả lập.
 - **Đầu ra:** CLI adapter
 - **Đạt khi:** Cancel không để lại tiến trình mồ côi
 
@@ -168,7 +168,7 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 
 ### T41B · Chính sách thực thi CLI agent (bắt buộc trước T42)
 - **Người làm:** Agent · **Yêu cầu:** PRD-010, PRD-012, PRD-016, PRD-033
-- **Việc:** CLI agent không được sửa file hay chạy lệnh ngoài Execution Gateway. Tra tài liệu chính thức của `agy` về chế độ chỉ đọc, sandbox, cấm tự phê duyệt. Nếu không ép được bằng cơ chế kiểm chứng được thì chỉ cho chạy trong worktree tách riêng, hiện cảnh báo, cần Owner duyệt từng lần, và ghi rõ **worktree không phải sandbox**. Ghi quyết định vào `docs/DECISIONS.md`.
+- **Việc:** CLI agent không được sửa file hay chạy lệnh ngoài Execution Gateway (ADR-29: V1 chỉ dùng `agy` để lập kế hoạch/tư vấn, không làm Executor). Tra tài liệu chính thức của `agy` về chế độ chỉ đọc, sandbox, cấm tự phê duyệt. Nếu không ép được bằng cơ chế kiểm chứng được thì chỉ cho chạy trong worktree tách riêng, hiện cảnh báo, cần Owner duyệt từng lần, và ghi rõ **worktree không phải sandbox**. Ghi quyết định vào `docs/DECISIONS.md`.
 - **Đầu ra:** Cập nhật `docs/DECISIONS.md` + cấu hình/ràng buộc CLI adapter
 - **Đạt khi:** Có bằng chứng tài liệu chính thức hoặc cơ chế chặn/worktree + cảnh báo + duyệt từng lần trước khi vào T42
 

@@ -1,8 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
 import { buildSanitizedChildEnv, isDeniedSecretEnvKey, SecretRedactor } from '@governance/core';
 import {
   ProviderError,
   type IProviderAdapter,
+  type ProviderCapabilities,
   type ProviderCapabilityManifest,
   type ProviderEvent,
   type ProviderHealthStatus,
@@ -103,6 +106,71 @@ function buildCliChildEnv(
   return sanitized;
 }
 
+function normalizeComparePath(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isInsideDirectory(candidatePath: string, parentDir: string): boolean {
+  const normCandidate = normalizeComparePath(candidatePath);
+  const normParent = normalizeComparePath(parentDir);
+  const rel = path.relative(normParent, normCandidate);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function detectDisallowedPlanToolStep(
+  toolName: string,
+  toolInfo: unknown,
+  allowedBrainDir: string,
+): string | null {
+  const name = toolName.trim().toLowerCase();
+  if (
+    /(^|_)(run_command|execute_command|exec_command|shell|bash|powershell|cmd|terminal|send_command_input|command_status)$/.test(
+      name,
+    ) ||
+    name.startsWith('run_command') ||
+    name.startsWith('exec_') ||
+    name.startsWith('shell_')
+  ) {
+    return 'command execution tool';
+  }
+  if (/(^|_)mcp($|_)/.test(name) || name === 'call_mcp_tool' || name === 'list_resources' || name === 'read_resource') {
+    return 'MCP tool';
+  }
+  if (/(^|_)browser($|_)/.test(name) || name.startsWith('browser_') || name.startsWith('open_browser') || name.startsWith('navigate_')) {
+    return 'browser tool';
+  }
+
+  const isReadOnly = /^(read|list|search|grep|find|view|get|inspect)_/.test(name);
+  const isMutation =
+    !isReadOnly &&
+    (/(^|_)(write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|create_file|delete_file|remove_file|patch_file|apply_patch|move_file|rename_file|copy_file|save_file|mkdir)$/.test(
+      name,
+    ) ||
+      /(write|edit|patch|delete|remove|create|replace|save|mkdir)/.test(name));
+
+  if (isMutation) {
+    const info = typeof toolInfo === 'object' && toolInfo !== null ? (toolInfo as Record<string, unknown>) : {};
+    const params =
+      typeof info.parameters === 'object' && info.parameters !== null
+        ? (info.parameters as Record<string, unknown>)
+        : {};
+    const pathKeys = ['path', 'Path', 'TargetFile', 'file_path', 'filePath', 'target_path', 'destination', 'AbsolutePath'];
+    let candidatePath: string | null = null;
+    for (const key of pathKeys) {
+      if (typeof params[key] === 'string' && params[key].trim().length > 0) {
+        candidatePath = params[key];
+        break;
+      }
+    }
+    if (!candidatePath || !isInsideDirectory(candidatePath, allowedBrainDir)) {
+      return 'file write outside agy brain directory';
+    }
+  }
+
+  return null;
+}
+
 export interface SupervisedCliAdapterOptions {
   readonly adapterId: string;
   readonly displayName: string;
@@ -119,6 +187,9 @@ export interface SupervisedCliAdapterOptions {
   readonly timeoutMs?: number;
   readonly outputFormat?: 'stream-json' | 'json' | 'text';
   readonly healthArgs?: readonly string[];
+  readonly capabilities?: Partial<ProviderCapabilities>;
+  readonly restrictPlanToolSteps?: boolean;
+  readonly allowedBrainDir?: string;
 }
 
 /**
@@ -134,6 +205,8 @@ export class SupervisedCliAdapter implements IProviderAdapter {
   private readonly timeoutMs: number;
   private readonly outputFormat: 'stream-json' | 'json' | 'text';
   private readonly healthArgs: readonly string[];
+  private readonly restrictPlanToolSteps: boolean;
+  private readonly allowedBrainDir: string;
   private readonly redactor = new SecretRedactor();
 
   constructor(options: SupervisedCliAdapterOptions) {
@@ -145,6 +218,9 @@ export class SupervisedCliAdapter implements IProviderAdapter {
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.outputFormat = options.outputFormat ?? 'stream-json';
     this.healthArgs = options.healthArgs ?? ['--version'];
+    this.restrictPlanToolSteps = options.restrictPlanToolSteps ?? false;
+    this.allowedBrainDir =
+      options.allowedBrainDir ?? path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
     assertNoForbiddenCliArgs(this.healthArgs);
     this.manifest = validateCapabilityManifest({
       adapterId: options.adapterId,
@@ -163,6 +239,7 @@ export class SupervisedCliAdapter implements IProviderAdapter {
         structuredOutput: this.outputFormat !== 'text',
         cancellation: true,
         usageTelemetry: true,
+        ...options.capabilities,
       },
     });
   }
@@ -365,6 +442,25 @@ export class SupervisedCliAdapter implements IProviderAdapter {
             return;
           }
           if (su.state === 'ACTIVE' || su.state === 'DONE') {
+            if (this.restrictPlanToolSteps) {
+              const violation = detectDisallowedPlanToolStep(
+                typeof su.tool_name === 'string' ? su.tool_name : '',
+                su.tool_info,
+                this.allowedBrainDir,
+              );
+              if (violation) {
+                push({
+                  type: 'ERROR',
+                  code: 'CLI_UNEXPECTED_TOOL_ACTIVITY',
+                  message: this.redactor.redactString(
+                    `Post-hoc detection (not prevention): disallowed ${violation} "${toolName}" observed in plan stream; terminating CLI process`,
+                  ),
+                  retryable: false,
+                  timestampUtc: new Date().toISOString(),
+                });
+                void terminateTree();
+              }
+            }
             return;
           }
           push({
@@ -579,7 +675,9 @@ export function buildAntigravityCliArgs(prompt: string): string[] {
 
 /**
  * Factory for Antigravity CLI (`agy`) adapter (verified against `agy 1.5.25`).
+ * V1: planning/advisory only (NOT Executor) — toolCalling, fileEdit, shellExec, mcpClient = false.
  * Always enforces `--mode plan --sandbox` and forbids `--dangerously-skip-permissions`.
+ * `restrictPlanToolSteps` performs post-hoc stream detection (not prevention) and aborts disallowed steps.
  */
 export function createAntigravityCliAdapter(options: {
   readonly cwd: string;
@@ -593,6 +691,13 @@ export function createAntigravityCliAdapter(options: {
     cwd: options.cwd,
     outputFormat: 'stream-json',
     timeoutMs: options.timeoutMs,
+    capabilities: {
+      toolCalling: false,
+      fileEdit: false,
+      shellExec: false,
+      mcpClient: false,
+    },
+    restrictPlanToolSteps: true,
     buildArgs: (prompt) => buildAntigravityCliArgs(prompt),
   });
 }

@@ -53,6 +53,11 @@ Owner uỷ quyền các lựa chọn cho Tech Lead. Nghiệm thu Phase 0 khi T00
 ### ADR-28 — Lựa chọn kỹ thuật còn mở
 Permission ceiling mặc định `REVIEW`. Kênh Owner đóng ở T10. CLI adapter đầu tiên: **Antigravity CLI (`agy`)** — miễn phí cho tài khoản Google cá nhân theo tài liệu chính thức (`geminicli.com`, `antigravity.google`), hỗ trợ chế độ không tương tác `-p ... --output-format stream-json|json|text` và đã cài sẵn trên máy Owner. Không dùng Claude Code CLI vì Owner không có gói Claude trả phí; không dùng Codex CLI làm mặc định vì theo tài liệu chính thức OpenAI (`learn.chatgpt.com/docs/pricing`), Codex CLI đầy đủ yêu cầu gói ChatGPT trả phí (Plus/Pro/Business/Enterprise) hoặc OpenAI API key trả phí; `@google/gemini-cli` gốc đã ngừng hỗ trợ tài khoản Google cá nhân miễn phí để chuyển sang `agy`. Adapter CLI vẫn cho phép cấu hình executable/args cho các CLI khác khi cần. Owner đã kiểm chứng `agy 1.5.25` thật (`stream-json`: `init`, `step_update`, `result`, `denied_actions`); `createAntigravityCliAdapter` luôn truyền `--mode plan --sandbox` và cấm `--dangerously-skip-permissions`. Không mua chứng chỉ ký: update được ký bằng khoá Ed25519 ghim sẵn trong app (Windows SmartScreen vẫn sẽ cảnh báo khi cài).
 
+### ADR-29 — Giới hạn V1 của Antigravity CLI (`agy`)
+- **Phạm vi V1:** `agy` chỉ dùng để **lập kế hoạch / tư vấn**, **không làm Executor**. Manifest đặt `toolCalling = false`, `fileEdit = false`, `shellExec = false`, `mcpClient = false`; luôn truyền `--mode plan --sandbox` và cấm `--dangerously-skip-permissions`.
+- **Quan sát thực tế (2 lần chạy `agy 1.5.25` với `--mode plan --sandbox`):** `run_command` bị từ chối (`request-review`), `probe.txt` không được tạo, nhưng `agy` vẫn ghi `implementation_plan.md` vào `~/.gemini/antigravity-cli/brain/`. Đây **chưa phải bằng chứng cưỡng chế**, **không gọi là sandbox an toàn**.
+- **Phát hiện sau (không phải ngăn chặn):** Nếu trong stream xuất hiện tool step ghi file ngoài `~/.gemini/antigravity-cli/brain/`, chạy lệnh, gọi MCP hoặc trình duyệt mà không `ERROR`, adapter huỷ cây tiến trình và báo lỗi (`CLI_UNEXPECTED_TOOL_ACTIVITY`). Cơ chế này là **phát hiện sau, không phải ngăn chặn**.
+
 ### ADR-26 — Build ra JavaScript
 Sản phẩm đóng gói dùng JavaScript đã biên dịch, không trỏ `exports` vào file `.ts`. Test vẫn có thể chạy trực tiếp `.ts`.
 
