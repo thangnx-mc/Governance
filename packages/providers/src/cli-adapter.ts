@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { buildSanitizedChildEnv, isDeniedSecretEnvKey, SecretRedactor } from '@governance/core';
 import {
+  ProviderError,
   type IProviderAdapter,
   type ProviderCapabilityManifest,
   type ProviderEvent,
@@ -43,6 +44,48 @@ async function killProcessTreeWindows(pid: number): Promise<void> {
       },
     );
   });
+}
+
+export function assertNoForbiddenCliArgs(args: readonly string[]): void {
+  for (const arg of args) {
+    const lower = arg.trim().toLowerCase();
+    if (
+      lower === '--dangerously-skip-permissions' ||
+      lower.startsWith('--dangerously-skip-permissions=')
+    ) {
+      throw new ProviderError(
+        'INVALID_MANIFEST',
+        'Forbidden CLI argument: --dangerously-skip-permissions is not permitted',
+      );
+    }
+  }
+}
+
+function extractUsage(
+  rawUsage: unknown,
+): { inputTokens: number; outputTokens: number; totalTokens: number } | null {
+  if (typeof rawUsage !== 'object' || rawUsage === null) {
+    return null;
+  }
+  const u = rawUsage as Record<string, unknown>;
+  const rawIn = u.input_tokens ?? u.inputTokens;
+  const rawOut = u.output_tokens ?? u.outputTokens;
+  const rawTotal = u.total_tokens ?? u.totalTokens;
+  if (
+    typeof rawIn !== 'number' ||
+    !Number.isInteger(rawIn) ||
+    rawIn < 0 ||
+    typeof rawOut !== 'number' ||
+    !Number.isInteger(rawOut) ||
+    rawOut < 0
+  ) {
+    return null;
+  }
+  const totalTokens =
+    typeof rawTotal === 'number' && Number.isInteger(rawTotal) && rawTotal >= 0
+      ? rawTotal
+      : rawIn + rawOut;
+  return { inputTokens: rawIn, outputTokens: rawOut, totalTokens };
 }
 
 function buildCliChildEnv(
@@ -102,6 +145,7 @@ export class SupervisedCliAdapter implements IProviderAdapter {
     this.timeoutMs = options.timeoutMs ?? 60_000;
     this.outputFormat = options.outputFormat ?? 'stream-json';
     this.healthArgs = options.healthArgs ?? ['--version'];
+    assertNoForbiddenCliArgs(this.healthArgs);
     this.manifest = validateCapabilityManifest({
       adapterId: options.adapterId,
       displayName: options.displayName,
@@ -169,6 +213,7 @@ export class SupervisedCliAdapter implements IProviderAdapter {
     signal?: AbortSignal,
   ): AsyncIterable<ProviderEvent> {
     const args = this.buildArgs(prompt, sessionContext, policyContext);
+    assertNoForbiddenCliArgs(args);
     const env = buildCliChildEnv(this.envAllowlist, this.extraEnv);
     const child = spawn(this.executable, args, {
       cwd: this.cwd,
@@ -188,9 +233,17 @@ export class SupervisedCliAdapter implements IProviderAdapter {
       }
     };
     let emittedComplete = false;
+    let emittedTextDelta = false;
+    let sawError = false;
     const push = (item: ProviderEvent | null) => {
-      if (item !== null && item.type === 'TURN_COMPLETE') {
-        emittedComplete = true;
+      if (item !== null) {
+        if (item.type === 'TURN_COMPLETE') {
+          emittedComplete = true;
+        } else if (item.type === 'TEXT_DELTA') {
+          emittedTextDelta = true;
+        } else if (item.type === 'ERROR') {
+          sawError = true;
+        }
       }
       queue.push(item);
       wake();
@@ -225,48 +278,170 @@ export class SupervisedCliAdapter implements IProviderAdapter {
     const handleNdjsonLine = (line: string) => {
       const trimmed = line.trim();
       if (!trimmed) return;
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        if (
-          parsed.type === 'TEXT_DELTA' ||
-          parsed.type === 'TOOL_INTENT' ||
-          parsed.type === 'USAGE' ||
-          parsed.type === 'ERROR' ||
-          parsed.type === 'TURN_COMPLETE'
-        ) {
-          push(this.redactor.redactValue(parsed) as unknown as ProviderEvent);
-          return;
-        }
-        if ((parsed.type === 'text' || parsed.type === 'message') && typeof (parsed.delta ?? parsed.text ?? parsed.content) === 'string') {
-          const text = String(parsed.delta ?? parsed.text ?? parsed.content);
-          push({
-            type: 'TEXT_DELTA',
-            delta: this.redactor.redactString(text),
-            timestampUtc: new Date().toISOString(),
-          });
-          return;
-        }
-        if (typeof parsed.response === 'string') {
-          push({
-            type: 'TEXT_DELTA',
-            delta: this.redactor.redactString(parsed.response),
-            timestampUtc: new Date().toISOString(),
-          });
-          if (parsed.status === 'SUCCESS') {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        push({
+          type: 'ERROR',
+          code: 'CLI_UNRECOGNIZED_OUTPUT',
+          message: `Unrecognized non-JSON CLI output: ${this.redactor.redactString(trimmed)}`,
+          retryable: false,
+          timestampUtc: new Date().toISOString(),
+        });
+        return;
+      }
+
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        push({
+          type: 'ERROR',
+          code: 'CLI_UNRECOGNIZED_OUTPUT',
+          message: `Unrecognized CLI JSON value: ${this.redactor.redactString(trimmed)}`,
+          retryable: false,
+          timestampUtc: new Date().toISOString(),
+        });
+        return;
+      }
+
+      const obj = parsed as Record<string, unknown>;
+
+      // 1. Standard normalized ProviderEvent JSON
+      if (
+        obj.type === 'TEXT_DELTA' ||
+        obj.type === 'TOOL_INTENT' ||
+        obj.type === 'USAGE' ||
+        obj.type === 'ERROR' ||
+        obj.type === 'TURN_COMPLETE'
+      ) {
+        push(this.redactor.redactValue(obj) as unknown as ProviderEvent);
+        return;
+      }
+
+      // 2. Verified agy 1.5.25 stream-json events
+      if (obj.event === 'init' && typeof obj.init === 'object' && obj.init !== null) {
+        return;
+      }
+
+      if (obj.event === 'step_update' && typeof obj.step_update === 'object' && obj.step_update !== null) {
+        const su = obj.step_update as Record<string, unknown>;
+        if (su.step_type === 'agent_response') {
+          if (typeof su.text_delta === 'string' && su.text_delta.length > 0) {
             push({
-              type: 'TURN_COMPLETE',
-              finishReason: 'STOP',
+              type: 'TEXT_DELTA',
+              delta: this.redactor.redactString(su.text_delta),
               timestampUtc: new Date().toISOString(),
             });
           }
+          const usage = extractUsage(su.usage);
+          if (usage) {
+            push({
+              type: 'USAGE',
+              ...usage,
+              timestampUtc: new Date().toISOString(),
+            });
+          }
+          return;
         }
-      } catch {
+
+        if (su.step_type === 'tool') {
+          const toolName =
+            typeof su.tool_name === 'string' ? this.redactor.redactString(su.tool_name) : 'unknown_tool';
+          if (su.state === 'ERROR') {
+            const toolInfo =
+              typeof su.tool_info === 'object' && su.tool_info !== null
+                ? (this.redactor.redactValue(su.tool_info) as Record<string, unknown>)
+                : {};
+            const errDetail =
+              typeof toolInfo.error === 'string'
+                ? toolInfo.error
+                : JSON.stringify(toolInfo);
+            push({
+              type: 'ERROR',
+              code: 'CLI_TOOL_ERROR',
+              message: `Tool ${toolName} failed: ${this.redactor.redactString(errDetail)}`,
+              retryable: false,
+              timestampUtc: new Date().toISOString(),
+            });
+            return;
+          }
+          if (su.state === 'ACTIVE' || su.state === 'DONE') {
+            return;
+          }
+          push({
+            type: 'ERROR',
+            code: 'CLI_UNRECOGNIZED_OUTPUT',
+            message: `Unrecognized tool step state: ${this.redactor.redactString(trimmed)}`,
+            retryable: false,
+            timestampUtc: new Date().toISOString(),
+          });
+          return;
+        }
+
         push({
-          type: 'TEXT_DELTA',
-          delta: this.redactor.redactString(trimmed),
+          type: 'ERROR',
+          code: 'CLI_UNRECOGNIZED_OUTPUT',
+          message: `Unrecognized step_update: ${this.redactor.redactString(trimmed)}`,
+          retryable: false,
           timestampUtc: new Date().toISOString(),
         });
+        return;
       }
+
+      if (obj.event === 'result' && typeof obj.result === 'object' && obj.result !== null) {
+        const res = obj.result as Record<string, unknown>;
+        const deniedActions = Array.isArray(res.denied_actions) ? res.denied_actions : [];
+        if (deniedActions.length > 0) {
+          const redactedDenied = this.redactor.redactValue(deniedActions) as Array<Record<string, unknown>>;
+          const summary = redactedDenied
+            .map((d) => {
+              const action = typeof d?.action === 'string' ? d.action : 'unknown_action';
+              const display = typeof d?.display_name === 'string' ? d.display_name : action;
+              return `${action} (${display})`;
+            })
+            .join(', ');
+          push({
+            type: 'ERROR',
+            code: 'CLI_DENIED_ACTIONS',
+            message: `CLI denied actions: ${this.redactor.redactString(summary)}`,
+            retryable: false,
+            timestampUtc: new Date().toISOString(),
+          });
+        }
+
+        if (!emittedTextDelta && typeof res.response === 'string' && res.response.length > 0) {
+          push({
+            type: 'TEXT_DELTA',
+            delta: this.redactor.redactString(res.response),
+            timestampUtc: new Date().toISOString(),
+          });
+        }
+
+        const usage = extractUsage(res.usage);
+        if (usage) {
+          push({
+            type: 'USAGE',
+            ...usage,
+            timestampUtc: new Date().toISOString(),
+          });
+        }
+
+        const failed = sawError || res.status !== 'SUCCESS';
+        push({
+          type: 'TURN_COMPLETE',
+          finishReason: failed ? 'ERROR' : 'STOP',
+          timestampUtc: new Date().toISOString(),
+        });
+        return;
+      }
+
+      // 3. Any other unrecognized JSON shape fails closed as ERROR.
+      push({
+        type: 'ERROR',
+        code: 'CLI_UNRECOGNIZED_OUTPUT',
+        message: `Unrecognized CLI JSON event: ${this.redactor.redactString(trimmed)}`,
+        retryable: false,
+        timestampUtc: new Date().toISOString(),
+      });
     };
 
     child.stdout?.setEncoding('utf8');
@@ -361,7 +536,7 @@ export class SupervisedCliAdapter implements IProviderAdapter {
       } else if (!emittedComplete) {
         push({
           type: 'TURN_COMPLETE',
-          finishReason: 'STOP',
+          finishReason: sawError ? 'ERROR' : 'STOP',
           timestampUtc: new Date().toISOString(),
         });
       }
@@ -396,10 +571,15 @@ export class SupervisedCliAdapter implements IProviderAdapter {
   }
 }
 
+export function buildAntigravityCliArgs(prompt: string): string[] {
+  const args = ['-p', prompt, '--output-format', 'stream-json', '--mode', 'plan', '--sandbox'];
+  assertNoForbiddenCliArgs(args);
+  return args;
+}
+
 /**
- * Factory for Antigravity CLI (`agy`) adapter.
- * LUU Y: Co lenh (`-p`, `--output-format stream-json`) va dinh dang output cua `agy`
- * CHUA KIEM CHUNG voi ban that; chi coi la gia dinh cho toi khi Owner chay thu.
+ * Factory for Antigravity CLI (`agy`) adapter (verified against `agy 1.5.25`).
+ * Always enforces `--mode plan --sandbox` and forbids `--dangerously-skip-permissions`.
  */
 export function createAntigravityCliAdapter(options: {
   readonly cwd: string;
@@ -413,6 +593,6 @@ export function createAntigravityCliAdapter(options: {
     cwd: options.cwd,
     outputFormat: 'stream-json',
     timeoutMs: options.timeoutMs,
-    buildArgs: (prompt) => ['-p', prompt, '--output-format', 'stream-json'],
+    buildArgs: (prompt) => buildAntigravityCliArgs(prompt),
   });
 }

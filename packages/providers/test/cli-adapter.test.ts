@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  buildAntigravityCliArgs,
   createAntigravityCliAdapter,
+  ProviderError,
   ProviderRegistry,
   SupervisedCliAdapter,
   type ProviderEvent,
@@ -258,4 +260,237 @@ console.log(JSON.stringify({ type: 'TURN_COMPLETE', finishReason: 'STOP', timest
   const serialized = JSON.stringify(events);
   assert.equal(serialized.includes(apiKey), false);
   assert.equal(serialized.includes('secretpayload'), false);
+});
+
+test('T22-7: agy 1.5.25 stream-json fixture avoids duplicating text_delta + result.response and redacts secrets', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-agy-ok-'));
+  const scriptPath = path.join(tempDir, 'agy-ok.mjs');
+  const fallbackScriptPath = path.join(tempDir, 'agy-fallback.mjs');
+  const secret = 'sk-agy-delta-secret-111122223333';
+
+  fs.writeFileSync(
+    scriptPath,
+    `
+console.log(JSON.stringify({ event: 'init', init: { cwd: process.cwd(), tools: ['read_file'], permission_mode: 'request-review' } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: 'Hello from agy with ${secret} ', usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', text_delta: 'world', usage: { input_tokens: 5, output_tokens: 6, total_tokens: 11 } } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'read_file', tool_info: { parameters: { path: 'README.md' } } } }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Hello from agy with ${secret} world', usage: { input_tokens: 5, output_tokens: 6, total_tokens: 11 }, denied_actions: [] } }));
+`,
+    'utf8',
+  );
+  fs.writeFileSync(
+    fallbackScriptPath,
+    `
+console.log(JSON.stringify({ event: 'init', init: { cwd: process.cwd(), tools: [], permission_mode: 'request-review' } }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Only result ${secret}', usage: { input_tokens: 2, output_tokens: 3, total_tokens: 5 }, denied_actions: [] } }));
+`,
+    'utf8',
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'agy-ok',
+      displayName: 'agy ok',
+      executable: process.execPath,
+      cwd: tempDir,
+      buildArgs: () => [scriptPath],
+    }),
+  );
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'agy-fallback',
+      displayName: 'agy fallback',
+      executable: process.execPath,
+      cwd: tempDir,
+      buildArgs: () => [fallbackScriptPath],
+    }),
+  );
+
+  const events: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('agy-ok', SESSION, 'hi', POLICY)) {
+    events.push(ev);
+  }
+  const combinedText = events
+    .filter((e): e is Extract<ProviderEvent, { type: 'TEXT_DELTA' }> => e.type === 'TEXT_DELTA')
+    .map((e) => e.delta)
+    .join('');
+  assert.equal(combinedText, 'Hello from agy with [REDACTED_API_KEY] world');
+  assert.equal(JSON.stringify(events).includes(secret), false);
+  const last = events[events.length - 1];
+  assert.equal(last?.type, 'TURN_COMPLETE');
+  if (last?.type === 'TURN_COMPLETE') {
+    assert.equal(last.finishReason, 'STOP');
+  }
+
+  const fbEvents: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('agy-fallback', SESSION, 'hi', POLICY)) {
+    fbEvents.push(ev);
+  }
+  const fbText = fbEvents
+    .filter((e): e is Extract<ProviderEvent, { type: 'TEXT_DELTA' }> => e.type === 'TEXT_DELTA')
+    .map((e) => e.delta)
+    .join('');
+  assert.equal(fbText, 'Only result [REDACTED_API_KEY]');
+  assert.equal(JSON.stringify(fbEvents).includes(secret), false);
+});
+
+test('T22-8: agy 1.5.25 denied_actions and tool ERROR emit visible ERROR and finishReason ERROR with secrets redacted', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-agy-deny-'));
+  const scriptPath = path.join(tempDir, 'agy-deny.mjs');
+  const toolSecret = 'sk-agy-tool-err-111122223333';
+  const deniedSecret = 'sk-agy-denied-111122223333';
+  fs.writeFileSync(
+    scriptPath,
+    `
+console.log(JSON.stringify({ event: 'init', init: { cwd: process.cwd(), tools: ['run_command'], permission_mode: 'request-review' } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ERROR', tool_name: 'run_command', tool_info: { parameters: { cmd: 'rm -rf /' }, error: 'Denied with ${toolSecret}' } } }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Could not run', usage: { input_tokens: 2, output_tokens: 2, total_tokens: 4 }, denied_actions: [{ action: 'run_command', display_name: 'Run shell with ${deniedSecret}' }] } }));
+`,
+    'utf8',
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'agy-deny',
+      displayName: 'agy deny',
+      executable: process.execPath,
+      cwd: tempDir,
+      buildArgs: () => [scriptPath],
+    }),
+  );
+
+  const events: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('agy-deny', SESSION, 'run', POLICY)) {
+    events.push(ev);
+  }
+
+  const errorCodes = events
+    .filter((e): e is Extract<ProviderEvent, { type: 'ERROR' }> => e.type === 'ERROR')
+    .map((e) => e.code);
+  assert.equal(errorCodes.includes('CLI_TOOL_ERROR'), true);
+  assert.equal(errorCodes.includes('CLI_DENIED_ACTIONS'), true);
+  const last = events[events.length - 1];
+  assert.equal(last?.type, 'TURN_COMPLETE');
+  if (last?.type === 'TURN_COMPLETE') {
+    assert.equal(last.finishReason, 'ERROR');
+  }
+  const serialized = JSON.stringify(events);
+  assert.equal(serialized.includes(toolSecret), false);
+  assert.equal(serialized.includes(deniedSecret), false);
+});
+
+test('T22-9: unrecognized stream-json output emits CLI_UNRECOGNIZED_OUTPUT ERROR and never TEXT_DELTA', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-agy-unk-'));
+  const scriptPath = path.join(tempDir, 'agy-unk.mjs');
+  const unkSecret = 'sk-agy-unk-111122223333';
+  const bearer = 'Bearer eyJhbGciOiJIUzI1NiJ9.badtoken.sig';
+  fs.writeFileSync(
+    scriptPath,
+    `
+console.log(JSON.stringify({ event: 'mystery', secret: '${unkSecret}' }));
+console.log('not json ${bearer}');
+`,
+    'utf8',
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'agy-unk',
+      displayName: 'agy unk',
+      executable: process.execPath,
+      cwd: tempDir,
+      buildArgs: () => [scriptPath],
+    }),
+  );
+
+  const events: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('agy-unk', SESSION, 'unk', POLICY)) {
+    events.push(ev);
+  }
+
+  assert.equal(events.some((e) => e.type === 'TEXT_DELTA'), false);
+  const errors = events.filter((e): e is Extract<ProviderEvent, { type: 'ERROR' }> => e.type === 'ERROR');
+  assert.equal(errors.length, 2);
+  assert.equal(errors.every((e) => e.code === 'CLI_UNRECOGNIZED_OUTPUT'), true);
+  const last = events[events.length - 1];
+  assert.equal(last?.type, 'TURN_COMPLETE');
+  if (last?.type === 'TURN_COMPLETE') {
+    assert.equal(last.finishReason, 'ERROR');
+  }
+  const serialized = JSON.stringify(events);
+  assert.equal(serialized.includes(unkSecret), false);
+  assert.equal(serialized.includes('badtoken'), false);
+});
+
+test('T22-10: createAntigravityCliAdapter passes --mode plan --sandbox and forbids --dangerously-skip-permissions', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-agy-args-'));
+  const argvFile = path.join(tempDir, 'argv.json');
+  const dumpScript = path.join(tempDir, 'dump-argv.mjs');
+  const markerFile = path.join(tempDir, 'should-not-exist.txt');
+
+  fs.writeFileSync(
+    dumpScript,
+    `
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(3)));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'ok', denied_actions: [] } }));
+`,
+    'utf8',
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const builtArgs = buildAntigravityCliArgs('check');
+  assert.deepEqual(builtArgs, ['-p', 'check', '--output-format', 'stream-json', '--mode', 'plan', '--sandbox']);
+  assert.equal(builtArgs.includes('--dangerously-skip-permissions'), false);
+
+  const agyManifest = createAntigravityCliAdapter({ cwd: tempDir }).getManifest();
+  assert.equal(agyManifest.adapterId, 'antigravity-cli');
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'agy-argv-probe',
+      displayName: 'agy argv probe',
+      executable: process.execPath,
+      cwd: tempDir,
+      buildArgs: (prompt) => [dumpScript, '--', ...buildAntigravityCliArgs(prompt)],
+    }),
+  );
+
+  for await (const _ev of registry.runTurn('agy-argv-probe', SESSION, 'check', POLICY)) {
+    // drain
+  }
+  const actualArgv = JSON.parse(fs.readFileSync(argvFile, 'utf8')) as string[];
+  assert.deepEqual(actualArgv, ['-p', 'check', '--output-format', 'stream-json', '--mode', 'plan', '--sandbox']);
+  assert.equal(actualArgv.includes('--dangerously-skip-permissions'), false);
+
+  const forbidden = new SupervisedCliAdapter({
+    adapterId: 'forbidden-cli',
+    displayName: 'Forbidden CLI',
+    executable: process.execPath,
+    cwd: tempDir,
+    buildArgs: () => [
+      '-e',
+      `require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')`,
+      '--dangerously-skip-permissions',
+    ],
+  });
+  registry.register(forbidden);
+
+  await assert.rejects(
+    async () => {
+      for await (const _ev of registry.runTurn('forbidden-cli', SESSION, 'bad', POLICY)) {
+        // drain
+      }
+    },
+    (err: unknown) => err instanceof ProviderError && err.code === 'INVALID_MANIFEST',
+  );
+  assert.equal(fs.existsSync(markerFile), false);
 });

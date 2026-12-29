@@ -106,7 +106,7 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 
 ### T22 · Adapter CLI
 - **Người làm:** Agent · **Yêu cầu:** PRD-010, PRD-013
-- **Việc:** Antigravity CLI (`agy`, ADR-28), chạy có giám sát, env sạch; mọi event từ CLI (kể cả đúng định dạng chuẩn) phải qua redaction; test bằng CLI giả lập; phần chạy thật cần Owner đăng nhập ghi `WAITING_OWNER`. `createAntigravityCliAdapter`: cờ lệnh và định dạng output của `agy` chưa kiểm chứng với bản thật cho tới khi Owner chạy thử.
+- **Việc:** Antigravity CLI (`agy 1.5.25`, ADR-28), chạy có giám sát, env sạch; mọi event từ CLI phải qua redaction; luôn truyền `--mode plan --sandbox`, cấm `--dangerously-skip-permissions`; parse đúng `stream-json` (`init`, `step_update`, `result`, `denied_actions`); test bằng fixture `agy 1.5.25` giả lập.
 - **Đầu ra:** CLI adapter
 - **Đạt khi:** Cancel không để lại tiến trình mồ côi
 
