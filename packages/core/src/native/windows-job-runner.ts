@@ -8,6 +8,7 @@ import { SecretRedactor } from '../redaction.ts';
 import { trustedApply, trustedGetPrototypeOf } from '../trusted-invocation.internal.ts';
 import type { ValidationManifest } from '../types.ts';
 import { readSecretDpapiFile } from './windows-dpapi-acl.ts';
+import { resolveSystemExecutable, withSafeChildEnv } from './windows-executables.ts';
 
 const redactStringTrusted = SecretRedactor.prototype.redactString;
 const appendAuditTrusted = AuditAndEvidenceStore.prototype.appendAudit;
@@ -273,7 +274,7 @@ function quoteWinArg(arg: string): string {
 function prepareVerifiedManifestExecution(
   manifest: Readonly<ValidationManifest>,
 ): { psScript: string; payload: string } {
-  const sanitizedEnv = buildSanitizedChildEnv(manifest.envAllowlist, process.env);
+  const sanitizedEnv = withSafeChildEnv(buildSanitizedChildEnv(manifest.envAllowlist, process.env));
 
   const psScript = `
     $code = @'
@@ -869,8 +870,12 @@ function prepareVerifiedManifestExecution(
 
     function Invoke-BoundedTaskkill {
       param([int]$TargetPid, [int]$TimeoutMs = 3000)
+      $taskkillExe = $env:GOV_TASKKILL_EXE
+      if ([string]::IsNullOrWhiteSpace($taskkillExe) -or -not (Test-Path -LiteralPath $taskkillExe)) {
+        return @{ ok = $false; error = 'TASKKILL_EXE_NOT_RESOLVED' }
+      }
       $psi = New-Object System.Diagnostics.ProcessStartInfo
-      $psi.FileName = 'taskkill.exe'
+      $psi.FileName = $taskkillExe
       $psi.Arguments = "/PID $TargetPid /T /F"
       $psi.UseShellExecute = $false
       $psi.CreateNoWindow = $true
@@ -1095,12 +1100,16 @@ function executeVerifiedManifestProduction(
 ): JobRunResult {
   const { psScript, payload } = prepareVerifiedManifestExecution(manifest);
   const raw = execFileSync(
-    'powershell.exe',
+    resolveSystemExecutable('powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', '-'],
     {
       input: psScript + '\n',
       encoding: 'utf8',
-      env: { ...process.env, GOV_JOB_CFG: payload },
+      env: withSafeChildEnv({
+        ...process.env,
+        GOV_JOB_CFG: payload,
+        GOV_TASKKILL_EXE: resolveSystemExecutable('taskkill.exe'),
+      }),
       windowsHide: true,
     },
   );
@@ -1110,11 +1119,11 @@ function executeVerifiedManifestProduction(
 function execFilePowerShellAsync(psScript: string, env: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = execFile(
-      'powershell.exe',
+      resolveSystemExecutable('powershell.exe'),
       ['-NoProfile', '-NonInteractive', '-Command', '-'],
       {
         encoding: 'utf8',
-        env,
+        env: withSafeChildEnv(env),
         windowsHide: true,
         maxBuffer: 16 * 1024 * 1024,
       },
@@ -1137,7 +1146,11 @@ async function executeVerifiedManifestProductionAsync(
   redactor: SecretRedactor,
 ): Promise<JobRunResult> {
   const { psScript, payload } = prepareVerifiedManifestExecution(manifest);
-  const raw = await execFilePowerShellAsync(psScript, { ...process.env, GOV_JOB_CFG: payload });
+  const raw = await execFilePowerShellAsync(psScript, {
+    ...process.env,
+    GOV_JOB_CFG: payload,
+    GOV_TASKKILL_EXE: resolveSystemExecutable('taskkill.exe'),
+  });
   return finalizeJobRunResult(manifest, redactor, raw);
 }
 

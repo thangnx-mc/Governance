@@ -44,7 +44,8 @@ interface WorkerRequest {
     | 'terminal-write'
     | 'terminal-resize'
     | 'terminal-close'
-    | 'terminal-list';
+    | 'terminal-list'
+    | 'terminal-record-denied';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -58,8 +59,11 @@ const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
 const chatRuntime = new ChatRuntime(desktopStore);
-const terminalManager = new TerminalManager(desktopStore);
-const executionGateway = new ExecutionGateway(desktopStore, {
+let executionGateway!: ExecutionGateway;
+const terminalManager = new TerminalManager(desktopStore, {
+  isKillSwitchActive: () => executionGateway?.getStatus().killSwitchActive ?? false,
+});
+executionGateway = new ExecutionGateway(desktopStore, {
   onKillSwitchActivated: () => {
     terminalManager.closeAll();
     return chatRuntime.stopAllTurns();
@@ -407,6 +411,17 @@ parentPort.on('message', (event) => {
         ok: true,
         terminals: terminalManager.listTerminals(),
       });
+      return;
+    }
+
+    if (msg.type === 'terminal-record-denied') {
+      terminalManager.recordDenied({
+        operation: String(msg.payload?.operation ?? 'create'),
+        projectId: typeof msg.payload?.projectId === 'string' ? msg.payload.projectId : undefined,
+        terminalId: typeof msg.payload?.terminalId === 'string' ? msg.payload.terminalId : undefined,
+        reason: String(msg.payload?.reason ?? 'DENIED'),
+      });
+      parentPort.postMessage({ id: msg.id, ok: true });
       return;
     }
 

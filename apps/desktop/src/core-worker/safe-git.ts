@@ -1,17 +1,19 @@
 import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
+import { resolveGitExecutable, withSafeChildEnv } from '@governance/core';
 
 function discoverLocalOverrides(cwd: string): string[] {
+  const gitExe = resolveGitExecutable([cwd]);
   const args = ['config', '--local', '--includes', '--name-only', '--get-regexp', '^(filter|diff)\\.'];
   try {
-    const out = execFileSync('git', args, {
+    const out = execFileSync(gitExe, args, {
       cwd,
       encoding: 'utf8',
       windowsHide: true,
-      env: {
+      env: withSafeChildEnv({
         ...process.env,
         GIT_CONFIG_NOSYSTEM: '1',
         GIT_TERMINAL_PROMPT: '0',
-      },
+      }),
     });
     return out
       .split(/\r?\n/)
@@ -57,17 +59,18 @@ export function runSafeGitSync(
   gitArgs: readonly string[],
   options: Omit<ExecFileSyncOptionsWithStringEncoding, 'cwd' | 'encoding' | 'windowsHide'> = {},
 ): string {
+  const gitExe = resolveGitExecutable([cwd]);
   const fullArgs = buildSafeGitArgs(cwd, gitArgs);
-  return execFileSync('git', fullArgs, {
+  return execFileSync(gitExe, fullArgs, {
     ...options,
     cwd,
     encoding: 'utf8',
     windowsHide: true,
-    env: {
+    env: withSafeChildEnv({
       ...process.env,
       ...options.env,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
-    },
+    }),
   });
 }

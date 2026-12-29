@@ -6,7 +6,9 @@ import {
   AuditAndEvidenceStore,
   buildSanitizedChildEnv,
   resolveConfinedPath,
+  resolveSystemExecutable,
   SecretRedactor,
+  withSafeChildEnv,
   writeFileAtomic,
 } from '@governance/core';
 import type {
@@ -325,9 +327,10 @@ function isPidAlive(pid: number): boolean {
 function killProcessTreeWindows(pid: number, child: ChildProcess): void {
   if (process.platform === 'win32') {
     try {
-      execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+      execFileSync(resolveSystemExecutable('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
         windowsHide: true,
         stdio: 'ignore',
+        env: withSafeChildEnv(process.env),
       });
     } catch {
       // Fallback below
@@ -1015,7 +1018,7 @@ export class ExecutionGateway {
     }
 
     const timeoutMs = action.timeoutMs ?? 30_000;
-    const sanitizedEnv = buildSanitizedChildEnv(SAFE_PATH_ENV);
+    const sanitizedEnv = withSafeChildEnv(buildSanitizedChildEnv(SAFE_PATH_ENV));
 
     const execId = `exec_${crypto.randomUUID()}`;
     return new Promise<GatewayExecutionResponse>((resolve) => {

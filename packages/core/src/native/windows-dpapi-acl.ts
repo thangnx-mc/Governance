@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomic } from '../atomic-file.ts';
+import { resolveSystemExecutable, withSafeChildEnv } from './windows-executables.ts';
 
 /**
  * Scoped Windows native helper for DPAPI (CurrentUser) encryption/decryption
@@ -18,12 +19,12 @@ export interface DpapiEnvelope {
 function runPowerShellJson<T>(script: string, envExtra?: Record<string, string>, stdinInput?: string): T {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
   const stdout = execFileSync(
-    'powershell.exe',
+    resolveSystemExecutable('powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
     {
       input: stdinInput,
       encoding: 'utf8',
-      env: { ...process.env, ...envExtra },
+      env: withSafeChildEnv({ ...process.env, ...envExtra }),
       windowsHide: true,
     },
   );

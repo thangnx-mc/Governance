@@ -15,5 +15,6 @@ export {
   type GlobalSettings,
 } from './permission-engine.ts';
 export * from './native/windows-dpapi-acl.ts';
+export * from './native/windows-executables.ts';
 export * from './native/windows-job-runner.ts';
 export * from './core-host.ts';

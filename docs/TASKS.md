@@ -187,6 +187,17 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** Terminal + UI
 - **Đạt khi:** Thấy stdout/stderr/exit code; đóng app không còn tiến trình con
 
+### T41R · Khắc phục review T41
+- **Người làm:** Agent · **Yêu cầu:** PRD-006, PRD-019, PRD-020, PRD-021, PRD-023, NFR-003, NFR-008
+- **Việc:**
+  1. Mọi lời gọi `powershell.exe`, `cmd.exe`, `git`, `taskkill.exe` và chương trình khác (`desktop`, `mcp-server`, `core`, `providers`) dùng đường dẫn tuyệt đối đã resolve (công cụ hệ thống từ `%SystemRoot%\System32`, `git` tìm trong `PATH` loại `cwd` và mọi thư mục project; `CreateProcessW` trong ConPTY truyền `lpApplicationName` tuyệt đối; đặt `NoDefaultCurrentDirectoryInExePath=1` cho tiến trình con).
+  2. Test đặt `powershell.exe`, `cmd.exe`, `git.exe` giả ở gốc project: mở terminal, xem diff, `inspect_git_state` không được chạy chúng.
+  3. Kill Switch đang bật thì `terminal-create` và `terminal-write` bị từ chối.
+  4. Ghi audit khi mở, đóng terminal và khi bị từ chối.
+  5. Ghi vào `T42`: model/executor không được gọi `terminal-create` hay `terminal-write`; có test.
+- **Đầu ra:** Sửa `packages/core`, `packages/providers`, `packages/mcp-server`, `apps/desktop`, `reports/T41R.md`
+- **Đạt khi:** Từng mục có test TDD đỏ → xanh trên Windows; bộ lệnh chuẩn đạt; làm tiếp `T41B` rồi dừng trước `T42`
+
 ### T41B · Chính sách thực thi CLI agent (bắt buộc trước T42)
 - **Người làm:** Agent · **Yêu cầu:** PRD-010, PRD-012, PRD-016, PRD-033
 - **Việc:** CLI agent không được sửa file hay chạy lệnh ngoài Execution Gateway (ADR-29: V1 chỉ dùng `agy` để lập kế hoạch/tư vấn, không làm Executor). Tra tài liệu chính thức của `agy` về chế độ chỉ đọc, sandbox, cấm tự phê duyệt. Nếu không ép được bằng cơ chế kiểm chứng được thì chỉ cho chạy trong worktree tách riêng, hiện cảnh báo, cần Owner duyệt từng lần, và ghi rõ **worktree không phải sandbox**. Ghi quyết định vào `docs/DECISIONS.md`.
@@ -195,9 +206,9 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 
 ### T42 · Executor loop
 - **Người làm:** Agent · **Yêu cầu:** PRD-015, PRD-018
-- **Việc:** Nhận `TaskAssignment`, dùng tool qua Gateway, trả `ExecutionReport`; lỗi 2 lần thì `BLOCKED`.
+- **Việc:** Nhận `TaskAssignment`, dùng tool qua Gateway, trả `ExecutionReport`; lỗi 2 lần thì `BLOCKED`. Model/executor không được gọi `terminal-create` hay `terminal-write`; có test.
 - **Đầu ra:** Executor
-- **Đạt khi:** Một task sửa code mẫu chạy trọn, có evidence
+- **Đạt khi:** Một task sửa code mẫu chạy trọn, có evidence; có test chứng minh model/executor không thể gọi `terminal-create` hay `terminal-write`
 
 ### T43 · Worktree và khoá file
 - **Người làm:** Agent · **Yêu cầu:** PRD-012

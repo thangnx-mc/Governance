@@ -1,7 +1,14 @@
 import { execFile, spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { buildSanitizedChildEnv, isDeniedSecretEnvKey, SecretRedactor } from '@governance/core';
+import {
+  buildSanitizedChildEnv,
+  isDeniedSecretEnvKey,
+  resolveExecutableFromPathExcludingDirs,
+  resolveSystemExecutable,
+  SecretRedactor,
+  withSafeChildEnv,
+} from '@governance/core';
 import {
   ProviderError,
   type IProviderAdapter,
@@ -33,10 +40,16 @@ async function killProcessTreeWindows(pid: number): Promise<void> {
     return;
   }
   await new Promise<void>((resolve) => {
+    let taskkillExe = 'taskkill.exe';
+    try {
+      taskkillExe = resolveSystemExecutable('taskkill.exe');
+    } catch {
+      // Fallback to SIGKILL below if taskkill cannot be resolved
+    }
     execFile(
-      'taskkill.exe',
+      taskkillExe,
       ['/PID', String(pid), '/T', '/F'],
-      { windowsHide: true, timeout: 3000 },
+      { windowsHide: true, timeout: 3000, env: withSafeChildEnv(process.env) },
       () => {
         try {
           process.kill(pid, 'SIGKILL');
@@ -95,7 +108,7 @@ function buildCliChildEnv(
   envAllowlist: readonly string[],
   extraEnv?: Readonly<Record<string, string>>,
 ): Record<string, string> {
-  const sanitized = buildSanitizedChildEnv(envAllowlist, process.env);
+  const sanitized = withSafeChildEnv(buildSanitizedChildEnv(envAllowlist, process.env));
   if (extraEnv) {
     for (const [key, value] of Object.entries(extraEnv)) {
       if (!isDeniedSecretEnvKey(key) && typeof value === 'string') {
@@ -254,8 +267,14 @@ export class SupervisedCliAdapter implements IProviderAdapter {
       return 'UNAVAILABLE';
     }
     const env = buildCliChildEnv(this.envAllowlist, this.extraEnv);
+    let resolvedExecutable = this.executable;
+    try {
+      resolvedExecutable = resolveExecutableFromPathExcludingDirs(this.executable, [this.cwd]);
+    } catch {
+      // Preserve child.once('error', ...) UNAVAILABLE handling if executable is missing
+    }
     return new Promise<ProviderHealthStatus>((resolve) => {
-      const child = spawn(this.executable, [...this.healthArgs], {
+      const child = spawn(resolvedExecutable, [...this.healthArgs], {
         cwd: this.cwd,
         env,
         stdio: ['ignore', 'ignore', 'ignore'],
@@ -293,7 +312,13 @@ export class SupervisedCliAdapter implements IProviderAdapter {
     const args = this.buildArgs(prompt, sessionContext, policyContext);
     assertNoForbiddenCliArgs(args);
     const env = buildCliChildEnv(this.envAllowlist, this.extraEnv);
-    const child = spawn(this.executable, args, {
+    let resolvedExecutable = this.executable;
+    try {
+      resolvedExecutable = resolveExecutableFromPathExcludingDirs(this.executable, [this.cwd]);
+    } catch {
+      // Preserve child error event handling if executable is missing
+    }
+    const child = spawn(resolvedExecutable, args, {
       cwd: this.cwd,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],

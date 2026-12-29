@@ -3,9 +3,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  AuditAndEvidenceStore,
   buildSanitizedChildEnv,
   resolveConfinedPath,
+  resolveSystemExecutable,
   SecretRedactor,
+  withSafeChildEnv,
 } from '@governance/core';
 import type { TerminalPushEvent, TerminalSessionSummary } from '../shared/ipc-schema.ts';
 import type { DesktopStore } from './desktop-store.ts';
@@ -20,6 +23,7 @@ interface TerminalSessionInternal {
   readonly isProcessInJob: boolean;
   status: 'RUNNING' | 'EXITED';
   exitCode: number | null;
+  closedAudited: boolean;
 }
 
 const SAFE_TERMINAL_ENV = ['PATH', 'SystemRoot', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP'];
@@ -187,7 +191,7 @@ public static class GovConPtyHost {
   public static IntPtr HThread = IntPtr.Zero;
   public static int ChildPid = 0;
 
-  public static void Start(string commandLine, string cwd, short cols, short rows) {
+  public static void Start(string appPath, string commandLine, string cwd, short cols, short rows) {
     SECURITY_ATTRIBUTES sa = new SECURITY_ATTRIBUTES();
     sa.nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES));
     sa.bInheritHandle = false;
@@ -236,7 +240,7 @@ public static class GovConPtyHost {
 
       PROCESS_INFORMATION pi;
       var cmd = new StringBuilder(commandLine);
-      bool ok = CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, false, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, IntPtr.Zero, cwd, ref si, out pi);
+      bool ok = CreateProcessW(appPath, cmd, IntPtr.Zero, IntPtr.Zero, false, EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED, IntPtr.Zero, cwd, ref si, out pi);
       if (!ok) {
         throw new Exception("CREATE_PROCESS_FAILED:" + Marshal.GetLastWin32Error());
       }
@@ -380,16 +384,21 @@ public static class GovConPtyHost {
 $cols = [int16]$env:GOV_PTY_COLS
 $rows = [int16]$env:GOV_PTY_ROWS
 $cwd = $env:GOV_PTY_CWD
-[GovConPtyHost]::Start('cmd.exe', $cwd, $cols, $rows)
+$cmdExe = $env:GOV_PTY_CMD_EXE
+if ([string]::IsNullOrWhiteSpace($cmdExe) -or -not (Test-Path -LiteralPath $cmdExe)) {
+  throw 'GOV_PTY_CMD_EXE_NOT_RESOLVED'
+}
+[GovConPtyHost]::Start($cmdExe, ('"' + $cmdExe + '"'), $cwd, $cols, $rows)
 [GovConPtyHost]::Run()
 `;
 
 function killPidTree(pid: number): void {
   if (process.platform === 'win32') {
     try {
-      execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+      execFileSync(resolveSystemExecutable('taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
         windowsHide: true,
         stdio: 'ignore',
+        env: withSafeChildEnv(process.env),
       });
     } catch {
       // ignore if already dead
@@ -398,19 +407,64 @@ function killPidTree(pid: number): void {
 }
 
 /**
- * Interactive ConPTY terminal supervisor with zero-race Job Object containment (T41).
+ * Interactive ConPTY terminal supervisor with zero-race Job Object containment (T41/T41R).
  * Spawns child suspended, assigns to KILL_ON_JOB_CLOSE Job Object, verifies IsProcessInJob, then resumes.
  */
 export class TerminalManager {
   readonly #store: DesktopStore;
   readonly #redactor = new SecretRedactor();
+  readonly #audit: AuditAndEvidenceStore;
+  readonly #isKillSwitchActive: () => boolean;
   readonly #sessions = new Map<string, TerminalSessionInternal>();
   readonly #hostScriptPath: string;
 
-  constructor(store: DesktopStore) {
+  constructor(
+    store: DesktopStore,
+    options?: {
+      isKillSwitchActive?: () => boolean;
+      audit?: AuditAndEvidenceStore;
+    },
+  ) {
     this.#store = store;
+    this.#audit = options?.audit ?? new AuditAndEvidenceStore(store.dataDir, this.#redactor);
+    this.#isKillSwitchActive = options?.isKillSwitchActive ?? (() => false);
     this.#hostScriptPath = path.join(store.dataDir, 'conpty-host.ps1');
     fs.writeFileSync(this.#hostScriptPath, CONPTY_HOST_PS, 'utf8');
+  }
+
+  recordDenied(input: { operation: string; projectId?: string; terminalId?: string; reason: string }): void {
+    this.#audit.appendAudit({
+      correlationId: `term_deny_${crypto.randomUUID()}`,
+      actor: 'OWNER',
+      role: 'OWNER',
+      eventType: 'TERMINAL_DENIED',
+      decision: 'DENY',
+      outcome: input.reason,
+      details: {
+        operation: input.operation,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
+        ...(input.terminalId ? { terminalId: input.terminalId } : {}),
+      },
+    });
+  }
+
+  #auditClosedOnce(session: TerminalSessionInternal, reason: string): void {
+    if (session.closedAudited) return;
+    session.closedAudited = true;
+    this.#audit.appendAudit({
+      correlationId: session.terminalId,
+      actor: 'OWNER',
+      role: 'OWNER',
+      eventType: 'TERMINAL_CLOSED',
+      decision: 'ALLOW',
+      outcome: reason,
+      details: {
+        terminalId: session.terminalId,
+        projectId: session.projectId,
+        pid: session.pid,
+        exitCode: session.exitCode,
+      },
+    });
   }
 
   listTerminals(): TerminalSessionSummary[] {
@@ -430,25 +484,43 @@ export class TerminalManager {
     input: { projectId: string; cwdRelative?: string; cols: number; rows: number },
     emitEvent: (ev: TerminalPushEvent) => void,
   ): Promise<TerminalSessionSummary> {
+    if (this.#isKillSwitchActive()) {
+      this.recordDenied({ operation: 'create', projectId: input.projectId, reason: 'KILL_SWITCH_ACTIVE' });
+      throw new Error('KILL_SWITCH_ACTIVE: Terminal creation blocked while Kill Switch is active');
+    }
     const project = this.#store.getProjectById(input.projectId);
     if (!project) {
+      this.recordDenied({ operation: 'create', projectId: input.projectId, reason: 'PROJECT_NOT_FOUND' });
       throw new Error(`PROJECT_NOT_FOUND: ${input.projectId}`);
     }
     const canonicalRoot = fs.realpathSync(project.canonicalPath);
-    const cwd = input.cwdRelative?.trim()
-      ? resolveConfinedPath(input.cwdRelative, { canonicalRootPath: canonicalRoot, mustExist: true })
-      : canonicalRoot;
+    let cwd: string;
+    try {
+      cwd = input.cwdRelative?.trim()
+        ? resolveConfinedPath(input.cwdRelative, { canonicalRootPath: canonicalRoot, mustExist: true })
+        : canonicalRoot;
+    } catch (err) {
+      this.recordDenied({
+        operation: 'create',
+        projectId: input.projectId,
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
 
     const terminalId = `term_${crypto.randomUUID()}`;
-    const env = {
+    const cmdExePath = resolveSystemExecutable('cmd.exe');
+    const psExePath = resolveSystemExecutable('powershell.exe');
+    const env = withSafeChildEnv({
       ...buildSanitizedChildEnv(SAFE_TERMINAL_ENV),
+      GOV_PTY_CMD_EXE: cmdExePath,
       GOV_PTY_CWD: cwd,
       GOV_PTY_COLS: String(input.cols),
       GOV_PTY_ROWS: String(input.rows),
-    };
+    });
 
     const helperChild = spawn(
-      'powershell.exe',
+      psExePath,
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.#hostScriptPath],
       {
         cwd,
@@ -468,6 +540,7 @@ export class TerminalManager {
         if (!resolved) {
           resolved = true;
           if (helperChild.pid) killPidTree(helperChild.pid);
+          this.recordDenied({ operation: 'create', projectId: input.projectId, reason: 'CONPTY_START_TIMEOUT' });
           reject(new Error('CONPTY_START_TIMEOUT'));
         }
       }, 20_000);
@@ -502,8 +575,24 @@ export class TerminalManager {
               isProcessInJob: Boolean(msg.isProcessInJob),
               status: 'RUNNING',
               exitCode: null,
+              closedAudited: false,
             };
             this.#sessions.set(terminalId, session);
+            this.#audit.appendAudit({
+              correlationId: terminalId,
+              actor: 'OWNER',
+              role: 'OWNER',
+              eventType: 'TERMINAL_OPENED',
+              decision: 'ALLOW',
+              outcome: 'OPENED',
+              details: {
+                terminalId,
+                projectId: session.projectId,
+                cwd: session.cwd,
+                pid: session.pid,
+                executable: cmdExePath,
+              },
+            });
             resolve({
               terminalId,
               projectId: session.projectId,
@@ -529,6 +618,7 @@ export class TerminalManager {
             if (s) {
               s.status = 'EXITED';
               s.exitCode = code;
+              this.#auditClosedOnce(s, 'EXITED');
             }
             emitEvent({
               terminalId,
@@ -543,6 +633,11 @@ export class TerminalManager {
         clearTimeout(timeout);
         if (!resolved) {
           resolved = true;
+          this.recordDenied({
+            operation: 'create',
+            projectId: input.projectId,
+            reason: err instanceof Error ? err.message : String(err),
+          });
           reject(err);
         }
       });
@@ -551,6 +646,11 @@ export class TerminalManager {
         clearTimeout(timeout);
         if (!resolved) {
           resolved = true;
+          this.recordDenied({
+            operation: 'create',
+            projectId: input.projectId,
+            reason: `CONPTY_EXITED_BEFORE_START: code=${String(code)}`,
+          });
           reject(new Error(`CONPTY_EXITED_BEFORE_START: code=${String(code)} ${stderrBuf}`));
           return;
         }
@@ -558,6 +658,7 @@ export class TerminalManager {
         if (s && s.status !== 'EXITED') {
           s.status = 'EXITED';
           s.exitCode = code;
+          this.#auditClosedOnce(s, 'CLOSED');
           emitEvent({ terminalId, eventType: 'EXITED', exitCode: code });
         }
       });
@@ -565,6 +666,10 @@ export class TerminalManager {
   }
 
   write(terminalId: string, data: string): { ok: true } {
+    if (this.#isKillSwitchActive()) {
+      this.recordDenied({ operation: 'write', terminalId, reason: 'KILL_SWITCH_ACTIVE' });
+      throw new Error('KILL_SWITCH_ACTIVE: Terminal write blocked while Kill Switch is active');
+    }
     const s = this.#sessions.get(terminalId);
     if (!s || s.status !== 'RUNNING') {
       throw new Error(`TERMINAL_NOT_RUNNING: ${terminalId}`);
@@ -594,6 +699,7 @@ export class TerminalManager {
     if (s.pid > 0) killPidTree(s.pid);
     if (s.helperChild.pid) killPidTree(s.helperChild.pid);
     s.status = 'EXITED';
+    this.#auditClosedOnce(s, 'CLOSED');
     return { ok: true };
   }
 

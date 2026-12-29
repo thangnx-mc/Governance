@@ -1,20 +1,22 @@
 import { execFile, execFileSync, type ExecFileSyncOptionsWithStringEncoding } from 'node:child_process';
 import { promisify } from 'node:util';
+import { resolveGitExecutable, withSafeChildEnv } from '@governance/core';
 
 const execFileAsync = promisify(execFile);
 
 function discoverLocalOverrides(cwd: string): string[] {
+  const gitExe = resolveGitExecutable([cwd]);
   const args = ['config', '--local', '--includes', '--name-only', '--get-regexp', '^(filter|diff)\\.'];
   try {
-    const out = execFileSync('git', args, {
+    const out = execFileSync(gitExe, args, {
       cwd,
       encoding: 'utf8',
       windowsHide: true,
-      env: {
+      env: withSafeChildEnv({
         ...process.env,
         GIT_CONFIG_NOSYSTEM: '1',
         GIT_TERMINAL_PROMPT: '0',
-      },
+      }),
     });
     return out
       .split(/\r?\n/)
@@ -60,32 +62,34 @@ export function runSafeGitSync(
   gitArgs: readonly string[],
   options: Omit<ExecFileSyncOptionsWithStringEncoding, 'cwd' | 'encoding' | 'windowsHide'> = {},
 ): string {
+  const gitExe = resolveGitExecutable([cwd]);
   const fullArgs = buildSafeGitArgs(cwd, gitArgs);
-  return execFileSync('git', fullArgs, {
+  return execFileSync(gitExe, fullArgs, {
     ...options,
     cwd,
     encoding: 'utf8',
     windowsHide: true,
-    env: {
+    env: withSafeChildEnv({
       ...process.env,
       ...options.env,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
-    },
+    }),
   });
 }
 
 export async function runSafeGitAsync(cwd: string, gitArgs: readonly string[]): Promise<string> {
+  const gitExe = resolveGitExecutable([cwd]);
   const fullArgs = buildSafeGitArgs(cwd, gitArgs);
-  const { stdout } = await execFileAsync('git', fullArgs, {
+  const { stdout } = await execFileAsync(gitExe, fullArgs, {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
-    env: {
+    env: withSafeChildEnv({
       ...process.env,
       GIT_CONFIG_NOSYSTEM: '1',
       GIT_TERMINAL_PROMPT: '0',
-    },
+    }),
   });
   return stdout;
 }

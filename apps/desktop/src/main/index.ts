@@ -707,19 +707,41 @@ function registerIpcHandlers(): void {
         message: parsed.error.issues.map((i) => i.message).join('; '),
       } satisfies IpcErrorResponse;
     }
-    const confirmed = await confirmNativeDialog(
-      'Confirm Interactive Terminal',
-      `Start supervised ConPTY terminal (cmd.exe) for project ${parsed.data.projectId}?`,
-      `Project: ${parsed.data.projectId}\nCwd: ${parsed.data.cwdRelative || '<project root>'}\nSize: ${parsed.data.cols}x${parsed.data.rows}`,
-    );
-    if (!confirmed) {
-      return {
-        ok: false,
-        code: 'OWNER_DIALOG_CANCELLED',
-        message: 'Owner cancelled native confirmation dialog',
-      } satisfies IpcErrorResponse;
-    }
     try {
+      const gwStatus = await callCoreWorker<{ ok: true; killSwitchActive: boolean }>('gateway-get-status');
+      if (gwStatus.killSwitchActive) {
+        await callCoreWorker('terminal-record-denied', {
+          payload: {
+            operation: 'create',
+            projectId: parsed.data.projectId,
+            reason: 'KILL_SWITCH_ACTIVE',
+          },
+        }).catch(() => {});
+        return {
+          ok: false,
+          code: 'KILL_SWITCH_ACTIVE',
+          message: 'Terminal creation blocked while Kill Switch is active',
+        } satisfies IpcErrorResponse;
+      }
+      const confirmed = await confirmNativeDialog(
+        'Confirm Interactive Terminal',
+        `Start supervised ConPTY terminal (cmd.exe) for project ${parsed.data.projectId}?`,
+        `Project: ${parsed.data.projectId}\nCwd: ${parsed.data.cwdRelative || '<project root>'}\nSize: ${parsed.data.cols}x${parsed.data.rows}`,
+      );
+      if (!confirmed) {
+        await callCoreWorker('terminal-record-denied', {
+          payload: {
+            operation: 'create',
+            projectId: parsed.data.projectId,
+            reason: 'OWNER_DIALOG_CANCELLED',
+          },
+        }).catch(() => {});
+        return {
+          ok: false,
+          code: 'OWNER_DIALOG_CANCELLED',
+          message: 'Owner cancelled native confirmation dialog',
+        } satisfies IpcErrorResponse;
+      }
       return await callCoreWorker('terminal-create', {
         payload: parsed.data as Record<string, unknown>,
       });
