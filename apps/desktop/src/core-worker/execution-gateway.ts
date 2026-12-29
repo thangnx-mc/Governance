@@ -245,27 +245,55 @@ function matchesCommandAllowRule(
   return false;
 }
 
-function matchesCommandDenyRule(
+function stripWinExeExt(name: string): string {
+  return name.replace(/\.(?:exe|cmd|bat|com)$/i, '');
+}
+
+function matchesOrderedTokenSubsequence(args: readonly string[], ruleArgs: readonly string[]): boolean {
+  if (ruleArgs.length === 0) return true;
+  let rIdx = 0;
+  for (const arg of args) {
+    if (arg.toLowerCase() === ruleArgs[rIdx]!.toLowerCase()) {
+      rIdx++;
+      if (rIdx === ruleArgs.length) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function matchesCommandPolicyRule(
   resolvedExe: string | null,
   rawExecutable: string,
   args: readonly string[],
-  denyRules: readonly string[],
+  rules: readonly string[],
+  options: { allowSingleTokenArgSubstring?: boolean } = {},
 ): string | null {
-  const exeBase = (resolvedExe ? path.basename(resolvedExe) : path.basename(rawExecutable)).toLowerCase();
-  const exeFull = (resolvedExe ?? rawExecutable).toLowerCase();
-  for (const rawRule of denyRules) {
+  const candidates = new Set<string>();
+  if (resolvedExe) {
+    candidates.add(stripWinExeExt(resolvedExe).toLowerCase());
+    candidates.add(stripWinExeExt(path.basename(resolvedExe)).toLowerCase());
+  }
+  candidates.add(stripWinExeExt(rawExecutable).toLowerCase());
+  candidates.add(stripWinExeExt(path.basename(rawExecutable)).toLowerCase());
+
+  for (const rawRule of rules) {
     const tokens = parseAllowRuleTokens(rawRule);
     if (!tokens || tokens.length === 0) continue;
-    const ruleExe = tokens[0]!.toLowerCase();
-    if (exeFull === ruleExe || exeBase === ruleExe) {
-      if (tokens.length === 1) return rawRule;
+    const ruleExeNorm = stripWinExeExt(tokens[0]!).toLowerCase();
+    const ruleExeBaseNorm = stripWinExeExt(path.basename(tokens[0]!)).toLowerCase();
+    if (candidates.has(ruleExeNorm) || candidates.has(ruleExeBaseNorm)) {
       const ruleArgs = tokens.slice(1);
-      if (ruleArgs.length === args.length && ruleArgs.every((t, i) => t === args[i])) {
+      if (matchesOrderedTokenSubsequence(args, ruleArgs)) {
         return rawRule;
       }
     }
-    // Also match exact arg token if deny rule is a single token (e.g. 'dangerous-cmd')
-    if (tokens.length === 1 && args.some((a) => a.toLowerCase().includes(ruleExe))) {
+    if (
+      options.allowSingleTokenArgSubstring &&
+      tokens.length === 1 &&
+      args.some((a) => a.toLowerCase().includes(ruleExeNorm))
+    ) {
       return rawRule;
     }
   }
@@ -649,12 +677,37 @@ export class ExecutionGateway {
       };
     }
 
-    const matchedDeny = matchesCommandDenyRule(resolvedExe, action.executable, args, policy.denyRules);
+    const matchedDeny = matchesCommandPolicyRule(
+      resolvedExe,
+      action.executable,
+      args,
+      policy.denyRules,
+      { allowSingleTokenArgSubstring: true },
+    );
     if (matchedDeny) {
       return {
         decision: 'DENY',
         code: 'DENIED_BY_POLICY',
         reason: `Blocked by immutable project deny rule: ${matchedDeny}`,
+        resolvedExecutable: resolvedExe,
+        confinedCwd,
+        summary,
+        detail,
+      };
+    }
+
+    const matchedAsk = matchesCommandPolicyRule(
+      resolvedExe,
+      action.executable,
+      args,
+      policy.askRules,
+      { allowSingleTokenArgSubstring: false },
+    );
+    if (matchedAsk) {
+      return {
+        decision: 'ASK',
+        code: 'APPROVAL_REQUIRED',
+        reason: `Project ask rule requires Owner approval: ${matchedAsk}`,
         resolvedExecutable: resolvedExe,
         confinedCwd,
         summary,

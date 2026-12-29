@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 function discoverLocalOverrides(cwd: string): string[] {
-  const args = ['config', '--local', '--name-only', '--get-regexp', '^(filter|diff)\\.'];
+  const args = ['config', '--local', '--includes', '--name-only', '--get-regexp', '^(filter|diff)\\.'];
   try {
     const out = execFileSync('git', args, {
       cwd,
@@ -19,7 +19,7 @@ function discoverLocalOverrides(cwd: string): string[] {
     return out
       .split(/\r?\n/)
       .map((s) => s.trim())
-      .filter((k) => /^[a-z0-9._-]+$/i.test(k));
+      .filter((k) => k.length > 0 && !/[\x00-\x1f]/.test(k));
   } catch {
     return [];
   }

@@ -170,6 +170,15 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** Sửa `apps/desktop`, `packages/mcp-server`, `reports/T40.md`
 - **Đạt khi:** Từng mục có test TDD đỏ → xanh; bộ lệnh chuẩn đạt; dừng chờ review lại trước T41
 
+### T40S · Hoàn thiện review T40R (Execution Gateway & safe-git)
+- **Người làm:** Agent · **Yêu cầu:** PRD-016, PRD-022, PRD-033, PRD-035
+- **Việc:**
+  1. Áp `askRules` cho `RUN_COMMAND`, thứ tự ưu tiên tuyệt đối: `deny > ask > allow`.
+  2. Luật `denyRules` và `askRules` lệnh: so tên không kể đuôi `.exe`/`.cmd`/`.bat`/`.com`, không phân biệt hoa thường; `args` của luật khớp theo tiền tố/chuỗi con token có thứ tự và không né được bằng cách chèn cờ phía trước.
+  3. `safe-git`: đọc config với `--includes`, chấp nhận mọi tên subsection (có dấu cách, `/`), test trên Windows cho filter tên có dấu cách và filter khai qua `include`.
+- **Đầu ra:** Sửa `apps/desktop`, `packages/mcp-server`, commit riêng trước T41
+- **Đạt khi:** Từng mục có test TDD đỏ → xanh; bộ lệnh chuẩn đạt
+
 > **ĐIỂM REVIEW BẮT BUỘC:** Dừng sau T40 (Execution Gateway), trước T41 để Tech Lead review.
 
 ### T41 · Terminal và giám sát tiến trình

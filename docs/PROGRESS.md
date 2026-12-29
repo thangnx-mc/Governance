@@ -1,11 +1,11 @@
 # Progress
 
-**Cập nhật:** 2026-12-29 · **Task tiếp theo:** T41 (DỪNG CHỜ TECH LEAD REVIEW SAU T40R)
+**Cập nhật:** 2026-12-29 · **Task tiếp theo:** T41
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
 - Phase 1 (T10–T16): đã hoàn thành và kiểm thử live với ChatGPT Web qua Cloudflare Tunnel; sẵn sàng chuyển Phase 2 (`T20`).
-- Phase 3 (T30–T34): đã hoàn thành (`reports/PHASE-3.md`, tag `phase-3`; `T33` live `agy` có đăng nhập thật của Owner là `WAITING_OWNER`); đã hoàn thành `T40` + `T40R` (`reports/T40.md`) và **DỪNG CHỜ TECH LEAD REVIEW** trước `T41`.
+- Phase 3 (T30–T34): đã hoàn thành (`reports/PHASE-3.md`, tag `phase-3`; `T33` live `agy` có đăng nhập thật của Owner là `WAITING_OWNER`); đã hoàn thành `T40`, `T40R` và `T40S` (`reports/T40.md`), tiếp tục `T41`.
 - Điểm chính sách Phase 0: đã quyết ở ADR-28.
 
 | Task | Trạng thái | Commit | Ghi chú |
@@ -32,4 +32,5 @@
 | T33 | DONE | `f8cf41c` | Thêm `chat_messages` (`PRAGMA user_version = 3`), `ChatRuntime` (`ProviderRegistry` với `FakeProviderAdapter` + `antigravity-cli` `agy` chỉ lập kế hoạch), streaming IPC + nút Stop (`AbortController`), màn chat không có card chọn model (`REQ-PRD-002`); `83/83` test và bộ lệnh chuẩn đạt. Kiểm thử chat trực tiếp với `agy` có đăng nhập thật của Owner: `WAITING_OWNER`. |
 | T34 | DONE | `d018f0a` | Thêm `file-inspector.ts` (`LIST_PROJECT_FILES`, `READ_PROJECT_FILE` tối đa 128 KB, `GET_PROJECT_DIFF` qua `git diff`) dùng `resolveConfinedPath` + `SecretRedactor`, chặn traversal/`..`/junction/`.env`/`.git`/`*.dpapi.json`, kèm UI Inspector; `84/84` test và bộ lệnh chuẩn đạt. |
 | T40 | DONE | `83c9188` | Thêm `ExecutionGateway` (`execution-gateway.ts`), chống tự phê duyệt (`.strict()` schema, `mainWindow.webContents` check, token gắn `actionHash` dùng 1 lần có TTL), `Turbo` không vượt `Deny`, lệnh lạ cần duyệt, Kill Switch giết cây tiến trình thật + chặn sau đó, `AuditAndEvidenceStore`, `reports/T40.md`; `85/85` test và toàn bộ bộ lệnh chuẩn đạt. |
-| T40R | DONE | `pending` | Khắc phục 6 điểm review T40: khớp `allowRules` theo executable đã resolve + từng token `args` (bỏ substring, không tìm trong cwd, shell/interpreter/`.bat`/`.cmd` luôn `ASK`), kiểm `sessionId` thuộc `projectId`, chuẩn hoá luật đường dẫn và trả `DENY` khi lỗi confinement, xác nhận bằng hộp thoại native `dialog.showMessageBox` (hiển thị lệnh/diff, `actor` gán phía server), Kill Switch huỷ mọi pending approval + dừng chat turn đang chạy, và `safe-git.ts` cho cả Desktop & MCP; `91/91` test và bộ lệnh chuẩn đạt. **DỪNG CHỜ TECH LEAD REVIEW.** |
+| T40R | DONE | `2b5c8b4` | Khắc phục 6 điểm review T40: khớp `allowRules` theo executable đã resolve + từng token `args` (bỏ substring, không tìm trong cwd, shell/interpreter/`.bat`/`.cmd` luôn `ASK`), kiểm `sessionId` thuộc `projectId`, chuẩn hoá luật đường dẫn và trả `DENY` khi lỗi confinement, xác nhận bằng hộp thoại native `dialog.showMessageBox` (hiển thị lệnh/diff, `actor` gán phía server), Kill Switch huỷ mọi pending approval + dừng chat turn đang chạy, và `safe-git.ts` cho cả Desktop & MCP; `91/91` test và bộ lệnh chuẩn đạt. |
+| T40S | DONE | `pending` | Áp `askRules` cho `RUN_COMMAND` với ưu tiên `deny > ask > allow`, bỏ đuôi `.exe`/`.cmd`/`.bat`/`.com` & phân biệt hoa thường cho `denyRules`/`askRules`, khớp token theo thứ tự chống né bằng cờ chèn trước, và `safe-git.ts` đọc `--includes` + chấp nhận subsection có dấu cách/`/`; `94/94` test và toàn bộ bộ lệnh chuẩn đạt. |
