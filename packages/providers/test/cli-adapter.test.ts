@@ -1,0 +1,223 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  createAntigravityCliAdapter,
+  ProviderRegistry,
+  SupervisedCliAdapter,
+  type ProviderEvent,
+} from '../src/index.ts';
+
+const SESSION = {
+  sessionId: 'sess_t22',
+  workspaceId: 'ws_t22',
+};
+
+const POLICY = {
+  permissionMode: 'AUTO' as const,
+};
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: unknown) {
+    const code = (err as { code?: string }).code;
+    return code !== 'ESRCH';
+  }
+}
+
+test('T22-1: simulated stream-json CLI streams TEXT_DELTA, TOOL_INTENT, USAGE, TURN_COMPLETE', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-stream-'));
+  const scriptPath = path.join(tempDir, 'sim-cli.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `
+console.log(JSON.stringify({ type: 'TEXT_DELTA', delta: 'Hello CLI', timestampUtc: new Date().toISOString() }));
+console.log(JSON.stringify({ type: 'TOOL_INTENT', toolCallId: 'tc_cli_1', toolName: 'inspect_git_state', arguments: {}, timestampUtc: new Date().toISOString() }));
+console.log(JSON.stringify({ type: 'USAGE', inputTokens: 4, outputTokens: 6, totalTokens: 10, timestampUtc: new Date().toISOString() }));
+console.log(JSON.stringify({ type: 'TURN_COMPLETE', finishReason: 'STOP', timestampUtc: new Date().toISOString() }));
+`,
+    'utf8',
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'sim-cli',
+      displayName: 'Simulated CLI',
+      executable: process.execPath,
+      cwd: tempDir,
+      healthArgs: ['-e', 'process.exit(0)'],
+      buildArgs: () => [scriptPath],
+    }),
+  );
+
+  assert.equal(await registry.checkHealth('sim-cli'), 'READY');
+
+  const events: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('sim-cli', SESSION, 'run', POLICY)) {
+    events.push(ev);
+  }
+
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ['TEXT_DELTA', 'TOOL_INTENT', 'USAGE', 'TURN_COMPLETE'],
+  );
+});
+
+test('T22-2: child CLI environment strips secret env vars even when requested in allowlist or extraEnv', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-env-'));
+  const scriptPath = path.join(tempDir, 'env-cli.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `
+console.log(JSON.stringify({ type: 'TEXT_DELTA', delta: JSON.stringify(Object.keys(process.env)), timestampUtc: new Date().toISOString() }));
+console.log(JSON.stringify({ type: 'TURN_COMPLETE', finishReason: 'STOP', timestampUtc: new Date().toISOString() }));
+`,
+    'utf8',
+  );
+
+  const prevGov = process.env.GOV_TEST_SECRET;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevToken = process.env.MY_AUTH_TOKEN;
+  process.env.GOV_TEST_SECRET = 'secret-gov-val';
+  process.env.OPENAI_API_KEY = 'sk-secret-openai-val';
+  process.env.MY_AUTH_TOKEN = 'tok-secret-val';
+
+  t.after(() => {
+    if (prevGov === undefined) delete process.env.GOV_TEST_SECRET;
+    else process.env.GOV_TEST_SECRET = prevGov;
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevToken === undefined) delete process.env.MY_AUTH_TOKEN;
+    else process.env.MY_AUTH_TOKEN = prevToken;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'env-cli',
+      displayName: 'Env Check CLI',
+      executable: process.execPath,
+      cwd: tempDir,
+      envAllowlist: ['PATH', 'SystemRoot', 'GOV_TEST_SECRET', 'OPENAI_API_KEY', 'MY_AUTH_TOKEN'],
+      extraEnv: {
+        SAFE_FLAG: '1',
+        INJECTED_API_KEY: 'should-not-pass',
+      },
+      buildArgs: () => [scriptPath],
+    }),
+  );
+
+  const events: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('env-cli', SESSION, 'env', POLICY)) {
+    events.push(ev);
+  }
+  const deltaEv = events[0];
+  assert.equal(deltaEv?.type, 'TEXT_DELTA');
+  if (deltaEv?.type === 'TEXT_DELTA') {
+    const envKeys = JSON.parse(deltaEv.delta) as string[];
+    assert.equal(envKeys.includes('SAFE_FLAG'), true);
+    assert.equal(envKeys.includes('GOV_TEST_SECRET'), false);
+    assert.equal(envKeys.includes('OPENAI_API_KEY'), false);
+    assert.equal(envKeys.includes('MY_AUTH_TOKEN'), false);
+    assert.equal(envKeys.includes('INJECTED_API_KEY'), false);
+  }
+});
+
+test('T22-3: cancel via AbortController terminates entire process tree with zero orphan grandchildren', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-tree-'));
+  const pidFile = path.join(tempDir, 'pids.json');
+  const scriptPath = path.join(tempDir, 'tree-cli.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
+fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ childPid: process.pid, grandchildPid: grand.pid }));
+console.log(JSON.stringify({ type: 'TEXT_DELTA', delta: 'started', timestampUtc: new Date().toISOString() }));
+setInterval(() => {}, 60000);
+`,
+    'utf8',
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'tree-cli',
+      displayName: 'Tree CLI',
+      executable: process.execPath,
+      cwd: tempDir,
+      buildArgs: () => [scriptPath],
+    }),
+  );
+
+  const controller = new AbortController();
+  const events: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('tree-cli', SESSION, 'tree', POLICY, controller.signal)) {
+    events.push(ev);
+    if (ev.type === 'TEXT_DELTA') {
+      controller.abort();
+    }
+  }
+
+  assert.equal(events[events.length - 1]?.type, 'TURN_COMPLETE');
+  const last = events[events.length - 1];
+  if (last?.type === 'TURN_COMPLETE') {
+    assert.equal(last.finishReason, 'CANCELLED');
+  }
+
+  // Wait briefly for OS process table cleanup after taskkill /T /F
+  await new Promise((r) => setTimeout(r, 300));
+  const pids = JSON.parse(fs.readFileSync(pidFile, 'utf8')) as { childPid: number; grandchildPid: number };
+  assert.equal(isPidAlive(pids.childPid), false, 'childPid must not remain alive');
+  assert.equal(isPidAlive(pids.grandchildPid), false, 'grandchildPid must not remain alive');
+});
+
+test('T22-4: non-zero CLI exit redacts secrets in stderr', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-err-'));
+  const scriptPath = path.join(tempDir, 'err-cli.mjs');
+  const fakeToken = 'sk-cli-secret-token-123456';
+  fs.writeFileSync(
+    scriptPath,
+    `
+console.error('Auth failed with token ${fakeToken}');
+process.exit(2);
+`,
+    'utf8',
+  );
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const registry = new ProviderRegistry();
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'err-cli',
+      displayName: 'Err CLI',
+      executable: process.execPath,
+      cwd: tempDir,
+      buildArgs: () => [scriptPath],
+    }),
+  );
+
+  const events: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('err-cli', SESSION, 'fail', POLICY)) {
+    events.push(ev);
+  }
+  assert.equal(events[0]?.type, 'ERROR');
+  assert.equal(JSON.stringify(events).includes(fakeToken), false);
+});
+
+test('T22-5: createAntigravityCliAdapter exposes frozen antigravity-cli manifest', () => {
+  const adapter = createAntigravityCliAdapter({ cwd: process.cwd() });
+  const manifest = adapter.getManifest();
+  assert.equal(manifest.adapterId, 'antigravity-cli');
+  assert.equal(manifest.kind, 'CLI');
+  assert.equal(Object.isFrozen(manifest), true);
+});

@@ -51,7 +51,7 @@ Owner: yêu cầu, phê duyệt, nghiệm thu phase. Claude: Tech Lead (kế ho�
 Owner uỷ quyền các lựa chọn cho Tech Lead. Nghiệm thu Phase 0 khi T00 đạt; Phase 1–6 được phép làm lần lượt khi cổng phase đạt (ENGINEERING.md). Chỉ còn 2 điểm review bắt buộc: trước T16 (mở ra Internet) và trước phát hành. Thay các yêu cầu "Independent Review + Owner acceptance" ở mỗi phase.
 
 ### ADR-28 — Lựa chọn kỹ thuật còn mở
-Permission ceiling mặc định `REVIEW`. Kênh Owner đóng ở T10. CLI adapter đầu tiên: Claude Code CLI, nếu máy không có thì Codex CLI. Không mua chứng chỉ ký: update được ký bằng khoá Ed25519 ghim sẵn trong app (Windows SmartScreen vẫn sẽ cảnh báo khi cài).
+Permission ceiling mặc định `REVIEW`. Kênh Owner đóng ở T10. CLI adapter đầu tiên: **Antigravity CLI (`agy`)** — miễn phí cho tài khoản Google cá nhân theo tài liệu chính thức (`geminicli.com`, `antigravity.google`), hỗ trợ chế độ không tương tác `-p ... --output-format stream-json|json|text` và đã cài sẵn trên máy Owner. Không dùng Claude Code CLI vì Owner không có gói Claude trả phí; không dùng Codex CLI làm mặc định vì theo tài liệu chính thức OpenAI (`learn.chatgpt.com/docs/pricing`), Codex CLI đầy đủ yêu cầu gói ChatGPT trả phí (Plus/Pro/Business/Enterprise) hoặc OpenAI API key trả phí; `@google/gemini-cli` gốc đã ngừng hỗ trợ tài khoản Google cá nhân miễn phí để chuyển sang `agy`. Adapter CLI vẫn cho phép cấu hình executable/args cho các CLI khác khi cần. Không mua chứng chỉ ký: update được ký bằng khoá Ed25519 ghim sẵn trong app (Windows SmartScreen vẫn sẽ cảnh báo khi cài).
 
 ### ADR-26 — Build ra JavaScript
 Sản phẩm đóng gói dùng JavaScript đã biên dịch, không trỏ `exports` vào file `.ts`. Test vẫn có thể chạy trực tiếp `.ts`.

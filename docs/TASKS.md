@@ -106,7 +106,7 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 
 ### T22 · Adapter CLI
 - **Người làm:** Agent · **Yêu cầu:** PRD-010, PRD-013
-- **Việc:** Claude Code CLI, không có thì Codex CLI (ADR-28), chạy có giám sát, env sạch.
+- **Việc:** Antigravity CLI (`agy`, ADR-28), chạy có giám sát, env sạch; test bằng CLI giả lập; phần chạy thật cần Owner đăng nhập ghi `WAITING_OWNER`.
 - **Đầu ra:** CLI adapter
 - **Đạt khi:** Cancel không để lại tiến trình mồ côi
 
