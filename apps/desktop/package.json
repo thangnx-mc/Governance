@@ -6,6 +6,7 @@
   "main": "./dist/main/index.js",
   "dependencies": {
     "@governance/core": "*",
+    "@governance/owner-cli": "*",
     "@governance/providers": "*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

@@ -4,8 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, ipcMain, utilityProcess, type UtilityProcess } from 'electron';
+import type { z } from 'zod';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import {
+  ArchiveSessionRequestSchema,
+  CreateNestedSessionRequestSchema,
+  CreateRootSessionRequestSchema,
+  ForkSessionRequestSchema,
   IPC_CHANNELS,
   PingCoreRequestSchema,
   SetProjectsRootRequestSchema,
@@ -37,7 +42,7 @@ let sqliteSchemaVersion: number | null = null;
 
 const pendingRequests = new Map<
   string,
-  { resolve: (value: PingCoreResponse) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout }
+  { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: NodeJS.Timeout }
 >();
 
 let readyResolve: (() => void) | null = null;
@@ -72,8 +77,12 @@ function startCoreWorker(): void {
     if (msg.type === 'ready') {
       coreReady = Boolean(msg.ok);
       sqliteSchemaVersion = typeof msg.sqliteSchemaVersion === 'number' ? msg.sqliteSchemaVersion : null;
+      if (typeof msg.projectsRootDir === 'string') {
+        projectsRootDir = msg.projectsRootDir;
+      }
       readyResolve?.();
       readyResolve = null;
+      readyReject = null;
       return;
     }
     const id = typeof msg.id === 'string' ? msg.id : '';
@@ -81,7 +90,7 @@ function startCoreWorker(): void {
     if (pending) {
       pendingRequests.delete(id);
       clearTimeout(pending.timer);
-      pending.resolve(msg as unknown as PingCoreResponse);
+      pending.resolve(msg);
     }
   });
 
@@ -100,19 +109,45 @@ function startCoreWorker(): void {
   });
 }
 
-async function pingCoreWorker(nonce: string): Promise<PingCoreResponse> {
+async function callCoreWorker<T>(type: string, extra: Record<string, unknown> = {}): Promise<T> {
   await readyPromise;
   if (!worker) {
     throw new Error('CORE_WORKER_NOT_RUNNING');
   }
   const id = crypto.randomUUID();
-  return new Promise<PingCoreResponse>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingRequests.delete(id);
       reject(new Error('CORE_WORKER_TIMEOUT'));
     }, 5000);
-    pendingRequests.set(id, { resolve, reject, timer });
-    worker!.postMessage({ id, type: 'ping', nonce });
+    pendingRequests.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+    worker!.postMessage({ id, type, ...extra });
+  });
+}
+
+function handleValidatedWorkerIpc<TInput>(
+  channel: string,
+  schema: z.ZodType<TInput>,
+  workerType: string,
+): void {
+  ipcMain.handle(channel, async (_event, rawReq: unknown): Promise<unknown> => {
+    const parsed = schema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      return await callCoreWorker(workerType, { payload: parsed.data as Record<string, unknown> });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
   });
 }
 
@@ -145,7 +180,7 @@ function registerIpcHandlers(): void {
         };
       }
       try {
-        return await pingCoreWorker(parsed.data.nonce);
+        return await callCoreWorker<PingCoreResponse>('ping', { nonce: parsed.data.nonce });
       } catch (err) {
         return {
           ok: false,
@@ -170,15 +205,42 @@ function registerIpcHandlers(): void {
       const candidate = path.resolve(parsed.data.projectsRootDir);
       try {
         assertDataDirOutsideProjectsRoot(resolvedDataDir, candidate);
+        const res = await callCoreWorker<{ ok: true; projectsRootDir: string } | IpcErrorResponse>(
+          'set-projects-root',
+          { payload: { projectsRootDir: candidate } },
+        );
+        if (res.ok) {
+          projectsRootDir = res.projectsRootDir;
+        }
+        return res;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const code = msg.split(':')[0] || 'INVALID_PROJECTS_ROOT';
         return { ok: false, code, message: msg };
       }
-      projectsRootDir = candidate;
-      return { ok: true, projectsRootDir };
     },
   );
+
+  ipcMain.handle(IPC_CHANNELS.GET_WORKSPACE_TREE, async () => {
+    try {
+      return await callCoreWorker('get-workspace-tree');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  handleValidatedWorkerIpc(IPC_CHANNELS.CREATE_ROOT_SESSION, CreateRootSessionRequestSchema, 'create-root-session');
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.CREATE_NESTED_SESSION,
+    CreateNestedSessionRequestSchema,
+    'create-nested-session',
+  );
+  handleValidatedWorkerIpc(IPC_CHANNELS.FORK_SESSION, ForkSessionRequestSchema, 'fork-session');
+  handleValidatedWorkerIpc(IPC_CHANNELS.ARCHIVE_SESSION, ArchiveSessionRequestSchema, 'archive-session');
 }
 
 function createMainWindow(): BrowserWindow {
