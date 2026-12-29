@@ -451,7 +451,16 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
 
   const builtArgs = buildAntigravityCliArgs('check');
-  assert.deepEqual(builtArgs, ['-p', 'check', '--output-format', 'stream-json', '--mode', 'plan', '--sandbox']);
+  assert.deepEqual(builtArgs, [
+    '-p',
+    'check',
+    '--output-format',
+    'stream-json',
+    '--mode',
+    'plan',
+    '--sandbox',
+    '--disable-slash-commands',
+  ]);
   assert.equal(builtArgs.includes('--dangerously-skip-permissions'), false);
 
   const agyManifest = createAntigravityCliAdapter({ cwd: tempDir }).getManifest();
@@ -472,7 +481,16 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
     // drain
   }
   const actualArgv = JSON.parse(fs.readFileSync(argvFile, 'utf8')) as string[];
-  assert.deepEqual(actualArgv, ['-p', 'check', '--output-format', 'stream-json', '--mode', 'plan', '--sandbox']);
+  assert.deepEqual(actualArgv, [
+    '-p',
+    'check',
+    '--output-format',
+    'stream-json',
+    '--mode',
+    'plan',
+    '--sandbox',
+    '--disable-slash-commands',
+  ]);
   assert.equal(actualArgv.includes('--dangerously-skip-permissions'), false);
 
   const forbidden = new SupervisedCliAdapter({
@@ -543,8 +561,8 @@ setInterval(() => {}, 60000);
   const allowedScript = makeScript(
     'allowed-plan.mjs',
     `
-console.log(JSON.stringify({ event: 'init', init: { cwd: process.cwd(), tools: ['read_file', 'write_file'], permission_mode: 'request-review' } }));
-console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'read_file', tool_info: { parameters: { path: 'README.md' } } } }));
+console.log(JSON.stringify({ event: 'init', init: { cwd: process.cwd(), tools: ['view_file', 'write_file'], permission_mode: 'request-review' } }));
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'view_file', tool_info: { parameters: { path: 'README.md' } } } }));
 console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'write_file', tool_info: { parameters: { path: ${JSON.stringify(allowedPlanPath)} } } } }));
 console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Plan ready', denied_actions: [] } }));
 `,
@@ -601,5 +619,91 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
   assert.equal(allowedLast?.type, 'TURN_COMPLETE');
   if (allowedLast?.type === 'TURN_COMPLETE') {
     assert.equal(allowedLast.finishReason, 'STOP');
+  }
+});
+
+test('T22-12: strict allowlist rejects sed_file, run_workflow, notebook_execution, invoke_subagent, read_url_content, and unknown tools', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-allowlist-'));
+  const brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+  const allowedBrainWrite = path.join(brainDir, 'conv-allow', 'notes.md');
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const disallowedTools = [
+    'sed_file',
+    'run_workflow',
+    'notebook_execution',
+    'invoke_subagent',
+    'read_url_content',
+    'unknown_future_tool',
+  ];
+
+  const registry = new ProviderRegistry();
+  for (const toolName of disallowedTools) {
+    const scriptPath = path.join(tempDir, `${toolName}.mjs`);
+    fs.writeFileSync(
+      scriptPath,
+      `
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: ${JSON.stringify(toolName)}, tool_info: { parameters: {} } } }));
+setInterval(() => {}, 60000);
+`,
+      'utf8',
+    );
+    registry.register(
+      new SupervisedCliAdapter({
+        adapterId: `deny-${toolName}`,
+        displayName: toolName,
+        executable: process.execPath,
+        cwd: tempDir,
+        restrictPlanToolSteps: true,
+        buildArgs: () => [scriptPath],
+      }),
+    );
+
+    const events: ProviderEvent[] = [];
+    for await (const ev of registry.runTurn(`deny-${toolName}`, SESSION, 'test', POLICY)) {
+      events.push(ev);
+    }
+    const errEv = events.find((e): e is Extract<ProviderEvent, { type: 'ERROR' }> => e.type === 'ERROR');
+    assert.ok(errEv, `${toolName} must emit ERROR`);
+    assert.equal(errEv.code, 'CLI_UNEXPECTED_TOOL_ACTIVITY');
+    const last = events[events.length - 1];
+    assert.equal(last?.type, 'TURN_COMPLETE');
+    if (last?.type === 'TURN_COMPLETE') {
+      assert.equal(last.finishReason, 'ERROR');
+    }
+  }
+
+  const allowScript = path.join(tempDir, 'allowed-all.mjs');
+  fs.writeFileSync(
+    allowScript,
+    `
+for (const name of ['view_file', 'list_dir', 'grep_search', 'find_by_name', 'list_permissions', 'ask_question', 'finish']) {
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: name, tool_info: { parameters: {} } } }));
+}
+console.log(JSON.stringify({ event: 'step_update', step_update: { step_type: 'tool', state: 'ACTIVE', tool_name: 'write_to_file', tool_info: { parameters: { TargetFile: ${JSON.stringify(allowedBrainWrite)} } } } }));
+console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'Done', denied_actions: [] } }));
+`,
+    'utf8',
+  );
+  registry.register(
+    new SupervisedCliAdapter({
+      adapterId: 'allow-all',
+      displayName: 'allow-all',
+      executable: process.execPath,
+      cwd: tempDir,
+      restrictPlanToolSteps: true,
+      buildArgs: () => [allowScript],
+    }),
+  );
+
+  const okEvents: ProviderEvent[] = [];
+  for await (const ev of registry.runTurn('allow-all', SESSION, 'ok', POLICY)) {
+    okEvents.push(ev);
+  }
+  assert.equal(okEvents.some((e) => e.type === 'ERROR'), false);
+  const okLast = okEvents[okEvents.length - 1];
+  assert.equal(okLast?.type, 'TURN_COMPLETE');
+  if (okLast?.type === 'TURN_COMPLETE') {
+    assert.equal(okLast.finishReason, 'STOP');
   }
 });

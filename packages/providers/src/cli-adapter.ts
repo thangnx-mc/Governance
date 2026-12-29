@@ -118,38 +118,38 @@ function isInsideDirectory(candidatePath: string, parentDir: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+const PLAN_READONLY_TOOL_ALLOWLIST = new Set([
+  'view_file',
+  'list_dir',
+  'grep_search',
+  'find_by_name',
+  'list_permissions',
+  'ask_question',
+  'ask_permission',
+  'ask_custom_permission',
+  'finish',
+  'wait',
+  'wait_5_seconds',
+]);
+
+const PLAN_BRAIN_WRITE_TOOL_ALLOWLIST = new Set([
+  'write_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
 function detectDisallowedPlanToolStep(
   toolName: string,
   toolInfo: unknown,
   allowedBrainDir: string,
 ): string | null {
   const name = toolName.trim().toLowerCase();
-  if (
-    /(^|_)(run_command|execute_command|exec_command|shell|bash|powershell|cmd|terminal|send_command_input|command_status)$/.test(
-      name,
-    ) ||
-    name.startsWith('run_command') ||
-    name.startsWith('exec_') ||
-    name.startsWith('shell_')
-  ) {
-    return 'command execution tool';
-  }
-  if (/(^|_)mcp($|_)/.test(name) || name === 'call_mcp_tool' || name === 'list_resources' || name === 'read_resource') {
-    return 'MCP tool';
-  }
-  if (/(^|_)browser($|_)/.test(name) || name.startsWith('browser_') || name.startsWith('open_browser') || name.startsWith('navigate_')) {
-    return 'browser tool';
+  if (PLAN_READONLY_TOOL_ALLOWLIST.has(name)) {
+    return null;
   }
 
-  const isReadOnly = /^(read|list|search|grep|find|view|get|inspect)_/.test(name);
-  const isMutation =
-    !isReadOnly &&
-    (/(^|_)(write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|create_file|delete_file|remove_file|patch_file|apply_patch|move_file|rename_file|copy_file|save_file|mkdir)$/.test(
-      name,
-    ) ||
-      /(write|edit|patch|delete|remove|create|replace|save|mkdir)/.test(name));
-
-  if (isMutation) {
+  if (PLAN_BRAIN_WRITE_TOOL_ALLOWLIST.has(name)) {
     const info = typeof toolInfo === 'object' && toolInfo !== null ? (toolInfo as Record<string, unknown>) : {};
     const params =
       typeof info.parameters === 'object' && info.parameters !== null
@@ -163,12 +163,13 @@ function detectDisallowedPlanToolStep(
         break;
       }
     }
-    if (!candidatePath || !isInsideDirectory(candidatePath, allowedBrainDir)) {
-      return 'file write outside agy brain directory';
+    if (candidatePath && isInsideDirectory(candidatePath, allowedBrainDir)) {
+      return null;
     }
+    return 'file write outside agy brain directory';
   }
 
-  return null;
+  return 'non-allowlisted tool';
 }
 
 export interface SupervisedCliAdapterOptions {
@@ -668,7 +669,16 @@ export class SupervisedCliAdapter implements IProviderAdapter {
 }
 
 export function buildAntigravityCliArgs(prompt: string): string[] {
-  const args = ['-p', prompt, '--output-format', 'stream-json', '--mode', 'plan', '--sandbox'];
+  const args = [
+    '-p',
+    prompt,
+    '--output-format',
+    'stream-json',
+    '--mode',
+    'plan',
+    '--sandbox',
+    '--disable-slash-commands',
+  ];
   assertNoForbiddenCliArgs(args);
   return args;
 }
