@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { readBridgeDescriptor, readBridgeSecret, signBridgeRequest } from './broker-auth.ts';
 
 export type BrokerRequestType = 'WORK_REQUEST' | 'APP_CODE_CHANGE';
 export type BrokerRequestStatus = 'QUEUED' | 'CLAIMED' | 'COMPLETED' | 'FAILED' | 'EXPIRED';
@@ -136,6 +137,7 @@ export class ModeABroker {
   private readonly nowFn: () => number;
   private readonly defaultTtlMs: number;
   private handler: AppBrokerHandler | null = null;
+  private bridgeDataDir: string | null = null;
   private closed = false;
 
   constructor(options: { dataDir: string; nowFn?: () => number; defaultTtlMs?: number }) {
@@ -193,8 +195,20 @@ export class ModeABroker {
     this.handler = null;
   }
 
+  enableAuthenticatedLocalBridge(dataDir: string): void {
+    this.bridgeDataDir = path.resolve(dataDir);
+  }
+
+  disableAuthenticatedLocalBridge(): void {
+    this.bridgeDataDir = null;
+  }
+
   isAppOnline(): boolean {
-    return this.handler !== null;
+    if (this.handler !== null) return true;
+    if (this.bridgeDataDir !== null) {
+      return readBridgeDescriptor(this.bridgeDataDir) !== null;
+    }
+    return false;
   }
 
   private expireIfNeeded(row: BrokerRow): BrokerRow {
@@ -254,7 +268,42 @@ export class ModeABroker {
       }
     }
 
-    if (!this.handler) {
+    let activeHandler = this.handler;
+    if (!activeHandler && this.bridgeDataDir) {
+      const descriptor = readBridgeDescriptor(this.bridgeDataDir);
+      if (descriptor) {
+        const bridgeDir = this.bridgeDataDir;
+        activeHandler = async (req): Promise<BrokerHandlerResponse> => {
+          const secret = readBridgeSecret(bridgeDir);
+          const bodyStr = JSON.stringify(req);
+          const ts = Date.now();
+          const nonce = crypto.randomBytes(16).toString('hex');
+          const sig = signBridgeRequest(secret, ts, nonce, bodyStr);
+          let resp: Response;
+          try {
+            resp = await fetch(descriptor.url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Gov-Timestamp': String(ts),
+                'X-Gov-Nonce': nonce,
+                'X-Gov-Signature': sig,
+              },
+              body: bodyStr,
+            });
+          } catch (err) {
+            throw new Error(`BRIDGE_OFFLINE: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          if (!resp.ok) {
+            const errText = await resp.text().catch(() => '');
+            throw new Error(`BRIDGE_HTTP_${resp.status}: ${errText}`);
+          }
+          return (await resp.json()) as BrokerHandlerResponse;
+        };
+      }
+    }
+
+    if (!activeHandler) {
       return {
         ok: false,
         code: 'APP_OFFLINE',
@@ -308,7 +357,6 @@ export class ModeABroker {
       .prepare(`UPDATE broker_requests SET status = 'CLAIMED', claimed_at_utc = ? WHERE request_id = ?`)
       .run(claimedIso, requestId);
 
-    const activeHandler = this.handler;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const handlerPromise = Promise.resolve()
