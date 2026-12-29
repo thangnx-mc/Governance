@@ -1,11 +1,11 @@
 # Progress
 
-**Cập nhật:** 2026-12-29 · **Task tiếp theo:** T33
+**Cập nhật:** 2026-12-29 · **Task tiếp theo:** T34
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
 - Phase 1 (T10–T16): đã hoàn thành và kiểm thử live với ChatGPT Web qua Cloudflare Tunnel; sẵn sàng chuyển Phase 2 (`T20`).
-- Phase 2 (T20–T23): đã hoàn thành (`reports/PHASE-2.md`, tag `phase-2`); Owner đã chạy `agy 1.5.25` thật xác nhận định dạng `stream-json`; đang ở Phase 3 (`T30`–`T32` xong, tiếp theo `T33`).
+- Phase 2 (T20–T23): đã hoàn thành (`reports/PHASE-2.md`, tag `phase-2`); Owner đã chạy `agy 1.5.25` thật xác nhận định dạng `stream-json`; đang ở Phase 3 (`T30`–`T33` xong, tiếp theo `T34`).
 - Điểm chính sách Phase 0: đã quyết ở ADR-28.
 
 | Task | Trạng thái | Commit | Ghi chú |
@@ -28,4 +28,5 @@
 | T23 | DONE | `7ed2053` | Thêm `McpClientProviderAdapter` trong `packages/providers` kết nối MCP server ngoài qua `@modelcontextprotocol/sdk` (`toolCalling: false`, kết quả hoàn toàn là dữ liệu không tin cậy `TEXT_DELTA`, không bao giờ kích hoạt tool cục bộ hay prototype pollution, che secret và fail-closed khi offline/`isError`); `72/72` test và toàn bộ bộ lệnh chuẩn đạt. |
 | T30 | DONE | `67d00ab` | Tạo `apps/desktop` (`@governance/desktop`): Electron `45.8.2` + React `19` + TypeScript + Vite; `@governance/core` và `node:sqlite` chạy trong `utilityProcess`, `contextIsolation`/`sandbox`/không `nodeIntegration`, IPC kiểm tra schema bằng Zod (`INVALID_IPC_PAYLOAD`), chặn `dataDir` chồng với thư mục tổng (`assertDataDirOutsideProjectsRoot`), test Playwright E2E đạt (`74/74` test và toàn bộ bộ lệnh chuẩn đạt). |
 | T31 | DONE | `d58ea1d` | Thêm `DesktopStore` (`desktop.db` SQLite WAL, migration `PRAGMA user_version = 1`), tự phát hiện project trong thư mục tổng (bỏ qua symlink/file ẩn, không lộ thư mục tổng hay project mới ra MCP khi chưa duyệt), cây session (`root`, `nested`, `fork`, `archive`), Zod IPC và UI sidebar; test Playwright E2E khởi động lại app không mất dữ liệu (`81/81` test và toàn bộ bộ lệnh chuẩn đạt). |
-| T32 | DONE | `pending` | Thêm Settings (`PRAGMA user_version = 2`): Global Default `AUTO`, override/reset theo từng chat (đổi default không ảnh hưởng chat cũ), chính sách quyền độc lập theo từng project (`project_policies`), lưu API key qua DPAPI (`writeSecretDpapiFile`, renderer chỉ ghi không đọc lại được), tăng `callCoreWorker` timeout lên 30s; `82/82` test và toàn bộ bộ lệnh chuẩn đạt. |
+| T32 | DONE | `e734758` | Thêm Settings (`PRAGMA user_version = 2`): Global Default `AUTO`, override/reset theo từng chat (đổi default không ảnh hưởng chat cũ), chính sách quyền độc lập theo từng project (`project_policies`), lưu API key qua DPAPI (`writeSecretDpapiFile`, renderer chỉ ghi không đọc lại được), tăng `callCoreWorker` timeout lên 30s; `82/82` test và toàn bộ bộ lệnh chuẩn đạt. |
+| T33 | DONE | `pending` | Thêm `chat_messages` (`PRAGMA user_version = 3`), `ChatRuntime` (`ProviderRegistry` với `FakeProviderAdapter` + `antigravity-cli` `agy` chỉ lập kế hoạch), streaming IPC + nút Stop (`AbortController`), màn chat không có card chọn model (`REQ-PRD-002`); `83/83` test và bộ lệnh chuẩn đạt. Kiểm thử chat trực tiếp với `agy` có đăng nhập thật của Owner: `WAITING_OWNER`. |

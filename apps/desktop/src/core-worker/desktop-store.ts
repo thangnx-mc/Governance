@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { writeSecretDpapiFile } from '@governance/core';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import type {
+  ChatMessageRecord,
   PermissionMode,
   ProjectPolicyRecord,
   ProjectRecord,
@@ -14,7 +15,7 @@ import type {
   WorkspaceTreeResponse,
 } from '../shared/ipc-schema.ts';
 
-export const DESKTOP_SCHEMA_VERSION = 2;
+export const DESKTOP_SCHEMA_VERSION = 3;
 
 function normalizeCompare(p: string): string {
   const resolved = path.resolve(p);
@@ -128,6 +129,37 @@ export class DesktopStore {
           INSERT OR IGNORE INTO app_config (key, value) VALUES ('role_bindings_json', '{"ORCHESTRATOR":"antigravity-cli","EXECUTOR":"fake"}');
 
           PRAGMA user_version = 2;
+        `);
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+
+    if (currentVersion < 3) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS chat_messages (
+            message_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL REFERENCES sessions(session_id),
+            seq INTEGER NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system')),
+            content TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'COMPLETED' CHECK (status IN ('STREAMING', 'COMPLETED', 'CANCELLED', 'ERROR')),
+            provider_id TEXT,
+            created_at_utc TEXT NOT NULL
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_chat_messages_session_seq
+            ON chat_messages(session_id, seq);
+
+          PRAGMA user_version = 3;
         `);
         this.db.exec('COMMIT;');
       } catch (err) {
@@ -550,6 +582,79 @@ export class DesktopStore {
         now,
       );
     return this.#mapSessionRow(this.#getSessionRow(sessionId)!);
+  }
+
+  getSessionById(sessionId: string): SessionRecord | null {
+    const row = this.#getSessionRow(sessionId);
+    return row ? this.#mapSessionRow(row) : null;
+  }
+
+  listSessionMessages(sessionId: string): ChatMessageRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM chat_messages WHERE session_id = ? ORDER BY seq ASC')
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      messageId: String(r.message_id),
+      sessionId: String(r.session_id),
+      seq: Number(r.seq),
+      role: String(r.role) as 'user' | 'assistant' | 'system',
+      content: String(r.content),
+      status: String(r.status) as 'STREAMING' | 'COMPLETED' | 'CANCELLED' | 'ERROR',
+      providerId: r.provider_id ? String(r.provider_id) : null,
+      createdAtUtc: String(r.created_at_utc),
+    }));
+  }
+
+  appendMessage(input: {
+    sessionId: string;
+    role: 'user' | 'assistant' | 'system';
+    content: string;
+    status?: 'STREAMING' | 'COMPLETED' | 'CANCELLED' | 'ERROR';
+    providerId?: string | null;
+  }): ChatMessageRecord {
+    const existing = this.#getSessionRow(input.sessionId);
+    if (!existing) {
+      throw new Error(`SESSION_NOT_FOUND: ${input.sessionId}`);
+    }
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM chat_messages WHERE session_id = ?')
+      .get(input.sessionId) as { max_seq: number } | undefined;
+    const seq = Number(maxRow?.max_seq ?? 0) + 1;
+    const messageId = `msg_${crypto.randomUUID()}`;
+    const now = new Date().toISOString();
+    const status = input.status ?? 'COMPLETED';
+    this.db
+      .prepare(
+        `INSERT INTO chat_messages (
+          message_id, session_id, seq, role, content, status, provider_id, created_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(messageId, input.sessionId, seq, input.role, input.content, status, input.providerId ?? null, now);
+    return {
+      messageId,
+      sessionId: input.sessionId,
+      seq,
+      role: input.role,
+      content: input.content,
+      status,
+      providerId: input.providerId ?? null,
+      createdAtUtc: now,
+    };
+  }
+
+  updateMessage(
+    messageId: string,
+    patch: { content?: string; status?: 'STREAMING' | 'COMPLETED' | 'CANCELLED' | 'ERROR' },
+  ): void {
+    const row = this.db
+      .prepare('SELECT content, status FROM chat_messages WHERE message_id = ?')
+      .get(messageId) as { content: string; status: string } | undefined;
+    if (!row) return;
+    const nextContent = patch.content ?? row.content;
+    const nextStatus = patch.status ?? row.status;
+    this.db
+      .prepare('UPDATE chat_messages SET content = ?, status = ? WHERE message_id = ?')
+      .run(nextContent, nextStatus, messageId);
   }
 
   archiveSession(input: { sessionId: string; archived: boolean }): SessionRecord {

@@ -18,4 +18,13 @@ contextBridge.exposeInMainWorld('governance', {
   updateProjectPolicy: (req) => ipcRenderer.invoke('gov:update-project-policy', req),
   setSessionPermissionMode: (req) => ipcRenderer.invoke('gov:set-session-permission-mode', req),
   resetSessionPermissionMode: (req) => ipcRenderer.invoke('gov:reset-session-permission-mode', req),
+  getSessionMessages: (req) => ipcRenderer.invoke('gov:get-session-messages', req),
+  sendChatMessage: (req) => ipcRenderer.invoke('gov:send-chat-message', req),
+  stopChatTurn: (req) => ipcRenderer.invoke('gov:stop-chat-turn', req),
+  listRegisteredProviders: () => ipcRenderer.invoke('gov:list-registered-providers'),
+  onChatStreamEvent: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('gov:chat-stream-event', listener);
+    return () => ipcRenderer.removeListener('gov:chat-stream-event', listener);
+  },
 });

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { GovernanceStorage } from '@governance/core';
+import { ChatRuntime } from './chat-runtime.ts';
 import { DesktopStore } from './desktop-store.ts';
 
 interface WorkerRequest {
@@ -20,7 +21,11 @@ interface WorkerRequest {
     | 'get-project-policy'
     | 'update-project-policy'
     | 'set-session-permission-mode'
-    | 'reset-session-permission-mode';
+    | 'reset-session-permission-mode'
+    | 'get-session-messages'
+    | 'send-chat-message'
+    | 'stop-chat-turn'
+    | 'list-registered-providers';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -33,6 +38,7 @@ if (!dataDir) {
 const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
+const chatRuntime = new ChatRuntime(desktopStore);
 
 if (
   process.env.GOVERNANCE_PROJECTS_ROOT &&
@@ -205,6 +211,40 @@ parentPort.on('message', (event) => {
     if (msg.type === 'reset-session-permission-mode') {
       const session = desktopStore.resetSessionPermissionMode(String(msg.payload?.sessionId ?? ''));
       parentPort.postMessage({ id: msg.id, ok: true, session });
+      return;
+    }
+
+    if (msg.type === 'get-session-messages') {
+      const messages = desktopStore.listSessionMessages(String(msg.payload?.sessionId ?? ''));
+      parentPort.postMessage({ id: msg.id, ok: true, messages });
+      return;
+    }
+
+    if (msg.type === 'list-registered-providers') {
+      const providers = chatRuntime.listRegisteredProviders();
+      parentPort.postMessage({ id: msg.id, ok: true, providers });
+      return;
+    }
+
+    if (msg.type === 'send-chat-message') {
+      const res = chatRuntime.sendMessage(
+        {
+          sessionId: String(msg.payload?.sessionId ?? ''),
+          prompt: String(msg.payload?.prompt ?? ''),
+          providerId:
+            typeof msg.payload?.providerId === 'string' ? msg.payload.providerId : undefined,
+        },
+        (ev) => {
+          parentPort.postMessage({ type: 'chat-stream-event', event: ev });
+        },
+      );
+      parentPort.postMessage({ id: msg.id, ok: true, ...res });
+      return;
+    }
+
+    if (msg.type === 'stop-chat-turn') {
+      const res = chatRuntime.stopTurn(String(msg.payload?.sessionId ?? ''));
+      parentPort.postMessage({ id: msg.id, ok: true, ...res });
       return;
     }
   } catch (err) {

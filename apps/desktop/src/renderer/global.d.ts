@@ -1,21 +1,27 @@
 import type {
   AppStateResponse,
   ArchiveSessionRequest,
+  ChatMessageRecord,
+  ChatStreamPushEvent,
   CreateNestedSessionRequest,
   CreateRootSessionRequest,
   ForkSessionRequest,
   GetProjectPolicyRequest,
+  GetSessionMessagesRequest,
   IpcErrorResponse,
   PingCoreRequest,
   PingCoreResponse,
   ProjectPolicyRecord,
+  RegisteredProviderSummary,
   ResetSessionPermissionModeRequest,
   SaveProviderSecretRequest,
   SaveProviderSecretResponse,
+  SendChatMessageRequest,
   SessionRecord,
   SetProjectsRootRequest,
   SetSessionPermissionModeRequest,
   SettingsSnapshot,
+  StopChatTurnRequest,
   UpdateGlobalSettingsRequest,
   UpdateProjectPolicyRequest,
   WorkspaceTreeResponse,
@@ -59,6 +65,21 @@ export interface GovernanceBridge {
   resetSessionPermissionMode(
     req: ResetSessionPermissionModeRequest,
   ): Promise<{ ok: true; session: SessionRecord } | IpcErrorResponse>;
+  getSessionMessages(
+    req: GetSessionMessagesRequest,
+  ): Promise<{ ok: true; messages: readonly ChatMessageRecord[] } | IpcErrorResponse>;
+  sendChatMessage(
+    req: SendChatMessageRequest,
+  ): Promise<
+    { ok: true; userMessage: ChatMessageRecord; assistantMessage: ChatMessageRecord } | IpcErrorResponse
+  >;
+  stopChatTurn(
+    req: StopChatTurnRequest,
+  ): Promise<{ ok: true; stopped: boolean; messageId: string | null } | IpcErrorResponse>;
+  listRegisteredProviders(): Promise<
+    { ok: true; providers: readonly RegisteredProviderSummary[] } | IpcErrorResponse
+  >;
+  onChatStreamEvent(cb: (ev: ChatStreamPushEvent) => void): () => void;
 }
 
 declare global {

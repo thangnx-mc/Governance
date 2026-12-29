@@ -16,6 +16,11 @@ export const IPC_CHANNELS = {
   UPDATE_PROJECT_POLICY: 'gov:update-project-policy',
   SET_SESSION_PERMISSION_MODE: 'gov:set-session-permission-mode',
   RESET_SESSION_PERMISSION_MODE: 'gov:reset-session-permission-mode',
+  GET_SESSION_MESSAGES: 'gov:get-session-messages',
+  SEND_CHAT_MESSAGE: 'gov:send-chat-message',
+  STOP_CHAT_TURN: 'gov:stop-chat-turn',
+  LIST_REGISTERED_PROVIDERS: 'gov:list-registered-providers',
+  CHAT_STREAM_EVENT: 'gov:chat-stream-event',
 } as const;
 
 export const PermissionModeSchema = z.enum(['REVIEW', 'AUTO', 'TURBO']);
@@ -124,6 +129,26 @@ export const ResetSessionPermissionModeRequestSchema = z
   })
   .strict();
 
+export const GetSessionMessagesRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+  })
+  .strict();
+
+export const SendChatMessageRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    prompt: z.string().min(1).max(32768),
+    providerId: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
+export const StopChatTurnRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+  })
+  .strict();
+
 export const AppStateResponseSchema = z.object({
   ok: z.literal(true),
   dataDir: z.string(),
@@ -196,6 +221,41 @@ export interface ProjectPolicyRecord {
   readonly updatedAtUtc: string;
 }
 
+export interface ChatMessageRecord {
+  readonly messageId: string;
+  readonly sessionId: string;
+  readonly seq: number;
+  readonly role: 'user' | 'assistant' | 'system';
+  readonly content: string;
+  readonly status: 'STREAMING' | 'COMPLETED' | 'CANCELLED' | 'ERROR';
+  readonly providerId: string | null;
+  readonly createdAtUtc: string;
+}
+
+export interface ChatStreamPushEvent {
+  readonly sessionId: string;
+  readonly messageId: string;
+  readonly eventType: 'TEXT_DELTA' | 'ERROR' | 'TURN_COMPLETE';
+  readonly delta?: string;
+  readonly errorMessage?: string;
+  readonly finishReason?: string;
+  readonly status: 'STREAMING' | 'COMPLETED' | 'CANCELLED' | 'ERROR';
+}
+
+export interface RegisteredProviderSummary {
+  readonly adapterId: string;
+  readonly displayName: string;
+  readonly kind: 'CLI' | 'API' | 'MCP' | 'CUSTOM';
+  readonly capabilities: {
+    readonly streaming: boolean;
+    readonly toolCalling: boolean;
+    readonly fileEdit: boolean;
+    readonly shellExec: boolean;
+    readonly mcpClient: boolean;
+    readonly cancellation: boolean;
+  };
+}
+
 export interface WorkspaceTreeResponse {
   readonly ok: true;
   readonly projectsRootDir: string | null;
@@ -216,6 +276,9 @@ export type GetProjectPolicyRequest = z.infer<typeof GetProjectPolicyRequestSche
 export type UpdateProjectPolicyRequest = z.infer<typeof UpdateProjectPolicyRequestSchema>;
 export type SetSessionPermissionModeRequest = z.infer<typeof SetSessionPermissionModeRequestSchema>;
 export type ResetSessionPermissionModeRequest = z.infer<typeof ResetSessionPermissionModeRequestSchema>;
+export type GetSessionMessagesRequest = z.infer<typeof GetSessionMessagesRequestSchema>;
+export type SendChatMessageRequest = z.infer<typeof SendChatMessageRequestSchema>;
+export type StopChatTurnRequest = z.infer<typeof StopChatTurnRequestSchema>;
 export type AppStateResponse = z.infer<typeof AppStateResponseSchema>;
 
 export interface IpcErrorResponse {

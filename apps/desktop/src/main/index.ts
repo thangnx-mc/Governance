@@ -12,12 +12,15 @@ import {
   CreateRootSessionRequestSchema,
   ForkSessionRequestSchema,
   GetProjectPolicyRequestSchema,
+  GetSessionMessagesRequestSchema,
   IPC_CHANNELS,
   PingCoreRequestSchema,
   ResetSessionPermissionModeRequestSchema,
   SaveProviderSecretRequestSchema,
+  SendChatMessageRequestSchema,
   SetProjectsRootRequestSchema,
   SetSessionPermissionModeRequestSchema,
+  StopChatTurnRequestSchema,
   UpdateGlobalSettingsRequestSchema,
   UpdateProjectPolicyRequestSchema,
   type AppStateResponse,
@@ -89,6 +92,14 @@ function startCoreWorker(): void {
       readyResolve?.();
       readyResolve = null;
       readyReject = null;
+      return;
+    }
+    if (msg.type === 'chat-stream-event') {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(IPC_CHANNELS.CHAT_STREAM_EVENT, msg.event);
+        }
+      }
       return;
     }
     const id = typeof msg.id === 'string' ? msg.id : '';
@@ -292,6 +303,32 @@ function registerIpcHandlers(): void {
     ResetSessionPermissionModeRequestSchema,
     'reset-session-permission-mode',
   );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.GET_SESSION_MESSAGES,
+    GetSessionMessagesRequestSchema,
+    'get-session-messages',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.SEND_CHAT_MESSAGE,
+    SendChatMessageRequestSchema,
+    'send-chat-message',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.STOP_CHAT_TURN,
+    StopChatTurnRequestSchema,
+    'stop-chat-turn',
+  );
+  ipcMain.handle(IPC_CHANNELS.LIST_REGISTERED_PROVIDERS, async () => {
+    try {
+      return await callCoreWorker('list-registered-providers');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
 }
 
 function createMainWindow(): BrowserWindow {

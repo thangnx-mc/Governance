@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
   AppStateResponse,
+  ChatMessageRecord,
   PermissionMode,
   PingCoreResponse,
   ProjectPolicyRecord,
@@ -24,6 +25,9 @@ export function App() {
   const [projectPolicy, setProjectPolicy] = useState<ProjectPolicyRecord | null>(null);
   const [denyRulesInput, setDenyRulesInput] = useState('');
   const [allowRulesInput, setAllowRulesInput] = useState('');
+  const [messages, setMessages] = useState<readonly ChatMessageRecord[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -103,7 +107,71 @@ export function App() {
     };
   }, [policyProjectId]);
 
+  useEffect(() => {
+    if (!selectedSessionId) {
+      setMessages([]);
+      setIsStreaming(false);
+      return;
+    }
+    let active = true;
+    void window.governance.getSessionMessages({ sessionId: selectedSessionId }).then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setMessages(res.messages);
+        setIsStreaming(res.messages.some((m) => m.status === 'STREAMING'));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedSessionId]);
+
+  useEffect(() => {
+    const unsubscribe = window.governance.onChatStreamEvent((ev) => {
+      if (ev.sessionId !== selectedSessionId) return;
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.messageId !== ev.messageId) return m;
+          if (ev.eventType === 'TEXT_DELTA') {
+            return { ...m, content: `${m.content}${ev.delta ?? ''}`, status: ev.status };
+          }
+          if (ev.eventType === 'ERROR') {
+            const errSuffix = ev.errorMessage ? `\n[${ev.errorMessage}]` : '';
+            return { ...m, content: `${m.content}${errSuffix}`, status: ev.status };
+          }
+          return { ...m, status: ev.status };
+        }),
+      );
+      if (ev.eventType === 'TURN_COMPLETE') {
+        setIsStreaming(false);
+      }
+    });
+    return unsubscribe;
+  }, [selectedSessionId]);
+
   const selectedSession = sessions.find((s) => s.sessionId === selectedSessionId) ?? null;
+
+  async function handleSendChat() {
+    if (!selectedSessionId || !chatInput.trim() || isStreaming) return;
+    const prompt = chatInput.trim();
+    setChatInput('');
+    setIsStreaming(true);
+    const res = await window.governance.sendChatMessage({
+      sessionId: selectedSessionId,
+      prompt,
+    });
+    if (res.ok) {
+      setMessages((prev) => [...prev, res.userMessage, res.assistantMessage]);
+    } else {
+      setIsStreaming(false);
+      setError(`${res.code}: ${res.message}`);
+    }
+  }
+
+  async function handleStopChat() {
+    if (!selectedSessionId) return;
+    await window.governance.stopChatTurn({ sessionId: selectedSessionId });
+  }
 
   async function handleSaveSecret() {
     if (!secretInput.trim()) return;
@@ -492,6 +560,105 @@ export function App() {
                     </>
                   ) : null}
                 </div>
+              </div>
+            </div>
+          ) : null}
+
+          {selectedSession && !showSettings ? (
+            <div
+              data-testid="chat-panel"
+              style={{
+                marginTop: '16px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px',
+                background: '#111827',
+                border: '1px solid #1e293b',
+                borderRadius: '8px',
+                padding: '14px',
+              }}
+            >
+              <div
+                data-testid="chat-transcript"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '8px',
+                  minHeight: '220px',
+                  maxHeight: '380px',
+                  overflowY: 'auto',
+                }}
+              >
+                {messages.map((m) => (
+                  <div
+                    key={m.messageId}
+                    data-testid={`chat-msg-${m.role}`}
+                    data-status={m.status}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: '6px',
+                      background: m.role === 'user' ? '#1e293b' : '#0b1220',
+                      border: '1px solid #1e293b',
+                      fontSize: '13px',
+                      whiteSpace: 'pre-wrap',
+                    }}
+                  >
+                    <div style={{ fontSize: '11px', color: '#94a3b8', marginBottom: '4px' }}>
+                      {m.role.toUpperCase()} ({m.status})
+                    </div>
+                    <div>{m.content}</div>
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <textarea
+                  data-testid="chat-input"
+                  rows={2}
+                  placeholder="Type a message..."
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  style={{
+                    flex: 1,
+                    background: '#1e293b',
+                    color: '#e2e8f0',
+                    border: '1px solid #334155',
+                    borderRadius: '4px',
+                    padding: '8px',
+                    resize: 'vertical',
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="chat-send-btn"
+                  disabled={isStreaming || !chatInput.trim()}
+                  onClick={() => void handleSendChat()}
+                  style={{
+                    background: '#2563eb',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '4px',
+                    padding: '8px 14px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Send
+                </button>
+                <button
+                  type="button"
+                  data-testid="chat-stop-btn"
+                  disabled={!isStreaming}
+                  onClick={() => void handleStopChat()}
+                  style={{
+                    background: isStreaming ? '#dc2626' : '#1e293b',
+                    color: '#fff',
+                    border: '1px solid #334155',
+                    borderRadius: '4px',
+                    padding: '8px 14px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Stop
+                </button>
               </div>
             </div>
           ) : null}

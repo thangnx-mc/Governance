@@ -1,0 +1,255 @@
+import { SecretRedactor } from '@governance/core';
+import {
+  createAntigravityCliAdapter,
+  FakeProviderAdapter,
+  ProviderRegistry,
+  type ProviderEvent,
+} from '@governance/providers';
+import type { ChatMessageRecord, ChatStreamPushEvent, RegisteredProviderSummary } from '../shared/ipc-schema.ts';
+import type { DesktopStore } from './desktop-store.ts';
+
+/**
+ * Manages provider registration, streaming turns, AbortController cancellation,
+ * and secret redaction inside core-worker.
+ */
+export class ChatRuntime {
+  readonly #store: DesktopStore;
+  readonly #registry = new ProviderRegistry();
+  readonly #redactor = new SecretRedactor();
+  readonly #activeTurns = new Map<string, { controller: AbortController; messageId: string }>();
+
+  constructor(store: DesktopStore) {
+    this.#store = store;
+
+    const chunkDelayMs = Number(process.env.GOVERNANCE_TEST_FAKE_CHUNK_DELAY_MS ?? '0');
+    this.#registry.register(
+      new FakeProviderAdapter({
+        adapterId: 'fake',
+        displayName: 'Fake Provider Adapter',
+        delayMs: Number.isFinite(chunkDelayMs) && chunkDelayMs > 0 ? chunkDelayMs : 0,
+        onTurn: async function* (_ctx, prompt, _policy, signal) {
+          const words = [
+            `[fake] `,
+            `Response `,
+            `to: `,
+            `${prompt} `,
+            `— chunk 1 `,
+            `— chunk 2 `,
+            `— chunk 3 `,
+            `— done.`,
+          ];
+          let seq = 1;
+          for (const part of words) {
+            if (signal?.aborted) return;
+            if (chunkDelayMs > 0) {
+              await new Promise<void>((resolve) => {
+                const t = setTimeout(resolve, chunkDelayMs);
+                signal?.addEventListener(
+                  'abort',
+                  () => {
+                    clearTimeout(t);
+                    resolve();
+                  },
+                  { once: true },
+                );
+              });
+              if (signal?.aborted) return;
+            }
+            yield {
+              type: 'TEXT_DELTA',
+              delta: part,
+              seq: seq++,
+              timestampUtc: new Date().toISOString(),
+            };
+          }
+          yield {
+            type: 'TURN_COMPLETE',
+            finishReason: 'STOP',
+            seq: seq++,
+            timestampUtc: new Date().toISOString(),
+          };
+        },
+      }),
+    );
+
+    this.#registry.register(
+      createAntigravityCliAdapter({
+        cwd: store.dataDir,
+        executable: process.env.GOVERNANCE_AGY_BIN || 'agy.exe',
+      }),
+    );
+  }
+
+  listRegisteredProviders(): RegisteredProviderSummary[] {
+    return this.#registry.listManifests().map((m) => ({
+      adapterId: m.adapterId,
+      displayName: m.displayName,
+      kind: m.kind,
+      capabilities: {
+        streaming: m.capabilities.streaming,
+        toolCalling: m.capabilities.toolCalling,
+        fileEdit: m.capabilities.fileEdit,
+        shellExec: m.capabilities.shellExec,
+        mcpClient: m.capabilities.mcpClient,
+        cancellation: m.capabilities.cancellation,
+      },
+    }));
+  }
+
+  sendMessage(
+    input: { sessionId: string; prompt: string; providerId?: string },
+    emitEvent: (ev: ChatStreamPushEvent) => void,
+  ): { userMessage: ChatMessageRecord; assistantMessage: ChatMessageRecord } {
+    const session = this.#store.getSessionById(input.sessionId);
+    if (!session) {
+      throw new Error(`SESSION_NOT_FOUND: ${input.sessionId}`);
+    }
+    if (this.#activeTurns.has(input.sessionId)) {
+      throw new Error(`TURN_ALREADY_ACTIVE: ${input.sessionId}`);
+    }
+
+    const settings = this.#store.getSettings();
+    const providerId =
+      input.providerId ??
+      (process.env.GOVERNANCE_DEFAULT_PROVIDER === 'fake' ? 'fake' : settings.activeProviderId);
+
+    const adapter = this.#registry.get(providerId);
+    if (!adapter) {
+      throw new Error(`UNKNOWN_PROVIDER: ${providerId}`);
+    }
+    const sanitizedPrompt = this.#redactor.redactString(input.prompt);
+    const userMessage = this.#store.appendMessage({
+      sessionId: input.sessionId,
+      role: 'user',
+      content: sanitizedPrompt,
+      status: 'COMPLETED',
+      providerId,
+    });
+    const assistantMessage = this.#store.appendMessage({
+      sessionId: input.sessionId,
+      role: 'assistant',
+      content: '',
+      status: 'STREAMING',
+      providerId,
+    });
+
+    const controller = new AbortController();
+    this.#activeTurns.set(input.sessionId, { controller, messageId: assistantMessage.messageId });
+
+    const history = this.#store.listSessionMessages(input.sessionId).slice(0, -1).map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+
+    void (async () => {
+      let accumulated = '';
+      let finalStatus: 'COMPLETED' | 'CANCELLED' | 'ERROR' = 'COMPLETED';
+      let finishReason = 'STOP';
+      try {
+        const stream = adapter.startTurn(
+          {
+            sessionId: session.sessionId,
+            workspaceId: session.projectId,
+            modelId: settings.activeModelId,
+            history,
+          },
+          sanitizedPrompt,
+          { permissionMode: session.permissionMode },
+          controller.signal,
+        );
+
+        for await (const rawEv of stream as AsyncIterable<ProviderEvent>) {
+          if (controller.signal.aborted) {
+            finalStatus = 'CANCELLED';
+            finishReason = 'CANCELLED';
+            break;
+          }
+          if (rawEv.type === 'TEXT_DELTA') {
+            const safeDelta = this.#redactor.redactString(rawEv.delta);
+            accumulated += safeDelta;
+            this.#store.updateMessage(assistantMessage.messageId, {
+              content: accumulated,
+              status: 'STREAMING',
+            });
+            emitEvent({
+              sessionId: input.sessionId,
+              messageId: assistantMessage.messageId,
+              eventType: 'TEXT_DELTA',
+              delta: safeDelta,
+              status: 'STREAMING',
+            });
+          } else if (rawEv.type === 'ERROR') {
+            finalStatus = 'ERROR';
+            finishReason = 'ERROR';
+            const safeErr = this.#redactor.redactString(`${rawEv.code}: ${rawEv.message}`);
+            accumulated = accumulated ? `${accumulated}\n[${safeErr}]` : `[${safeErr}]`;
+            this.#store.updateMessage(assistantMessage.messageId, {
+              content: accumulated,
+              status: 'ERROR',
+            });
+            emitEvent({
+              sessionId: input.sessionId,
+              messageId: assistantMessage.messageId,
+              eventType: 'ERROR',
+              errorMessage: safeErr,
+              status: 'ERROR',
+            });
+          } else if (rawEv.type === 'TURN_COMPLETE') {
+            if (rawEv.finishReason === 'CANCELLED') {
+              finalStatus = 'CANCELLED';
+              finishReason = 'CANCELLED';
+            } else if (rawEv.finishReason === 'ERROR') {
+              finalStatus = 'ERROR';
+              finishReason = 'ERROR';
+            }
+          }
+        }
+        if (controller.signal.aborted) {
+          finalStatus = 'CANCELLED';
+          finishReason = 'CANCELLED';
+        }
+      } catch (err) {
+        if (controller.signal.aborted) {
+          finalStatus = 'CANCELLED';
+          finishReason = 'CANCELLED';
+        } else {
+          finalStatus = 'ERROR';
+          finishReason = 'ERROR';
+          const safeErr = this.#redactor.redactString(err instanceof Error ? err.message : String(err));
+          accumulated = accumulated ? `${accumulated}\n[${safeErr}]` : `[${safeErr}]`;
+          emitEvent({
+            sessionId: input.sessionId,
+            messageId: assistantMessage.messageId,
+            eventType: 'ERROR',
+            errorMessage: safeErr,
+            status: 'ERROR',
+          });
+        }
+      } finally {
+        this.#activeTurns.delete(input.sessionId);
+        this.#store.updateMessage(assistantMessage.messageId, {
+          content: accumulated,
+          status: finalStatus,
+        });
+        emitEvent({
+          sessionId: input.sessionId,
+          messageId: assistantMessage.messageId,
+          eventType: 'TURN_COMPLETE',
+          finishReason,
+          status: finalStatus,
+        });
+      }
+    })();
+
+    return { userMessage, assistantMessage };
+  }
+
+  stopTurn(sessionId: string): { stopped: boolean; messageId: string | null } {
+    const active = this.#activeTurns.get(sessionId);
+    if (!active) {
+      return { stopped: false, messageId: null };
+    }
+    active.controller.abort();
+    return { stopped: true, messageId: active.messageId };
+  }
+}
