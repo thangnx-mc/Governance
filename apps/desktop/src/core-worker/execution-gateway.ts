@@ -20,7 +20,10 @@ import type {
 import type { DesktopStore } from './desktop-store.ts';
 
 export type GatewayActor = 'RENDERER_IPC' | 'MODEL' | 'EXECUTOR' | 'USER';
-export type GatewayInternalAction = GatewayRequestAction & { readonly actor: GatewayActor };
+export type GatewayInternalAction = GatewayRequestAction & {
+  readonly actor: GatewayActor;
+  readonly worktreeRoot?: string;
+};
 
 interface PendingApprovalRecord {
   readonly approvalId: string;
@@ -354,6 +357,7 @@ export class ExecutionGateway {
   readonly #redactor = new SecretRedactor();
   readonly #pendingApprovals = new Map<string, PendingApprovalRecord>();
   readonly #activeProcesses = new Map<string, ActiveProcessEntry>();
+  readonly #killSwitchListeners = new Set<() => void>();
   readonly #onKillSwitchActivated?: () => string[];
   #killSwitchActive = false;
 
@@ -361,6 +365,13 @@ export class ExecutionGateway {
     this.#store = store;
     this.#audit = new AuditAndEvidenceStore(store.dataDir, this.#redactor);
     this.#onKillSwitchActivated = options?.onKillSwitchActivated;
+  }
+
+  onKillSwitch(listener: () => void): () => void {
+    this.#killSwitchListeners.add(listener);
+    return () => {
+      this.#killSwitchListeners.delete(listener);
+    };
   }
 
   getStatus(): GatewayStatusResponse {
@@ -443,6 +454,13 @@ export class ExecutionGateway {
     }
 
     const stoppedChatSessions = this.#onKillSwitchActivated ? this.#onKillSwitchActivated() : [];
+    for (const listener of this.#killSwitchListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore listener error during kill switch broadcast.
+      }
+    }
 
     this.#audit.appendAudit({
       correlationId: `kill_${crypto.randomUUID()}`,
@@ -571,7 +589,27 @@ export class ExecutionGateway {
       };
     }
 
-    const canonicalRoot = fs.realpathSync(project.canonicalPath);
+    let canonicalRoot = fs.realpathSync(project.canonicalPath);
+    if (action.worktreeRoot) {
+      const worktreesBase = path.resolve(this.#store.dataDir, 'worktrees');
+      try {
+        const confinedWorktree = resolveConfinedPath(
+          path.relative(worktreesBase, action.worktreeRoot),
+          { canonicalRootPath: fs.existsSync(worktreesBase) ? fs.realpathSync(worktreesBase) : worktreesBase, mustExist: true },
+        );
+        canonicalRoot = fs.realpathSync(confinedWorktree);
+      } catch (err) {
+        return {
+          decision: 'DENY',
+          code: 'WORKTREE_CONFINEMENT_DENIED',
+          reason: err instanceof Error ? err.message : String(err),
+          resolvedExecutable: null,
+          confinedCwd: null,
+          summary: fallbackSummary,
+          detail: fallbackSummary,
+        };
+      }
+    }
     const policy = this.#store.getProjectPolicy(action.projectId);
     const effectiveMode = session.permissionMode;
 
@@ -969,7 +1007,10 @@ export class ExecutionGateway {
         message: `Project not found: ${action.projectId}`,
       };
     }
-    const canonicalRoot = fs.realpathSync(project.canonicalPath);
+    let canonicalRoot = fs.realpathSync(project.canonicalPath);
+    if (action.worktreeRoot) {
+      canonicalRoot = fs.realpathSync(action.worktreeRoot);
+    }
 
     if (action.kind === 'WRITE_FILE') {
       let confined: string;

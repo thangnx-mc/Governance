@@ -60,12 +60,24 @@ function buildMessages(sessionContext: ProviderSessionContext, prompt: string): 
   return messages;
 }
 
+export function isLoopbackBaseUrl(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  } catch {
+    return false;
+  }
+}
+
 export interface OpenAiCompatibleAdapterOptions {
   readonly adapterId: string;
   readonly displayName: string;
   readonly baseUrl: string;
   readonly defaultModel: string;
-  readonly apiKeySecretPath: string;
+  readonly apiKeySecretPath?: string;
+  readonly allowNoAuthOnLoopback?: boolean;
   readonly version?: string;
   readonly healthPath?: string;
   readonly chatPath?: string;
@@ -73,13 +85,15 @@ export interface OpenAiCompatibleAdapterOptions {
 }
 
 /**
- * OpenAI-compatible HTTP + SSE provider adapter with DPAPI key storage.
+ * OpenAI-compatible HTTP + SSE provider adapter with DPAPI key storage
+ * (or optional key-less auth on loopback URLs such as local Ollama).
  */
 export class OpenAiCompatibleAdapter implements IProviderAdapter {
   private readonly manifest: ProviderCapabilityManifest;
   private readonly baseUrl: string;
   private readonly defaultModel: string;
-  private readonly apiKeySecretPath: string;
+  private readonly apiKeySecretPath?: string;
+  private readonly allowNoAuthOnLoopback: boolean;
   private readonly healthPath: string;
   private readonly chatPath: string;
   private readonly logger?: (line: string) => void;
@@ -89,6 +103,7 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
     this.defaultModel = options.defaultModel;
     this.apiKeySecretPath = options.apiKeySecretPath;
+    this.allowNoAuthOnLoopback = options.allowNoAuthOnLoopback === true;
     this.healthPath = options.healthPath ?? '/v1/models';
     this.chatPath = options.chatPath ?? '/v1/chat/completions';
     this.logger = options.logger;
@@ -117,19 +132,31 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
     return this.manifest;
   }
 
+  #resolveAuthHeader(): { apiKey: string; headers: Record<string, string> } {
+    if (this.apiKeySecretPath) {
+      const apiKey = loadDpapiApiKey(this.apiKeySecretPath);
+      return { apiKey, headers: { Authorization: `Bearer ${apiKey}` } };
+    }
+    if (this.allowNoAuthOnLoopback && isLoopbackBaseUrl(this.baseUrl)) {
+      return { apiKey: '', headers: {} };
+    }
+    throw new ProviderError(
+      'INVALID_MANIFEST',
+      'API key DPAPI secret path is required for non-loopback OpenAI-compatible endpoints',
+    );
+  }
+
   async checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus> {
-    let apiKey: string;
+    let auth: { apiKey: string; headers: Record<string, string> };
     try {
-      apiKey = loadDpapiApiKey(this.apiKeySecretPath);
+      auth = this.#resolveAuthHeader();
     } catch {
       return 'MISCONFIGURED';
     }
     try {
       const resp = await fetch(`${this.baseUrl}${this.healthPath}`, {
         method: 'GET',
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-        },
+        headers: auth.headers,
         signal,
       });
       return resp.ok ? 'READY' : 'UNAVAILABLE';
@@ -144,9 +171,9 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
     policyContext: ProviderPolicyContext,
     signal?: AbortSignal,
   ): AsyncIterable<ProviderEvent> {
-    let apiKey: string;
+    let auth: { apiKey: string; headers: Record<string, string> };
     try {
-      apiKey = loadDpapiApiKey(this.apiKeySecretPath);
+      auth = this.#resolveAuthHeader();
     } catch (err) {
       const msg = this.redactor.redactString(err instanceof Error ? err.message : String(err));
       this.logger?.(`[${this.manifest.adapterId}] misconfigured: ${msg}`);
@@ -164,12 +191,25 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
       };
       return;
     }
+    const apiKey = auth.apiKey;
 
     const model = sessionContext.modelId ?? this.defaultModel;
     const payload: Record<string, unknown> = {
       model,
       messages: buildMessages(sessionContext, prompt),
       stream: true,
+      ...(policyContext.tools && policyContext.tools.length > 0
+        ? {
+            tools: policyContext.tools.map((t) => ({
+              type: 'function',
+              function: {
+                name: t.name,
+                description: t.description,
+                parameters: t.parameters,
+              },
+            })),
+          }
+        : {}),
       ...(policyContext.maxOutputTokens !== undefined ? { max_tokens: policyContext.maxOutputTokens } : {}),
     };
 
@@ -177,7 +217,7 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
+        ...auth.headers,
       },
       body: JSON.stringify(payload),
       signal,

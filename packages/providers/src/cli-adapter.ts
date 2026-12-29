@@ -267,11 +267,11 @@ export class SupervisedCliAdapter implements IProviderAdapter {
       return 'UNAVAILABLE';
     }
     const env = buildCliChildEnv(this.envAllowlist, this.extraEnv);
-    let resolvedExecutable = this.executable;
+    let resolvedExecutable: string;
     try {
       resolvedExecutable = resolveExecutableFromPathExcludingDirs(this.executable, [this.cwd]);
     } catch {
-      // Preserve child.once('error', ...) UNAVAILABLE handling if executable is missing
+      return 'UNAVAILABLE';
     }
     return new Promise<ProviderHealthStatus>((resolve) => {
       const child = spawn(resolvedExecutable, [...this.healthArgs], {
@@ -312,11 +312,24 @@ export class SupervisedCliAdapter implements IProviderAdapter {
     const args = this.buildArgs(prompt, sessionContext, policyContext);
     assertNoForbiddenCliArgs(args);
     const env = buildCliChildEnv(this.envAllowlist, this.extraEnv);
-    let resolvedExecutable = this.executable;
+    let resolvedExecutable: string;
     try {
       resolvedExecutable = resolveExecutableFromPathExcludingDirs(this.executable, [this.cwd]);
-    } catch {
-      // Preserve child error event handling if executable is missing
+    } catch (err) {
+      const msg = this.redactor.redactString(err instanceof Error ? err.message : String(err));
+      yield {
+        type: 'ERROR',
+        code: 'CLI_EXECUTABLE_NOT_RESOLVED',
+        message: msg,
+        retryable: false,
+        timestampUtc: new Date().toISOString(),
+      };
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: 'ERROR',
+        timestampUtc: new Date().toISOString(),
+      };
+      return;
     }
     const child = spawn(resolvedExecutable, args, {
       cwd: this.cwd,

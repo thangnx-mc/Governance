@@ -707,3 +707,32 @@ console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', respo
     assert.equal(okLast.finishReason, 'STOP');
   }
 });
+
+test('T22-13: fails closed when bare executable cannot be resolved from safe PATH (never spawns cwd decoy)', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t22-decoy-'));
+  const markerPath = path.join(tempDir, 'decoy-ran.txt');
+  const decoyName = 'gov-nonexistent-cli-decoy-999';
+  const decoyExe = path.join(tempDir, `${decoyName}.exe`);
+  fs.copyFileSync(process.execPath, decoyExe);
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const adapter = new SupervisedCliAdapter({
+    adapterId: 'decoy-test',
+    displayName: 'decoy-test',
+    executable: decoyName,
+    cwd: tempDir,
+    buildArgs: () => ['-e', `require('fs').writeFileSync(${JSON.stringify(markerPath)}, 'RAN')`],
+  });
+
+  const health = await adapter.checkHealth();
+  assert.equal(health, 'UNAVAILABLE');
+
+  const events: ProviderEvent[] = [];
+  for await (const ev of adapter.startTurn(SESSION, 'hi', POLICY)) {
+    events.push(ev);
+  }
+  assert.equal(fs.existsSync(markerPath), false, 'Decoy in cwd must never be executed');
+  const errEv = events.find((e) => e.type === 'ERROR');
+  assert.ok(errEv && errEv.type === 'ERROR');
+  assert.equal(errEv.code, 'CLI_EXECUTABLE_NOT_RESOLVED');
+});

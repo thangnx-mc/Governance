@@ -38,9 +38,16 @@ export interface ProviderSessionContext {
   readonly history?: readonly ProviderMessage[];
 }
 
+export interface ProviderToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Record<string, unknown>;
+}
+
 export interface ProviderPolicyContext {
   readonly permissionMode: 'REVIEW' | 'AUTO' | 'TURBO';
   readonly allowedTools?: readonly string[];
+  readonly tools?: readonly ProviderToolDefinition[];
   readonly maxOutputTokens?: number;
   readonly timeoutMs?: number;
 }
