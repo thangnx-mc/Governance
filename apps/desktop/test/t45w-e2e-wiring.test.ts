@@ -48,7 +48,7 @@ test('T45W-1: Electron App UI delegates task to Orchestrator/ExecutorLoop in iso
       GOVERNANCE_DATA_DIR: appDataDir,
       GOVERNANCE_PROJECTS_ROOT: projectsRoot,
       GOVERNANCE_BRIDGE_DIR: bridgeDir,
-      GOVERNANCE_DEFAULT_PROVIDER: 'fake',
+      GOVERNANCE_ENABLE_FAKE_ADAPTER: '1',
       GOVERNANCE_HEADLESS: '1',
     },
   });
@@ -73,6 +73,12 @@ test('T45W-1: Electron App UI delegates task to Orchestrator/ExecutorLoop in iso
 
   const page = await app.firstWindow();
   await page.waitForSelector('[data-testid="project-branch-ui-orch-proj"]', { timeout: 15_000 });
+  await page.evaluate(() =>
+    window.governance.updateGlobalSettings({
+      activeProviderId: 'fake',
+      roleBindings: { ORCHESTRATOR: 'antigravity-cli', EXECUTOR: 'fake' },
+    }),
+  );
   const tree = await page.evaluate(() => window.governance.getWorkspaceTree());
   if (!tree.ok) throw new Error('expected ok');
   const pid = tree.projects[0]!.projectId;
@@ -162,7 +168,7 @@ test('T45W-2: Real Electron App + Real MCP Server E2E: approve, deny, WORK_REQUE
       GOVERNANCE_DATA_DIR: appDataDir,
       GOVERNANCE_PROJECTS_ROOT: projectsRoot,
       GOVERNANCE_BRIDGE_DIR: bridgeDir,
-      GOVERNANCE_DEFAULT_PROVIDER: 'fake',
+      GOVERNANCE_ENABLE_FAKE_ADAPTER: '1',
       GOVERNANCE_HEADLESS: '1',
     },
   });
@@ -184,6 +190,12 @@ test('T45W-2: Real Electron App + Real MCP Server E2E: approve, deny, WORK_REQUE
 
   const page = await app.firstWindow();
   await page.waitForSelector('[data-testid="project-branch-e2e-proj"]', { timeout: 15_000 });
+  await page.evaluate(() =>
+    window.governance.updateGlobalSettings({
+      activeProviderId: 'fake',
+      roleBindings: { ORCHESTRATOR: 'antigravity-cli', EXECUTOR: 'fake' },
+    }),
+  );
 
   // Wait until core-worker has started DesktopBrokerBridge and written descriptor
   for (let i = 0; i < 40; i++) {

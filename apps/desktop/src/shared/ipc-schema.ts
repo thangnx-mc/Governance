@@ -49,9 +49,21 @@ export type PermissionMode = z.infer<typeof PermissionModeSchema>;
 export const RoleBindingsSchema = z
   .object({
     ORCHESTRATOR: z.string().min(1).max(64),
-    EXECUTOR: z.string().min(1).max(64),
+    EXECUTOR: z.string().max(64),
   })
   .strict();
+
+export const ProviderConfigEntrySchema = z
+  .object({
+    baseUrl: z.string().url().max(512).optional(),
+    model: z.string().max(128).optional(),
+  })
+  .strict();
+
+export const ProviderConfigsSchema = z.record(
+  z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
+  ProviderConfigEntrySchema,
+);
 
 export const PingCoreRequestSchema = z
   .object({
@@ -110,6 +122,7 @@ export const UpdateGlobalSettingsRequestSchema = z
     activeProviderId: z.string().min(1).max(64).optional(),
     activeModelId: z.string().min(1).max(128).optional(),
     roleBindings: RoleBindingsSchema.optional(),
+    providerConfigs: ProviderConfigsSchema.optional(),
   })
   .strict();
 
@@ -327,6 +340,11 @@ export interface ProviderSecretStatus {
   readonly maskedPreview: string | null;
 }
 
+export interface ProviderConfigEntry {
+  readonly baseUrl?: string;
+  readonly model?: string;
+}
+
 export interface SettingsSnapshot {
   readonly ok: true;
   readonly globalDefaultPermissionMode: PermissionMode;
@@ -336,6 +354,7 @@ export interface SettingsSnapshot {
     readonly ORCHESTRATOR: string;
     readonly EXECUTOR: string;
   };
+  readonly providerConfigs: Record<string, ProviderConfigEntry>;
   readonly providerSecrets: readonly ProviderSecretStatus[];
 }
 

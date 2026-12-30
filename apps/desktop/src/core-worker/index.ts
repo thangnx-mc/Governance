@@ -125,9 +125,14 @@ function getOrCreateBrokerBridge(): DesktopBrokerBridge {
     onWorkRequestRun: async ({ projectId, sessionId, request }) => {
       const title = typeof request.payload.title === 'string' ? request.payload.title : request.requestId;
       const desc = typeof request.payload.description === 'string' ? request.payload.description : '';
-      const adapter = chatRuntime.getAdapter('fake');
-      if (!adapter) {
-        throw new Error('NO_EXECUTOR_ADAPTER_AVAILABLE');
+      const resolved = chatRuntime.resolveExecutorAdapter();
+      if (!resolved) {
+        return {
+          ok: false,
+          status: 'NO_EXECUTOR_ADAPTER',
+          summary: 'NO_EXECUTOR_ADAPTER: No usable Executor model adapter is configured.',
+          taskId: '',
+        };
       }
       const taskId = `mcp_task_${request.requestId.slice(0, 12)}`;
       const report = await executorLoop.runTask(
@@ -136,8 +141,9 @@ function getOrCreateBrokerBridge(): DesktopBrokerBridge {
           projectId,
           sessionId,
           goal: `${title}\n${desc}`.trim(),
+          modelId: resolved.modelId,
         },
-        adapter,
+        resolved.adapter,
       );
       return {
         ok: report.status === 'COMPLETED',
@@ -282,7 +288,11 @@ parentPort.on('message', (event) => {
         roleBindings: msg.payload?.roleBindings as
           | { ORCHESTRATOR: string; EXECUTOR: string }
           | undefined,
+        providerConfigs: msg.payload?.providerConfigs as
+          | Record<string, { baseUrl?: string; model?: string }>
+          | undefined,
       });
+      chatRuntime.refreshApiAdapters();
       parentPort.postMessage({ id: msg.id, ...snapshot });
       return;
     }
@@ -292,6 +302,7 @@ parentPort.on('message', (event) => {
         String(msg.payload?.providerId ?? ''),
         String(msg.payload?.apiKey ?? ''),
       );
+      chatRuntime.refreshApiAdapters();
       parentPort.postMessage({ id: msg.id, ...res });
       return;
     }
@@ -546,14 +557,21 @@ parentPort.on('message', (event) => {
       const projectId = String(msg.payload?.projectId ?? '');
       const parentSessionId = String(msg.payload?.parentSessionId ?? '');
       const goal = String(msg.payload?.goal ?? '');
-      const providerId = typeof msg.payload?.providerId === 'string' ? msg.payload.providerId : 'fake';
+      const requestedProviderId =
+        typeof msg.payload?.providerId === 'string' ? msg.payload.providerId : undefined;
       const project = desktopStore.getProjectById(projectId);
       if (!project) {
         throw new Error(`PROJECT_NOT_FOUND: ${projectId}`);
       }
-      const adapter = chatRuntime.getAdapter(providerId) ?? chatRuntime.getAdapter('fake');
-      if (!adapter) {
-        throw new Error(`ADAPTER_NOT_FOUND: ${providerId}`);
+      const resolved = chatRuntime.resolveExecutorAdapter(requestedProviderId);
+      if (!resolved) {
+        parentPort.postMessage({
+          id: msg.id,
+          ok: false,
+          code: 'NO_EXECUTOR_ADAPTER',
+          message: 'NO_EXECUTOR_ADAPTER: No usable Executor model adapter is configured.',
+        });
+        return;
       }
       const runId = `run_${crypto.randomUUID()}`;
       const controller = new AbortController();
@@ -577,7 +595,14 @@ parentPort.on('message', (event) => {
           projectId,
           projectRoot: project.canonicalPath,
           parentSessionId,
-          assignments: [{ taskId: `task_${runId.slice(4, 12)}`, goal, adapter }],
+          assignments: [
+            {
+              taskId: `task_${runId.slice(4, 12)}`,
+              goal,
+              adapter: resolved.adapter,
+              modelId: resolved.modelId,
+            },
+          ],
           signal: controller.signal,
         })
         .then((res) => {

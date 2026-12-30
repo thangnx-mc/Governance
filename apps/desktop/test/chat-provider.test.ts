@@ -32,7 +32,7 @@ test('T33: Chat streams via FakeProviderAdapter, persists across reload, cancels
       ...process.env,
       GOVERNANCE_DATA_DIR: tempDataDir,
       GOVERNANCE_PROJECTS_ROOT: tempProjectsRoot,
-      GOVERNANCE_DEFAULT_PROVIDER: 'fake',
+      GOVERNANCE_ENABLE_FAKE_ADAPTER: '1',
       GOVERNANCE_TEST_FAKE_CHUNK_DELAY_MS: '600',
       GOVERNANCE_HEADLESS: '1',
     },
@@ -40,6 +40,12 @@ test('T33: Chat streams via FakeProviderAdapter, persists across reload, cancels
 
   const page1 = await app1.firstWindow();
   await page1.waitForSelector('[data-testid="project-branch-chat-proj"]', { timeout: 15_000 });
+  await page1.evaluate(() =>
+    window.governance.updateGlobalSettings({
+      activeProviderId: 'fake',
+      roleBindings: { ORCHESTRATOR: 'antigravity-cli', EXECUTOR: 'fake' },
+    }),
+  );
 
   // Verify antigravity-cli (agy) is registered with strict plan-only capabilities
   const providersRes = await page1.evaluate(() => window.governance.listRegisteredProviders());
@@ -121,7 +127,7 @@ test('T33: Chat streams via FakeProviderAdapter, persists across reload, cancels
       ...process.env,
       GOVERNANCE_DATA_DIR: tempDataDir,
       GOVERNANCE_PROJECTS_ROOT: tempProjectsRoot,
-      GOVERNANCE_DEFAULT_PROVIDER: 'fake',
+      GOVERNANCE_ENABLE_FAKE_ADAPTER: '1',
       GOVERNANCE_HEADLESS: '1',
     },
   });

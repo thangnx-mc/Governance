@@ -240,6 +240,16 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** `apps/desktop`, `packages/mcp-server`, `apps/desktop/test/t45w-e2e-wiring.test.ts`, `reports/T45W.md`
 - **Đạt khi:** E2E thật qua Electron App + MCP server đạt (duyệt, từ chối, `WORK_REQUEST`, lệch đường dẫn, App tắt); bộ lệnh chuẩn đạt; dừng trước T50
 
+### T45X · Đăng ký adapter thật và bỏ fallback fake
+- **Người làm:** Agent · **Yêu cầu:** PRD-002, PRD-014, PRD-015, NFR-005
+- **Việc:**
+  1. Đăng ký adapter OpenAI-compatible (gồm Ollama loopback) và Anthropic vào app; Settings chỉnh được `baseUrl`, `model`, `key`.
+  2. Model giả (`fake`) chỉ đăng ký khi chạy test (`GOVERNANCE_ENABLE_FAKE_ADAPTER=1`); bỏ mọi fallback về `fake`.
+  3. Không có model Executor dùng được thì `submit_work_request` và `Delegate Task` trả `NO_EXECUTOR_ADAPTER`, không báo `COMPLETED`, không tạo evidence.
+  4. E2E qua app thật với server model giả lập loopback đi qua adapter OpenAI-compatible; thêm trường hợp chưa cấu hình model.
+- **Đầu ra:** `apps/desktop`, `apps/desktop/test/t45x-real-adapters-e2e.test.ts`
+- **Đạt khi:** Bộ lệnh chuẩn và E2E `T45X` đạt; commit, push rồi làm tiếp `T50`, `T51`, `T60` (dừng trước `T61`).
+
 
 ## Phase 5 — Split View
 

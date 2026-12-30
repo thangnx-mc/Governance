@@ -482,7 +482,7 @@ test('T40R-5: Kill Switch cancels all pending approvals AND stops all active cha
       ...process.env,
       GOVERNANCE_DATA_DIR: tempDataDir,
       GOVERNANCE_PROJECTS_ROOT: tempProjectsRoot,
-      GOVERNANCE_DEFAULT_PROVIDER: 'fake',
+      GOVERNANCE_ENABLE_FAKE_ADAPTER: '1',
       GOVERNANCE_TEST_FAKE_CHUNK_DELAY_MS: '600',
       GOVERNANCE_HEADLESS: '1',
     },
@@ -499,6 +499,12 @@ test('T40R-5: Kill Switch cancels all pending approvals AND stops all active cha
 
   const page = await app.firstWindow();
   await page.waitForSelector('[data-testid="project-branch-proj-ks"]', { timeout: 15_000 });
+  await page.evaluate(() =>
+    window.governance.updateGlobalSettings({
+      activeProviderId: 'fake',
+      roleBindings: { ORCHESTRATOR: 'antigravity-cli', EXECUTOR: 'fake' },
+    }),
+  );
   const tree = await page.evaluate(() => window.governance.getWorkspaceTree());
   if (!tree.ok) throw new Error('expected ok');
   const pid = tree.projects[0]!.projectId;

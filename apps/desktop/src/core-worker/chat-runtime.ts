@@ -1,8 +1,12 @@
 import { SecretRedactor } from '@governance/core';
 import {
+  AnthropicApiAdapter,
   createAntigravityCliAdapter,
   FakeProviderAdapter,
+  isLoopbackBaseUrl,
+  OpenAiCompatibleAdapter,
   ProviderRegistry,
+  type IProviderAdapter,
   type ProviderEvent,
 } from '@governance/providers';
 import type { ChatMessageRecord, ChatStreamPushEvent, RegisteredProviderSummary } from '../shared/ipc-schema.ts';
@@ -21,74 +25,76 @@ export class ChatRuntime {
   constructor(store: DesktopStore) {
     this.#store = store;
 
-    const chunkDelayMs = Number(process.env.GOVERNANCE_TEST_FAKE_CHUNK_DELAY_MS ?? '0');
-    this.#registry.register(
-      new FakeProviderAdapter({
-        adapterId: 'fake',
-        displayName: 'Fake Provider Adapter',
-        delayMs: Number.isFinite(chunkDelayMs) && chunkDelayMs > 0 ? chunkDelayMs : 0,
-        onTurn: async function* (ctx, prompt, _policy, signal) {
-          const writeMatch = /\[WRITE_FILE:([^:\]]+):([^\]]*)\]/.exec(prompt);
-          const alreadyWrote = ctx.history?.some((m) => m.content.includes('[UNTRUSTED_TOOL_OUTPUT tool="write_file"]'));
-          if (writeMatch && !alreadyWrote) {
-            yield {
-              type: 'TOOL_INTENT',
-              toolCallId: `tc_${Date.now()}`,
-              toolName: 'write_file',
-              arguments: { relativePath: writeMatch[1]!, content: writeMatch[2]! },
-              timestampUtc: new Date().toISOString(),
-            };
-            yield {
-              type: 'TURN_COMPLETE',
-              finishReason: 'TOOL_CALLS',
-              seq: 1,
-              timestampUtc: new Date().toISOString(),
-            };
-            return;
-          }
-          const words = [
-            `[fake] `,
-            `Response `,
-            `to: `,
-            `${prompt} `,
-            `— chunk 1 `,
-            `— chunk 2 `,
-            `— chunk 3 `,
-            `— done.`,
-          ];
-          let seq = 1;
-          for (const part of words) {
-            if (signal?.aborted) return;
-            if (chunkDelayMs > 0) {
-              await new Promise<void>((resolve) => {
-                const t = setTimeout(resolve, chunkDelayMs);
-                signal?.addEventListener(
-                  'abort',
-                  () => {
-                    clearTimeout(t);
-                    resolve();
-                  },
-                  { once: true },
-                );
-              });
+    if (process.env.GOVERNANCE_ENABLE_FAKE_ADAPTER === '1') {
+      const chunkDelayMs = Number(process.env.GOVERNANCE_TEST_FAKE_CHUNK_DELAY_MS ?? '0');
+      this.#registry.register(
+        new FakeProviderAdapter({
+          adapterId: 'fake',
+          displayName: 'Fake Provider Adapter',
+          delayMs: Number.isFinite(chunkDelayMs) && chunkDelayMs > 0 ? chunkDelayMs : 0,
+          onTurn: async function* (ctx, prompt, _policy, signal) {
+            const writeMatch = /\[WRITE_FILE:([^:\]]+):([^\]]*)\]/.exec(prompt);
+            const alreadyWrote = ctx.history?.some((m) => m.content.includes('[UNTRUSTED_TOOL_OUTPUT tool="write_file"]'));
+            if (writeMatch && !alreadyWrote) {
+              yield {
+                type: 'TOOL_INTENT',
+                toolCallId: `tc_${Date.now()}`,
+                toolName: 'write_file',
+                arguments: { relativePath: writeMatch[1]!, content: writeMatch[2]! },
+                timestampUtc: new Date().toISOString(),
+              };
+              yield {
+                type: 'TURN_COMPLETE',
+                finishReason: 'TOOL_CALLS',
+                seq: 1,
+                timestampUtc: new Date().toISOString(),
+              };
+              return;
+            }
+            const words = [
+              `[fake] `,
+              `Response `,
+              `to: `,
+              `${prompt} `,
+              `— chunk 1 `,
+              `— chunk 2 `,
+              `— chunk 3 `,
+              `— done.`,
+            ];
+            let seq = 1;
+            for (const part of words) {
               if (signal?.aborted) return;
+              if (chunkDelayMs > 0) {
+                await new Promise<void>((resolve) => {
+                  const t = setTimeout(resolve, chunkDelayMs);
+                  signal?.addEventListener(
+                    'abort',
+                    () => {
+                      clearTimeout(t);
+                      resolve();
+                    },
+                    { once: true },
+                  );
+                });
+                if (signal?.aborted) return;
+              }
+              yield {
+                type: 'TEXT_DELTA',
+                delta: part,
+                seq: seq++,
+                timestampUtc: new Date().toISOString(),
+              };
             }
             yield {
-              type: 'TEXT_DELTA',
-              delta: part,
+              type: 'TURN_COMPLETE',
+              finishReason: 'STOP',
               seq: seq++,
               timestampUtc: new Date().toISOString(),
             };
-          }
-          yield {
-            type: 'TURN_COMPLETE',
-            finishReason: 'STOP',
-            seq: seq++,
-            timestampUtc: new Date().toISOString(),
-          };
-        },
-      }),
-    );
+          },
+        }),
+      );
+    }
 
     this.#registry.register(
       createAntigravityCliAdapter({
@@ -96,6 +102,90 @@ export class ChatRuntime {
         executable: process.env.GOVERNANCE_AGY_BIN || 'agy.exe',
       }),
     );
+
+    this.refreshApiAdapters();
+  }
+
+  refreshApiAdapters(): void {
+    const settings = this.#store.getSettings();
+    const openaiCfg = settings.providerConfigs['openai-compatible'] ?? {};
+    const anthropicCfg = settings.providerConfigs.anthropic ?? {};
+
+    this.#registry.unregister('openai-compatible');
+    this.#registry.register(
+      new OpenAiCompatibleAdapter({
+        adapterId: 'openai-compatible',
+        displayName: 'OpenAI-Compatible (incl. Ollama)',
+        baseUrl: openaiCfg.baseUrl?.trim() || 'http://127.0.0.1:11434',
+        defaultModel: openaiCfg.model?.trim() || '',
+        apiKeySecretPath: this.#store.hasProviderSecret('openai-compatible')
+          ? this.#store.getProviderSecretPath('openai-compatible')
+          : undefined,
+        allowNoAuthOnLoopback: true,
+      }),
+    );
+
+    this.#registry.unregister('anthropic');
+    this.#registry.register(
+      new AnthropicApiAdapter({
+        adapterId: 'anthropic',
+        displayName: 'Anthropic API',
+        baseUrl: anthropicCfg.baseUrl?.trim() || 'https://api.anthropic.com',
+        defaultModel: anthropicCfg.model?.trim() || '',
+        apiKeySecretPath: this.#store.getProviderSecretPath('anthropic'),
+      }),
+    );
+  }
+
+  resolveExecutorAdapter(
+    requestedProviderId?: string,
+  ): { adapter: IProviderAdapter; providerId: string; modelId: string } | null {
+    this.refreshApiAdapters();
+    const settings = this.#store.getSettings();
+    const candidateId = requestedProviderId?.trim() || settings.roleBindings.EXECUTOR.trim();
+    if (!candidateId) {
+      return null;
+    }
+    const adapter = this.#registry.get(candidateId);
+    if (!adapter) {
+      return null;
+    }
+    if (!adapter.getManifest().capabilities.toolCalling) {
+      return null;
+    }
+
+    if (candidateId === 'openai-compatible') {
+      const cfg = settings.providerConfigs['openai-compatible'] ?? {};
+      const baseUrl = cfg.baseUrl?.trim() || '';
+      const model = cfg.model?.trim() || '';
+      if (!baseUrl || !model) {
+        return null;
+      }
+      if (!isLoopbackBaseUrl(baseUrl) && !this.#store.hasProviderSecret('openai-compatible')) {
+        return null;
+      }
+      return { adapter, providerId: candidateId, modelId: model };
+    }
+
+    if (candidateId === 'anthropic') {
+      const cfg = settings.providerConfigs.anthropic ?? {};
+      const baseUrl = cfg.baseUrl?.trim() || '';
+      const model = cfg.model?.trim() || '';
+      if (!baseUrl || !model || !this.#store.hasProviderSecret('anthropic')) {
+        return null;
+      }
+      return { adapter, providerId: candidateId, modelId: model };
+    }
+
+    if (candidateId === 'fake') {
+      return {
+        adapter,
+        providerId: candidateId,
+        modelId: settings.activeModelId || 'fake-model',
+      };
+    }
+
+    return null;
   }
 
   listRegisteredProviders(): RegisteredProviderSummary[] {
@@ -131,9 +221,9 @@ export class ChatRuntime {
     }
 
     const settings = this.#store.getSettings();
-    const providerId =
-      input.providerId ??
-      (process.env.GOVERNANCE_DEFAULT_PROVIDER === 'fake' ? 'fake' : settings.activeProviderId);
+    const providerId = input.providerId ?? settings.activeProviderId;
+    const configuredModel = settings.providerConfigs[providerId]?.model?.trim();
+    const modelId = configuredModel || settings.activeModelId;
 
     const adapter = this.#registry.get(providerId);
     if (!adapter) {
@@ -172,7 +262,7 @@ export class ChatRuntime {
           {
             sessionId: session.sessionId,
             workspaceId: session.projectId,
-            modelId: settings.activeModelId,
+            modelId,
             history,
           },
           sanitizedPrompt,

@@ -126,7 +126,7 @@ export class DesktopStore {
           INSERT OR IGNORE INTO app_config (key, value) VALUES ('global_default_permission_mode', 'AUTO');
           INSERT OR IGNORE INTO app_config (key, value) VALUES ('active_provider_id', 'antigravity-cli');
           INSERT OR IGNORE INTO app_config (key, value) VALUES ('active_model_id', 'agy-plan-only');
-          INSERT OR IGNORE INTO app_config (key, value) VALUES ('role_bindings_json', '{"ORCHESTRATOR":"antigravity-cli","EXECUTOR":"fake"}');
+          INSERT OR IGNORE INTO app_config (key, value) VALUES ('role_bindings_json', '{"ORCHESTRATOR":"antigravity-cli","EXECUTOR":""}');
 
           PRAGMA user_version = 2;
         `);
@@ -302,20 +302,57 @@ export class DesktopStore {
     return val === 'REVIEW' || val === 'AUTO' || val === 'TURBO' ? val : 'AUTO';
   }
 
+  getProviderSecretPath(providerId: string): string {
+    return path.join(this.dataDir, 'secrets', `${providerId}.dpapi.json`);
+  }
+
+  hasProviderSecret(providerId: string): boolean {
+    return fs.existsSync(this.getProviderSecretPath(providerId));
+  }
+
   getSettings(): SettingsSnapshot {
     const globalDefaultPermissionMode = this.getGlobalDefaultPermissionMode();
     const activeProviderId = this.#getConfigValue('active_provider_id', 'antigravity-cli');
     const activeModelId = this.#getConfigValue('active_model_id', 'agy-plan-only');
-    let roleBindings = { ORCHESTRATOR: 'antigravity-cli', EXECUTOR: 'fake' };
+    let roleBindings = { ORCHESTRATOR: 'antigravity-cli', EXECUTOR: '' };
     try {
       const parsed = JSON.parse(
         this.#getConfigValue('role_bindings_json', JSON.stringify(roleBindings)),
       ) as Partial<{ ORCHESTRATOR: string; EXECUTOR: string }>;
-      if (parsed.ORCHESTRATOR && parsed.EXECUTOR) {
-        roleBindings = { ORCHESTRATOR: parsed.ORCHESTRATOR, EXECUTOR: parsed.EXECUTOR };
+      if (typeof parsed.ORCHESTRATOR === 'string' && typeof parsed.EXECUTOR === 'string') {
+        roleBindings = {
+          ORCHESTRATOR: parsed.ORCHESTRATOR || 'antigravity-cli',
+          EXECUTOR: parsed.EXECUTOR,
+        };
       }
     } catch {
       // keep default
+    }
+
+    const defaultProviderConfigs: Record<string, { baseUrl?: string; model?: string }> = {
+      'openai-compatible': { baseUrl: 'http://127.0.0.1:11434', model: '' },
+      anthropic: { baseUrl: 'https://api.anthropic.com', model: '' },
+    };
+    const providerConfigs: Record<string, { baseUrl?: string; model?: string }> = {
+      'openai-compatible': { ...defaultProviderConfigs['openai-compatible'] },
+      anthropic: { ...defaultProviderConfigs.anthropic },
+    };
+    try {
+      const rawCfg = this.#getConfigValue('provider_configs_json', '{}');
+      const parsedCfg = JSON.parse(rawCfg) as Record<string, { baseUrl?: string; model?: string }>;
+      if (parsedCfg && typeof parsedCfg === 'object') {
+        for (const [k, v] of Object.entries(parsedCfg)) {
+          if (v && typeof v === 'object') {
+            providerConfigs[k] = {
+              ...(providerConfigs[k] ?? {}),
+              ...(typeof v.baseUrl === 'string' ? { baseUrl: v.baseUrl } : {}),
+              ...(typeof v.model === 'string' ? { model: v.model } : {}),
+            };
+          }
+        }
+      }
+    } catch {
+      // keep defaults
     }
 
     const metaRows = this.db
@@ -326,10 +363,10 @@ export class DesktopStore {
       configuredMap.set(r.provider_id, Number(r.configured) === 1);
     }
     const knownProviders = Array.from(
-      new Set(['antigravity-cli', 'openai-compatible', 'anthropic', 'fake', ...configuredMap.keys()]),
+      new Set(['antigravity-cli', 'openai-compatible', 'anthropic', ...configuredMap.keys()]),
     );
     const providerSecrets = knownProviders.map((providerId) => {
-      const secretPath = path.join(this.dataDir, 'secrets', `${providerId}.dpapi.json`);
+      const secretPath = this.getProviderSecretPath(providerId);
       const configured = Boolean(configuredMap.get(providerId)) && fs.existsSync(secretPath);
       return {
         providerId,
@@ -344,6 +381,7 @@ export class DesktopStore {
       activeProviderId,
       activeModelId,
       roleBindings,
+      providerConfigs,
       providerSecrets,
     };
   }
@@ -353,6 +391,7 @@ export class DesktopStore {
     activeProviderId?: string;
     activeModelId?: string;
     roleBindings?: { ORCHESTRATOR: string; EXECUTOR: string };
+    providerConfigs?: Record<string, { baseUrl?: string; model?: string }>;
   }): SettingsSnapshot {
     if (input.globalDefaultPermissionMode) {
       this.#setConfigValue('global_default_permission_mode', input.globalDefaultPermissionMode);
@@ -365,6 +404,18 @@ export class DesktopStore {
     }
     if (input.roleBindings) {
       this.#setConfigValue('role_bindings_json', JSON.stringify(input.roleBindings));
+    }
+    if (input.providerConfigs) {
+      const current = this.getSettings().providerConfigs;
+      const merged: Record<string, { baseUrl?: string; model?: string }> = { ...current };
+      for (const [k, v] of Object.entries(input.providerConfigs)) {
+        merged[k] = {
+          ...(merged[k] ?? {}),
+          ...(v.baseUrl !== undefined ? { baseUrl: v.baseUrl } : {}),
+          ...(v.model !== undefined ? { model: v.model } : {}),
+        };
+      }
+      this.#setConfigValue('provider_configs_json', JSON.stringify(merged));
     }
     return this.getSettings();
   }

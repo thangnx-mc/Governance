@@ -28,7 +28,7 @@ export type BrokerWorkRequestRunner = (input: {
   projectId: string;
   sessionId: string;
   request: BrokerHandlerRequest;
-}) => Promise<{ ok: boolean; status: string; summary: string; evidenceId: string; taskId: string }>;
+}) => Promise<{ ok: boolean; status: string; summary: string; evidenceId?: string; taskId: string }>;
 
 interface TrackedBrokerRequest {
   status: BrokerRequestStatus;
@@ -445,7 +445,10 @@ export class DesktopBrokerBridge {
     if (!runRes.ok) {
       return {
         ok: false,
-        error: `WORK_REQUEST_EXECUTION_${runRes.status}: ${runRes.summary}`,
+        error:
+          runRes.status === 'NO_EXECUTOR_ADAPTER'
+            ? 'NO_EXECUTOR_ADAPTER'
+            : `WORK_REQUEST_EXECUTION_${runRes.status}: ${runRes.summary}`,
         evidenceId: runRes.evidenceId,
       };
     }

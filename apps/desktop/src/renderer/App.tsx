@@ -22,6 +22,12 @@ export function App() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [executorProviderInput, setExecutorProviderInput] = useState('');
+  const [openaiBaseUrlInput, setOpenaiBaseUrlInput] = useState('http://127.0.0.1:11434');
+  const [openaiModelInput, setOpenaiModelInput] = useState('');
+  const [anthropicBaseUrlInput, setAnthropicBaseUrlInput] = useState('https://api.anthropic.com');
+  const [anthropicModelInput, setAnthropicModelInput] = useState('');
+  const [providerConfigMsg, setProviderConfigMsg] = useState<string | null>(null);
   const [secretProviderId, setSecretProviderId] = useState('openai-compatible');
   const [secretInput, setSecretInput] = useState('');
   const [secretStatusMsg, setSecretStatusMsg] = useState<string | null>(null);
@@ -59,14 +65,23 @@ export function App() {
     }
   }, [policyProjectId]);
 
+  const applySettingsSnapshot = useCallback((s: SettingsSnapshot) => {
+    setSettings(s);
+    setExecutorProviderInput(s.roleBindings.EXECUTOR ?? '');
+    setOpenaiBaseUrlInput(s.providerConfigs['openai-compatible']?.baseUrl ?? 'http://127.0.0.1:11434');
+    setOpenaiModelInput(s.providerConfigs['openai-compatible']?.model ?? '');
+    setAnthropicBaseUrlInput(s.providerConfigs.anthropic?.baseUrl ?? 'https://api.anthropic.com');
+    setAnthropicModelInput(s.providerConfigs.anthropic?.model ?? '');
+  }, []);
+
   const refreshSettings = useCallback(async () => {
     const s = await window.governance.getSettings();
     if (s.ok) {
-      setSettings(s);
+      applySettingsSnapshot(s);
     } else {
       setError(`${s.code}: ${s.message}`);
     }
-  }, []);
+  }, [applySettingsSnapshot]);
 
   const refreshGateway = useCallback(async () => {
     const [st, list] = await Promise.all([
@@ -104,7 +119,7 @@ export function App() {
           }
         }
         if (s.ok) {
-          setSettings(s);
+          applySettingsSnapshot(s);
         }
         if (gwSt.ok) {
           setKillSwitchActive(gwSt.killSwitchActive);
@@ -688,14 +703,13 @@ export function App() {
                   value={settings.activeProviderId}
                   onChange={async (e) => {
                     const res = await window.governance.updateGlobalSettings({ activeProviderId: e.target.value });
-                    if (res.ok) setSettings(res);
+                    if (res.ok) applySettingsSnapshot(res);
                   }}
                   style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
                 >
                   <option value="antigravity-cli">antigravity-cli (agy plan-only)</option>
                   <option value="openai-compatible">openai-compatible</option>
                   <option value="anthropic">anthropic</option>
-                  <option value="fake">fake</option>
                 </select>
                 <label style={{ fontSize: '13px' }}>Model:</label>
                 <input
@@ -703,10 +717,103 @@ export function App() {
                   value={settings.activeModelId}
                   onChange={async (e) => {
                     const res = await window.governance.updateGlobalSettings({ activeModelId: e.target.value });
-                    if (res.ok) setSettings(res);
+                    if (res.ok) applySettingsSnapshot(res);
                   }}
                   style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px' }}
                 />
+              </div>
+
+              <div style={{ borderTop: '1px solid #1e293b', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 600 }}>
+                  Executor &amp; API Provider Configuration
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <label style={{ fontSize: '12px' }}>Executor Adapter:</label>
+                  <select
+                    data-testid="settings-executor-select"
+                    value={executorProviderInput}
+                    onChange={(e) => setExecutorProviderInput(e.target.value)}
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
+                  >
+                    <option value="">(Not configured — fail closed)</option>
+                    <option value="openai-compatible">openai-compatible</option>
+                    <option value="anthropic">anthropic</option>
+                  </select>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <label style={{ fontSize: '12px', minWidth: '130px' }}>OpenAI Base URL:</label>
+                  <input
+                    data-testid="settings-openai-baseurl-input"
+                    value={openaiBaseUrlInput}
+                    onChange={(e) => setOpenaiBaseUrlInput(e.target.value)}
+                    placeholder="http://127.0.0.1:11434"
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px', width: '240px' }}
+                  />
+                  <label style={{ fontSize: '12px' }}>Model:</label>
+                  <input
+                    data-testid="settings-openai-model-input"
+                    value={openaiModelInput}
+                    onChange={(e) => setOpenaiModelInput(e.target.value)}
+                    placeholder="e.g. qwen2.5-coder:7b"
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px', width: '180px' }}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <label style={{ fontSize: '12px', minWidth: '130px' }}>Anthropic Base URL:</label>
+                  <input
+                    data-testid="settings-anthropic-baseurl-input"
+                    value={anthropicBaseUrlInput}
+                    onChange={(e) => setAnthropicBaseUrlInput(e.target.value)}
+                    placeholder="https://api.anthropic.com"
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px', width: '240px' }}
+                  />
+                  <label style={{ fontSize: '12px' }}>Model:</label>
+                  <input
+                    data-testid="settings-anthropic-model-input"
+                    value={anthropicModelInput}
+                    onChange={(e) => setAnthropicModelInput(e.target.value)}
+                    placeholder="e.g. claude-sonnet-4-20250514"
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px 8px', width: '180px' }}
+                  />
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    data-testid="save-provider-config-btn"
+                    onClick={async () => {
+                      const res = await window.governance.updateGlobalSettings({
+                        roleBindings: {
+                          ORCHESTRATOR: settings.roleBindings.ORCHESTRATOR,
+                          EXECUTOR: executorProviderInput,
+                        },
+                        providerConfigs: {
+                          'openai-compatible': {
+                            baseUrl: openaiBaseUrlInput.trim() || undefined,
+                            model: openaiModelInput.trim(),
+                          },
+                          anthropic: {
+                            baseUrl: anthropicBaseUrlInput.trim() || undefined,
+                            model: anthropicModelInput.trim(),
+                          },
+                        },
+                      });
+                      if (res.ok) {
+                        applySettingsSnapshot(res);
+                        setProviderConfigMsg('Provider settings saved');
+                      } else {
+                        setError(`${res.code}: ${res.message}`);
+                      }
+                    }}
+                    style={{ background: '#2563eb', color: '#fff', border: 'none', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer' }}
+                  >
+                    Save Provider Settings
+                  </button>
+                  {providerConfigMsg ? (
+                    <span data-testid="provider-config-msg" style={{ fontSize: '12px', color: '#4ade80' }}>
+                      {providerConfigMsg}
+                    </span>
+                  ) : null}
+                </div>
               </div>
 
               <div style={{ borderTop: '1px solid #1e293b', paddingTop: '10px' }}>
