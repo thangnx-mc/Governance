@@ -347,9 +347,17 @@ export class DesktopStore {
     return val === 'REVIEW' || val === 'AUTO' || val === 'TURBO' ? val : 'AUTO';
   }
 
-  getConnectionConfig(): { publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL'; customPublicBaseUrl: string | null } {
-    const rawMode = this.#getConfigValue('connection_public_url_mode', 'QUICK_TUNNEL');
-    const publicUrlMode = rawMode === 'CUSTOM_PUBLIC_URL' ? 'CUSTOM_PUBLIC_URL' : 'QUICK_TUNNEL';
+  getConnectionConfig(): {
+    publicUrlMode: 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+    customPublicBaseUrl: string | null;
+  } {
+    const rawMode = this.#getConfigValue('connection_public_url_mode', 'TAILSCALE_FUNNEL');
+    const publicUrlMode =
+      rawMode === 'CUSTOM_PUBLIC_URL'
+        ? 'CUSTOM_PUBLIC_URL'
+        : rawMode === 'QUICK_TUNNEL'
+          ? 'QUICK_TUNNEL'
+          : 'TAILSCALE_FUNNEL';
     const rawUrl = this.#getConfigValue('connection_custom_public_base_url', '').trim();
     return {
       publicUrlMode,
@@ -358,7 +366,7 @@ export class DesktopStore {
   }
 
   setConnectionConfig(cfg: {
-    publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+    publicUrlMode: 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
     customPublicBaseUrl: string | null;
   }): void {
     this.#setConfigValue('connection_public_url_mode', cfg.publicUrlMode);

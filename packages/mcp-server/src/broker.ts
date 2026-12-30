@@ -351,6 +351,7 @@ export class ModeABroker {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            Connection: 'close',
             'X-Gov-Timestamp': String(ts),
             'X-Gov-Nonce': nonce,
             'X-Gov-Signature': sig,
@@ -595,6 +596,7 @@ export class ModeABroker {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
+              Connection: 'close',
               'X-Gov-Timestamp': String(ts),
               'X-Gov-Nonce': nonce,
               'X-Gov-Signature': sig,

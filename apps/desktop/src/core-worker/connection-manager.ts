@@ -8,14 +8,16 @@ import { createOAuthPairingCode } from '@governance/owner-cli';
 import type { ConnectionStatusSnapshot, PairingCodeSnapshot } from '../shared/ipc-schema.ts';
 
 type RunningMcpHttpServer = Awaited<ReturnType<typeof createGovernanceHttpMcpServer>>;
+export type PublicUrlMode = 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
 
 const DEFAULT_REDIRECT_URIS = ['https://chatgpt.com/connector_platform_oauth_redirect'] as const;
-const DEFAULT_DNS_INITIAL_DELAY_MS = 30_000;
+const DEFAULT_CLOUDFLARE_DNS_INITIAL_DELAY_MS = 30_000;
+const DEFAULT_TAILSCALE_DNS_INITIAL_DELAY_MS = 2_000;
 const DEFAULT_DNS_POLL_INTERVAL_MS = 5_000;
 const MAX_DNS_POLL_ATTEMPTS = 30;
 
 export interface ConnectionPersistedConfig {
-  readonly publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+  readonly publicUrlMode: PublicUrlMode;
   readonly customPublicBaseUrl: string | null;
 }
 
@@ -57,7 +59,9 @@ function normalizeCustomPublicBaseUrl(rawUrl: string | undefined): string {
     throw new Error('INVALID_PUBLIC_BASE_URL: Địa chỉ công khai riêng không được chứa thông tin đăng nhập.');
   }
   if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
-    throw new Error('INVALID_PUBLIC_BASE_URL: Chỉ nhập origin HTTPS (ví dụ https://mcp.example.com), không kèm đường dẫn hoặc tham số.');
+    throw new Error(
+      'INVALID_PUBLIC_BASE_URL: Chỉ nhập origin HTTPS (ví dụ https://mcp.example.com), không kèm đường dẫn hoặc tham số.',
+    );
   }
   return parsed.origin;
 }
@@ -92,6 +96,57 @@ function resolveCloudflaredExecutable(): string | null {
   }
 }
 
+function resolveTailscaleExecutable(): string | null {
+  const override = process.env.GOVERNANCE_TAILSCALE_BIN;
+  if (override && override.trim().length > 0) {
+    const resolved = path.resolve(override.trim());
+    if (fs.existsSync(resolved)) {
+      return resolved;
+    }
+    return null;
+  }
+  const programFilesExe = path.join(
+    process.env.ProgramFiles || 'C:\\Program Files',
+    'Tailscale',
+    'tailscale.exe',
+  );
+  if (fs.existsSync(programFilesExe)) {
+    return programFilesExe;
+  }
+  try {
+    return (
+      resolveExecutableFromPathExcludingDirs('tailscale.exe', [process.cwd()]) ??
+      resolveExecutableFromPathExcludingDirs('tailscale', [process.cwd()])
+    );
+  } catch {
+    return null;
+  }
+}
+
+function classifyTailscaleFailure(rawOutput: string): string {
+  const lower = rawOutput.toLowerCase();
+  if (
+    lower.includes('logged out') ||
+    lower.includes('needslogin') ||
+    lower.includes('not logged in') ||
+    lower.includes('tailscale up')
+  ) {
+    return 'Tailscale chưa đăng nhập. Hãy mở ứng dụng Tailscale trên Windows và đăng nhập tài khoản trước khi bật Funnel.';
+  }
+  if (
+    lower.includes('funnel is not enabled') ||
+    lower.includes('funnel not available') ||
+    lower.includes('enable funnel') ||
+    lower.includes('magicdns') ||
+    lower.includes('https certificates') ||
+    lower.includes('access denied') ||
+    lower.includes('acl')
+  ) {
+    return 'Tailnet chưa bật MagicDNS, HTTPS hoặc quyền Funnel. Hãy vào trang quản trị Tailscale (Admin Console) để bật MagicDNS, HTTPS Certificates và thêm thuộc tính "funnel" trong ACL.';
+  }
+  return 'Không thể khởi chạy Tailscale Funnel. Hãy kiểm tra Tailscale đang chạy, đã đăng nhập và đã bật Funnel trên Tailnet.';
+}
+
 function killProcessTreeBounded(pid: number): void {
   if (!Number.isInteger(pid) || pid <= 0) return;
   try {
@@ -107,8 +162,8 @@ function killProcessTreeBounded(pid: number): void {
 }
 
 /**
- * Manages the Local MCP HTTP Server and Owner-managed Tunnel / Custom Public URL
- * from inside core-worker so the Owner never needs PowerShell for daily use.
+ * Manages the Local MCP HTTP Server and Owner-managed Tunnel (Tailscale Funnel primary,
+ * Cloudflare Quick Tunnel backup, or Custom Public URL) from inside core-worker.
  */
 export class ConnectionManager {
   readonly mcpDataDir: string;
@@ -117,13 +172,15 @@ export class ConnectionManager {
   #mcpServer: RunningMcpHttpServer | null = null;
   #mcpPort: number | null = null;
   #tunnelProc: ChildProcess | null = null;
+  #activeTunnelKind: 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL' | null = null;
   #tunnelUrl: string | null = null;
   #tunnelDnsState: 'IDLE' | 'WAITING_DNS' | 'READY' | 'FAILED' = 'IDLE';
   #tunnelDnsLastCheckedAtUtc: string | null = null;
   #tunnelError: string | null = null;
+  #tunnelGuidance: string | null = null;
   #dnsProbeTimer: NodeJS.Timeout | null = null;
   #dnsProbeGen = 0;
-  #publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL' = 'QUICK_TUNNEL';
+  #publicUrlMode: PublicUrlMode = 'TAILSCALE_FUNNEL';
   #customPublicBaseUrl: string | null = null;
 
   constructor(options?: string | ConnectionManagerOptions) {
@@ -148,15 +205,16 @@ export class ConnectionManager {
     }
   }
 
-  #scheduleDnsProbe(detectedUrl: string): void {
+  #scheduleDnsProbe(detectedUrl: string, kind: 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL'): void {
     this.#cancelDnsProbe();
     const gen = this.#dnsProbeGen;
     const probeOrigin = (process.env.GOVERNANCE_TUNNEL_PROBE_BASE_URL || detectedUrl).replace(/\/+$/, '');
     const probeUrl = `${probeOrigin}/.well-known/oauth-authorization-server`;
-    const initialDelayMs = resolveEnvDurationMs(
-      'GOVERNANCE_TUNNEL_DNS_INITIAL_DELAY_MS',
-      DEFAULT_DNS_INITIAL_DELAY_MS,
-    );
+    const defaultInitialDelay =
+      kind === 'QUICK_TUNNEL'
+        ? DEFAULT_CLOUDFLARE_DNS_INITIAL_DELAY_MS
+        : DEFAULT_TAILSCALE_DNS_INITIAL_DELAY_MS;
+    const initialDelayMs = resolveEnvDurationMs('GOVERNANCE_TUNNEL_DNS_INITIAL_DELAY_MS', defaultInitialDelay);
     const pollIntervalMs = resolveEnvDurationMs(
       'GOVERNANCE_TUNNEL_DNS_POLL_INTERVAL_MS',
       DEFAULT_DNS_POLL_INTERVAL_MS,
@@ -186,7 +244,13 @@ export class ConnectionManager {
       if (attempt >= MAX_DNS_POLL_ATTEMPTS) {
         this.#tunnelDnsState = 'FAILED';
         this.#tunnelError =
-          'Quick Tunnel đã bật nhưng DNS công khai chưa sẵn sàng sau nhiều lần kiểm tra. Hãy thử tắt/bật lại hoặc dùng Địa chỉ công khai riêng.';
+          kind === 'TAILSCALE_FUNNEL'
+            ? 'Tailscale Funnel đã bật nhưng URL công khai chưa phản hồi HTTP 200 sau nhiều lần kiểm tra.'
+            : 'Quick Tunnel đã bật nhưng DNS công khai chưa sẵn sàng sau nhiều lần kiểm tra.';
+        this.#tunnelGuidance =
+          kind === 'TAILSCALE_FUNNEL'
+            ? 'Kiểm tra lại kết nối Internet và cấu hình Tailnet Funnel (MagicDNS + HTTPS), hoặc chuyển sang Cloudflare Quick Tunnel dự phòng.'
+            : 'Hãy thử tắt/bật lại Quick Tunnel, hoặc chuyển sang Tailscale Funnel / Địa chỉ công khai riêng.';
         return;
       }
 
@@ -196,7 +260,7 @@ export class ConnectionManager {
       this.#dnsProbeTimer.unref?.();
     };
 
-    // Wait initialDelayMs (default 30s) before the first DNS lookup to avoid Windows negative NXDOMAIN caching.
+    // For Cloudflare Quick Tunnel, wait 30s before first DNS lookup to avoid Windows NXDOMAIN negative caching.
     this.#dnsProbeTimer = setTimeout(() => {
       void runAttempt(1);
     }, initialDelayMs);
@@ -233,12 +297,14 @@ export class ConnectionManager {
       mcpEndpointUrl,
       publicUrlMode: this.#publicUrlMode,
       customPublicBaseUrl: this.#customPublicBaseUrl,
+      activeTunnelKind: tunnelRunning ? this.#activeTunnelKind : null,
       tunnelRunning,
       tunnelUrl: this.#tunnelUrl,
       tunnelDnsState: this.#tunnelDnsState,
       tunnelReady,
       tunnelDnsLastCheckedAtUtc: this.#tunnelDnsLastCheckedAtUtc,
       tunnelError: this.#tunnelError,
+      tunnelGuidance: this.#tunnelGuidance,
       mcpDataDir: this.mcpDataDir,
       clients: this.#mcpServer ? this.#mcpServer.oauth.listRegisteredClients() : [],
     };
@@ -269,7 +335,7 @@ export class ConnectionManager {
   }
 
   async setPublicUrlConfig(input: {
-    mode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+    mode: PublicUrlMode;
     customPublicBaseUrl?: string;
   }): Promise<ConnectionStatusSnapshot> {
     let nextCustomUrl = this.#customPublicBaseUrl;
@@ -277,6 +343,7 @@ export class ConnectionManager {
       nextCustomUrl = normalizeCustomPublicBaseUrl(input.customPublicBaseUrl);
     }
 
+    const modeChanged = this.#publicUrlMode !== input.mode;
     this.#publicUrlMode = input.mode;
     this.#customPublicBaseUrl = nextCustomUrl;
     this.#setConfig?.({
@@ -284,14 +351,16 @@ export class ConnectionManager {
       customPublicBaseUrl: this.#customPublicBaseUrl,
     });
 
-    if (input.mode === 'CUSTOM_PUBLIC_URL') {
+    if (input.mode === 'CUSTOM_PUBLIC_URL' || modeChanged) {
       this.#cancelDnsProbe();
       this.#tunnelDnsState = 'IDLE';
       this.#tunnelDnsLastCheckedAtUtc = null;
       this.#tunnelError = null;
+      this.#tunnelGuidance = null;
       if (this.#tunnelProc && this.#tunnelProc.pid) {
         const pid = this.#tunnelProc.pid;
         this.#tunnelProc = null;
+        this.#activeTunnelKind = null;
         this.#tunnelUrl = null;
         killProcessTreeBounded(pid);
       }
@@ -307,23 +376,33 @@ export class ConnectionManager {
   }
 
   async startTunnel(): Promise<ConnectionStatusSnapshot> {
-    if (this.#publicUrlMode !== 'QUICK_TUNNEL') {
-      this.#publicUrlMode = 'QUICK_TUNNEL';
+    const kind: 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL' =
+      this.#publicUrlMode === 'QUICK_TUNNEL' ? 'QUICK_TUNNEL' : 'TAILSCALE_FUNNEL';
+    if (this.#publicUrlMode === 'CUSTOM_PUBLIC_URL') {
+      this.#publicUrlMode = 'TAILSCALE_FUNNEL';
       this.#setConfig?.({
-        publicUrlMode: 'QUICK_TUNNEL',
+        publicUrlMode: 'TAILSCALE_FUNNEL',
         customPublicBaseUrl: this.#customPublicBaseUrl,
       });
     }
+
     if (this.#tunnelProc && this.#tunnelProc.exitCode === null && !this.#tunnelProc.killed) {
       return this.getStatus();
     }
 
-    const exe = resolveCloudflaredExecutable();
+    const exe = kind === 'TAILSCALE_FUNNEL' ? resolveTailscaleExecutable() : resolveCloudflaredExecutable();
     if (!exe) {
       this.#tunnelDnsState = 'FAILED';
-      this.#tunnelError =
-        'Không tìm thấy cloudflared.exe. Hãy cài tại %LOCALAPPDATA%\\Governance\\v2\\tools\\cloudflared\\cloudflared.exe hoặc trong PATH.';
-      throw new Error(`CLOUDFLARED_NOT_FOUND: ${this.#tunnelError}`);
+      if (kind === 'TAILSCALE_FUNNEL') {
+        this.#tunnelError = 'Không tìm thấy tailscale.exe.';
+        this.#tunnelGuidance =
+          'Chưa cài Tailscale. Hãy cài Tailscale cho Windows (https://tailscale.com/download/windows), đăng nhập và bật Funnel trên Tailnet, hoặc chuyển sang Cloudflare Quick Tunnel dự phòng.';
+        throw new Error(`TAILSCALE_NOT_FOUND: ${this.#tunnelGuidance}`);
+      }
+      this.#tunnelError = 'Không tìm thấy cloudflared.exe.';
+      this.#tunnelGuidance =
+        'Hãy cài cloudflared tại %LOCALAPPDATA%\\Governance\\v2\\tools\\cloudflared\\cloudflared.exe hoặc trong PATH.';
+      throw new Error(`CLOUDFLARED_NOT_FOUND: ${this.#tunnelGuidance}`);
     }
 
     if (!this.#mcpServer) {
@@ -333,16 +412,20 @@ export class ConnectionManager {
 
     this.#cancelDnsProbe();
     this.#tunnelError = null;
+    this.#tunnelGuidance = null;
     this.#tunnelUrl = null;
     this.#tunnelDnsState = 'IDLE';
     this.#tunnelDnsLastCheckedAtUtc = null;
+    this.#activeTunnelKind = kind;
 
     const ext = path.extname(exe).toLowerCase();
     const isScript = ext === '.mjs' || ext === '.js';
     const spawnExe = isScript ? process.execPath : exe;
-    const spawnArgs = isScript
-      ? [exe, 'tunnel', '--protocol', 'http2', '--url', `http://127.0.0.1:${targetPort}`]
-      : ['tunnel', '--protocol', 'http2', '--url', `http://127.0.0.1:${targetPort}`];
+    const rawArgs =
+      kind === 'TAILSCALE_FUNNEL'
+        ? ['funnel', String(targetPort)]
+        : ['tunnel', '--protocol', 'http2', '--url', `http://127.0.0.1:${targetPort}`];
+    const spawnArgs = isScript ? [exe, ...rawArgs] : rawArgs;
 
     const proc = spawn(spawnExe, spawnArgs, {
       windowsHide: true,
@@ -354,19 +437,36 @@ export class ConnectionManager {
     });
     this.#tunnelProc = proc;
 
+    const urlPattern =
+      kind === 'TAILSCALE_FUNNEL'
+        ? /https:\/\/[a-z0-9.-]+\.ts\.net(?::\d+)?/i
+        : /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+
     const detectedUrl = await new Promise<string>((resolve, reject) => {
       let settled = false;
+      let outputBuffer = '';
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         this.#tunnelDnsState = 'FAILED';
-        this.#tunnelError = 'Hết thời gian chờ Cloudflare Tunnel cấp URL (15s).';
+        this.#tunnelError =
+          kind === 'TAILSCALE_FUNNEL'
+            ? 'Hết thời gian chờ Tailscale Funnel cấp URL .ts.net (15s).'
+            : 'Hết thời gian chờ Cloudflare Tunnel cấp URL (15s).';
+        if (kind === 'TAILSCALE_FUNNEL') {
+          this.#tunnelGuidance = classifyTailscaleFailure(outputBuffer);
+        }
+        if (proc.pid) killProcessTreeBounded(proc.pid);
         reject(new Error('TUNNEL_START_TIMEOUT'));
       }, 15_000);
 
       const handleChunk = (chunk: Buffer) => {
         const text = chunk.toString('utf8');
-        const match = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i.exec(text);
+        outputBuffer += text;
+        if (outputBuffer.length > 4096) {
+          outputBuffer = outputBuffer.slice(-4096);
+        }
+        const match = urlPattern.exec(text);
         if (match && !settled) {
           settled = true;
           clearTimeout(timer);
@@ -382,12 +482,16 @@ export class ConnectionManager {
         clearTimeout(timer);
         this.#tunnelDnsState = 'FAILED';
         this.#tunnelError = err.message;
+        if (kind === 'TAILSCALE_FUNNEL') {
+          this.#tunnelGuidance = classifyTailscaleFailure(err.message);
+        }
         reject(err);
       });
       proc.once('exit', (code) => {
         if (this.#tunnelProc === proc) {
           this.#cancelDnsProbe();
           this.#tunnelProc = null;
+          this.#activeTunnelKind = null;
           this.#tunnelUrl = null;
           this.#tunnelDnsState = 'IDLE';
         }
@@ -395,8 +499,14 @@ export class ConnectionManager {
           settled = true;
           clearTimeout(timer);
           this.#tunnelDnsState = 'FAILED';
-          this.#tunnelError = `cloudflared thoát sớm với mã ${String(code)}.`;
-          reject(new Error(`CLOUDFLARED_EXITED_${String(code)}`));
+          this.#tunnelError =
+            kind === 'TAILSCALE_FUNNEL'
+              ? `tailscale funnel thoát sớm với mã ${String(code)}.`
+              : `cloudflared thoát sớm với mã ${String(code)}.`;
+          if (kind === 'TAILSCALE_FUNNEL') {
+            this.#tunnelGuidance = classifyTailscaleFailure(outputBuffer);
+          }
+          reject(new Error(`TUNNEL_EXITED_${String(code)}`));
         }
       });
     });
@@ -408,7 +518,7 @@ export class ConnectionManager {
       await this.stopMcp();
       await this.startMcp(currentPort);
     }
-    this.#scheduleDnsProbe(detectedUrl);
+    this.#scheduleDnsProbe(detectedUrl, kind);
     return this.getStatus();
   }
 
@@ -416,9 +526,12 @@ export class ConnectionManager {
     this.#cancelDnsProbe();
     const proc = this.#tunnelProc;
     this.#tunnelProc = null;
+    this.#activeTunnelKind = null;
     this.#tunnelUrl = null;
     this.#tunnelDnsState = 'IDLE';
     this.#tunnelDnsLastCheckedAtUtc = null;
+    this.#tunnelError = null;
+    this.#tunnelGuidance = null;
     if (proc && proc.pid) {
       killProcessTreeBounded(proc.pid);
     }
@@ -450,6 +563,7 @@ export class ConnectionManager {
     this.#cancelDnsProbe();
     const proc = this.#tunnelProc;
     this.#tunnelProc = null;
+    this.#activeTunnelKind = null;
     this.#tunnelUrl = null;
     this.#tunnelDnsState = 'IDLE';
     if (proc && proc.pid) {

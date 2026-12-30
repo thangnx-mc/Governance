@@ -238,9 +238,10 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   await page.click('[data-testid="confirm-mcp-scope-btn"]');
   await page.waitForSelector('[data-testid="revoke-mcp-btn-daily-proj"]', { timeout: 10_000 });
 
-  // 2. Connections tab: verify 4-step locking -> Start MCP + Start Tunnel -> Register OAuth Client (pending section) -> capture 03-connection.png BEFORE pairing code -> Create Pairing Code -> Revoke Client -> Stop
+  // 2. Connections tab: verify 4-step locking -> select Cloudflare Quick Tunnel backup -> Start MCP + Start Tunnel -> Register OAuth Client (pending section) -> capture 03-connection.png BEFORE pairing code -> Create Pairing Code -> Revoke Client -> Stop
   await page.click('[data-testid="nav-connections"]');
   await page.waitForSelector('[data-testid="connections-panel"]', { timeout: 10_000 });
+  await page.click('[data-testid="connection-mode-quick"]');
   assert.equal(await page.locator('[data-testid="toggle-tunnel-btn"]').isDisabled(), true);
   assert.equal(await page.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), true);
   assert.equal(await page.locator('[data-testid="create-pairing-code-btn"]').isDisabled(), true);
@@ -526,4 +527,186 @@ test('T52S: Custom public URL validation/persistence and hiding underscore-prefi
     assert.equal(persisted.customPublicBaseUrl, 'https://demo-owner.tailnet.ts.net');
     assert.equal(persisted.mcpEndpointUrl, 'https://demo-owner.tailnet.ts.net/mcp');
   }
+});
+
+test('T52S-Tailscale: Primary Tailscale Funnel foreground lifecycle, Vietnamese guidance, OAuth 200 readiness, and Kill Switch termination', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t52s-ts-'));
+  const appDataDir = path.join(tempRoot, 'app-data');
+  const mcpDataDir = path.join(tempRoot, 'mcp-data');
+  const bridgeDir = path.join(tempRoot, 'bridge');
+  const projectsRoot = path.join(tempRoot, 'projects');
+  const projDir = path.join(projectsRoot, 'ts-proj');
+  fs.mkdirSync(projDir, { recursive: true });
+  initGitRepo(projDir);
+
+  let probeStatus = 503;
+  const probeServer = http.createServer((req, res) => {
+    if (req.url === '/.well-known/oauth-authorization-server') {
+      res.writeHead(probeStatus, { 'Content-Type': 'application/json' });
+      res.end(probeStatus === 200 ? JSON.stringify({ issuer: 'https://owner-pc.tailnet.ts.net' }) : '{}');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => probeServer.listen(0, '127.0.0.1', () => resolve()));
+  const probeAddr = probeServer.address();
+  if (!probeAddr || typeof probeAddr === 'string') throw new Error('Failed to bind probe server');
+  const probeBaseUrl = `http://127.0.0.1:${probeAddr.port}`;
+
+  const spawnRecordPath = path.join(tempRoot, 'tailscale-spawn.json');
+  const fakeTailscaleOk = path.join(tempRoot, 'fake-tailscale-ok.mjs');
+  fs.writeFileSync(
+    fakeTailscaleOk,
+    `import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(spawnRecordPath)}, JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }));
+console.log('Available on the internet:\\nhttps://owner-pc.tailnet.ts.net/\\n|-- proxy http://127.0.0.1:' + (process.argv[3] || '3871'));
+setInterval(() => {}, 1000);
+`,
+    'utf8',
+  );
+
+  const fakeTailscaleLoggedOut = path.join(tempRoot, 'fake-tailscale-loggedout.mjs');
+  fs.writeFileSync(
+    fakeTailscaleLoggedOut,
+    `console.error('Logged out. Run tailscale up to log in.'); process.exit(1);\n`,
+    'utf8',
+  );
+
+  const appMain = path.resolve('apps/desktop/dist/main/index.js');
+
+  // 1. Verify Vietnamese guidance when tailscale is logged out
+  const appErr = await electron.launch({
+    executablePath: electronExecutable,
+    args: [appMain],
+    env: {
+      ...process.env,
+      GOVERNANCE_DATA_DIR: path.join(tempRoot, 'app-data-err'),
+      GOVERNANCE_MCP_DATA_DIR: path.join(tempRoot, 'mcp-data-err'),
+      GOVERNANCE_BRIDGE_DIR: path.join(tempRoot, 'bridge-err'),
+      GOVERNANCE_PROJECTS_ROOT: projectsRoot,
+      GOVERNANCE_TAILSCALE_BIN: fakeTailscaleLoggedOut,
+      GOVERNANCE_HEADLESS: '1',
+    },
+  });
+  t.after(async () => {
+    await Promise.race([appErr.close().catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
+    try {
+      appErr.process()?.kill();
+    } catch {
+      // ignore
+    }
+  });
+
+  const pageErr = await appErr.firstWindow();
+  await pageErr.waitForSelector('[data-testid="nav-connections"]', { timeout: 15_000 });
+  await pageErr.click('[data-testid="nav-connections"]');
+  await pageErr.waitForSelector('[data-testid="connections-panel"]', { timeout: 10_000 });
+  const startMcpErr = await pageErr.evaluate(() => window.governance.connectionStartMcp({ port: 0 }));
+  assert.equal(startMcpErr.ok, true);
+  await pageErr.click('[data-testid="refresh-connection-btn"]');
+  await pageErr.waitForFunction(
+    () => !(document.querySelector('[data-testid="toggle-tunnel-btn"]') as HTMLButtonElement | null)?.disabled,
+    undefined,
+    { timeout: 10_000 },
+  );
+  await pageErr.click('[data-testid="toggle-tunnel-btn"]');
+  await pageErr.waitForSelector('[data-testid="tunnel-guidance"]', { timeout: 10_000 });
+  const guidanceText = (await pageErr.textContent('[data-testid="tunnel-guidance"]')) ?? '';
+  assert.ok(guidanceText.includes('Tailscale chưa đăng nhập'));
+  await appErr.close();
+
+  // 2. Verify foreground tailscale funnel <port> (no --bg), OAuth 200 readiness gate, and Kill Switch termination
+  const appOk = await electron.launch({
+    executablePath: electronExecutable,
+    args: [appMain],
+    env: {
+      ...process.env,
+      GOVERNANCE_DATA_DIR: appDataDir,
+      GOVERNANCE_MCP_DATA_DIR: mcpDataDir,
+      GOVERNANCE_BRIDGE_DIR: bridgeDir,
+      GOVERNANCE_PROJECTS_ROOT: projectsRoot,
+      GOVERNANCE_TAILSCALE_BIN: fakeTailscaleOk,
+      GOVERNANCE_TUNNEL_PROBE_BASE_URL: probeBaseUrl,
+      GOVERNANCE_TUNNEL_DNS_INITIAL_DELAY_MS: '200',
+      GOVERNANCE_TUNNEL_DNS_POLL_INTERVAL_MS: '150',
+      GOVERNANCE_HEADLESS: '1',
+    },
+  });
+  t.after(async () => {
+    await Promise.race([appOk.close().catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
+    try {
+      appOk.process()?.kill();
+    } catch {
+      // ignore
+    }
+    await new Promise<void>((resolve) => {
+      probeServer.closeAllConnections?.();
+      probeServer.close(() => resolve());
+    }).catch(() => {});
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  });
+
+  const pageOk = await appOk.firstWindow();
+  await pageOk.waitForSelector('[data-testid="nav-connections"]', { timeout: 15_000 });
+  await pageOk.click('[data-testid="nav-connections"]');
+  await pageOk.waitForSelector('[data-testid="connections-panel"]', { timeout: 10_000 });
+  const startMcpOk = await pageOk.evaluate(() => window.governance.connectionStartMcp({ port: 0 }));
+  assert.equal(startMcpOk.ok, true);
+  await pageOk.click('[data-testid="refresh-connection-btn"]');
+  await pageOk.waitForFunction(
+    () => !(document.querySelector('[data-testid="toggle-tunnel-btn"]') as HTMLButtonElement | null)?.disabled,
+    undefined,
+    { timeout: 10_000 },
+  );
+
+  await pageOk.click('[data-testid="toggle-tunnel-btn"]');
+  await pageOk.waitForFunction(
+    () => (document.querySelector('[data-testid="tunnel-dns-status"]')?.textContent ?? '').includes('Đang chờ DNS'),
+    undefined,
+    { timeout: 10_000 },
+  );
+  assert.equal(await pageOk.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), true);
+
+  const spawnMeta = JSON.parse(fs.readFileSync(spawnRecordPath, 'utf8')) as { pid: number; args: string[] };
+  assert.equal(spawnMeta.args[0], 'funnel');
+  assert.ok(/^\d+$/.test(spawnMeta.args[1] ?? ''));
+  assert.equal(spawnMeta.args.includes('--bg'), false);
+
+  probeStatus = 200;
+  await pageOk.waitForFunction(
+    () => (document.querySelector('[data-testid="tunnel-dns-status"]')?.textContent ?? '').includes('Sẵn sàng'),
+    undefined,
+    { timeout: 10_000 },
+  );
+  assert.equal(await pageOk.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), false);
+  const readyStatus = await pageOk.evaluate(() => window.governance.connectionGetStatus());
+  assert.equal(readyStatus.ok, true);
+  if (readyStatus.ok) {
+    assert.equal(readyStatus.activeTunnelKind, 'TAILSCALE_FUNNEL');
+    assert.equal(readyStatus.mcpEndpointUrl, 'https://owner-pc.tailnet.ts.net/mcp');
+  }
+
+  // Kill Switch must immediately stop the foreground tailscale funnel process
+  await pageOk.click('[data-testid="kill-switch-btn"]');
+  await pageOk.waitForFunction(
+    () => (document.querySelector('[data-testid="toggle-tunnel-btn"]')?.textContent ?? '').includes('Bật Tailscale Funnel'),
+    undefined,
+    { timeout: 10_000 },
+  );
+  let alive = true;
+  for (let i = 0; i < 20; i++) {
+    try {
+      process.kill(spawnMeta.pid, 0);
+      await new Promise((r) => setTimeout(r, 100));
+    } catch {
+      alive = false;
+      break;
+    }
+  }
+  assert.equal(alive, false);
 });

@@ -1043,7 +1043,12 @@ export function App() {
                 const res = killSwitchActive
                   ? await window.governance.gatewayResetKillSwitch()
                   : await window.governance.gatewayActivateKillSwitch({ reason: 'UI_OWNER_CLICK' });
-                if (res.ok) setKillSwitchActive(res.killSwitchActive);
+                if (res.ok) {
+                  setKillSwitchActive(res.killSwitchActive);
+                  if (res.killSwitchActive) {
+                    void refreshConnection();
+                  }
+                }
               }}
               style={{
                 fontSize: '12px',
@@ -2215,7 +2220,34 @@ export function App() {
               </div>
 
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-                <span style={{ fontSize: '12px', color: '#94a3b8' }}>Chế độ địa chỉ công khai:</span>
+                <span style={{ fontSize: '12px', color: '#94a3b8' }}>Loại tunnel / địa chỉ:</span>
+                <button
+                  type="button"
+                  data-testid="connection-mode-tailscale"
+                  disabled={connectionBusy}
+                  onClick={async () => {
+                    setCustomPublicUrlError(null);
+                    setConnectionBusy(true);
+                    try {
+                      const res = await window.governance.connectionSetPublicUrl({ mode: 'TAILSCALE_FUNNEL' });
+                      if (res.ok) setConnectionStatus(res);
+                      else setCustomPublicUrlError(`${res.code}: ${res.message}`);
+                    } finally {
+                      setConnectionBusy(false);
+                    }
+                  }}
+                  style={{
+                    fontSize: '12px',
+                    padding: '5px 10px',
+                    borderRadius: '4px',
+                    border: '1px solid #334155',
+                    background: (connectionStatus?.publicUrlMode ?? 'TAILSCALE_FUNNEL') === 'TAILSCALE_FUNNEL' ? '#2563eb' : '#1e293b',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Tailscale Funnel (Chính)
+                </button>
                 <button
                   type="button"
                   data-testid="connection-mode-quick"
@@ -2236,12 +2268,12 @@ export function App() {
                     padding: '5px 10px',
                     borderRadius: '4px',
                     border: '1px solid #334155',
-                    background: (connectionStatus?.publicUrlMode ?? 'QUICK_TUNNEL') === 'QUICK_TUNNEL' ? '#2563eb' : '#1e293b',
+                    background: connectionStatus?.publicUrlMode === 'QUICK_TUNNEL' ? '#2563eb' : '#1e293b',
                     color: '#fff',
                     cursor: 'pointer',
                   }}
                 >
-                  Cloudflare Quick Tunnel
+                  Cloudflare Quick Tunnel (Dự phòng)
                 </button>
                 <button
                   type="button"
@@ -2362,7 +2394,11 @@ export function App() {
                 ) : (
                   <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', opacity: connectionStatus?.mcpRunning ? 1 : 0.55 }}>
                     <div style={{ fontSize: '12px' }}>
-                      <strong>Bước 2. Bật Cloudflare Tunnel:</strong>{' '}
+                      <strong>
+                        {(connectionStatus?.publicUrlMode ?? 'TAILSCALE_FUNNEL') === 'TAILSCALE_FUNNEL'
+                          ? 'Bước 2. Bật Tailscale Funnel:'
+                          : 'Bước 2. Bật Cloudflare Tunnel:'}
+                      </strong>{' '}
                       <span>{connectionStatus?.tunnelRunning ? `Đang chạy (${connectionStatus.tunnelUrl})` : 'Cần bật Bước 1 trước'}</span>
                       {connectionStatus?.tunnelRunning ? (
                         <div
@@ -2380,12 +2416,29 @@ export function App() {
                           {connectionStatus.tunnelDnsState === 'READY'
                             ? 'Sẵn sàng (đã kiểm tra metadata OAuth qua URL công khai)'
                             : connectionStatus.tunnelDnsState === 'FAILED'
-                              ? 'DNS chưa sẵn sàng — hãy thử tắt/bật lại hoặc dùng Địa chỉ công khai riêng'
-                              : 'Đang chờ DNS (tránh hỏi dồn trong 30 giây đầu)...'}
+                              ? 'DNS chưa sẵn sàng — hãy kiểm tra lại cấu hình hoặc đổi loại tunnel'
+                              : connectionStatus.activeTunnelKind === 'QUICK_TUNNEL'
+                                ? 'Đang chờ DNS (tránh hỏi dồn trong 30 giây đầu)...'
+                                : 'Đang chờ DNS / kiểm tra URL công khai...'}
                         </div>
                       ) : null}
                       {connectionStatus?.tunnelError ? (
                         <div style={{ color: '#f87171', marginTop: '2px' }}>Lỗi Tunnel: {connectionStatus.tunnelError}</div>
+                      ) : null}
+                      {connectionStatus?.tunnelGuidance ? (
+                        <div
+                          data-testid="tunnel-guidance"
+                          style={{
+                            marginTop: '6px',
+                            padding: '8px',
+                            background: '#1e1b4b',
+                            border: '1px solid #6366f1',
+                            borderRadius: '4px',
+                            color: '#e2e8f0',
+                          }}
+                        >
+                          {connectionStatus.tunnelGuidance}
+                        </div>
                       ) : null}
                     </div>
                     <button
@@ -2398,8 +2451,12 @@ export function App() {
                           const res = connectionStatus?.tunnelRunning
                             ? await window.governance.connectionStopTunnel()
                             : await window.governance.connectionStartTunnel();
-                          if (res.ok) setConnectionStatus(res);
-                          else setError(`${res.code}: ${res.message}`);
+                          if (res.ok) {
+                            setConnectionStatus(res);
+                          } else {
+                            await refreshConnection();
+                            setError(`${res.code}: ${res.message}`);
+                          }
                         } finally {
                           setConnectionBusy(false);
                         }
@@ -2414,7 +2471,13 @@ export function App() {
                         fontSize: '12px',
                       }}
                     >
-                      {connectionStatus?.tunnelRunning ? 'Tắt Cloudflare Tunnel' : 'Bật Cloudflare Tunnel'}
+                      {connectionStatus?.tunnelRunning
+                        ? (connectionStatus.activeTunnelKind === 'TAILSCALE_FUNNEL'
+                            ? 'Tắt Tailscale Funnel'
+                            : 'Tắt Cloudflare Tunnel')
+                        : ((connectionStatus?.publicUrlMode ?? 'TAILSCALE_FUNNEL') === 'TAILSCALE_FUNNEL'
+                            ? 'Bật Tailscale Funnel'
+                            : 'Bật Cloudflare Tunnel')}
                     </button>
                   </div>
                 )}

@@ -571,7 +571,7 @@ export const ConnectionStartMcpRequestSchema = z
 
 export const ConnectionSetPublicUrlRequestSchema = z
   .object({
-    mode: z.enum(['QUICK_TUNNEL', 'CUSTOM_PUBLIC_URL']),
+    mode: z.enum(['TAILSCALE_FUNNEL', 'QUICK_TUNNEL', 'CUSTOM_PUBLIC_URL']),
     customPublicBaseUrl: z.string().max(512).optional(),
   })
   .strict();
@@ -609,14 +609,16 @@ export interface ConnectionStatusSnapshot {
   readonly bindUrl: string | null;
   readonly publicBaseUrl: string | null;
   readonly mcpEndpointUrl: string | null;
-  readonly publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+  readonly publicUrlMode: 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
   readonly customPublicBaseUrl: string | null;
+  readonly activeTunnelKind: 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL' | null;
   readonly tunnelRunning: boolean;
   readonly tunnelUrl: string | null;
   readonly tunnelDnsState: 'IDLE' | 'WAITING_DNS' | 'READY' | 'FAILED';
   readonly tunnelReady: boolean;
   readonly tunnelDnsLastCheckedAtUtc: string | null;
   readonly tunnelError: string | null;
+  readonly tunnelGuidance: string | null;
   readonly mcpDataDir: string;
   readonly clients: readonly OAuthClientSummary[];
 }

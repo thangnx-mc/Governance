@@ -110,6 +110,7 @@ const terminalManager = new TerminalManager(desktopStore, {
 executionGateway = new ExecutionGateway(desktopStore, {
   onKillSwitchActivated: () => {
     terminalManager.closeAll();
+    void connectionManager.stopTunnel();
     return chatRuntime.stopAllTurns();
   },
 });
@@ -924,7 +925,13 @@ parentPort.on('message', (event) => {
     }
 
     if (msg.type === 'connection-set-public-url') {
-      const mode = msg.payload?.mode === 'CUSTOM_PUBLIC_URL' ? 'CUSTOM_PUBLIC_URL' : 'QUICK_TUNNEL';
+      const rawMode = msg.payload?.mode;
+      const mode =
+        rawMode === 'CUSTOM_PUBLIC_URL'
+          ? 'CUSTOM_PUBLIC_URL'
+          : rawMode === 'QUICK_TUNNEL'
+            ? 'QUICK_TUNNEL'
+            : 'TAILSCALE_FUNNEL';
       const customPublicBaseUrl =
         typeof msg.payload?.customPublicBaseUrl === 'string' ? msg.payload.customPublicBaseUrl : undefined;
       void connectionManager
