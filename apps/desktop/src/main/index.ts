@@ -10,6 +10,7 @@ import {
   ArchiveSessionRequestSchema,
   CreateNestedSessionRequestSchema,
   CreateRootSessionRequestSchema,
+  EventBusQueryRequestSchema,
   ForkSessionRequestSchema,
   GatewayActivateKillSwitchRequestSchema,
   GatewayDecideApprovalRequestSchema,
@@ -156,6 +157,14 @@ function startCoreWorker(): void {
       for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) {
           win.webContents.send(IPC_CHANNELS.ORCHESTRATOR_EVENT, msg.event);
+        }
+      }
+      return;
+    }
+    if (msg.type === 'event-bus-batch') {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(IPC_CHANNELS.EVENT_BUS_BATCH, msg.events);
         }
       }
       return;
@@ -863,6 +872,11 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.ORCHESTRATOR_STOP,
     OrchestratorStopRequestSchema,
     'orchestrator-stop',
+  );
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.EVENT_BUS_QUERY,
+    EventBusQueryRequestSchema,
+    'event-bus-query',
   );
   ipcMain.handle(IPC_CHANNELS.ORCHESTRATOR_LIST_RUNS, async () => {
     try {

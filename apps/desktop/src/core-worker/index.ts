@@ -7,6 +7,7 @@ import { DesktopBrokerBridge } from './broker-bridge.ts';
 import { ChatRuntime } from './chat-runtime.ts';
 import { TerminalManager } from './conpty-terminal.ts';
 import { DesktopStore } from './desktop-store.ts';
+import { EventBus } from './event-bus.ts';
 import { ExecutionGateway } from './execution-gateway.ts';
 import { ExecutorLoop } from './executor-loop.ts';
 import { getProjectDiff, listProjectFiles, readProjectFile } from './file-inspector.ts';
@@ -58,7 +59,8 @@ interface WorkerRequest {
     | 'orchestrator-list-runs'
     | 'orchestrator-stop'
     | 'worktree-get-pending-merge'
-    | 'worktree-approve-merge';
+    | 'worktree-approve-merge'
+    | 'event-bus-query';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -72,6 +74,12 @@ const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
 const workerAudit = new AuditAndEvidenceStore(dataDir);
+const eventBus = new EventBus({
+  store: desktopStore,
+  onBatch: (events) => {
+    parentPort?.postMessage({ type: 'event-bus-batch', events });
+  },
+});
 const chatRuntime = new ChatRuntime(desktopStore);
 let executionGateway!: ExecutionGateway;
 const terminalManager = new TerminalManager(desktopStore, {
@@ -92,12 +100,14 @@ const executorLoop = new ExecutorLoop({
   store: desktopStore,
   gateway: executionGateway,
   audit: workerAudit,
+  eventBus,
 });
 const orchestrator = new Orchestrator({
   store: desktopStore,
   gateway: executionGateway,
   worktrees: worktreeManager,
   audit: workerAudit,
+  eventBus,
 });
 const orchestratorRuns = new Map<string, OrchestratorRunSummary>();
 const orchestratorControllers = new Map<string, AbortController>();
@@ -196,6 +206,7 @@ parentPort.on('message', (event) => {
   if (msg.type === 'shutdown') {
     const stopBridge = brokerBridge ? brokerBridge.stop() : Promise.resolve();
     void stopBridge.finally(() => {
+      eventBus.dispose();
       terminalManager.closeAll();
       executionGateway.closeAll();
       desktopStore.close();
@@ -364,6 +375,23 @@ parentPort.on('message', (event) => {
         },
         (ev) => {
           parentPort.postMessage({ type: 'chat-stream-event', event: ev });
+          if (ev.eventType === 'TEXT_DELTA' && ev.delta) {
+            eventBus.publish({
+              sessionId: ev.sessionId,
+              correlationId: ev.messageId,
+              sourceRole: 'ORCHESTRATOR',
+              eventType: 'CHAT_CHUNK',
+              payload: { messageId: ev.messageId, delta: ev.delta },
+            });
+          } else if (ev.eventType === 'TURN_COMPLETE' || ev.eventType === 'ERROR') {
+            eventBus.publish({
+              sessionId: ev.sessionId,
+              correlationId: ev.messageId,
+              sourceRole: 'ORCHESTRATOR',
+              eventType: ev.eventType === 'ERROR' ? 'CHAT_ERROR' : 'CHAT_COMPLETE',
+              payload: { messageId: ev.messageId, status: ev.status, errorMessage: ev.errorMessage },
+            });
+          }
         },
       );
       parentPort.postMessage({ id: msg.id, ok: true, ...res });
@@ -460,6 +488,21 @@ parentPort.on('message', (event) => {
           },
           (ev) => {
             parentPort.postMessage({ type: 'terminal-event', event: ev });
+            if (ev.eventType === 'OUTPUT' && ev.data) {
+              eventBus.publish({
+                correlationId: ev.terminalId,
+                sourceRole: 'TERMINAL',
+                eventType: 'TERMINAL_OUTPUT',
+                payload: { terminalId: ev.terminalId, text: ev.data },
+              });
+            } else if (ev.eventType === 'EXITED') {
+              eventBus.publish({
+                correlationId: ev.terminalId,
+                sourceRole: 'TERMINAL',
+                eventType: 'TERMINAL_EXITED',
+                payload: { terminalId: ev.terminalId, exitCode: ev.exitCode ?? null },
+              });
+            }
           },
         )
         .then((terminal) => parentPort.postMessage({ id: msg.id, ok: true, terminal }))
@@ -725,6 +768,20 @@ parentPort.on('message', (event) => {
       return;
     }
 
+    if (msg.type === 'event-bus-query') {
+      const events = eventBus.query({
+        query: typeof msg.payload?.query === 'string' ? msg.payload.query : undefined,
+        sessionId: typeof msg.payload?.sessionId === 'string' ? msg.payload.sessionId : undefined,
+        parentSessionId:
+          typeof msg.payload?.parentSessionId === 'string' ? msg.payload.parentSessionId : undefined,
+        eventType: typeof msg.payload?.eventType === 'string' ? msg.payload.eventType : undefined,
+        sinceSeq: typeof msg.payload?.sinceSeq === 'number' ? msg.payload.sinceSeq : undefined,
+        limit: typeof msg.payload?.limit === 'number' ? msg.payload.limit : 200,
+      });
+      parentPort.postMessage({ id: msg.id, ok: true, events });
+      return;
+    }
+
     if (msg.type === 'gateway-get-status') {
       parentPort.postMessage({ id: msg.id, ...executionGateway.getStatus() });
       return;
@@ -752,6 +809,7 @@ setImmediate(() => {
 process.on('SIGTERM', () => {
   const stopBridge = brokerBridge ? brokerBridge.stop() : Promise.resolve();
   void stopBridge.finally(() => {
+    eventBus.dispose();
     terminalManager.closeAll();
     executionGateway.closeAll();
     desktopStore.close();

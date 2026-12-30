@@ -6,6 +6,9 @@ import { writeSecretDpapiFile } from '@governance/core';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import type {
   ChatMessageRecord,
+  EventBusEnvelope,
+  EventBusQueryRequest,
+  EventBusSourceRole,
   PermissionMode,
   ProjectPolicyRecord,
   ProjectRecord,
@@ -15,7 +18,7 @@ import type {
   WorkspaceTreeResponse,
 } from '../shared/ipc-schema.ts';
 
-export const DESKTOP_SCHEMA_VERSION = 3;
+export const DESKTOP_SCHEMA_VERSION = 4;
 
 function normalizeCompare(p: string): string {
   const resolved = path.resolve(p);
@@ -160,6 +163,43 @@ export class DesktopStore {
             ON chat_messages(session_id, seq);
 
           PRAGMA user_version = 3;
+        `);
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+
+    if (currentVersion < 4) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS event_bus (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT NOT NULL UNIQUE,
+            timestamp_utc TEXT NOT NULL,
+            project_id TEXT,
+            session_id TEXT,
+            parent_session_id TEXT,
+            correlation_id TEXT NOT NULL,
+            source_role TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+          );
+
+          CREATE INDEX IF NOT EXISTS idx_event_bus_session_seq
+            ON event_bus(session_id, seq);
+          CREATE INDEX IF NOT EXISTS idx_event_bus_parent_seq
+            ON event_bus(parent_session_id, seq);
+          CREATE INDEX IF NOT EXISTS idx_event_bus_type_seq
+            ON event_bus(event_type, seq);
+
+          PRAGMA user_version = 4;
         `);
         this.db.exec('COMMIT;');
       } catch (err) {
@@ -746,6 +786,101 @@ export class DesktopStore {
       projects,
       sessions: sessionRows.map((r) => this.#mapSessionRow(r)),
     };
+  }
+
+  appendEventBusRow(input: {
+    eventId: string;
+    timestampUtc: string;
+    projectId: string | null;
+    sessionId: string | null;
+    parentSessionId: string | null;
+    correlationId: string;
+    sourceRole: EventBusSourceRole;
+    eventType: string;
+    payload: Record<string, unknown>;
+  }): EventBusEnvelope {
+    const res = this.db
+      .prepare(
+        `INSERT INTO event_bus (
+          event_id, timestamp_utc, project_id, session_id, parent_session_id,
+          correlation_id, source_role, event_type, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.eventId,
+        input.timestampUtc,
+        input.projectId,
+        input.sessionId,
+        input.parentSessionId,
+        input.correlationId,
+        input.sourceRole,
+        input.eventType,
+        JSON.stringify(input.payload),
+      );
+    return {
+      eventId: input.eventId,
+      seq: Number(res.lastInsertRowid),
+      timestampUtc: input.timestampUtc,
+      projectId: input.projectId,
+      sessionId: input.sessionId,
+      parentSessionId: input.parentSessionId,
+      correlationId: input.correlationId,
+      sourceRole: input.sourceRole,
+      eventType: input.eventType,
+      payload: input.payload,
+    };
+  }
+
+  queryEventBus(filter: Partial<EventBusQueryRequest> = {}): EventBusEnvelope[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter.sessionId) {
+      clauses.push('session_id = ?');
+      params.push(filter.sessionId);
+    }
+    if (filter.parentSessionId) {
+      clauses.push('parent_session_id = ?');
+      params.push(filter.parentSessionId);
+    }
+    if (filter.eventType) {
+      clauses.push('event_type = ?');
+      params.push(filter.eventType);
+    }
+    if (typeof filter.sinceSeq === 'number') {
+      clauses.push('seq > ?');
+      params.push(filter.sinceSeq);
+    }
+    if (filter.query && filter.query.trim().length > 0) {
+      const q = `%${filter.query.trim()}%`;
+      clauses.push('(event_type LIKE ? COLLATE NOCASE OR correlation_id LIKE ? COLLATE NOCASE OR payload_json LIKE ? COLLATE NOCASE)');
+      params.push(q, q, q);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.min(Math.max(Number(filter.limit ?? 200), 1), 500);
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+          SELECT * FROM event_bus ${whereSql} ORDER BY seq DESC LIMIT ?
+        ) ORDER BY seq ASC`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      eventId: String(r.event_id),
+      seq: Number(r.seq),
+      timestampUtc: String(r.timestamp_utc),
+      projectId: r.project_id ? String(r.project_id) : null,
+      sessionId: r.session_id ? String(r.session_id) : null,
+      parentSessionId: r.parent_session_id ? String(r.parent_session_id) : null,
+      correlationId: String(r.correlation_id),
+      sourceRole: String(r.source_role) as EventBusSourceRole,
+      eventType: String(r.event_type),
+      payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
+    }));
   }
 
   close(): void {

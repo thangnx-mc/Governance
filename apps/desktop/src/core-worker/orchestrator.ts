@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { AuditAndEvidenceStore, SecretRedactor } from '@governance/core';
 import type { IProviderAdapter } from '@governance/providers';
 import type { DesktopStore } from './desktop-store.ts';
+import type { EventBus } from './event-bus.ts';
 import type { ExecutionGateway } from './execution-gateway.ts';
 import { ExecutorLoop, type ExecutionReport } from './executor-loop.ts';
 import type { PendingMergeReview, WorktreeIsolationManager } from './worktree-isolation.ts';
@@ -46,6 +47,7 @@ export class Orchestrator {
   readonly #executor: ExecutorLoop;
   readonly #worktrees: WorktreeIsolationManager;
   readonly #audit: AuditAndEvidenceStore;
+  readonly #eventBus?: EventBus;
 
   constructor(deps: {
     store: DesktopStore;
@@ -53,9 +55,11 @@ export class Orchestrator {
     worktrees: WorktreeIsolationManager;
     audit?: AuditAndEvidenceStore;
     redactor?: SecretRedactor;
+    eventBus?: EventBus;
   }) {
     this.#store = deps.store;
     this.#worktrees = deps.worktrees;
+    this.#eventBus = deps.eventBus;
     const redactor = deps.redactor ?? new SecretRedactor();
     this.#audit = deps.audit ?? new AuditAndEvidenceStore(deps.store.dataDir, redactor);
     this.#executor = new ExecutorLoop({
@@ -63,6 +67,7 @@ export class Orchestrator {
       gateway: deps.gateway,
       audit: this.#audit,
       redactor,
+      eventBus: deps.eventBus,
     });
   }
 
@@ -86,6 +91,23 @@ export class Orchestrator {
         projectRoot: input.projectRoot,
         executorId: spec.taskId,
         sessionId: childSession.sessionId,
+      });
+
+      this.#eventBus?.publish({
+        projectId: input.projectId,
+        sessionId: childSession.sessionId,
+        parentSessionId: input.parentSessionId,
+        correlationId: planId,
+        sourceRole: 'ORCHESTRATOR',
+        eventType: 'DELEGATION_SENT',
+        payload: {
+          planId,
+          taskId: spec.taskId,
+          childSessionId: childSession.sessionId,
+          childSessionTitle: childSession.title,
+          goal: spec.goal,
+          worktreeBranch: wt.branchName,
+        },
       });
 
       const report = await this.#executor.runTask(
@@ -120,6 +142,25 @@ export class Orchestrator {
       if (r.report.status === 'COMPLETED') {
         const review = this.#worktrees.prepareMergeReview(r.wt.worktreeId);
         pendingMerges.push(review);
+        this.#eventBus?.publish({
+          projectId: input.projectId,
+          sessionId: r.childSession.sessionId,
+          parentSessionId: input.parentSessionId,
+          correlationId: planId,
+          sourceRole: 'EXECUTOR',
+          eventType: 'EXECUTOR_REPORT',
+          payload: {
+            planId,
+            taskId: r.spec.taskId,
+            childSessionId: r.childSession.sessionId,
+            status: r.report.status,
+            summary: r.report.summary,
+            evidenceId: r.report.evidenceId,
+            iterations: r.report.iterations,
+            toolCallsCount: r.report.toolCalls.length,
+            mergeId: review.mergeId,
+          },
+        });
       } else if (r.report.status === 'WAITING_APPROVAL' && r.report.pendingApprovalId && r.report.pendingActionHash) {
         pendingApprovals.push({
           taskId: r.spec.taskId,
@@ -128,11 +169,49 @@ export class Orchestrator {
           actionHash: r.report.pendingActionHash,
           requiresOwnerApproval: true,
         });
+        this.#eventBus?.publish({
+          projectId: input.projectId,
+          sessionId: r.childSession.sessionId,
+          parentSessionId: input.parentSessionId,
+          correlationId: planId,
+          sourceRole: 'EXECUTOR',
+          eventType: 'EXECUTOR_REPORT',
+          payload: {
+            planId,
+            taskId: r.spec.taskId,
+            childSessionId: r.childSession.sessionId,
+            status: r.report.status,
+            summary: r.report.summary,
+            evidenceId: r.report.evidenceId,
+            iterations: r.report.iterations,
+            toolCallsCount: r.report.toolCalls.length,
+            mergeId: null,
+          },
+        });
       } else {
         blockedTaskIds.push(r.spec.taskId);
         if (r.report.status === 'BLOCKED' || r.report.status === 'FAILED') {
           this.#worktrees.preserveOnCrash(r.wt.worktreeId);
         }
+        this.#eventBus?.publish({
+          projectId: input.projectId,
+          sessionId: r.childSession.sessionId,
+          parentSessionId: input.parentSessionId,
+          correlationId: planId,
+          sourceRole: 'EXECUTOR',
+          eventType: 'EXECUTOR_REPORT',
+          payload: {
+            planId,
+            taskId: r.spec.taskId,
+            childSessionId: r.childSession.sessionId,
+            status: r.report.status,
+            summary: r.report.summary,
+            evidenceId: r.report.evidenceId,
+            iterations: r.report.iterations,
+            toolCallsCount: r.report.toolCalls.length,
+            mergeId: null,
+          },
+        });
       }
     }
 

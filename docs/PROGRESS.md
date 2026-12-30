@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2026-12-30 · **Task tiếp theo:** T50 (đang làm T45X theo chỉ đạo Tech Lead)
+**Cập nhật:** 2026-12-30 · **Task tiếp theo:** T51 (Split View)
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -42,4 +42,5 @@
 | T44 | DONE | `03b2fa2` | Đã nối `Orchestrator` vào `core-worker`/UI qua `T45W` (giao việc, xem tiến trình, dừng, không tự phê duyệt). |
 | T45 | DONE | `ecf207d` | Đã nối `DesktopBrokerBridge` + `ModeABroker.enableAuthenticatedLocalBridge` qua `T45W`, E2E thật qua Electron App + MCP Server đạt. |
 | T45W | DONE | `8f74a00` | Nối dây thật Phase 4 vào `core-worker`, IPC, UI (`App.tsx`), MCP server (`%LOCALAPPDATA%\Governance\bridge`), ánh xạ đường dẫn chuẩn, trả `QUEUED` + `requestId` ngay, hộp thoại native hiện đủ diff, `WORK_REQUEST` chạy task thật, E2E `T45W-1..2` và `111/111` test đạt (`reports/T45W.md`). **Tech Lead duyệt nối dây, yêu cầu làm `T45X` trước `T50`.** |
-| T45X | DONE | `pending` | Đăng ký adapter `openai-compatible` (hỗ trợ Ollama loopback không cần key) & `anthropic` vào app, Settings chỉnh `baseUrl`/`model`/`key`, chỉ đăng ký `fake` khi `GOVERNANCE_ENABLE_FAKE_ADAPTER=1`, bỏ mọi fallback về `fake`, trả `NO_EXECUTOR_ADAPTER` fail-closed khi chưa có model Executor dùng được (không báo `COMPLETED`, không tạo evidence), E2E thật `T45X-1..2` và `113/113` test đạt. |
+| T45X | DONE | `6e9ea74` | Đăng ký adapter `openai-compatible` (hỗ trợ Ollama loopback không cần key) & `anthropic` vào app, Settings chỉnh `baseUrl`/`model`/`key`, chỉ đăng ký `fake` khi `GOVERNANCE_ENABLE_FAKE_ADAPTER=1`, bỏ mọi fallback về `fake`, trả `NO_EXECUTOR_ADAPTER` fail-closed khi chưa có model Executor dùng được (không báo `COMPLETED`, không tạo evidence), E2E thật `T45X-1..2` và `113/113` test đạt. |
+| T50 | DONE | `pending` | Thêm `EventBus` (`apps/desktop/src/core-worker/event-bus.ts`) lưu bền SQLite (`DESKTOP_SCHEMA_VERSION = 4`, bảng `event_bus` với `seq` đơn điệu tăng), che secret, gộp chunk 50 Hz (20 ms), nối vào `Orchestrator`, `ExecutorLoop`, `TerminalManager`, `ChatRuntime` + giao diện Logs tìm kiếm được; `T50-1..2` và `115/115` test đạt. |

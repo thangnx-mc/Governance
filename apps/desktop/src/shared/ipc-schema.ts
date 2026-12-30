@@ -41,7 +41,43 @@ export const IPC_CHANNELS = {
   ORCHESTRATOR_STOP: 'gov:orchestrator-stop',
   WORKTREE_APPROVE_MERGE: 'gov:worktree-approve-merge',
   ORCHESTRATOR_EVENT: 'gov:orchestrator-event',
+  EVENT_BUS_QUERY: 'gov:event-bus-query',
+  EVENT_BUS_BATCH: 'gov:event-bus-batch',
 } as const;
+
+export const EventBusSourceRoleSchema = z.enum([
+  'ORCHESTRATOR',
+  'EXECUTOR',
+  'TERMINAL',
+  'GATEWAY',
+  'SYSTEM',
+]);
+export type EventBusSourceRole = z.infer<typeof EventBusSourceRoleSchema>;
+
+export const EventBusQueryRequestSchema = z
+  .object({
+    query: z.string().max(256).optional(),
+    sessionId: z.string().min(1).max(128).optional(),
+    parentSessionId: z.string().min(1).max(128).optional(),
+    eventType: z.string().min(1).max(64).optional(),
+    sinceSeq: z.number().int().min(0).optional(),
+    limit: z.number().int().min(1).max(500).default(200),
+  })
+  .strict();
+export type EventBusQueryRequest = z.infer<typeof EventBusQueryRequestSchema>;
+
+export interface EventBusEnvelope {
+  readonly eventId: string;
+  readonly seq: number;
+  readonly timestampUtc: string;
+  readonly projectId: string | null;
+  readonly sessionId: string | null;
+  readonly parentSessionId: string | null;
+  readonly correlationId: string;
+  readonly sourceRole: EventBusSourceRole;
+  readonly eventType: string;
+  readonly payload: Record<string, unknown>;
+}
 
 export const PermissionModeSchema = z.enum(['REVIEW', 'AUTO', 'TURBO']);
 export type PermissionMode = z.infer<typeof PermissionModeSchema>;

@@ -5,6 +5,8 @@ import type {
   ChatStreamPushEvent,
   CreateNestedSessionRequest,
   CreateRootSessionRequest,
+  EventBusEnvelope,
+  EventBusQueryRequest,
   ForkSessionRequest,
   GatewayActivateKillSwitchRequest,
   GatewayDecideApprovalRequest,
@@ -145,6 +147,10 @@ export interface GovernanceBridge {
     req: WorktreeApproveMergeRequest,
   ): Promise<{ ok: true; mergeCommitSha?: string; evidenceId?: string } | IpcErrorResponse>;
   onOrchestratorEvent(cb: (ev: OrchestratorPushEvent) => void): () => void;
+  eventBusQuery(
+    req: EventBusQueryRequest,
+  ): Promise<{ ok: true; events: readonly EventBusEnvelope[] } | IpcErrorResponse>;
+  onEventBusBatch(cb: (events: readonly EventBusEnvelope[]) => void): () => void;
 }
 
 declare global {

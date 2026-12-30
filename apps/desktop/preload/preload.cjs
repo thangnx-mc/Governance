@@ -55,4 +55,10 @@ contextBridge.exposeInMainWorld('governance', {
     ipcRenderer.on('gov:orchestrator-event', listener);
     return () => ipcRenderer.removeListener('gov:orchestrator-event', listener);
   },
+  eventBusQuery: (req) => ipcRenderer.invoke('gov:event-bus-query', req),
+  onEventBusBatch: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('gov:event-bus-batch', listener);
+    return () => ipcRenderer.removeListener('gov:event-bus-batch', listener);
+  },
 });

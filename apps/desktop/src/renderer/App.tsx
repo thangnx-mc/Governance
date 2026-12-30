@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type {
   AppStateResponse,
   ChatMessageRecord,
+  EventBusEnvelope,
   OrchestratorRunSummary,
   PendingApprovalSummary,
   PermissionMode,
@@ -50,6 +51,9 @@ export function App() {
   const [terminalInput, setTerminalInput] = useState('');
   const [orchestratorGoal, setOrchestratorGoal] = useState('');
   const [orchestratorRuns, setOrchestratorRuns] = useState<readonly OrchestratorRunSummary[]>([]);
+  const [showLogs, setShowLogs] = useState(false);
+  const [eventLogs, setEventLogs] = useState<readonly EventBusEnvelope[]>([]);
+  const [logSearchQuery, setLogSearchQuery] = useState('');
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -210,6 +214,29 @@ export function App() {
     return unsubscribe;
   }, [selectedSessionId]);
 
+  const refreshEventLogs = useCallback(async (queryText?: string) => {
+    const res = await window.governance.eventBusQuery({
+      query: queryText !== undefined ? queryText : logSearchQuery || undefined,
+      limit: 200,
+    });
+    if (res.ok) {
+      setEventLogs(res.events);
+    } else {
+      setError(`${res.code}: ${res.message}`);
+    }
+  }, [logSearchQuery]);
+
+  useEffect(() => {
+    const unsub = window.governance.onEventBusBatch((batch) => {
+      if (logSearchQuery.trim()) return;
+      setEventLogs((prev) => {
+        const merged = [...prev, ...batch];
+        return merged.length > 300 ? merged.slice(merged.length - 300) : merged;
+      });
+    });
+    return unsub;
+  }, [logSearchQuery]);
+
   useEffect(() => {
     const unsub = window.governance.onTerminalEvent((ev) => {
       setActiveTerminal((prev) => {
@@ -345,9 +372,9 @@ export function App() {
           overflowY: 'auto',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
           <span style={{ fontWeight: 700, fontSize: '18px' }}>Governance</span>
-          <div style={{ display: 'flex', gap: '6px' }}>
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
             <button
               type="button"
               data-testid="open-settings-btn"
@@ -402,6 +429,26 @@ export function App() {
               }}
             >
               Terminal
+            </button>
+            <button
+              type="button"
+              data-testid="open-logs-btn"
+              onClick={() => {
+                const next = !showLogs;
+                setShowLogs(next);
+                if (next) void refreshEventLogs();
+              }}
+              style={{
+                fontSize: '11px',
+                background: showLogs ? '#2563eb' : '#1e293b',
+                color: '#cbd5e1',
+                border: '1px solid #334155',
+                borderRadius: '4px',
+                padding: '4px 8px',
+                cursor: 'pointer',
+              }}
+            >
+              Logs
             </button>
             <button
               type="button"
@@ -1202,6 +1249,80 @@ export function App() {
                 >
                   Run
                 </button>
+              </div>
+            </div>
+          ) : null}
+
+          {showLogs ? (
+            <div
+              data-testid="event-log-panel"
+              style={{
+                marginTop: '16px',
+                padding: '12px',
+                background: '#0b1220',
+                border: '1px solid #334155',
+                borderRadius: '8px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '8px',
+              }}
+            >
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <span style={{ fontSize: '13px', fontWeight: 600 }}>Event Bus Logs</span>
+                <input
+                  data-testid="event-log-search-input"
+                  placeholder="Search seq / type / payload..."
+                  value={logSearchQuery}
+                  onChange={(e) => setLogSearchQuery(e.target.value)}
+                  style={{
+                    flex: 1,
+                    background: '#1e293b',
+                    color: '#e2e8f0',
+                    border: '1px solid #334155',
+                    borderRadius: '4px',
+                    padding: '4px 8px',
+                    fontSize: '12px',
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="event-log-search-btn"
+                  onClick={() => void refreshEventLogs(logSearchQuery)}
+                  style={{
+                    fontSize: '11px',
+                    background: '#2563eb',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '4px',
+                    padding: '4px 10px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Search
+                </button>
+              </div>
+              <div style={{ maxHeight: '220px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                {eventLogs.length === 0 ? (
+                  <div style={{ fontSize: '12px', color: '#64748b' }}>No matching events.</div>
+                ) : (
+                  eventLogs.map((ev) => (
+                    <div
+                      key={ev.eventId}
+                      data-testid="event-log-row"
+                      style={{
+                        fontSize: '11px',
+                        fontFamily: 'monospace',
+                        background: '#0f172a',
+                        border: '1px solid #1e293b',
+                        borderRadius: '4px',
+                        padding: '4px 6px',
+                        whiteSpace: 'pre-wrap',
+                      }}
+                    >
+                      #{ev.seq} [{ev.sourceRole}] {ev.eventType} — {JSON.stringify(ev.payload)}
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           ) : null}
