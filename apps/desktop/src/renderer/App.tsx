@@ -54,6 +54,10 @@ export function App() {
   const [showLogs, setShowLogs] = useState(false);
   const [eventLogs, setEventLogs] = useState<readonly EventBusEnvelope[]>([]);
   const [logSearchQuery, setLogSearchQuery] = useState('');
+  const [splitSessionId, setSplitSessionId] = useState<string | null>(null);
+  const [primaryDelegationEvents, setPrimaryDelegationEvents] = useState<readonly EventBusEnvelope[]>([]);
+  const [splitSessionEvents, setSplitSessionEvents] = useState<readonly EventBusEnvelope[]>([]);
+  const [splitSessionMessages, setSplitSessionMessages] = useState<readonly ChatMessageRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -162,6 +166,7 @@ export function App() {
   useEffect(() => {
     if (!selectedSessionId) {
       setMessages([]);
+      setPrimaryDelegationEvents([]);
       setIsStreaming(false);
       return;
     }
@@ -173,10 +178,40 @@ export function App() {
         setIsStreaming(res.messages.some((m) => m.status === 'STREAMING'));
       }
     });
+    void window.governance.eventBusQuery({ parentSessionId: selectedSessionId, limit: 200 }).then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setPrimaryDelegationEvents(res.events);
+      }
+    });
     return () => {
       active = false;
     };
   }, [selectedSessionId]);
+
+  useEffect(() => {
+    if (!splitSessionId) {
+      setSplitSessionEvents([]);
+      setSplitSessionMessages([]);
+      return;
+    }
+    let active = true;
+    void window.governance.eventBusQuery({ sessionId: splitSessionId, limit: 200 }).then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setSplitSessionEvents(res.events);
+      }
+    });
+    void window.governance.getSessionMessages({ sessionId: splitSessionId }).then((res) => {
+      if (!active) return;
+      if (res.ok) {
+        setSplitSessionMessages(res.messages);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [splitSessionId]);
 
   useEffect(() => {
     void window.governance.orchestratorListRuns().then((res) => {
@@ -228,6 +263,41 @@ export function App() {
 
   useEffect(() => {
     const unsub = window.governance.onEventBusBatch((batch) => {
+      if (batch.some((e) => e.eventType === 'DELEGATION_SENT')) {
+        void refreshTree();
+      }
+      if (selectedSessionId) {
+        const parentMatches = batch.filter((e) => e.parentSessionId === selectedSessionId);
+        if (parentMatches.length > 0) {
+          setPrimaryDelegationEvents((prev) => {
+            const seen = new Set(prev.map((p) => p.eventId));
+            const next = [...prev];
+            for (const ev of parentMatches) {
+              if (!seen.has(ev.eventId)) {
+                seen.add(ev.eventId);
+                next.push(ev);
+              }
+            }
+            return next;
+          });
+        }
+      }
+      if (splitSessionId) {
+        const splitMatches = batch.filter((e) => e.sessionId === splitSessionId);
+        if (splitMatches.length > 0) {
+          setSplitSessionEvents((prev) => {
+            const seen = new Set(prev.map((p) => p.eventId));
+            const next = [...prev];
+            for (const ev of splitMatches) {
+              if (!seen.has(ev.eventId)) {
+                seen.add(ev.eventId);
+                next.push(ev);
+              }
+            }
+            return next;
+          });
+        }
+      }
       if (logSearchQuery.trim()) return;
       setEventLogs((prev) => {
         const merged = [...prev, ...batch];
@@ -235,7 +305,7 @@ export function App() {
       });
     });
     return unsub;
-  }, [logSearchQuery]);
+  }, [logSearchQuery, refreshTree, selectedSessionId, splitSessionId]);
 
   useEffect(() => {
     const unsub = window.governance.onTerminalEvent((ev) => {
@@ -254,6 +324,52 @@ export function App() {
   }, []);
 
   const selectedSession = sessions.find((s) => s.sessionId === selectedSessionId) ?? null;
+  const splitSession = sessions.find((s) => s.sessionId === splitSessionId) ?? null;
+
+  const delegationCards = (() => {
+    const map = new Map<
+      string,
+      {
+        taskId: string;
+        childSessionId: string;
+        childSessionTitle: string;
+        goal: string;
+        worktreeBranch: string;
+        status: string;
+        summary: string;
+        evidenceId: string | null;
+      }
+    >();
+    for (const ev of primaryDelegationEvents) {
+      const taskId = typeof ev.payload.taskId === 'string' ? ev.payload.taskId : '';
+      if (!taskId) continue;
+      if (ev.eventType === 'DELEGATION_SENT') {
+        map.set(taskId, {
+          taskId,
+          childSessionId: String(ev.payload.childSessionId ?? ev.sessionId ?? ''),
+          childSessionTitle: String(ev.payload.childSessionTitle ?? `Exec ${taskId}`),
+          goal: String(ev.payload.goal ?? ''),
+          worktreeBranch: String(ev.payload.worktreeBranch ?? ''),
+          status: 'DELEGATED',
+          summary: '',
+          evidenceId: null,
+        });
+      } else if (ev.eventType === 'EXECUTOR_REPORT') {
+        const prev = map.get(taskId);
+        map.set(taskId, {
+          taskId,
+          childSessionId: String(ev.payload.childSessionId ?? prev?.childSessionId ?? ev.sessionId ?? ''),
+          childSessionTitle: prev?.childSessionTitle ?? `Exec ${taskId}`,
+          goal: prev?.goal ?? '',
+          worktreeBranch: prev?.worktreeBranch ?? '',
+          status: String(ev.payload.status ?? 'COMPLETED'),
+          summary: String(ev.payload.summary ?? ''),
+          evidenceId: typeof ev.payload.evidenceId === 'string' ? ev.payload.evidenceId : null,
+        });
+      }
+    }
+    return Array.from(map.values());
+  })();
 
   async function handleSendChat() {
     if (!selectedSessionId || !chatInput.trim() || isStreaming) return;
@@ -514,27 +630,52 @@ export function App() {
                 </div>
                 <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                   {projSessions.map((sess) => (
-                    <button
+                    <div
                       key={sess.sessionId}
-                      type="button"
-                      data-testid={`session-item-${sess.sessionId}`}
-                      onClick={() => setSelectedSessionId(sess.sessionId)}
                       style={{
-                        textAlign: 'left',
-                        fontSize: '12px',
-                        padding: '4px 6px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '4px',
                         marginLeft: sess.parentSessionId ? '12px' : '0px',
-                        background: selectedSessionId === sess.sessionId ? '#1e293b' : 'transparent',
-                        color: sess.archived ? '#64748b' : '#e2e8f0',
-                        border: 'none',
-                        borderRadius: '4px',
-                        cursor: 'pointer',
                       }}
                     >
-                      {sess.forkedFromSessionId ? '[Fork] ' : ''}
-                      {sess.title}
-                      {sess.archived ? ' (Archived)' : ''}
-                    </button>
+                      <button
+                        type="button"
+                        data-testid={`session-item-${sess.sessionId}`}
+                        onClick={() => setSelectedSessionId(sess.sessionId)}
+                        style={{
+                          flex: 1,
+                          textAlign: 'left',
+                          fontSize: '12px',
+                          padding: '4px 6px',
+                          background: selectedSessionId === sess.sessionId ? '#1e293b' : 'transparent',
+                          color: sess.archived ? '#64748b' : '#e2e8f0',
+                          border: 'none',
+                          borderRadius: '4px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {sess.forkedFromSessionId ? '[Fork] ' : ''}
+                        {sess.title}
+                        {sess.archived ? ' (Archived)' : ''}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`split-session-btn-${sess.sessionId}`}
+                        onClick={() => setSplitSessionId(sess.sessionId)}
+                        style={{
+                          fontSize: '10px',
+                          padding: '2px 5px',
+                          background: splitSessionId === sess.sessionId ? '#2563eb' : '#1e293b',
+                          color: '#cbd5e1',
+                          border: '1px solid #334155',
+                          borderRadius: '4px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Split
+                      </button>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -961,100 +1102,265 @@ export function App() {
 
           {selectedSession && !showSettings ? (
             <div
-              data-testid="chat-panel"
+              data-testid="split-view-container"
               style={{
                 marginTop: '16px',
-                display: 'flex',
-                flexDirection: 'column',
+                display: 'grid',
+                gridTemplateColumns: splitSession ? '1fr 1fr' : '1fr',
                 gap: '12px',
-                background: '#111827',
-                border: '1px solid #1e293b',
-                borderRadius: '8px',
-                padding: '14px',
               }}
             >
-              <div
-                data-testid="chat-transcript"
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '8px',
-                  minHeight: '220px',
-                  maxHeight: '380px',
-                  overflowY: 'auto',
-                }}
-              >
-                {messages.map((m) => (
+              <div data-testid="primary-session-pane" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div
+                  data-testid="chat-panel"
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '12px',
+                    background: '#111827',
+                    border: '1px solid #1e293b',
+                    borderRadius: '8px',
+                    padding: '14px',
+                  }}
+                >
                   <div
-                    key={m.messageId}
-                    data-testid={`chat-msg-${m.role}`}
-                    data-status={m.status}
+                    data-testid="chat-transcript"
                     style={{
-                      padding: '8px 10px',
-                      borderRadius: '6px',
-                      background: m.role === 'user' ? '#1e293b' : '#0b1220',
-                      border: '1px solid #1e293b',
-                      fontSize: '13px',
-                      whiteSpace: 'pre-wrap',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                      minHeight: '220px',
+                      maxHeight: '380px',
+                      overflowY: 'auto',
                     }}
                   >
-                    <div style={{ fontSize: '11px', color: '#94a3b8', marginBottom: '4px' }}>
-                      {m.role.toUpperCase()} ({m.status})
-                    </div>
-                    <div>{m.content}</div>
+                    {messages.map((m) => (
+                      <div
+                        key={m.messageId}
+                        data-testid={`chat-msg-${m.role}`}
+                        data-status={m.status}
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: '6px',
+                          background: m.role === 'user' ? '#1e293b' : '#0b1220',
+                          border: '1px solid #1e293b',
+                          fontSize: '13px',
+                          whiteSpace: 'pre-wrap',
+                        }}
+                      >
+                        <div style={{ fontSize: '11px', color: '#94a3b8', marginBottom: '4px' }}>
+                          {m.role.toUpperCase()} ({m.status})
+                        </div>
+                        <div>{m.content}</div>
+                      </div>
+                    ))}
                   </div>
-                ))}
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <textarea
+                      data-testid="chat-input"
+                      rows={2}
+                      placeholder="Type a message..."
+                      value={chatInput}
+                      onChange={(e) => setChatInput(e.target.value)}
+                      style={{
+                        flex: 1,
+                        background: '#1e293b',
+                        color: '#e2e8f0',
+                        border: '1px solid #334155',
+                        borderRadius: '4px',
+                        padding: '8px',
+                        resize: 'vertical',
+                      }}
+                    />
+                    <button
+                      type="button"
+                      data-testid="chat-send-btn"
+                      disabled={isStreaming || !chatInput.trim()}
+                      onClick={() => void handleSendChat()}
+                      style={{
+                        background: '#2563eb',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '4px',
+                        padding: '8px 14px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Send
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="chat-stop-btn"
+                      disabled={!isStreaming}
+                      onClick={() => void handleStopChat()}
+                      style={{
+                        background: isStreaming ? '#dc2626' : '#1e293b',
+                        color: '#fff',
+                        border: '1px solid #334155',
+                        borderRadius: '4px',
+                        padding: '8px 14px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Stop
+                    </button>
+                  </div>
+                </div>
+
+                {delegationCards.length > 0 ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '8px',
+                      background: '#111827',
+                      border: '1px solid #334155',
+                      borderRadius: '8px',
+                      padding: '12px',
+                    }}
+                  >
+                    <div style={{ fontSize: '13px', fontWeight: 600 }}>
+                      Delegations (Orchestrator → Executor)
+                    </div>
+                    {delegationCards.map((card) => (
+                      <div
+                        key={card.taskId}
+                        data-testid="delegation-card"
+                        style={{
+                          padding: '8px 10px',
+                          background: '#0b1220',
+                          border: '1px solid #1e293b',
+                          borderRadius: '6px',
+                          fontSize: '12px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '4px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span>
+                            <strong>{card.taskId}</strong> [{card.status}]
+                          </span>
+                          {card.childSessionId ? (
+                            <button
+                              type="button"
+                              data-testid="open-split-child-btn"
+                              onClick={() => setSplitSessionId(card.childSessionId)}
+                              style={{
+                                fontSize: '11px',
+                                background: '#2563eb',
+                                color: '#fff',
+                                border: 'none',
+                                borderRadius: '4px',
+                                padding: '3px 8px',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Open in Split View
+                            </button>
+                          ) : null}
+                        </div>
+                        {card.goal ? <div style={{ color: '#cbd5e1' }}>Goal: {card.goal}</div> : null}
+                        {card.worktreeBranch ? (
+                          <div style={{ color: '#94a3b8' }}>Worktree: {card.worktreeBranch}</div>
+                        ) : null}
+                        {card.summary ? <div style={{ color: '#4ade80' }}>Report: {card.summary}</div> : null}
+                        {card.evidenceId ? (
+                          <div style={{ color: '#94a3b8' }}>Evidence: {card.evidenceId}</div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <textarea
-                  data-testid="chat-input"
-                  rows={2}
-                  placeholder="Type a message..."
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
+
+              {splitSession ? (
+                <div
+                  data-testid="secondary-session-pane"
                   style={{
-                    flex: 1,
-                    background: '#1e293b',
-                    color: '#e2e8f0',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
+                    background: '#111827',
                     border: '1px solid #334155',
-                    borderRadius: '4px',
-                    padding: '8px',
-                    resize: 'vertical',
-                  }}
-                />
-                <button
-                  type="button"
-                  data-testid="chat-send-btn"
-                  disabled={isStreaming || !chatInput.trim()}
-                  onClick={() => void handleSendChat()}
-                  style={{
-                    background: '#2563eb',
-                    color: '#fff',
-                    border: 'none',
-                    borderRadius: '4px',
-                    padding: '8px 14px',
-                    cursor: 'pointer',
+                    borderRadius: '8px',
+                    padding: '14px',
                   }}
                 >
-                  Send
-                </button>
-                <button
-                  type="button"
-                  data-testid="chat-stop-btn"
-                  disabled={!isStreaming}
-                  onClick={() => void handleStopChat()}
-                  style={{
-                    background: isStreaming ? '#dc2626' : '#1e293b',
-                    color: '#fff',
-                    border: '1px solid #334155',
-                    borderRadius: '4px',
-                    padding: '8px 14px',
-                    cursor: 'pointer',
-                  }}
-                >
-                  Stop
-                </button>
-              </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <div>
+                      <div style={{ fontSize: '14px', fontWeight: 600 }}>
+                        {splitSession.title} ({splitSession.role})
+                      </div>
+                      <div style={{ fontSize: '11px', color: '#94a3b8' }}>{splitSession.sessionId}</div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="close-split-btn"
+                      onClick={() => setSplitSessionId(null)}
+                      style={{
+                        fontSize: '11px',
+                        background: '#1e293b',
+                        color: '#cbd5e1',
+                        border: '1px solid #334155',
+                        borderRadius: '4px',
+                        padding: '4px 8px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Close Split
+                    </button>
+                  </div>
+
+                  <div style={{ fontSize: '12px', fontWeight: 600, color: '#94a3b8' }}>
+                    Persisted Inter-Agent &amp; Execution Events
+                  </div>
+                  <div style={{ maxHeight: '280px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                    {splitSessionEvents.length === 0 ? (
+                      <div style={{ fontSize: '12px', color: '#64748b' }}>No events yet for this session.</div>
+                    ) : (
+                      splitSessionEvents.map((ev) => (
+                        <div
+                          key={ev.eventId}
+                          data-testid="split-pane-event"
+                          style={{
+                            fontSize: '11px',
+                            fontFamily: 'monospace',
+                            background: '#0b1220',
+                            border: '1px solid #1e293b',
+                            borderRadius: '4px',
+                            padding: '5px 7px',
+                            whiteSpace: 'pre-wrap',
+                          }}
+                        >
+                          #{ev.seq} [{ev.sourceRole}] {ev.eventType} — {JSON.stringify(ev.payload)}
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  {splitSessionMessages.length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      <div style={{ fontSize: '12px', fontWeight: 600, color: '#94a3b8' }}>Messages</div>
+                      {splitSessionMessages.map((m) => (
+                        <div
+                          key={m.messageId}
+                          style={{
+                            fontSize: '12px',
+                            background: '#0b1220',
+                            border: '1px solid #1e293b',
+                            borderRadius: '4px',
+                            padding: '6px 8px',
+                            whiteSpace: 'pre-wrap',
+                          }}
+                        >
+                          <strong>{m.role}:</strong> {m.content}
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
 
