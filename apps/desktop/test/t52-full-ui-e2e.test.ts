@@ -35,10 +35,33 @@ async function startLoopbackOpenAiServer(): Promise<{ baseUrl: string; close: ()
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
           messages: Array<{ role: string; content: string }>;
         };
+        const isChatPrompt = body.messages.some(
+          (m) => typeof m.content === 'string' && m.content.includes('Tóm tắt trạng thái dự án daily-proj'),
+        );
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (isChatPrompt) {
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    content:
+                      'Dự án daily-proj đang hoạt động bình thường trên nhánh main. Bạn có thể giao việc qua Orchestrator hoặc kiểm tra bằng chứng ở tab Công việc.',
+                  },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+          );
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
         const alreadyWrote = body.messages.some((m) =>
           m.content.includes('[UNTRUSTED_TOOL_OUTPUT tool="write_file"]'),
         );
-        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const wantsSecondFile = body.messages.some((m) => m.content.includes('Create t52-ui-2.txt'));
         if (!alreadyWrote) {
           res.write(
             `data: ${JSON.stringify({
@@ -52,7 +75,7 @@ async function startLoopbackOpenAiServer(): Promise<{ baseUrl: string; close: ()
                         function: {
                           name: 'write_file',
                           arguments: JSON.stringify({
-                            relativePath: 't52-ui.txt',
+                            relativePath: wantsSecondFile ? 't52-ui-2.txt' : 't52-ui.txt',
                             content: 't52-daily-ui-verified',
                           }),
                         },
@@ -104,8 +127,11 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   const bridgeDir = path.join(tempRoot, 'bridge');
   const projectsRoot = path.join(tempRoot, 'projects');
   const projDir = path.join(projectsRoot, 'daily-proj');
+  const secondProjDir = path.join(projectsRoot, 'notes-repo');
   fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(secondProjDir, { recursive: true });
   initGitRepo(projDir);
+  initGitRepo(secondProjDir);
 
   // Create fake cloudflared script for deterministic Tunnel UI testing
   const fakeCloudflared = path.join(tempRoot, 'fake-cloudflared.mjs');
@@ -115,8 +141,13 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
     'utf8',
   );
 
-  const screenshotsDir = path.resolve('reports/screenshots');
+  const screenshotsDir = process.env.GOVERNANCE_UI_REVIEW_DIR || 'C:\\PROJECT\\ui-review';
   fs.mkdirSync(screenshotsDir, { recursive: true });
+  for (const entry of fs.readdirSync(screenshotsDir)) {
+    if (entry.toLowerCase().endsWith('.png')) {
+      fs.unlinkSync(path.join(screenshotsDir, entry));
+    }
+  }
 
   const appMain = path.resolve('apps/desktop/dist/main/index.js');
   const app = await electron.launch({
@@ -144,31 +175,40 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   }, projectsRoot);
 
   const page = await app.firstWindow();
-  await page.setViewportSize({ width: 1280, height: 840 });
+  await app.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0]?.setContentSize(1280, 800);
+  });
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForSelector('[data-testid="workspace-empty-state"]', { timeout: 15_000 });
 
-  // 1. Projects tab: Pick Projects Root via native dialog -> Approve MCP -> Verify signed file -> Revoke MCP
+  // 0. Capture empty/unconfigured state (06-error.png)
+  await page.screenshot({ path: path.join(screenshotsDir, '06-error.png') });
+
+  // 1. Projects tab: Pick Projects Root via native dialog -> Approve MCP on daily-proj -> capture 02-projects.png -> Verify revoke & re-approve
   await page.click('[data-testid="nav-projects"]');
   await page.waitForSelector('[data-testid="projects-panel"]', { timeout: 10_000 });
   await page.click('[data-testid="pick-projects-root-btn"]');
   await page.waitForSelector('[data-testid="projects-row-daily-proj"]', { timeout: 10_000 });
+  await page.waitForSelector('[data-testid="projects-row-notes-repo"]', { timeout: 10_000 });
 
   await page.click('[data-testid="approve-mcp-btn-daily-proj"]');
   await page.waitForSelector('[data-testid="revoke-mcp-btn-daily-proj"]', { timeout: 10_000 });
   const approvedList = loadAllVerifiedWorkspaceApprovals(mcpDataDir);
   assert.equal(approvedList.length, 1);
 
-  await page.screenshot({ path: path.join(screenshotsDir, 't52-02-projects.png') });
+  await page.screenshot({ path: path.join(screenshotsDir, '02-projects.png') });
 
   await page.click('[data-testid="revoke-mcp-btn-daily-proj"]');
   await page.waitForSelector('[data-testid="approve-mcp-btn-daily-proj"]', { timeout: 10_000 });
   assert.equal(loadAllVerifiedWorkspaceApprovals(mcpDataDir).length, 0);
 
-  // 2. Connections tab: Start MCP + Start Tunnel -> URL shown -> Create Pairing Code -> Register OAuth Client -> Revoke Client -> Stop
+  await page.click('[data-testid="approve-mcp-btn-daily-proj"]');
+  await page.waitForSelector('[data-testid="revoke-mcp-btn-daily-proj"]', { timeout: 10_000 });
+
+  // 2. Connections tab: Start MCP + Start Tunnel -> URL shown -> Register OAuth Client -> capture 03-connection.png (BEFORE creating pairing code) -> Create Pairing Code -> Revoke Client -> Stop
   await page.click('[data-testid="nav-connections"]');
   await page.waitForSelector('[data-testid="connections-panel"]', { timeout: 10_000 });
 
-  // Start Tunnel (auto-starts MCP Server on 3871 if free, or start MCP on ephemeral port first)
   const startMcpRes = await page.evaluate(() => window.governance.connectionStartMcp({ port: 0 }));
   assert.equal(startMcpRes.ok, true);
   await page.click('[data-testid="toggle-tunnel-btn"]');
@@ -178,10 +218,6 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
     { timeout: 15_000 },
   );
 
-  await page.click('[data-testid="create-pairing-code-btn"]');
-  await page.waitForSelector('[data-testid="pairing-code-display"]', { timeout: 10_000 });
-
-  // Register an OAuth client against the running MCP HTTP server's bindUrl
   const connStatus = await page.evaluate(() => window.governance.connectionGetStatus());
   assert.equal(connStatus.ok, true);
   if (!connStatus.ok || !connStatus.bindUrl) throw new Error('expected bindUrl');
@@ -189,7 +225,7 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      client_name: 'ChatGPT Web T52',
+      client_name: 'ChatGPT Web',
       redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
     }),
   });
@@ -198,7 +234,10 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
 
   await page.click('[data-testid="refresh-connection-btn"]');
   await page.waitForSelector('[data-testid="oauth-client-row"]', { timeout: 10_000 });
-  await page.screenshot({ path: path.join(screenshotsDir, 't52-03-connections.png') });
+  await page.screenshot({ path: path.join(screenshotsDir, '03-connection.png') });
+
+  await page.click('[data-testid="create-pairing-code-btn"]');
+  await page.waitForSelector('[data-testid="pairing-code-display"]', { timeout: 10_000 });
 
   await page.click(`[data-testid="revoke-client-btn-${regJson.client_id}"]`);
   await page.waitForFunction(
@@ -215,9 +254,10 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
     { timeout: 10_000 },
   );
 
-  // 3. Settings & Model Connection Test tab
+  // 3. Settings & Model Connection Test tab -> 04-models.png
   await page.click('[data-testid="open-settings-btn"]');
   await page.waitForSelector('[data-testid="settings-panel"]', { timeout: 10_000 });
+  await page.selectOption('[data-testid="settings-provider-select"]', 'openai-compatible');
   await page.selectOption('[data-testid="settings-executor-select"]', 'openai-compatible');
   await page.fill('[data-testid="settings-openai-baseurl-input"]', mockLlm.baseUrl);
   await page.fill('[data-testid="settings-openai-model-input"]', 'qwen2.5-coder:7b');
@@ -231,15 +271,22 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
     undefined,
     { timeout: 10_000 },
   );
-  await page.screenshot({ path: path.join(screenshotsDir, 't52-04-settings-models.png') });
+  await page.screenshot({ path: path.join(screenshotsDir, '04-models.png') });
 
-  // 4. Create session via UI "+ Phiên mới" -> Delegate Task -> Merge -> Workspace screenshot
+  // 4. Main Workspace (Project/Session tree + Chat conversation) -> 01-main.png
+  await page.click('[data-testid="open-settings-btn"]');
+  await page.click('[data-testid="nav-workspace"]');
   await page.click('[data-testid="new-session-btn-daily-proj"]');
   await page.waitForSelector('[data-testid="chat-panel"]', { timeout: 10_000 });
+  await page.fill('[data-testid="chat-input"]', 'Tóm tắt trạng thái dự án daily-proj');
+  await page.click('[data-testid="chat-send-btn"]');
+  await page.waitForSelector('[data-testid="chat-msg-assistant"][data-status="COMPLETED"]', { timeout: 15_000 });
+  await page.screenshot({ path: path.join(screenshotsDir, '01-main.png') });
+
+  // 5. Work & Evidence tab (Pending approval + Worktree diff/merge + Evidence + Kill Switch) -> 05-work.png
   await page.fill('[data-testid="orchestrator-goal-input"]', 'Create t52-ui.txt');
   await page.click('[data-testid="delegate-task-btn"]');
   await page.waitForSelector('[data-testid="approve-merge-btn"]', { timeout: 20_000 });
-  await page.screenshot({ path: path.join(screenshotsDir, 't52-01-workspace.png') });
 
   await page.click('[data-testid="approve-merge-btn"]');
   for (let i = 0; i < 40; i++) {
@@ -248,15 +295,38 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   }
   assert.equal(fs.readFileSync(path.join(projDir, 't52-ui.txt'), 'utf8'), 't52-daily-ui-verified');
 
-  // 5. Work & Evidence tab + always-visible Kill Switch
+  // Delegate a second task so a live worktree diff + Approve Merge button remains visible on the Work view
+  await page.fill('[data-testid="orchestrator-goal-input"]', 'Create t52-ui-2.txt');
+  await page.click('[data-testid="delegate-task-btn"]');
+  await page.waitForSelector('[data-testid="approve-merge-btn"]', { timeout: 20_000 });
+
+  // Trigger a pending RUN_COMMAND approval via gatewayRequestAction
+  await page.evaluate(async () => {
+    const tree = await window.governance.getWorkspaceTree();
+    if (!tree.ok || tree.projects.length === 0 || tree.sessions.length === 0) {
+      throw new Error('Missing project or session for pending approval');
+    }
+    const targetProj = tree.projects.find((p) => p.name === 'daily-proj') ?? tree.projects[0];
+    const targetSess = tree.sessions.find((s) => s.projectId === targetProj.projectId) ?? tree.sessions[0];
+    await window.governance.gatewayRequestAction({
+      kind: 'RUN_COMMAND',
+      projectId: targetProj.projectId,
+      sessionId: targetSess.sessionId,
+      executable: 'cmd.exe',
+      args: ['/c', 'echo', 't52-check'],
+    });
+  });
+
   await page.click('[data-testid="nav-work"]');
   await page.waitForSelector('[data-testid="work-panel"]', { timeout: 10_000 });
+  await page.click('[data-testid="refresh-evidence-btn"]');
+  await page.waitForSelector('[data-testid="approval-card"]', { timeout: 10_000 });
   await page.waitForSelector('[data-testid="evidence-row"]', { timeout: 10_000 });
+  await page.waitForSelector('[data-testid="approve-merge-btn"]', { timeout: 10_000 });
   assert.equal(await page.locator('[data-testid="kill-switch-btn"]').isVisible(), true);
-  await page.screenshot({ path: path.join(screenshotsDir, 't52-05-work-evidence.png') });
+  await page.screenshot({ path: path.join(screenshotsDir, '05-work.png') });
 
-  // 6. Logs tab
+  // 6. Logs tab verification (no screenshot)
   await page.click('[data-testid="open-logs-btn"]');
   await page.waitForSelector('[data-testid="event-log-panel"]', { timeout: 10_000 });
-  await page.screenshot({ path: path.join(screenshotsDir, 't52-06-logs.png') });
 });
