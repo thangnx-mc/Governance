@@ -9,6 +9,7 @@ import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import {
   ArchiveSessionRequestSchema,
   ConnectionRevokeClientRequestSchema,
+  ConnectionSetPublicUrlRequestSchema,
   ConnectionStartMcpRequestSchema,
   CreateNestedSessionRequestSchema,
   CreateRootSessionRequestSchema,
@@ -1256,13 +1257,6 @@ function registerIpcHandlers(): void {
       return await callCoreWorker('connection-stop-tunnel');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
-        return {
-          ok: false,
-          code: 'INVALID_PROVIDER_MODEL_PAIR',
-          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
-        } satisfies IpcErrorResponse;
-      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
@@ -1270,6 +1264,12 @@ function registerIpcHandlers(): void {
       } satisfies IpcErrorResponse;
     }
   });
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.CONNECTION_SET_PUBLIC_URL,
+    ConnectionSetPublicUrlRequestSchema,
+    'connection-set-public-url',
+  );
 
   ipcMain.handle(IPC_CHANNELS.CONNECTION_CREATE_PAIRING_CODE, async (event) => {
     if (!mainWindow || event.sender !== mainWindow.webContents) {

@@ -74,6 +74,7 @@ interface WorkerRequest {
     | 'connection-stop-mcp'
     | 'connection-start-tunnel'
     | 'connection-stop-tunnel'
+    | 'connection-set-public-url'
     | 'connection-create-pairing-code'
     | 'connection-revoke-client'
     | 'provider-check-health'
@@ -91,7 +92,10 @@ const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
 const workerAudit = new AuditAndEvidenceStore(dataDir);
-const connectionManager = new ConnectionManager();
+const connectionManager = new ConnectionManager({
+  getConfig: () => desktopStore.getConnectionConfig(),
+  setConfig: (cfg) => desktopStore.setConnectionConfig(cfg),
+});
 const eventBus = new EventBus({
   store: desktopStore,
   onBatch: (events) => {
@@ -916,6 +920,28 @@ parentPort.on('message', (event) => {
             message: err instanceof Error ? err.message : String(err),
           }),
         );
+      return;
+    }
+
+    if (msg.type === 'connection-set-public-url') {
+      const mode = msg.payload?.mode === 'CUSTOM_PUBLIC_URL' ? 'CUSTOM_PUBLIC_URL' : 'QUICK_TUNNEL';
+      const customPublicBaseUrl =
+        typeof msg.payload?.customPublicBaseUrl === 'string' ? msg.payload.customPublicBaseUrl : undefined;
+      void connectionManager
+        .setPublicUrlConfig({ mode, customPublicBaseUrl })
+        .then((status) => parentPort.postMessage({ id: msg.id, ...status }))
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          const code = message.startsWith('INVALID_PUBLIC_BASE_URL:')
+            ? 'INVALID_PUBLIC_BASE_URL'
+            : 'CONNECTION_CONFIG_ERROR';
+          parentPort.postMessage({
+            id: msg.id,
+            ok: false,
+            code,
+            message: message.replace(/^INVALID_PUBLIC_BASE_URL:\s*/, ''),
+          });
+        });
       return;
     }
 

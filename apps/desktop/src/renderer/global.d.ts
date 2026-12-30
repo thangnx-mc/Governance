@@ -4,6 +4,7 @@ import type {
   ChatMessageRecord,
   ChatStreamPushEvent,
   ConnectionRevokeClientRequest,
+  ConnectionSetPublicUrlRequest,
   ConnectionStartMcpRequest,
   ConnectionStatusSnapshot,
   CreateNestedSessionRequest,
@@ -170,6 +171,7 @@ export interface GovernanceBridge {
   connectionStopMcp(): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
   connectionStartTunnel(): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
   connectionStopTunnel(): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
+  connectionSetPublicUrl(req: ConnectionSetPublicUrlRequest): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
   connectionCreatePairingCode(): Promise<PairingCodeSnapshot | IpcErrorResponse>;
   connectionRevokeClient(
     req: ConnectionRevokeClientRequest,

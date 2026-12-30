@@ -347,6 +347,24 @@ export class DesktopStore {
     return val === 'REVIEW' || val === 'AUTO' || val === 'TURBO' ? val : 'AUTO';
   }
 
+  getConnectionConfig(): { publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL'; customPublicBaseUrl: string | null } {
+    const rawMode = this.#getConfigValue('connection_public_url_mode', 'QUICK_TUNNEL');
+    const publicUrlMode = rawMode === 'CUSTOM_PUBLIC_URL' ? 'CUSTOM_PUBLIC_URL' : 'QUICK_TUNNEL';
+    const rawUrl = this.#getConfigValue('connection_custom_public_base_url', '').trim();
+    return {
+      publicUrlMode,
+      customPublicBaseUrl: rawUrl.length > 0 ? rawUrl : null,
+    };
+  }
+
+  setConnectionConfig(cfg: {
+    publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+    customPublicBaseUrl: string | null;
+  }): void {
+    this.#setConfigValue('connection_public_url_mode', cfg.publicUrlMode);
+    this.#setConfigValue('connection_custom_public_base_url', cfg.customPublicBaseUrl ?? '');
+  }
+
   getProviderSecretPath(providerId: string): string {
     return path.join(this.dataDir, 'secrets', `${providerId}.dpapi.json`);
   }

@@ -162,6 +162,9 @@ export function App() {
   const [connectionBusy, setConnectionBusy] = useState(false);
   const [copiedUrlMsg, setCopiedUrlMsg] = useState<string | null>(null);
   const [pairingCodeInfo, setPairingCodeInfo] = useState<PairingCodeSnapshot | null>(null);
+  const [customPublicUrlInput, setCustomPublicUrlInput] = useState('');
+  const [customPublicUrlError, setCustomPublicUrlError] = useState<string | null>(null);
+  const [hideUnderscoreFolders, setHideUnderscoreFolders] = useState(true);
   const [healthTestProviderId, setHealthTestProviderId] = useState('openai-compatible');
   const [healthTestResult, setHealthTestResult] = useState<ProviderHealthCheckResult | null>(null);
   const [evidenceItems, setEvidenceItems] = useState<readonly EvidenceSummaryItem[]>([]);
@@ -216,10 +219,23 @@ export function App() {
     const res = await window.governance.connectionGetStatus();
     if (res.ok) {
       setConnectionStatus(res);
+      if (res.customPublicBaseUrl && !customPublicUrlInput) {
+        setCustomPublicUrlInput(res.customPublicBaseUrl);
+      }
     } else {
       setError(`${res.code}: ${res.message}`);
     }
-  }, []);
+  }, [customPublicUrlInput]);
+
+  useEffect(() => {
+    if (activeTab !== 'connections' || connectionStatus?.tunnelDnsState !== 'WAITING_DNS') {
+      return;
+    }
+    const timer = setInterval(() => {
+      void refreshConnection();
+    }, 1_500);
+    return () => clearInterval(timer);
+  }, [activeTab, connectionStatus?.tunnelDnsState, refreshConnection]);
 
   const refreshEvidence = useCallback(async () => {
     const res = await window.governance.evidenceList({ limit: 50 });
@@ -840,10 +856,34 @@ export function App() {
             flex: 1,
           }}
         >
-          <div style={{ fontSize: '11px', fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase' }}>
-            Dự án &amp; Phiên chat
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+            <span style={{ fontSize: '11px', fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase' }}>
+              Dự án &amp; Phiên chat
+            </span>
+            {projects.some((p) => p.name.startsWith('_')) ? (
+              <button
+                type="button"
+                data-testid="toggle-hidden-projects-btn"
+                onClick={() => setHideUnderscoreFolders((prev) => !prev)}
+                style={{
+                  fontSize: '10px',
+                  background: 'transparent',
+                  color: '#94a3b8',
+                  border: '1px solid #1e293b',
+                  borderRadius: '4px',
+                  padding: '2px 5px',
+                  cursor: 'pointer',
+                }}
+              >
+                {hideUnderscoreFolders
+                  ? `Hiện thư mục _ (${projects.filter((p) => p.name.startsWith('_')).length})`
+                  : 'Ẩn thư mục _'}
+              </button>
+            ) : null}
           </div>
-          {projects.map((proj) => {
+          {projects
+            .filter((proj) => !hideUnderscoreFolders || !proj.name.startsWith('_'))
+            .map((proj) => {
             const projSessions = sessions.filter((s) => s.projectId === proj.projectId);
             return (
               <div
@@ -2174,6 +2214,73 @@ export function App() {
                 </button>
               </div>
 
+              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <span style={{ fontSize: '12px', color: '#94a3b8' }}>Chế độ địa chỉ công khai:</span>
+                <button
+                  type="button"
+                  data-testid="connection-mode-quick"
+                  disabled={connectionBusy}
+                  onClick={async () => {
+                    setCustomPublicUrlError(null);
+                    setConnectionBusy(true);
+                    try {
+                      const res = await window.governance.connectionSetPublicUrl({ mode: 'QUICK_TUNNEL' });
+                      if (res.ok) setConnectionStatus(res);
+                      else setCustomPublicUrlError(`${res.code}: ${res.message}`);
+                    } finally {
+                      setConnectionBusy(false);
+                    }
+                  }}
+                  style={{
+                    fontSize: '12px',
+                    padding: '5px 10px',
+                    borderRadius: '4px',
+                    border: '1px solid #334155',
+                    background: (connectionStatus?.publicUrlMode ?? 'QUICK_TUNNEL') === 'QUICK_TUNNEL' ? '#2563eb' : '#1e293b',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Cloudflare Quick Tunnel
+                </button>
+                <button
+                  type="button"
+                  data-testid="connection-mode-custom"
+                  disabled={connectionBusy}
+                  onClick={async () => {
+                    setCustomPublicUrlError(null);
+                    if (connectionStatus?.customPublicBaseUrl) {
+                      setConnectionBusy(true);
+                      try {
+                        const res = await window.governance.connectionSetPublicUrl({
+                          mode: 'CUSTOM_PUBLIC_URL',
+                          customPublicBaseUrl: connectionStatus.customPublicBaseUrl,
+                        });
+                        if (res.ok) setConnectionStatus(res);
+                        else setCustomPublicUrlError(`${res.code}: ${res.message}`);
+                      } finally {
+                        setConnectionBusy(false);
+                      }
+                    } else {
+                      setConnectionStatus((prev) =>
+                        prev ? { ...prev, publicUrlMode: 'CUSTOM_PUBLIC_URL' } : prev,
+                      );
+                    }
+                  }}
+                  style={{
+                    fontSize: '12px',
+                    padding: '5px 10px',
+                    borderRadius: '4px',
+                    border: '1px solid #334155',
+                    background: connectionStatus?.publicUrlMode === 'CUSTOM_PUBLIC_URL' ? '#2563eb' : '#1e293b',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Địa chỉ công khai riêng
+                </button>
+              </div>
+
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
                   <div style={{ fontSize: '12px' }}>
@@ -2210,45 +2317,109 @@ export function App() {
                   </button>
                 </div>
 
-                <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', opacity: connectionStatus?.mcpRunning ? 1 : 0.55 }}>
-                  <div style={{ fontSize: '12px' }}>
-                    <strong>Bước 2. Bật Cloudflare Tunnel:</strong>{' '}
-                    <span>{connectionStatus?.tunnelRunning ? `Đang chạy (${connectionStatus.tunnelUrl})` : 'Cần bật Bước 1 trước'}</span>
-                    {connectionStatus?.tunnelError ? (
-                      <div style={{ color: '#f87171', marginTop: '2px' }}>Lỗi Tunnel: {connectionStatus.tunnelError}</div>
+                {connectionStatus?.publicUrlMode === 'CUSTOM_PUBLIC_URL' ? (
+                  <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '8px', opacity: connectionStatus?.mcpRunning ? 1 : 0.55 }}>
+                    <div style={{ fontSize: '12px' }}>
+                      <strong>Bước 2. Nhập địa chỉ công khai riêng (tự chạy Tailscale Funnel / tunnel riêng):</strong>
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                      <input
+                        data-testid="custom-public-url-input"
+                        placeholder="https://ten-may.tailnet.ts.net"
+                        value={customPublicUrlInput}
+                        onChange={(e) => setCustomPublicUrlInput(e.target.value)}
+                        style={{ flex: 1, minWidth: '240px', background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: '4px', padding: '5px 8px', fontSize: '12px' }}
+                      />
+                      <button
+                        type="button"
+                        data-testid="save-custom-public-url-btn"
+                        disabled={connectionBusy}
+                        onClick={async () => {
+                          setCustomPublicUrlError(null);
+                          setConnectionBusy(true);
+                          try {
+                            const res = await window.governance.connectionSetPublicUrl({
+                              mode: 'CUSTOM_PUBLIC_URL',
+                              customPublicBaseUrl: customPublicUrlInput,
+                            });
+                            if (res.ok) setConnectionStatus(res);
+                            else setCustomPublicUrlError(`${res.code}: ${res.message}`);
+                          } finally {
+                            setConnectionBusy(false);
+                          }
+                        }}
+                        style={{ background: '#0f766e', color: '#fff', border: 'none', borderRadius: '4px', padding: '6px 12px', cursor: 'pointer', fontSize: '12px' }}
+                      >
+                        Lưu địa chỉ
+                      </button>
+                    </div>
+                    {customPublicUrlError ? (
+                      <div data-testid="custom-public-url-error" style={{ fontSize: '12px', color: '#f87171' }}>
+                        {customPublicUrlError}
+                      </div>
                     ) : null}
                   </div>
-                  <button
-                    type="button"
-                    data-testid="toggle-tunnel-btn"
-                    disabled={connectionBusy || !connectionStatus?.mcpRunning}
-                    onClick={async () => {
-                      setConnectionBusy(true);
-                      try {
-                        const res = connectionStatus?.tunnelRunning
-                          ? await window.governance.connectionStopTunnel()
-                          : await window.governance.connectionStartTunnel();
-                        if (res.ok) setConnectionStatus(res);
-                        else setError(`${res.code}: ${res.message}`);
-                      } finally {
-                        setConnectionBusy(false);
-                      }
-                    }}
-                    style={{
-                      background: connectionStatus?.tunnelRunning ? '#dc2626' : '#0f766e',
-                      color: '#fff',
-                      border: 'none',
-                      borderRadius: '4px',
-                      padding: '6px 12px',
-                      cursor: connectionBusy || !connectionStatus?.mcpRunning ? 'not-allowed' : 'pointer',
-                      fontSize: '12px',
-                    }}
-                  >
-                    {connectionStatus?.tunnelRunning ? 'Tắt Cloudflare Tunnel' : 'Bật Cloudflare Tunnel'}
-                  </button>
-                </div>
+                ) : (
+                  <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', opacity: connectionStatus?.mcpRunning ? 1 : 0.55 }}>
+                    <div style={{ fontSize: '12px' }}>
+                      <strong>Bước 2. Bật Cloudflare Tunnel:</strong>{' '}
+                      <span>{connectionStatus?.tunnelRunning ? `Đang chạy (${connectionStatus.tunnelUrl})` : 'Cần bật Bước 1 trước'}</span>
+                      {connectionStatus?.tunnelRunning ? (
+                        <div
+                          data-testid="tunnel-dns-status"
+                          style={{
+                            marginTop: '3px',
+                            color:
+                              connectionStatus.tunnelDnsState === 'READY'
+                                ? '#4ade80'
+                                : connectionStatus.tunnelDnsState === 'FAILED'
+                                  ? '#f87171'
+                                  : '#fbbf24',
+                          }}
+                        >
+                          {connectionStatus.tunnelDnsState === 'READY'
+                            ? 'Sẵn sàng (đã kiểm tra metadata OAuth qua URL công khai)'
+                            : connectionStatus.tunnelDnsState === 'FAILED'
+                              ? 'DNS chưa sẵn sàng — hãy thử tắt/bật lại hoặc dùng Địa chỉ công khai riêng'
+                              : 'Đang chờ DNS (tránh hỏi dồn trong 30 giây đầu)...'}
+                        </div>
+                      ) : null}
+                      {connectionStatus?.tunnelError ? (
+                        <div style={{ color: '#f87171', marginTop: '2px' }}>Lỗi Tunnel: {connectionStatus.tunnelError}</div>
+                      ) : null}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="toggle-tunnel-btn"
+                      disabled={connectionBusy || !connectionStatus?.mcpRunning}
+                      onClick={async () => {
+                        setConnectionBusy(true);
+                        try {
+                          const res = connectionStatus?.tunnelRunning
+                            ? await window.governance.connectionStopTunnel()
+                            : await window.governance.connectionStartTunnel();
+                          if (res.ok) setConnectionStatus(res);
+                          else setError(`${res.code}: ${res.message}`);
+                        } finally {
+                          setConnectionBusy(false);
+                        }
+                      }}
+                      style={{
+                        background: connectionStatus?.tunnelRunning ? '#dc2626' : '#0f766e',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '4px',
+                        padding: '6px 12px',
+                        cursor: connectionBusy || !connectionStatus?.mcpRunning ? 'not-allowed' : 'pointer',
+                        fontSize: '12px',
+                      }}
+                    >
+                      {connectionStatus?.tunnelRunning ? 'Tắt Cloudflare Tunnel' : 'Bật Cloudflare Tunnel'}
+                    </button>
+                  </div>
+                )}
 
-                <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', opacity: connectionStatus?.tunnelRunning ? 1 : 0.55 }}>
+                <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', opacity: connectionStatus?.tunnelReady ? 1 : 0.55 }}>
                   <div style={{ fontSize: '12px', display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
                     <strong>Bước 3. Sao chép URL gắn vào ChatGPT Web:</strong>
                     <code data-testid="mcp-url-display" style={{ background: '#1e293b', padding: '3px 6px', borderRadius: '4px' }}>
@@ -2259,7 +2430,7 @@ export function App() {
                   <button
                     type="button"
                     data-testid="copy-mcp-url-btn"
-                    disabled={!connectionStatus?.tunnelRunning || !connectionStatus?.mcpEndpointUrl}
+                    disabled={!connectionStatus?.tunnelReady || !connectionStatus?.mcpEndpointUrl}
                     onClick={() => {
                       if (!connectionStatus?.mcpEndpointUrl) return;
                       void navigator.clipboard?.writeText(connectionStatus.mcpEndpointUrl);
@@ -2272,14 +2443,14 @@ export function App() {
                       border: '1px solid #334155',
                       borderRadius: '4px',
                       padding: '6px 12px',
-                      cursor: !connectionStatus?.tunnelRunning || !connectionStatus?.mcpEndpointUrl ? 'not-allowed' : 'pointer',
+                      cursor: !connectionStatus?.tunnelReady || !connectionStatus?.mcpEndpointUrl ? 'not-allowed' : 'pointer',
                     }}
                   >
                     Sao chép URL
                   </button>
                 </div>
 
-                <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', opacity: connectionStatus?.mcpRunning && connectionStatus?.tunnelRunning ? 1 : 0.55 }}>
+                <div style={{ padding: '10px', background: '#0b1220', border: '1px solid #1e293b', borderRadius: '6px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', opacity: connectionStatus?.tunnelReady ? 1 : 0.55 }}>
                   <div style={{ fontSize: '12px' }}>
                     <strong>Bước 4. Tạo mã ghép nối (dùng 1 lần):</strong>{' '}
                     <span>Hết hạn sau 5 phút, chỉ cấp cho client bạn tin cậy.</span>
@@ -2287,7 +2458,7 @@ export function App() {
                   <button
                     type="button"
                     data-testid="create-pairing-code-btn"
-                    disabled={!connectionStatus?.mcpRunning || !connectionStatus?.tunnelRunning}
+                    disabled={!connectionStatus?.tunnelReady}
                     onClick={async () => {
                       const res = await window.governance.connectionCreatePairingCode();
                       if (res.ok) setPairingCodeInfo(res);
@@ -2299,7 +2470,7 @@ export function App() {
                       border: 'none',
                       borderRadius: '4px',
                       padding: '6px 12px',
-                      cursor: !connectionStatus?.mcpRunning || !connectionStatus?.tunnelRunning ? 'not-allowed' : 'pointer',
+                      cursor: !connectionStatus?.tunnelReady ? 'not-allowed' : 'pointer',
                       fontSize: '12px',
                     }}
                   >

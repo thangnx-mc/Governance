@@ -68,6 +68,7 @@ contextBridge.exposeInMainWorld('governance', {
   connectionStopMcp: () => ipcRenderer.invoke('gov:connection-stop-mcp'),
   connectionStartTunnel: () => ipcRenderer.invoke('gov:connection-start-tunnel'),
   connectionStopTunnel: () => ipcRenderer.invoke('gov:connection-stop-tunnel'),
+  connectionSetPublicUrl: (req) => ipcRenderer.invoke('gov:connection-set-public-url', req),
   connectionCreatePairingCode: () => ipcRenderer.invoke('gov:connection-create-pairing-code'),
   connectionRevokeClient: (req) => ipcRenderer.invoke('gov:connection-revoke-client', req),
   providerCheckHealth: (req) => ipcRenderer.invoke('gov:provider-check-health', req),

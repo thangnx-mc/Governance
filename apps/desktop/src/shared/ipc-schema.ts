@@ -50,6 +50,7 @@ export const IPC_CHANNELS = {
   CONNECTION_STOP_MCP: 'gov:connection-stop-mcp',
   CONNECTION_START_TUNNEL: 'gov:connection-start-tunnel',
   CONNECTION_STOP_TUNNEL: 'gov:connection-stop-tunnel',
+  CONNECTION_SET_PUBLIC_URL: 'gov:connection-set-public-url',
   CONNECTION_CREATE_PAIRING_CODE: 'gov:connection-create-pairing-code',
   CONNECTION_REVOKE_CLIENT: 'gov:connection-revoke-client',
   PROVIDER_CHECK_HEALTH: 'gov:provider-check-health',
@@ -568,6 +569,13 @@ export const ConnectionStartMcpRequestSchema = z
   })
   .strict();
 
+export const ConnectionSetPublicUrlRequestSchema = z
+  .object({
+    mode: z.enum(['QUICK_TUNNEL', 'CUSTOM_PUBLIC_URL']),
+    customPublicBaseUrl: z.string().max(512).optional(),
+  })
+  .strict();
+
 export const ConnectionRevokeClientRequestSchema = z
   .object({
     clientId: z.string().min(1).max(128),
@@ -601,8 +609,13 @@ export interface ConnectionStatusSnapshot {
   readonly bindUrl: string | null;
   readonly publicBaseUrl: string | null;
   readonly mcpEndpointUrl: string | null;
+  readonly publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+  readonly customPublicBaseUrl: string | null;
   readonly tunnelRunning: boolean;
   readonly tunnelUrl: string | null;
+  readonly tunnelDnsState: 'IDLE' | 'WAITING_DNS' | 'READY' | 'FAILED';
+  readonly tunnelReady: boolean;
+  readonly tunnelDnsLastCheckedAtUtc: string | null;
   readonly tunnelError: string | null;
   readonly mcpDataDir: string;
   readonly clients: readonly OAuthClientSummary[];
@@ -670,6 +683,7 @@ export type OrchestratorRunTaskRequest = z.infer<typeof OrchestratorRunTaskReque
 export type OrchestratorStopRequest = z.infer<typeof OrchestratorStopRequestSchema>;
 export type WorktreeApproveMergeRequest = z.infer<typeof WorktreeApproveMergeRequestSchema>;
 export type AppStateResponse = z.infer<typeof AppStateResponseSchema>;
+export type ConnectionSetPublicUrlRequest = z.infer<typeof ConnectionSetPublicUrlRequestSchema>;
 
 export interface IpcErrorResponse {
   readonly ok: false;

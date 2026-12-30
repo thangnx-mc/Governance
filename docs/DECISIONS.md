@@ -71,6 +71,19 @@ Sản phẩm đóng gói dùng JavaScript đã biên dịch, không trỏ `expor
   3. Mọi lượt chạy CLI agent (`kind === 'CLI'`) bắt buộc phải qua hộp thoại xác nhận native của main process (`dialog.showMessageBox`) hiển thị cảnh báo trên trước từng lượt chạy, và được ghi vào `AuditAndEvidenceStore` (`CLI_AGENT_TURN_APPROVED` / `CLI_AGENT_TURN_DENIED`).
 
 
+### ADR-31 — So sánh phương án Tunnel miễn phí có URL cố định (Tailscale Funnel vs. ngrok Free vs. Cloudflare Quick Tunnel)
+- **Trạng thái:** `PROPOSED` (Chờ Tech Lead / Owner duyệt; **CHƯA cài đặt công cụ nào**).
+- **Bối cảnh:** Owner thử tay T52 gặp lỗi ở bước 2 do Cloudflare Quick Tunnel (`trycloudflare.com`) chậm công bố DNS (cloudflared issue #1835) và đổi URL mỗi lần bật lại. Tài liệu chính thức được tra ngày 2026-12-30:
+
+| Tiêu chí | Tailscale Funnel (Personal Free) | ngrok Free (Static Dev Domain) | Cloudflare Quick Tunnel (`trycloudflare.com`) |
+|---|---|---|---|
+| **URL cố định miễn phí** | Có (`https://<ten-may>.<tailnet>.ts.net`), ổn định giữa các lần bật | Có 1 static dev domain ngẫu nhiên (`*.ngrok-free.dev` / `.app`) | Không — sinh subdomain ngẫu nhiên mỗi lần chạy |
+| **Chi phí / Tài khoản** | Miễn phí gói Personal (tối đa 6 user phi thương mại), cần tài khoản Tailscale + bật MagicDNS/HTTPS & ACL `funnel` | Miễn phí tài khoản Free, cần authtoken | Miễn phí, không cần tài khoản |
+| **Cổng & Giao thức** | HTTPS công khai qua cổng `443`, `8443`, `10000` chuyển về cổng cục bộ | HTTPS/HTTP (tối đa 3 endpoint trực tuyến) | HTTPS công khai về `127.0.0.1:3871` |
+| **Giới hạn gói miễn phí** | Không giới hạn băng thông/request theo tháng trên tài liệu gói Personal; lần đầu khởi tạo tên DNS mới có thể mất tới 10 phút | **1 GB outbound/tháng** (`ERR_NGROK_725`), **20.000 HTTP requests/tháng** (`ERR_NGROK_727`), **4.000 req/phút** (`ERR_NGROK_715`) | Hay chậm DNS hoặc rớt kết nối trên một số mạng ISP; không có SLA |
+| **Trang cảnh báo trình duyệt (Interstitial)** | **Không có** — trả thẳng HTTP/HTTPS tới ứng dụng (phù hợp trang `/oauth/authorize` mở trên trình duyệt lẫn API) | **Có trang cảnh báo `ERR_NGROK_6024`** với request `GET` từ trình duyệt (chỉ bỏ qua khi client gửi header `ngrok-skip-browser-warning: true`, không tắt được vĩnh viễn trên gói Free) | **Không có** |
+| **Khuyến nghị tạm thời** | **Ưu tiên tích hợp/hỗ trợ tiếp theo nếu Owner duyệt** (URL cố định, không giới hạn 20k req/tháng, không dính interstitial OAuth trên trình duyệt) | Dự phòng qua "Địa chỉ công khai riêng", không chọn làm mặc định vì giới hạn 1 GB / 20k req và trang cảnh báo trình duyệt | Giữ làm tuỳ chọn nhanh có sẵn + chờ kiểm tra DNS (hoãn 30s đầu) |
+
 ---
 
 ## Governance — Risk Register

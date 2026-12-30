@@ -10,12 +10,56 @@ import type { ConnectionStatusSnapshot, PairingCodeSnapshot } from '../shared/ip
 type RunningMcpHttpServer = Awaited<ReturnType<typeof createGovernanceHttpMcpServer>>;
 
 const DEFAULT_REDIRECT_URIS = ['https://chatgpt.com/connector_platform_oauth_redirect'] as const;
+const DEFAULT_DNS_INITIAL_DELAY_MS = 30_000;
+const DEFAULT_DNS_POLL_INTERVAL_MS = 5_000;
+const MAX_DNS_POLL_ATTEMPTS = 30;
+
+export interface ConnectionPersistedConfig {
+  readonly publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+  readonly customPublicBaseUrl: string | null;
+}
+
+export interface ConnectionManagerOptions {
+  readonly mcpDataDir?: string;
+  readonly getConfig?: () => ConnectionPersistedConfig;
+  readonly setConfig?: (cfg: ConnectionPersistedConfig) => void;
+}
 
 export function resolveMcpLiveDataDir(): string {
   return path.resolve(
     process.env.GOVERNANCE_MCP_DATA_DIR ||
       path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'Governance', 'live-data'),
   );
+}
+
+function resolveEnvDurationMs(name: string, fallbackMs: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallbackMs;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : fallbackMs;
+}
+
+function normalizeCustomPublicBaseUrl(rawUrl: string | undefined): string {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) {
+    throw new Error('INVALID_PUBLIC_BASE_URL: Địa chỉ công khai riêng không được để trống.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('INVALID_PUBLIC_BASE_URL: Địa chỉ công khai riêng không đúng định dạng URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('INVALID_PUBLIC_BASE_URL: Địa chỉ công khai riêng bắt buộc phải dùng HTTPS.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('INVALID_PUBLIC_BASE_URL: Địa chỉ công khai riêng không được chứa thông tin đăng nhập.');
+  }
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    throw new Error('INVALID_PUBLIC_BASE_URL: Chỉ nhập origin HTTPS (ví dụ https://mcp.example.com), không kèm đường dẫn hoặc tham số.');
+  }
+  return parsed.origin;
 }
 
 function resolveCloudflaredExecutable(): string | null {
@@ -63,25 +107,123 @@ function killProcessTreeBounded(pid: number): void {
 }
 
 /**
- * Manages the Local MCP HTTP Server and Owner-managed Cloudflare Tunnel
+ * Manages the Local MCP HTTP Server and Owner-managed Tunnel / Custom Public URL
  * from inside core-worker so the Owner never needs PowerShell for daily use.
  */
 export class ConnectionManager {
   readonly mcpDataDir: string;
+  readonly #getConfig?: () => ConnectionPersistedConfig;
+  readonly #setConfig?: (cfg: ConnectionPersistedConfig) => void;
   #mcpServer: RunningMcpHttpServer | null = null;
   #mcpPort: number | null = null;
   #tunnelProc: ChildProcess | null = null;
   #tunnelUrl: string | null = null;
+  #tunnelDnsState: 'IDLE' | 'WAITING_DNS' | 'READY' | 'FAILED' = 'IDLE';
+  #tunnelDnsLastCheckedAtUtc: string | null = null;
   #tunnelError: string | null = null;
+  #dnsProbeTimer: NodeJS.Timeout | null = null;
+  #dnsProbeGen = 0;
+  #publicUrlMode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL' = 'QUICK_TUNNEL';
+  #customPublicBaseUrl: string | null = null;
 
-  constructor(mcpDataDir?: string) {
-    this.mcpDataDir = mcpDataDir ? path.resolve(mcpDataDir) : resolveMcpLiveDataDir();
+  constructor(options?: string | ConnectionManagerOptions) {
+    const opts: ConnectionManagerOptions =
+      typeof options === 'string' ? { mcpDataDir: options } : (options ?? {});
+    this.mcpDataDir = opts.mcpDataDir ? path.resolve(opts.mcpDataDir) : resolveMcpLiveDataDir();
     fs.mkdirSync(this.mcpDataDir, { recursive: true });
+    this.#getConfig = opts.getConfig;
+    this.#setConfig = opts.setConfig;
+    if (this.#getConfig) {
+      const persisted = this.#getConfig();
+      this.#publicUrlMode = persisted.publicUrlMode;
+      this.#customPublicBaseUrl = persisted.customPublicBaseUrl;
+    }
+  }
+
+  #cancelDnsProbe(): void {
+    this.#dnsProbeGen += 1;
+    if (this.#dnsProbeTimer) {
+      clearTimeout(this.#dnsProbeTimer);
+      this.#dnsProbeTimer = null;
+    }
+  }
+
+  #scheduleDnsProbe(detectedUrl: string): void {
+    this.#cancelDnsProbe();
+    const gen = this.#dnsProbeGen;
+    const probeOrigin = (process.env.GOVERNANCE_TUNNEL_PROBE_BASE_URL || detectedUrl).replace(/\/+$/, '');
+    const probeUrl = `${probeOrigin}/.well-known/oauth-authorization-server`;
+    const initialDelayMs = resolveEnvDurationMs(
+      'GOVERNANCE_TUNNEL_DNS_INITIAL_DELAY_MS',
+      DEFAULT_DNS_INITIAL_DELAY_MS,
+    );
+    const pollIntervalMs = resolveEnvDurationMs(
+      'GOVERNANCE_TUNNEL_DNS_POLL_INTERVAL_MS',
+      DEFAULT_DNS_POLL_INTERVAL_MS,
+    );
+
+    const runAttempt = async (attempt: number): Promise<void> => {
+      if (gen !== this.#dnsProbeGen) return;
+      if (!this.#tunnelProc || this.#tunnelProc.exitCode !== null || this.#tunnelProc.killed) {
+        return;
+      }
+      this.#tunnelDnsLastCheckedAtUtc = new Date().toISOString();
+      try {
+        const resp = await fetch(probeUrl, {
+          method: 'GET',
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (gen !== this.#dnsProbeGen) return;
+        if (resp.status === 200) {
+          this.#tunnelDnsState = 'READY';
+          this.#tunnelError = null;
+          return;
+        }
+      } catch {
+        if (gen !== this.#dnsProbeGen) return;
+      }
+
+      if (attempt >= MAX_DNS_POLL_ATTEMPTS) {
+        this.#tunnelDnsState = 'FAILED';
+        this.#tunnelError =
+          'Quick Tunnel đã bật nhưng DNS công khai chưa sẵn sàng sau nhiều lần kiểm tra. Hãy thử tắt/bật lại hoặc dùng Địa chỉ công khai riêng.';
+        return;
+      }
+
+      this.#dnsProbeTimer = setTimeout(() => {
+        void runAttempt(attempt + 1);
+      }, pollIntervalMs);
+      this.#dnsProbeTimer.unref?.();
+    };
+
+    // Wait initialDelayMs (default 30s) before the first DNS lookup to avoid Windows negative NXDOMAIN caching.
+    this.#dnsProbeTimer = setTimeout(() => {
+      void runAttempt(1);
+    }, initialDelayMs);
+    this.#dnsProbeTimer.unref?.();
+  }
+
+  #effectivePublicBaseUrl(): string | undefined {
+    if (this.#publicUrlMode === 'CUSTOM_PUBLIC_URL') {
+      return this.#customPublicBaseUrl ?? undefined;
+    }
+    return this.#tunnelUrl ?? undefined;
   }
 
   getStatus(): ConnectionStatusSnapshot {
-    const publicBaseUrl = this.#tunnelUrl ?? this.#mcpServer?.publicBaseUrl ?? null;
+    const tunnelRunning = Boolean(
+      this.#tunnelProc && this.#tunnelProc.exitCode === null && !this.#tunnelProc.killed,
+    );
+    const publicBaseUrl =
+      this.#publicUrlMode === 'CUSTOM_PUBLIC_URL'
+        ? this.#customPublicBaseUrl
+        : (this.#tunnelUrl ?? this.#mcpServer?.publicBaseUrl ?? null);
     const mcpEndpointUrl = publicBaseUrl ? `${publicBaseUrl.replace(/\/+$/, '')}/mcp` : null;
+    const tunnelReady =
+      this.#publicUrlMode === 'CUSTOM_PUBLIC_URL'
+        ? Boolean(this.#mcpServer && this.#customPublicBaseUrl)
+        : tunnelRunning && this.#tunnelDnsState === 'READY';
+
     return {
       ok: true,
       mcpRunning: Boolean(this.#mcpServer),
@@ -89,8 +231,13 @@ export class ConnectionManager {
       bindUrl: this.#mcpServer?.baseUrl ?? null,
       publicBaseUrl,
       mcpEndpointUrl,
-      tunnelRunning: Boolean(this.#tunnelProc && this.#tunnelProc.exitCode === null && !this.#tunnelProc.killed),
+      publicUrlMode: this.#publicUrlMode,
+      customPublicBaseUrl: this.#customPublicBaseUrl,
+      tunnelRunning,
       tunnelUrl: this.#tunnelUrl,
+      tunnelDnsState: this.#tunnelDnsState,
+      tunnelReady,
+      tunnelDnsLastCheckedAtUtc: this.#tunnelDnsLastCheckedAtUtc,
       tunnelError: this.#tunnelError,
       mcpDataDir: this.mcpDataDir,
       clients: this.#mcpServer ? this.#mcpServer.oauth.listRegisteredClients() : [],
@@ -104,7 +251,7 @@ export class ConnectionManager {
     this.#mcpServer = await createGovernanceHttpMcpServer({
       dataDir: this.mcpDataDir,
       port,
-      publicBaseUrl: this.#tunnelUrl ?? undefined,
+      publicBaseUrl: this.#effectivePublicBaseUrl(),
       allowedRedirectUris: [...DEFAULT_REDIRECT_URIS],
     });
     this.#mcpPort = this.#mcpServer.port;
@@ -121,13 +268,59 @@ export class ConnectionManager {
     return this.getStatus();
   }
 
+  async setPublicUrlConfig(input: {
+    mode: 'QUICK_TUNNEL' | 'CUSTOM_PUBLIC_URL';
+    customPublicBaseUrl?: string;
+  }): Promise<ConnectionStatusSnapshot> {
+    let nextCustomUrl = this.#customPublicBaseUrl;
+    if (input.mode === 'CUSTOM_PUBLIC_URL') {
+      nextCustomUrl = normalizeCustomPublicBaseUrl(input.customPublicBaseUrl);
+    }
+
+    this.#publicUrlMode = input.mode;
+    this.#customPublicBaseUrl = nextCustomUrl;
+    this.#setConfig?.({
+      publicUrlMode: this.#publicUrlMode,
+      customPublicBaseUrl: this.#customPublicBaseUrl,
+    });
+
+    if (input.mode === 'CUSTOM_PUBLIC_URL') {
+      this.#cancelDnsProbe();
+      this.#tunnelDnsState = 'IDLE';
+      this.#tunnelDnsLastCheckedAtUtc = null;
+      this.#tunnelError = null;
+      if (this.#tunnelProc && this.#tunnelProc.pid) {
+        const pid = this.#tunnelProc.pid;
+        this.#tunnelProc = null;
+        this.#tunnelUrl = null;
+        killProcessTreeBounded(pid);
+      }
+    }
+
+    if (this.#mcpServer) {
+      const currentPort = this.#mcpPort ?? 3871;
+      await this.stopMcp();
+      await this.startMcp(currentPort);
+    }
+
+    return this.getStatus();
+  }
+
   async startTunnel(): Promise<ConnectionStatusSnapshot> {
+    if (this.#publicUrlMode !== 'QUICK_TUNNEL') {
+      this.#publicUrlMode = 'QUICK_TUNNEL';
+      this.#setConfig?.({
+        publicUrlMode: 'QUICK_TUNNEL',
+        customPublicBaseUrl: this.#customPublicBaseUrl,
+      });
+    }
     if (this.#tunnelProc && this.#tunnelProc.exitCode === null && !this.#tunnelProc.killed) {
       return this.getStatus();
     }
 
     const exe = resolveCloudflaredExecutable();
     if (!exe) {
+      this.#tunnelDnsState = 'FAILED';
       this.#tunnelError =
         'Không tìm thấy cloudflared.exe. Hãy cài tại %LOCALAPPDATA%\\Governance\\v2\\tools\\cloudflared\\cloudflared.exe hoặc trong PATH.';
       throw new Error(`CLOUDFLARED_NOT_FOUND: ${this.#tunnelError}`);
@@ -138,8 +331,11 @@ export class ConnectionManager {
     }
     const targetPort = this.#mcpPort ?? 3871;
 
+    this.#cancelDnsProbe();
     this.#tunnelError = null;
     this.#tunnelUrl = null;
+    this.#tunnelDnsState = 'IDLE';
+    this.#tunnelDnsLastCheckedAtUtc = null;
 
     const ext = path.extname(exe).toLowerCase();
     const isScript = ext === '.mjs' || ext === '.js';
@@ -163,6 +359,7 @@ export class ConnectionManager {
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        this.#tunnelDnsState = 'FAILED';
         this.#tunnelError = 'Hết thời gian chờ Cloudflare Tunnel cấp URL (15s).';
         reject(new Error('TUNNEL_START_TIMEOUT'));
       }, 15_000);
@@ -183,17 +380,21 @@ export class ConnectionManager {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        this.#tunnelDnsState = 'FAILED';
         this.#tunnelError = err.message;
         reject(err);
       });
       proc.once('exit', (code) => {
         if (this.#tunnelProc === proc) {
+          this.#cancelDnsProbe();
           this.#tunnelProc = null;
           this.#tunnelUrl = null;
+          this.#tunnelDnsState = 'IDLE';
         }
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          this.#tunnelDnsState = 'FAILED';
           this.#tunnelError = `cloudflared thoát sớm với mã ${String(code)}.`;
           reject(new Error(`CLOUDFLARED_EXITED_${String(code)}`));
         }
@@ -201,18 +402,23 @@ export class ConnectionManager {
     });
 
     this.#tunnelUrl = detectedUrl;
+    this.#tunnelDnsState = 'WAITING_DNS';
     if (this.#mcpServer) {
       const currentPort = this.#mcpPort ?? 3871;
       await this.stopMcp();
       await this.startMcp(currentPort);
     }
+    this.#scheduleDnsProbe(detectedUrl);
     return this.getStatus();
   }
 
   async stopTunnel(): Promise<ConnectionStatusSnapshot> {
+    this.#cancelDnsProbe();
     const proc = this.#tunnelProc;
     this.#tunnelProc = null;
     this.#tunnelUrl = null;
+    this.#tunnelDnsState = 'IDLE';
+    this.#tunnelDnsLastCheckedAtUtc = null;
     if (proc && proc.pid) {
       killProcessTreeBounded(proc.pid);
     }
@@ -241,9 +447,11 @@ export class ConnectionManager {
   }
 
   async dispose(): Promise<void> {
+    this.#cancelDnsProbe();
     const proc = this.#tunnelProc;
     this.#tunnelProc = null;
     this.#tunnelUrl = null;
+    this.#tunnelDnsState = 'IDLE';
     if (proc && proc.pid) {
       killProcessTreeBounded(proc.pid);
     }

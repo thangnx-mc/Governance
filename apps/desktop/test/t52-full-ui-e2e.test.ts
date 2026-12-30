@@ -133,6 +133,22 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   initGitRepo(projDir);
   initGitRepo(secondProjDir);
 
+  // Create mock OAuth metadata probe server (simulating DNS propagation delay before 200)
+  let probeStatus = 503;
+  const probeServer = http.createServer((req, res) => {
+    if (req.url === '/.well-known/oauth-authorization-server') {
+      res.writeHead(probeStatus, { 'Content-Type': 'application/json' });
+      res.end(probeStatus === 200 ? JSON.stringify({ issuer: 'https://t52-daily-demo.trycloudflare.com' }) : '{}');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => probeServer.listen(0, '127.0.0.1', () => resolve()));
+  const probeAddr = probeServer.address();
+  if (!probeAddr || typeof probeAddr === 'string') throw new Error('Failed to bind probe server');
+  const probeBaseUrl = `http://127.0.0.1:${probeAddr.port}`;
+
   // Create fake cloudflared script for deterministic Tunnel UI testing
   const fakeCloudflared = path.join(tempRoot, 'fake-cloudflared.mjs');
   fs.writeFileSync(
@@ -159,6 +175,9 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
       GOVERNANCE_MCP_DATA_DIR: mcpDataDir,
       GOVERNANCE_BRIDGE_DIR: bridgeDir,
       GOVERNANCE_CLOUDFLARED_BIN: fakeCloudflared,
+      GOVERNANCE_TUNNEL_PROBE_BASE_URL: probeBaseUrl,
+      GOVERNANCE_TUNNEL_DNS_INITIAL_DELAY_MS: '200',
+      GOVERNANCE_TUNNEL_DNS_POLL_INTERVAL_MS: '150',
       GOVERNANCE_HEADLESS: '0',
     },
   });
@@ -166,6 +185,10 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   t.after(async () => {
     await app.close().catch(() => {});
     await mockLlm.close().catch(() => {});
+    await new Promise<void>((resolve) => {
+      probeServer.closeAllConnections?.();
+      probeServer.close(() => resolve());
+    }).catch(() => {});
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
@@ -235,9 +258,25 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
 
   await page.click('[data-testid="toggle-tunnel-btn"]');
   await page.waitForFunction(
-    () => (document.querySelector('[data-testid="mcp-url-display"]')?.textContent ?? '').includes('https://t52-daily-demo.trycloudflare.com/mcp'),
+    () => (document.querySelector('[data-testid="tunnel-dns-status"]')?.textContent ?? '').includes('Đang chờ DNS'),
     undefined,
     { timeout: 15_000 },
+  );
+  // Copy & pairing buttons stay locked while waiting for DNS
+  assert.equal(await page.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), true);
+  assert.equal(await page.locator('[data-testid="create-pairing-code-btn"]').isDisabled(), true);
+
+  // Flip metadata probe to 200 and verify UI transitions to Ready and unlocks copy/pairing buttons
+  probeStatus = 200;
+  await page.waitForFunction(
+    () => (document.querySelector('[data-testid="tunnel-dns-status"]')?.textContent ?? '').includes('Sẵn sàng'),
+    undefined,
+    { timeout: 10_000 },
+  );
+  await page.waitForFunction(
+    () => (document.querySelector('[data-testid="mcp-url-display"]')?.textContent ?? '').includes('https://t52-daily-demo.trycloudflare.com/mcp'),
+    undefined,
+    { timeout: 10_000 },
   );
   assert.equal(await page.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), false);
   assert.equal(await page.locator('[data-testid="create-pairing-code-btn"]').isDisabled(), false);
@@ -406,4 +445,85 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   await page.click('[data-testid="nav-workspace"]');
   await page.click('[data-testid="open-logs-btn"]');
   await page.waitForSelector('[data-testid="event-log-panel"]', { timeout: 10_000 });
+});
+
+test('T52S: Custom public URL validation/persistence and hiding underscore-prefixed folders in sidebar', async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-t52s-ui-'));
+  const appDataDir = path.join(tempRoot, 'app-data');
+  const mcpDataDir = path.join(tempRoot, 'mcp-data');
+  const bridgeDir = path.join(tempRoot, 'bridge');
+  const projectsRoot = path.join(tempRoot, 'projects');
+  const visibleProj = path.join(projectsRoot, 'real-app');
+  const hiddenDir = path.join(projectsRoot, '_scratch');
+  fs.mkdirSync(visibleProj, { recursive: true });
+  fs.mkdirSync(hiddenDir, { recursive: true });
+  initGitRepo(visibleProj);
+
+  const appMain = path.resolve('apps/desktop/dist/main/index.js');
+  const launchEnv = {
+    ...process.env,
+    GOVERNANCE_DATA_DIR: appDataDir,
+    GOVERNANCE_MCP_DATA_DIR: mcpDataDir,
+    GOVERNANCE_BRIDGE_DIR: bridgeDir,
+    GOVERNANCE_PROJECTS_ROOT: projectsRoot,
+    GOVERNANCE_HEADLESS: '1',
+  };
+
+  const app1 = await electron.launch({ executablePath: electronExecutable, args: [appMain], env: launchEnv });
+  let app2: Awaited<ReturnType<typeof electron.launch>> | null = null;
+  t.after(async () => {
+    for (const a of [app1, app2]) {
+      if (!a) continue;
+      await Promise.race([a.close().catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
+      try {
+        a.process()?.kill();
+      } catch {
+        // already exited
+      }
+    }
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    } catch {
+      // best-effort temp cleanup
+    }
+  });
+
+  const page1 = await app1.firstWindow();
+  await page1.waitForSelector('[data-testid="project-branch-real-app"]', { timeout: 15_000 });
+  // _scratch is hidden by default in left sidebar
+  assert.equal(await page1.locator('[data-testid="project-branch-_scratch"]').count(), 0);
+  await page1.click('[data-testid="toggle-hidden-projects-btn"]');
+  await page1.waitForSelector('[data-testid="project-branch-_scratch"]', { timeout: 5_000 });
+
+  // Custom public URL validation & persistence
+  await page1.click('[data-testid="nav-connections"]');
+  await page1.waitForSelector('[data-testid="connections-panel"]', { timeout: 10_000 });
+  const startMcpRes = await page1.evaluate(() => window.governance.connectionStartMcp({ port: 0 }));
+  assert.equal(startMcpRes.ok, true);
+  await page1.click('[data-testid="connection-mode-custom"]');
+  await page1.fill('[data-testid="custom-public-url-input"]', 'http://insecure.local');
+  await page1.click('[data-testid="save-custom-public-url-btn"]');
+  await page1.waitForSelector('[data-testid="custom-public-url-error"]', { timeout: 5_000 });
+
+  await page1.fill('[data-testid="custom-public-url-input"]', 'https://demo-owner.tailnet.ts.net/');
+  await page1.click('[data-testid="save-custom-public-url-btn"]');
+  await page1.waitForFunction(
+    () => (document.querySelector('[data-testid="mcp-url-display"]')?.textContent ?? '').includes('https://demo-owner.tailnet.ts.net/mcp'),
+    undefined,
+    { timeout: 10_000 },
+  );
+  assert.equal(await page1.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), false);
+  await app1.close();
+
+  // Re-launch and verify custom public URL persisted in SQLite
+  app2 = await electron.launch({ executablePath: electronExecutable, args: [appMain], env: launchEnv });
+  const page2 = await app2.firstWindow();
+  await page2.waitForSelector('[data-testid="project-branch-real-app"]', { timeout: 15_000 });
+  const persisted = await page2.evaluate(() => window.governance.connectionGetStatus());
+  assert.equal(persisted.ok, true);
+  if (persisted.ok) {
+    assert.equal(persisted.publicUrlMode, 'CUSTOM_PUBLIC_URL');
+    assert.equal(persisted.customPublicBaseUrl, 'https://demo-owner.tailnet.ts.net');
+    assert.equal(persisted.mcpEndpointUrl, 'https://demo-owner.tailnet.ts.net/mcp');
+  }
 });
