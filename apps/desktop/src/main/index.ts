@@ -8,9 +8,12 @@ import type { z } from 'zod';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import {
   ArchiveSessionRequestSchema,
+  ConnectionRevokeClientRequestSchema,
+  ConnectionStartMcpRequestSchema,
   CreateNestedSessionRequestSchema,
   CreateRootSessionRequestSchema,
   EventBusQueryRequestSchema,
+  EvidenceListRequestSchema,
   ForkSessionRequestSchema,
   GatewayActivateKillSwitchRequestSchema,
   GatewayDecideApprovalRequestSchema,
@@ -23,6 +26,8 @@ import {
   OrchestratorRunTaskRequestSchema,
   OrchestratorStopRequestSchema,
   PingCoreRequestSchema,
+  ProjectSetMcpApprovalRequestSchema,
+  ProviderCheckHealthRequestSchema,
   ReadProjectFileRequestSchema,
   ResetSessionPermissionModeRequestSchema,
   SaveProviderSecretRequestSchema,
@@ -952,6 +957,229 @@ function registerIpcHandlers(): void {
       } satisfies IpcErrorResponse;
     }
   });
+
+  ipcMain.handle(IPC_CHANNELS.PICK_PROJECTS_ROOT, async (event) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Projects Root picker must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: 'Chọn thư mục tổng chứa các dự án',
+      properties: ['openDirectory'],
+    });
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return {
+        ok: false,
+        code: 'OWNER_DIALOG_CANCELLED',
+        message: 'Đã hủy chọn thư mục tổng',
+      } satisfies IpcErrorResponse;
+    }
+    const candidate = path.resolve(picked.filePaths[0]!);
+    try {
+      assertDataDirOutsideProjectsRoot(resolvedDataDir, candidate);
+      const res = await callCoreWorker<{ ok: true; projectsRootDir: string } | IpcErrorResponse>(
+        'set-projects-root',
+        { payload: { projectsRootDir: candidate } },
+      );
+      if (res.ok) {
+        projectsRootDir = res.projectsRootDir;
+      }
+      return res;
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'DATA_DIR_OVERLAP_REJECTED',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.PROJECT_SET_MCP_APPROVAL, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'MCP approval must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = ProjectSetMcpApprovalRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    const actionLabel = parsed.data.approved ? 'Duyệt quyền truy cập MCP' : 'Thu hồi quyền truy cập MCP';
+    const confirmed = await confirmNativeDialog(
+      actionLabel,
+      `${actionLabel} cho project ${parsed.data.projectId}?`,
+      parsed.data.approved
+        ? `Project: ${parsed.data.projectId}\nRead roots: ${(parsed.data.allowedReadRoots ?? ['README.md', 'docs', 'reports']).join(', ')}\nDoc roots: ${(parsed.data.allowedDocRoots ?? ['docs']).join(', ')}`
+        : `Project: ${parsed.data.projectId}\nMCP server sẽ không còn quyền truy cập project này.`,
+    );
+    if (!confirmed) {
+      return {
+        ok: false,
+        code: 'OWNER_DIALOG_CANCELLED',
+        message: 'Owner đã hủy hộp thoại xác nhận',
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      return await callCoreWorker('project-set-mcp-approval', {
+        payload: { ...parsed.data, ownerApproved: true },
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CONNECTION_GET_STATUS, async () => {
+    try {
+      return await callCoreWorker('connection-get-status');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.CONNECTION_START_MCP,
+    ConnectionStartMcpRequestSchema,
+    'connection-start-mcp',
+  );
+
+  ipcMain.handle(IPC_CHANNELS.CONNECTION_STOP_MCP, async () => {
+    try {
+      return await callCoreWorker('connection-stop-mcp');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CONNECTION_START_TUNNEL, async () => {
+    try {
+      return await callCoreWorker('connection-start-tunnel', {}, 30_000);
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CONNECTION_STOP_TUNNEL, async () => {
+    try {
+      return await callCoreWorker('connection-stop-tunnel');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CONNECTION_CREATE_PAIRING_CODE, async (event) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Pairing code generation must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const confirmed = await confirmNativeDialog(
+      'Tạo mã ghép nối MCP',
+      'Tạo mã ghép nối OAuth dùng một lần (hết hạn sau 5 phút)?',
+      'Chỉ cấp mã này cho client AI bên ngoài mà bạn tin cậy (ví dụ ChatGPT Web).',
+    );
+    if (!confirmed) {
+      return {
+        ok: false,
+        code: 'OWNER_DIALOG_CANCELLED',
+        message: 'Owner đã hủy tạo mã ghép nối',
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      return await callCoreWorker('connection-create-pairing-code', {
+        payload: { ownerApproved: true },
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.CONNECTION_REVOKE_CLIENT, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return {
+        ok: false,
+        code: 'UNTRUSTED_SENDER',
+        message: 'Client revocation must originate from the trusted primary window',
+      } satisfies IpcErrorResponse;
+    }
+    const parsed = ConnectionRevokeClientRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    const confirmed = await confirmNativeDialog(
+      'Thu hồi quyền Client MCP',
+      `Thu hồi token và ngắt quyền của client ${parsed.data.clientId}?`,
+      `Client ID: ${parsed.data.clientId}`,
+    );
+    if (!confirmed) {
+      return {
+        ok: false,
+        code: 'OWNER_DIALOG_CANCELLED',
+        message: 'Owner đã hủy thu hồi client',
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      return await callCoreWorker('connection-revoke-client', {
+        payload: { ...parsed.data, ownerApproved: true },
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'CORE_WORKER_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.PROVIDER_CHECK_HEALTH,
+    ProviderCheckHealthRequestSchema,
+    'provider-check-health',
+  );
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.EVIDENCE_LIST,
+    EvidenceListRequestSchema,
+    'evidence-list',
+  );
 }
 
 function createMainWindow(): BrowserWindow {

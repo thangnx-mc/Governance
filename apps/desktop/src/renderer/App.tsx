@@ -2,14 +2,18 @@ import { useCallback, useEffect, useState } from 'react';
 import type {
   AppStateResponse,
   ChatMessageRecord,
+  ConnectionStatusSnapshot,
   EventBusEnvelope,
+  EvidenceSummaryItem,
   OrchestratorRunSummary,
+  PairingCodeSnapshot,
   PendingApprovalSummary,
   PermissionMode,
   PingCoreResponse,
   ProjectFileEntry,
   ProjectPolicyRecord,
   ProjectRecord,
+  ProviderHealthCheckResult,
   SessionRecord,
   SettingsSnapshot,
   TerminalSessionSummary,
@@ -58,6 +62,14 @@ export function App() {
   const [primaryDelegationEvents, setPrimaryDelegationEvents] = useState<readonly EventBusEnvelope[]>([]);
   const [splitSessionEvents, setSplitSessionEvents] = useState<readonly EventBusEnvelope[]>([]);
   const [splitSessionMessages, setSplitSessionMessages] = useState<readonly ChatMessageRecord[]>([]);
+  const [activeTab, setActiveTab] = useState<'workspace' | 'projects' | 'connections' | 'work'>('workspace');
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatusSnapshot | null>(null);
+  const [connectionBusy, setConnectionBusy] = useState(false);
+  const [copiedUrlMsg, setCopiedUrlMsg] = useState<string | null>(null);
+  const [pairingCodeInfo, setPairingCodeInfo] = useState<PairingCodeSnapshot | null>(null);
+  const [healthTestProviderId, setHealthTestProviderId] = useState('openai-compatible');
+  const [healthTestResult, setHealthTestResult] = useState<ProviderHealthCheckResult | null>(null);
+  const [evidenceItems, setEvidenceItems] = useState<readonly EvidenceSummaryItem[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const refreshTree = useCallback(async () => {
@@ -99,6 +111,44 @@ export function App() {
     if (st.ok) setKillSwitchActive(st.killSwitchActive);
     if (list.ok) setPendingApprovals(list.approvals);
   }, []);
+
+  const refreshConnection = useCallback(async () => {
+    const res = await window.governance.connectionGetStatus();
+    if (res.ok) {
+      setConnectionStatus(res);
+    } else {
+      setError(`${res.code}: ${res.message}`);
+    }
+  }, []);
+
+  const refreshEvidence = useCallback(async () => {
+    const res = await window.governance.evidenceList({ limit: 50 });
+    if (res.ok) {
+      setEvidenceItems(res.evidence);
+    } else {
+      setError(`${res.code}: ${res.message}`);
+    }
+  }, []);
+
+  const handleCreateSession = useCallback(
+    async (projectId: string, projectName: string) => {
+      const existingCount = sessions.filter((s) => s.projectId === projectId).length;
+      const res = await window.governance.createRootSession({
+        projectId,
+        title: `${projectName} #${existingCount + 1}`,
+        role: 'ORCHESTRATOR',
+      });
+      if (res.ok) {
+        await refreshTree();
+        setSelectedSessionId(res.session.sessionId);
+        setShowSettings(false);
+        setActiveTab('workspace');
+      } else {
+        setError(`${res.code}: ${res.message}`);
+      }
+    },
+    [refreshTree, sessions],
+  );
 
   useEffect(() => {
     let active = true;
@@ -621,12 +671,31 @@ export function App() {
                     alignItems: 'center',
                     fontSize: '13px',
                     fontWeight: 600,
+                    gap: '4px',
                   }}
                 >
                   <span>{proj.name}</span>
-                  <span style={{ fontSize: '10px', color: proj.mcpApproved ? '#4ade80' : '#fbbf24' }}>
-                    {proj.mcpApproved ? 'MCP: Approved' : 'MCP: Unapproved'}
-                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                    <span style={{ fontSize: '10px', color: proj.mcpApproved ? '#4ade80' : '#fbbf24' }}>
+                      {proj.mcpApproved ? 'MCP: Approved' : 'MCP: Unapproved'}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`new-session-btn-${proj.name}`}
+                      onClick={() => void handleCreateSession(proj.projectId, proj.name)}
+                      style={{
+                        fontSize: '10px',
+                        padding: '2px 6px',
+                        background: '#2563eb',
+                        color: '#fff',
+                        border: 'none',
+                        borderRadius: '4px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      + Phiên mới
+                    </button>
+                  </div>
                 </div>
                 <div style={{ marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                   {projSessions.map((sess) => (
@@ -686,12 +755,91 @@ export function App() {
 
       <main style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', padding: '20px', overflowY: 'auto' }}>
         <section>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
             <div>
-              <h1 style={{ margin: '0 0 8px 0', fontSize: '20px' }}>Workspace</h1>
-              <p style={{ margin: 0, color: '#94a3b8', fontSize: '14px' }}>
-                Local-first Governance workspace shell. Ready without login.
-              </p>
+              <h1 style={{ margin: '0 0 6px 0', fontSize: '20px' }}>Governance Workspace</h1>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  data-testid="nav-workspace"
+                  onClick={() => {
+                    setShowSettings(false);
+                    setActiveTab('workspace');
+                  }}
+                  style={{
+                    fontSize: '12px',
+                    padding: '4px 10px',
+                    borderRadius: '4px',
+                    border: '1px solid #334155',
+                    background: !showSettings && activeTab === 'workspace' ? '#2563eb' : '#1e293b',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Không gian làm việc
+                </button>
+                <button
+                  type="button"
+                  data-testid="nav-projects"
+                  onClick={() => {
+                    setShowSettings(false);
+                    setActiveTab('projects');
+                    void refreshTree();
+                  }}
+                  style={{
+                    fontSize: '12px',
+                    padding: '4px 10px',
+                    borderRadius: '4px',
+                    border: '1px solid #334155',
+                    background: !showSettings && activeTab === 'projects' ? '#2563eb' : '#1e293b',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Dự án ({projects.length})
+                </button>
+                <button
+                  type="button"
+                  data-testid="nav-connections"
+                  onClick={() => {
+                    setShowSettings(false);
+                    setActiveTab('connections');
+                    void refreshConnection();
+                  }}
+                  style={{
+                    fontSize: '12px',
+                    padding: '4px 10px',
+                    borderRadius: '4px',
+                    border: '1px solid #334155',
+                    background: !showSettings && activeTab === 'connections' ? '#2563eb' : '#1e293b',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Kết nối MCP &amp; Tunnel
+                </button>
+                <button
+                  type="button"
+                  data-testid="nav-work"
+                  onClick={() => {
+                    setShowSettings(false);
+                    setActiveTab('work');
+                    void refreshGateway();
+                    void refreshEvidence();
+                  }}
+                  style={{
+                    fontSize: '12px',
+                    padding: '4px 10px',
+                    borderRadius: '4px',
+                    border: '1px solid #334155',
+                    background: !showSettings && activeTab === 'work' ? '#2563eb' : '#1e293b',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Công việc &amp; Bằng chứng
+                </button>
+              </div>
             </div>
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
               <button
@@ -1002,6 +1150,45 @@ export function App() {
                     </span>
                   ) : null}
                 </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginTop: '4px' }}>
+                  <label style={{ fontSize: '12px' }}>Kiểm tra kết nối:</label>
+                  <select
+                    data-testid="test-provider-select"
+                    value={healthTestProviderId}
+                    onChange={(e) => setHealthTestProviderId(e.target.value)}
+                    style={{ background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', padding: '4px' }}
+                  >
+                    <option value="openai-compatible">openai-compatible</option>
+                    <option value="anthropic">anthropic</option>
+                    <option value="antigravity-cli">antigravity-cli</option>
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="test-provider-health-btn"
+                    onClick={async () => {
+                      const res = await window.governance.providerCheckHealth({ providerId: healthTestProviderId });
+                      if (res.ok) {
+                        setHealthTestResult(res);
+                      } else {
+                        setError(`${res.code}: ${res.message}`);
+                      }
+                    }}
+                    style={{ background: '#0f766e', color: '#fff', border: 'none', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer', fontSize: '12px' }}
+                  >
+                    Kiểm tra kết nối
+                  </button>
+                  {healthTestResult ? (
+                    <span
+                      data-testid="provider-health-result"
+                      style={{
+                        fontSize: '12px',
+                        color: healthTestResult.status === 'READY' ? '#4ade80' : '#fbbf24',
+                      }}
+                    >
+                      [{healthTestResult.status}] {healthTestResult.message}
+                    </span>
+                  ) : null}
+                </div>
               </div>
 
               <div style={{ borderTop: '1px solid #1e293b', paddingTop: '10px' }}>
@@ -1100,7 +1287,387 @@ export function App() {
             </div>
           ) : null}
 
-          {selectedSession && !showSettings ? (
+          {!showSettings && activeTab === 'projects' ? (
+            <div
+              data-testid="projects-panel"
+              style={{
+                marginTop: '16px',
+                padding: '16px',
+                background: '#111827',
+                border: '1px solid #334155',
+                borderRadius: '8px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: '16px' }}>Quản lý Dự án &amp; Quyền MCP</h2>
+                  <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+                    Thư mục tổng hiện tại: {appState?.projectsRootDir ?? 'Chưa chọn thư mục tổng'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="pick-projects-root-btn"
+                  onClick={async () => {
+                    const res = await window.governance.pickProjectsRoot();
+                    if (res.ok) {
+                      setAppState((prev) => (prev ? { ...prev, projectsRootDir: res.projectsRootDir } : prev));
+                      await refreshTree();
+                    } else if (res.code !== 'OWNER_DIALOG_CANCELLED') {
+                      setError(`${res.code}: ${res.message}`);
+                    }
+                  }}
+                  style={{ background: '#2563eb', color: '#fff', border: 'none', borderRadius: '4px', padding: '6px 12px', cursor: 'pointer', fontSize: '12px' }}
+                >
+                  Chọn thư mục tổng...
+                </button>
+              </div>
+              {projects.length === 0 ? (
+                <div data-testid="projects-empty-state" style={{ padding: '14px', background: '#0b1220', borderRadius: '6px', fontSize: '13px', color: '#94a3b8' }}>
+                  Chưa có dự án nào. Hãy bấm <strong>Chọn thư mục tổng...</strong> và chọn thư mục chứa các repo/dự án của bạn (thư mục dữ liệu app nằm riêng bên ngoài).
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {projects.map((p) => (
+                    <div
+                      key={p.projectId}
+                      data-testid={`projects-row-${p.name}`}
+                      style={{
+                        padding: '10px 12px',
+                        background: '#0b1220',
+                        border: '1px solid #1e293b',
+                        borderRadius: '6px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '12px',
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: '14px' }}>{p.name}</div>
+                        <div style={{ fontSize: '11px', color: '#94a3b8' }}>{p.canonicalPath}</div>
+                        <div style={{ fontSize: '11px', color: p.mcpApproved ? '#4ade80' : '#fbbf24', marginTop: '2px' }}>
+                          {p.mcpApproved ? 'MCP: Đã duyệt (Owner ký HMAC+DPAPI)' : 'MCP: Chưa duyệt — AI ngoài chưa thể truy cập'}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <button
+                          type="button"
+                          onClick={() => void handleCreateSession(p.projectId, p.name)}
+                          style={{ fontSize: '12px', background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer' }}
+                        >
+                          + Phiên mới
+                        </button>
+                        {p.mcpApproved ? (
+                          <button
+                            type="button"
+                            data-testid={`revoke-mcp-btn-${p.name}`}
+                            onClick={async () => {
+                              const res = await window.governance.projectSetMcpApproval({ projectId: p.projectId, approved: false });
+                              if (res.ok) await refreshTree();
+                              else if (res.code !== 'OWNER_DIALOG_CANCELLED') setError(`${res.code}: ${res.message}`);
+                            }}
+                            style={{ fontSize: '12px', background: '#991b1b', color: '#fff', border: 'none', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer' }}
+                          >
+                            Thu hồi MCP
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`approve-mcp-btn-${p.name}`}
+                            onClick={async () => {
+                              const res = await window.governance.projectSetMcpApproval({ projectId: p.projectId, approved: true });
+                              if (res.ok) await refreshTree();
+                              else if (res.code !== 'OWNER_DIALOG_CANCELLED') setError(`${res.code}: ${res.message}`);
+                            }}
+                            style={{ fontSize: '12px', background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer' }}
+                          >
+                            Duyệt MCP
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {!showSettings && activeTab === 'connections' ? (
+            <div
+              data-testid="connections-panel"
+              style={{
+                marginTop: '16px',
+                padding: '16px',
+                background: '#111827',
+                border: '1px solid #334155',
+                borderRadius: '8px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <h2 style={{ margin: 0, fontSize: '16px' }}>Kết nối MCP Server &amp; Cloudflare Tunnel</h2>
+                <button
+                  type="button"
+                  data-testid="refresh-connection-btn"
+                  onClick={() => void refreshConnection()}
+                  style={{ fontSize: '11px', background: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', borderRadius: '4px', padding: '4px 8px', cursor: 'pointer' }}
+                >
+                  Làm mới
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  data-testid="toggle-mcp-btn"
+                  disabled={connectionBusy}
+                  onClick={async () => {
+                    setConnectionBusy(true);
+                    try {
+                      const res = connectionStatus?.mcpRunning
+                        ? await window.governance.connectionStopMcp()
+                        : await window.governance.connectionStartMcp({ port: 3871 });
+                      if (res.ok) setConnectionStatus(res);
+                      else setError(`${res.code}: ${res.message}`);
+                    } finally {
+                      setConnectionBusy(false);
+                    }
+                  }}
+                  style={{
+                    background: connectionStatus?.mcpRunning ? '#dc2626' : '#2563eb',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '4px',
+                    padding: '6px 12px',
+                    cursor: 'pointer',
+                    fontSize: '12px',
+                  }}
+                >
+                  {connectionStatus?.mcpRunning ? 'Tắt MCP Server' : 'Bật MCP Server'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="toggle-tunnel-btn"
+                  disabled={connectionBusy}
+                  onClick={async () => {
+                    setConnectionBusy(true);
+                    try {
+                      const res = connectionStatus?.tunnelRunning
+                        ? await window.governance.connectionStopTunnel()
+                        : await window.governance.connectionStartTunnel();
+                      if (res.ok) setConnectionStatus(res);
+                      else setError(`${res.code}: ${res.message}`);
+                    } finally {
+                      setConnectionBusy(false);
+                    }
+                  }}
+                  style={{
+                    background: connectionStatus?.tunnelRunning ? '#dc2626' : '#0f766e',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '4px',
+                    padding: '6px 12px',
+                    cursor: 'pointer',
+                    fontSize: '12px',
+                  }}
+                >
+                  {connectionStatus?.tunnelRunning ? 'Tắt Cloudflare Tunnel' : 'Bật Cloudflare Tunnel'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="create-pairing-code-btn"
+                  onClick={async () => {
+                    const res = await window.governance.connectionCreatePairingCode();
+                    if (res.ok) setPairingCodeInfo(res);
+                    else if (res.code !== 'OWNER_DIALOG_CANCELLED') setError(`${res.code}: ${res.message}`);
+                  }}
+                  style={{ background: '#4f46e5', color: '#fff', border: 'none', borderRadius: '4px', padding: '6px 12px', cursor: 'pointer', fontSize: '12px' }}
+                >
+                  Tạo mã ghép nối
+                </button>
+              </div>
+
+              <div style={{ padding: '10px', background: '#0b1220', borderRadius: '6px', fontSize: '12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div>
+                  MCP Server: <strong>{connectionStatus?.mcpRunning ? `ĐANG CHẠY (${connectionStatus.bindUrl})` : 'Đang tắt'}</strong>
+                </div>
+                <div>
+                  Cloudflare Tunnel: <strong>{connectionStatus?.tunnelRunning ? `ĐANG CHẠY (${connectionStatus.tunnelUrl})` : 'Đang tắt'}</strong>
+                </div>
+                {connectionStatus?.tunnelError ? (
+                  <div style={{ color: '#f87171' }}>Lỗi Tunnel: {connectionStatus.tunnelError}</div>
+                ) : null}
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span>URL gắn vào ChatGPT Web:</span>
+                  <code data-testid="mcp-url-display" style={{ background: '#1e293b', padding: '3px 6px', borderRadius: '4px' }}>
+                    {connectionStatus?.mcpEndpointUrl ?? '(Chưa bật MCP / Tunnel)'}
+                  </code>
+                  {connectionStatus?.mcpEndpointUrl ? (
+                    <button
+                      type="button"
+                      data-testid="copy-mcp-url-btn"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(connectionStatus.mcpEndpointUrl!);
+                        setCopiedUrlMsg('Đã copy URL');
+                      }}
+                      style={{ fontSize: '11px', background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: '4px', padding: '3px 8px', cursor: 'pointer' }}
+                    >
+                      Copy URL
+                    </button>
+                  ) : null}
+                  {copiedUrlMsg ? <span style={{ color: '#4ade80' }}>{copiedUrlMsg}</span> : null}
+                </div>
+              </div>
+
+              {pairingCodeInfo ? (
+                <div data-testid="pairing-code-display" style={{ padding: '10px', background: '#1e1b4b', border: '1px solid #6366f1', borderRadius: '6px', fontSize: '12px' }}>
+                  <div>
+                    <strong>Mã ghép nối (dùng 1 lần):</strong> <code>{pairingCodeInfo.pairingCode}</code>
+                  </div>
+                  <div style={{ color: '#cbd5e1', marginTop: '4px' }}>
+                    Hết hạn: {pairingCodeInfo.expiresAtUtc} | Số lần thử tối đa: {pairingCodeInfo.maxAttempts}
+                  </div>
+                </div>
+              ) : null}
+
+              <div>
+                <div style={{ fontSize: '13px', fontWeight: 600, marginBottom: '6px' }}>Client OAuth đang kết nối</div>
+                {!connectionStatus?.clients.length ? (
+                  <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+                    Chưa có client nào kết nối. Hãy bật MCP Server + Tunnel, tạo mã ghép nối và dán URL vào ChatGPT Web.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {connectionStatus.clients.map((c) => (
+                      <div
+                        key={c.clientId}
+                        data-testid="oauth-client-row"
+                        style={{
+                          padding: '8px 10px',
+                          background: '#0b1220',
+                          border: '1px solid #1e293b',
+                          borderRadius: '6px',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          fontSize: '12px',
+                        }}
+                      >
+                        <div>
+                          <div>
+                            <strong>{c.clientName}</strong> ({c.clientId}) — {c.approvedByOwner ? 'Đã duyệt' : 'Chưa duyệt'}
+                          </div>
+                          <div style={{ color: '#94a3b8', fontSize: '11px' }}>{c.redirectUris.join(', ')}</div>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid={`revoke-client-btn-${c.clientId}`}
+                          onClick={async () => {
+                            const res = await window.governance.connectionRevokeClient({ clientId: c.clientId });
+                            if (res.ok) setConnectionStatus(res);
+                            else if (res.code !== 'OWNER_DIALOG_CANCELLED') setError(`${res.code}: ${res.message}`);
+                          }}
+                          style={{ fontSize: '11px', background: '#991b1b', color: '#fff', border: 'none', borderRadius: '4px', padding: '4px 8px', cursor: 'pointer' }}
+                        >
+                          Thu hồi client
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {!showSettings && activeTab === 'work' ? (
+            <div
+              data-testid="work-panel"
+              style={{
+                marginTop: '16px',
+                padding: '16px',
+                background: '#111827',
+                border: '1px solid #334155',
+                borderRadius: '8px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h2 style={{ margin: 0, fontSize: '16px' }}>Lịch sử Bằng chứng (Evidence) &amp; Phê duyệt</h2>
+                <button
+                  type="button"
+                  data-testid="refresh-evidence-btn"
+                  onClick={() => {
+                    void refreshGateway();
+                    void refreshEvidence();
+                  }}
+                  style={{ fontSize: '11px', background: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', borderRadius: '4px', padding: '4px 8px', cursor: 'pointer' }}
+                >
+                  Làm mới
+                </button>
+              </div>
+              <div data-testid="evidence-list" style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '280px', overflowY: 'auto' }}>
+                {evidenceItems.length === 0 ? (
+                  <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+                    Chưa có bằng chứng thực thi nào. Khi Executor hoàn thành hoặc merge code, bằng chứng sẽ hiện tại đây.
+                  </div>
+                ) : (
+                  evidenceItems.map((ev) => (
+                    <div
+                      key={ev.evidenceId}
+                      data-testid="evidence-row"
+                      style={{
+                        padding: '8px 10px',
+                        background: '#0b1220',
+                        border: '1px solid #1e293b',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <div>
+                        <strong>{ev.evidenceId}</strong> | {ev.producedByRole} | {ev.executionPath} |{' '}
+                        <span style={{ color: ev.integrityStatus === 'VERIFIED' ? '#4ade80' : '#fbbf24' }}>
+                          {ev.integrityStatus}
+                        </span>
+                      </div>
+                      <div style={{ color: '#94a3b8', fontSize: '11px' }}>
+                        {ev.timestampUtc} | Correlation: {ev.correlationId}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {!showSettings && activeTab === 'workspace' && !selectedSession ? (
+            <div
+              data-testid="workspace-empty-state"
+              style={{
+                marginTop: '16px',
+                padding: '16px',
+                background: '#111827',
+                border: '1px solid #1e293b',
+                borderRadius: '8px',
+                fontSize: '13px',
+                color: '#94a3b8',
+              }}
+            >
+              {projects.length === 0
+                ? 'Chưa chọn thư mục tổng. Hãy bấm tab "Dự án" để chọn thư mục chứa các dự án của bạn.'
+                : 'Chọn một phiên ở cột bên trái hoặc bấm "+ Phiên mới" trên một dự án để bắt đầu trò chuyện hoặc giao việc.'}
+            </div>
+          ) : null}
+
+          {selectedSession && !showSettings && activeTab === 'workspace' ? (
             <div
               data-testid="split-view-container"
               style={{

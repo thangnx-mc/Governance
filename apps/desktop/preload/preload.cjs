@@ -61,4 +61,15 @@ contextBridge.exposeInMainWorld('governance', {
     ipcRenderer.on('gov:event-bus-batch', listener);
     return () => ipcRenderer.removeListener('gov:event-bus-batch', listener);
   },
+  pickProjectsRoot: () => ipcRenderer.invoke('gov:pick-projects-root'),
+  projectSetMcpApproval: (req) => ipcRenderer.invoke('gov:project-set-mcp-approval', req),
+  connectionGetStatus: () => ipcRenderer.invoke('gov:connection-get-status'),
+  connectionStartMcp: (req) => ipcRenderer.invoke('gov:connection-start-mcp', req),
+  connectionStopMcp: () => ipcRenderer.invoke('gov:connection-stop-mcp'),
+  connectionStartTunnel: () => ipcRenderer.invoke('gov:connection-start-tunnel'),
+  connectionStopTunnel: () => ipcRenderer.invoke('gov:connection-stop-tunnel'),
+  connectionCreatePairingCode: () => ipcRenderer.invoke('gov:connection-create-pairing-code'),
+  connectionRevokeClient: (req) => ipcRenderer.invoke('gov:connection-revoke-client', req),
+  providerCheckHealth: (req) => ipcRenderer.invoke('gov:provider-check-health', req),
+  evidenceList: (req) => ipcRenderer.invoke('gov:evidence-list', req),
 });

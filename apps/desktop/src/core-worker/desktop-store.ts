@@ -775,6 +775,36 @@ export class DesktopStore {
     return this.#mapSessionRow(this.#getSessionRow(input.sessionId)!);
   }
 
+  setProjectMcpApproved(projectId: string, approved: boolean): ProjectRecord {
+    const existing = this.getProjectById(projectId);
+    if (!existing) {
+      throw new Error(`PROJECT_NOT_FOUND: ${projectId}`);
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare('UPDATE projects SET mcp_approved = ?, updated_at_utc = ? WHERE project_id = ?')
+      .run(approved ? 1 : 0, now, projectId);
+    return this.getProjectById(projectId)!;
+  }
+
+  syncMcpApprovedFromCanonicalPaths(approvedCanonicalPaths: ReadonlySet<string>): void {
+    const rows = this.db.prepare('SELECT project_id, canonical_path, mcp_approved FROM projects').all() as Array<{
+      project_id: string;
+      canonical_path: string;
+      mcp_approved: number;
+    }>;
+    const now = new Date().toISOString();
+    for (const row of rows) {
+      const norm = normalizeCompare(row.canonical_path);
+      const shouldApprove = approvedCanonicalPaths.has(norm) ? 1 : 0;
+      if (Number(row.mcp_approved) !== shouldApprove) {
+        this.db
+          .prepare('UPDATE projects SET mcp_approved = ?, updated_at_utc = ? WHERE project_id = ?')
+          .run(shouldApprove, now, row.project_id);
+      }
+    }
+  }
+
   getWorkspaceTree(): WorkspaceTreeResponse {
     const projects = this.scanProjectsRoot();
     const sessionRows = this.db

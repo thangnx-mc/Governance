@@ -208,6 +208,50 @@ export class ChatRuntime {
     return this.#registry.get(providerId);
   }
 
+  async checkProviderHealth(providerId: string): Promise<{
+    providerId: string;
+    status: 'READY' | 'MISCONFIGURED' | 'UNAVAILABLE';
+    message: string;
+  }> {
+    this.refreshApiAdapters();
+    const adapter = this.#registry.get(providerId);
+    if (!adapter) {
+      return {
+        providerId,
+        status: 'MISCONFIGURED',
+        message: `Chưa đăng ký provider "${providerId}".`,
+      };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const status = await adapter.checkHealth(controller.signal);
+      if (status === 'READY') {
+        return { providerId, status, message: `Kết nối "${providerId}" thành công (READY).` };
+      }
+      if (status === 'MISCONFIGURED') {
+        return {
+          providerId,
+          status,
+          message: `Thiếu cấu hình hoặc API key DPAPI cho "${providerId}" (MISCONFIGURED).`,
+        };
+      }
+      return {
+        providerId,
+        status: 'UNAVAILABLE',
+        message: `Không kết nối được tới endpoint của "${providerId}" (UNAVAILABLE). Kiểm tra lại Base URL hoặc dịch vụ cục bộ.`,
+      };
+    } catch (err) {
+      return {
+        providerId,
+        status: 'UNAVAILABLE',
+        message: `Lỗi kiểm tra "${providerId}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   sendMessage(
     input: { sessionId: string; prompt: string; providerId?: string },
     emitEvent: (ev: ChatStreamPushEvent) => void,

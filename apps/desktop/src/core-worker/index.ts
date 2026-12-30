@@ -1,10 +1,17 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AuditAndEvidenceStore, GovernanceStorage } from '@governance/core';
+import {
+  approveWorkspaceRoots,
+  loadAllVerifiedWorkspaceApprovals,
+  revokeWorkspaceApproval,
+} from '@governance/owner-cli';
 import type { OrchestratorRunSummary } from '../shared/ipc-schema.ts';
 import { DesktopBrokerBridge } from './broker-bridge.ts';
 import { ChatRuntime } from './chat-runtime.ts';
+import { ConnectionManager } from './connection-manager.ts';
 import { TerminalManager } from './conpty-terminal.ts';
 import { DesktopStore } from './desktop-store.ts';
 import { EventBus } from './event-bus.ts';
@@ -60,7 +67,17 @@ interface WorkerRequest {
     | 'orchestrator-stop'
     | 'worktree-get-pending-merge'
     | 'worktree-approve-merge'
-    | 'event-bus-query';
+    | 'event-bus-query'
+    | 'project-set-mcp-approval'
+    | 'connection-get-status'
+    | 'connection-start-mcp'
+    | 'connection-stop-mcp'
+    | 'connection-start-tunnel'
+    | 'connection-stop-tunnel'
+    | 'connection-create-pairing-code'
+    | 'connection-revoke-client'
+    | 'provider-check-health'
+    | 'evidence-list';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
 }
@@ -74,6 +91,7 @@ const dbPath = path.join(path.resolve(dataDir), 'governance.db');
 const storage = new GovernanceStorage(dbPath);
 const desktopStore = new DesktopStore(dataDir);
 const workerAudit = new AuditAndEvidenceStore(dataDir);
+const connectionManager = new ConnectionManager();
 const eventBus = new EventBus({
   store: desktopStore,
   onBatch: (events) => {
@@ -205,7 +223,8 @@ parentPort.on('message', (event) => {
   }
   if (msg.type === 'shutdown') {
     const stopBridge = brokerBridge ? brokerBridge.stop() : Promise.resolve();
-    void stopBridge.finally(() => {
+    const stopConn = connectionManager.dispose();
+    void Promise.allSettled([stopBridge, stopConn]).finally(() => {
       eventBus.dispose();
       terminalManager.closeAll();
       executionGateway.closeAll();
@@ -237,7 +256,21 @@ parentPort.on('message', (event) => {
     }
 
     if (msg.type === 'get-workspace-tree') {
+      const tree = desktopStore.getWorkspaceTree();
+      try {
+        const verified = loadAllVerifiedWorkspaceApprovals(connectionManager.mcpDataDir);
+        const approvedSet = new Set<string>(
+          verified.map((v) => {
+            const p = path.resolve(v.canonicalRootPath);
+            return process.platform === 'win32' ? p.toLowerCase() : p;
+          }),
+        );
+        desktopStore.syncMcpApprovedFromCanonicalPaths(approvedSet);
+      } catch {
+        // Ignore if mcpDataDir has no HMAC key yet
+      }
       parentPort.postMessage({ id: msg.id, ...desktopStore.getWorkspaceTree() });
+      void tree;
       return;
     }
 
@@ -768,6 +801,180 @@ parentPort.on('message', (event) => {
       return;
     }
 
+    if (msg.type === 'project-set-mcp-approval') {
+      if (!Boolean(msg.payload?.ownerApproved)) {
+        throw new Error('OWNER_APPROVAL_REQUIRED');
+      }
+      const projectId = String(msg.payload?.projectId ?? '');
+      const approved = Boolean(msg.payload?.approved);
+      const proj = desktopStore.getProjectById(projectId);
+      if (!proj) {
+        throw new Error(`PROJECT_NOT_FOUND: ${projectId}`);
+      }
+      const normProjPath =
+        process.platform === 'win32' ? path.resolve(proj.canonicalPath).toLowerCase() : path.resolve(proj.canonicalPath);
+      if (approved) {
+        const existing = loadAllVerifiedWorkspaceApprovals(connectionManager.mcpDataDir).find((v) => {
+          const normV =
+            process.platform === 'win32' ? path.resolve(v.canonicalRootPath).toLowerCase() : path.resolve(v.canonicalRootPath);
+          return normV === normProjPath;
+        });
+        const workspaceId = existing?.workspaceId ?? projectId;
+        approveWorkspaceRoots(
+          {
+            dataDir: connectionManager.mcpDataDir,
+            workspaceId,
+            name: proj.name,
+            rootPath: proj.canonicalPath,
+            allowedReadRoots: Array.isArray(msg.payload?.allowedReadRoots)
+              ? (msg.payload.allowedReadRoots as string[])
+              : ['README.md', 'docs', 'reports'],
+            allowedDocRoots: Array.isArray(msg.payload?.allowedDocRoots)
+              ? (msg.payload.allowedDocRoots as string[])
+              : ['docs'],
+          },
+          { stdinIsTty: true, stdoutIsTty: true },
+        );
+      } else {
+        const verified = loadAllVerifiedWorkspaceApprovals(connectionManager.mcpDataDir);
+        for (const v of verified) {
+          const normV =
+            process.platform === 'win32' ? path.resolve(v.canonicalRootPath).toLowerCase() : path.resolve(v.canonicalRootPath);
+          if (normV === normProjPath || v.workspaceId === projectId) {
+            revokeWorkspaceApproval(
+              { dataDir: connectionManager.mcpDataDir, workspaceId: v.workspaceId },
+              { stdinIsTty: true, stdoutIsTty: true },
+            );
+          }
+        }
+      }
+      const updated = desktopStore.setProjectMcpApproved(projectId, approved);
+      parentPort.postMessage({ id: msg.id, ok: true, project: updated });
+      return;
+    }
+
+    if (msg.type === 'connection-get-status') {
+      parentPort.postMessage({ id: msg.id, ...connectionManager.getStatus() });
+      return;
+    }
+
+    if (msg.type === 'connection-start-mcp') {
+      const port = typeof msg.payload?.port === 'number' ? msg.payload.port : 3871;
+      void connectionManager
+        .startMcp(port)
+        .then((status) => parentPort.postMessage({ id: msg.id, ...status }))
+        .catch((err) =>
+          parentPort.postMessage({
+            id: msg.id,
+            ok: false,
+            code: 'MCP_START_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return;
+    }
+
+    if (msg.type === 'connection-stop-mcp') {
+      void connectionManager
+        .stopMcp()
+        .then((status) => parentPort.postMessage({ id: msg.id, ...status }))
+        .catch((err) =>
+          parentPort.postMessage({
+            id: msg.id,
+            ok: false,
+            code: 'MCP_STOP_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return;
+    }
+
+    if (msg.type === 'connection-start-tunnel') {
+      void connectionManager
+        .startTunnel()
+        .then((status) => parentPort.postMessage({ id: msg.id, ...status }))
+        .catch((err) =>
+          parentPort.postMessage({
+            id: msg.id,
+            ok: false,
+            code: 'TUNNEL_START_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return;
+    }
+
+    if (msg.type === 'connection-stop-tunnel') {
+      void connectionManager
+        .stopTunnel()
+        .then((status) => parentPort.postMessage({ id: msg.id, ...status }))
+        .catch((err) =>
+          parentPort.postMessage({
+            id: msg.id,
+            ok: false,
+            code: 'TUNNEL_STOP_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return;
+    }
+
+    if (msg.type === 'connection-create-pairing-code') {
+      if (!Boolean(msg.payload?.ownerApproved)) {
+        throw new Error('OWNER_APPROVAL_REQUIRED');
+      }
+      parentPort.postMessage({ id: msg.id, ...connectionManager.createOwnerPairingCode() });
+      return;
+    }
+
+    if (msg.type === 'connection-revoke-client') {
+      if (!Boolean(msg.payload?.ownerApproved)) {
+        throw new Error('OWNER_APPROVAL_REQUIRED');
+      }
+      const clientId = String(msg.payload?.clientId ?? '');
+      parentPort.postMessage({ id: msg.id, ...connectionManager.revokeClient(clientId) });
+      return;
+    }
+
+    if (msg.type === 'provider-check-health') {
+      const providerId = String(msg.payload?.providerId ?? '');
+      void chatRuntime
+        .checkProviderHealth(providerId)
+        .then((res) => parentPort.postMessage({ id: msg.id, ok: true, ...res }))
+        .catch((err) =>
+          parentPort.postMessage({
+            id: msg.id,
+            ok: false,
+            code: 'PROVIDER_HEALTH_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return;
+    }
+
+    if (msg.type === 'evidence-list') {
+      const limit = Math.min(Math.max(Number(msg.payload?.limit ?? 50), 1), 200);
+      const evDir = path.join(path.resolve(dataDir), 'evidence');
+      const items: Array<Record<string, unknown>> = [];
+      if (fs.existsSync(evDir)) {
+        const files = fs
+          .readdirSync(evDir)
+          .filter((f) => f.endsWith('.json'))
+          .map((f) => path.join(evDir, f));
+        files.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+        for (const f of files.slice(0, limit)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(f, 'utf8')) as Record<string, unknown>;
+            items.push(parsed);
+          } catch {
+            // Skip unreadable
+          }
+        }
+      }
+      parentPort.postMessage({ id: msg.id, ok: true, evidence: items });
+      return;
+    }
+
     if (msg.type === 'event-bus-query') {
       const events = eventBus.query({
         query: typeof msg.payload?.query === 'string' ? msg.payload.query : undefined,
@@ -808,7 +1015,8 @@ setImmediate(() => {
 
 process.on('SIGTERM', () => {
   const stopBridge = brokerBridge ? brokerBridge.stop() : Promise.resolve();
-  void stopBridge.finally(() => {
+  const stopConn = connectionManager.dispose();
+  void Promise.allSettled([stopBridge, stopConn]).finally(() => {
     eventBus.dispose();
     terminalManager.closeAll();
     executionGateway.closeAll();

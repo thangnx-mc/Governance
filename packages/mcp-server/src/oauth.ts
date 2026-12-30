@@ -91,6 +91,7 @@ export class GovernanceOAuthProvider {
   readonly #allowedRedirectUris: ReadonlySet<string>;
   readonly #maxRegisteredClients: number;
   readonly #clients = new Map<string, RegisteredClient>();
+  readonly #revokedClients = new Set<string>();
   readonly #authCodes = new Map<string, AuthCodeRecord>();
   readonly #refreshTokens = new Map<string, RefreshTokenRecord>();
   readonly #nowFn: () => number;
@@ -461,6 +462,10 @@ export class GovernanceOAuthProvider {
     if (typeof claims.iss !== 'string' || claims.iss !== this.#issuer) {
       throw new OAuthHttpError(401, 'invalid_token', 'Invalid token issuer');
     }
+    const sub = String(claims.sub ?? '');
+    if (this.#revokedClients.has(sub) || (sub && !this.#clients.has(sub))) {
+      throw new OAuthHttpError(401, 'invalid_token', 'Client has been revoked or is not registered');
+    }
     const scopeStr = typeof claims.scope === 'string' ? claims.scope : '';
     const scopes = new Set(scopeStr.split(/\s+/).filter(Boolean));
     if (requiredScope && !scopes.has(requiredScope)) {
@@ -477,5 +482,27 @@ export class GovernanceOAuthProvider {
       iat: Number(claims.iat ?? 0),
       exp: claims.exp,
     };
+  }
+
+  listRegisteredClients(): RegisteredClient[] {
+    return Array.from(this.#clients.values())
+      .map((c) => ({ ...c, redirectUris: [...c.redirectUris] }))
+      .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }
+
+  revokeClient(clientId: string): boolean {
+    const existed = this.#clients.delete(clientId);
+    this.#revokedClients.add(clientId);
+    for (const ac of this.#authCodes.values()) {
+      if (ac.clientId === clientId) {
+        ac.consumed = true;
+      }
+    }
+    for (const rt of this.#refreshTokens.values()) {
+      if (rt.clientId === clientId) {
+        rt.consumed = true;
+      }
+    }
+    return existed;
   }
 }

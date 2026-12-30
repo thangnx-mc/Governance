@@ -207,3 +207,23 @@ export function createOAuthPairingCode(
     maxAttempts,
   };
 }
+
+export function revokeWorkspaceApproval(
+  params: {
+    dataDir: string;
+    workspaceId: string;
+  },
+  tty?: TtyContext,
+): { removed: boolean; workspaceId: string } {
+  assertInteractiveTty(tty);
+  if (!/^[A-Za-z0-9_-]+$/.test(params.workspaceId)) {
+    throw new Error(`INVALID_WORKSPACE_ID: ${params.workspaceId}`);
+  }
+  const { workspacesDir } = getApprovalPaths(params.dataDir);
+  const filePath = path.join(workspacesDir, `${params.workspaceId}.json`);
+  if (!fs.existsSync(filePath)) {
+    return { removed: false, workspaceId: params.workspaceId };
+  }
+  fs.unlinkSync(filePath);
+  return { removed: true, workspaceId: params.workspaceId };
+}

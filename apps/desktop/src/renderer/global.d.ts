@@ -3,10 +3,15 @@ import type {
   ArchiveSessionRequest,
   ChatMessageRecord,
   ChatStreamPushEvent,
+  ConnectionRevokeClientRequest,
+  ConnectionStartMcpRequest,
+  ConnectionStatusSnapshot,
   CreateNestedSessionRequest,
   CreateRootSessionRequest,
   EventBusEnvelope,
   EventBusQueryRequest,
+  EvidenceListRequest,
+  EvidenceSummaryItem,
   ForkSessionRequest,
   GatewayActivateKillSwitchRequest,
   GatewayDecideApprovalRequest,
@@ -22,11 +27,16 @@ import type {
   OrchestratorRunSummary,
   OrchestratorRunTaskRequest,
   OrchestratorStopRequest,
+  PairingCodeSnapshot,
   PendingApprovalSummary,
   PingCoreRequest,
   PingCoreResponse,
   ProjectFileEntry,
   ProjectPolicyRecord,
+  ProjectRecord,
+  ProjectSetMcpApprovalRequest,
+  ProviderCheckHealthRequest,
+  ProviderHealthCheckResult,
   ReadProjectFileRequest,
   RegisteredProviderSummary,
   ResetSessionPermissionModeRequest,
@@ -151,6 +161,25 @@ export interface GovernanceBridge {
     req: EventBusQueryRequest,
   ): Promise<{ ok: true; events: readonly EventBusEnvelope[] } | IpcErrorResponse>;
   onEventBusBatch(cb: (events: readonly EventBusEnvelope[]) => void): () => void;
+  pickProjectsRoot(): Promise<{ ok: true; projectsRootDir: string } | IpcErrorResponse>;
+  projectSetMcpApproval(
+    req: ProjectSetMcpApprovalRequest,
+  ): Promise<{ ok: true; project: ProjectRecord } | IpcErrorResponse>;
+  connectionGetStatus(): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
+  connectionStartMcp(req: ConnectionStartMcpRequest): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
+  connectionStopMcp(): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
+  connectionStartTunnel(): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
+  connectionStopTunnel(): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
+  connectionCreatePairingCode(): Promise<PairingCodeSnapshot | IpcErrorResponse>;
+  connectionRevokeClient(
+    req: ConnectionRevokeClientRequest,
+  ): Promise<ConnectionStatusSnapshot | IpcErrorResponse>;
+  providerCheckHealth(
+    req: ProviderCheckHealthRequest,
+  ): Promise<ProviderHealthCheckResult | IpcErrorResponse>;
+  evidenceList(
+    req: EvidenceListRequest,
+  ): Promise<{ ok: true; evidence: readonly EvidenceSummaryItem[] } | IpcErrorResponse>;
 }
 
 declare global {

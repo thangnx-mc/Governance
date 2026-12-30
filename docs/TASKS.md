@@ -265,6 +265,20 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Đầu ra:** UI
 - **Đạt khi:** E2E: Orchestrator giao, Executor chạy, report quay về, dữ liệu thật
 
+### T52 · UI hoàn chỉnh
+- **Người làm:** Agent · **Yêu cầu:** PRD-001..008, PRD-024..033, NFR-001..012
+- **Mục tiêu:** Owner dùng app hằng ngày không cần mở PowerShell.
+- **Việc:**
+  1. Mở app bằng một lần bấm (shortcut ngoài Desktop / Start Menu), chưa cần installer.
+  2. Projects: chọn thư mục tổng, xem project, duyệt/thu hồi quyền MCP cho từng project (thay lệnh `approve-workspace`).
+  3. Kết nối: bật/tắt MCP server và Cloudflare Tunnel, hiện URL để copy, tạo mã ghép nối, thấy trạng thái và client đang kết nối, thu hồi client.
+  4. Model: thêm/sửa provider, key, base URL, nút kiểm tra kết nối.
+  5. Công việc: yêu cầu đang chờ duyệt, diff, merge, lịch sử và evidence, Kill Switch luôn thấy.
+  6. Bố cục gọn theo `USER-EXPERIENCE` trong `PRODUCT.md`; trạng thái trống và lỗi có hướng dẫn bằng tiếng Việt.
+  7. Phê duyệt Owner vẫn qua hộp thoại native của main process; renderer không tự duyệt được. CLI giữ lại làm phương án dự phòng.
+- **Đầu ra:** `apps/desktop`, `scripts/create-desktop-shortcut.ps1`, `apps/desktop/test/t52-full-ui-e2e.test.ts`, `reports/T52.md` (kèm ảnh chụp mọi màn hình)
+- **Đạt khi:** E2E qua app thật cho từng luồng đạt; bộ lệnh chuẩn đạt; DỪNG để Owner thử tay.
+
 
 ## Phase 6 — Hardening và phát hành
 

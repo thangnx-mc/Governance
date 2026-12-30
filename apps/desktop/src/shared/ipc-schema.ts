@@ -43,6 +43,17 @@ export const IPC_CHANNELS = {
   ORCHESTRATOR_EVENT: 'gov:orchestrator-event',
   EVENT_BUS_QUERY: 'gov:event-bus-query',
   EVENT_BUS_BATCH: 'gov:event-bus-batch',
+  PICK_PROJECTS_ROOT: 'gov:pick-projects-root',
+  PROJECT_SET_MCP_APPROVAL: 'gov:project-set-mcp-approval',
+  CONNECTION_GET_STATUS: 'gov:connection-get-status',
+  CONNECTION_START_MCP: 'gov:connection-start-mcp',
+  CONNECTION_STOP_MCP: 'gov:connection-stop-mcp',
+  CONNECTION_START_TUNNEL: 'gov:connection-start-tunnel',
+  CONNECTION_STOP_TUNNEL: 'gov:connection-stop-tunnel',
+  CONNECTION_CREATE_PAIRING_CODE: 'gov:connection-create-pairing-code',
+  CONNECTION_REVOKE_CLIENT: 'gov:connection-revoke-client',
+  PROVIDER_CHECK_HEALTH: 'gov:provider-check-health',
+  EVIDENCE_LIST: 'gov:evidence-list',
 } as const;
 
 export const EventBusSourceRoleSchema = z.enum([
@@ -541,6 +552,93 @@ export interface WorkspaceTreeResponse {
   readonly projects: readonly ProjectRecord[];
   readonly sessions: readonly SessionRecord[];
 }
+
+export const ProjectSetMcpApprovalRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    approved: z.boolean(),
+    allowedReadRoots: z.array(z.string().min(1).max(256)).max(64).optional(),
+    allowedDocRoots: z.array(z.string().min(1).max(256)).max(64).optional(),
+  })
+  .strict();
+
+export const ConnectionStartMcpRequestSchema = z
+  .object({
+    port: z.number().int().min(0).max(65535).default(3871),
+  })
+  .strict();
+
+export const ConnectionRevokeClientRequestSchema = z
+  .object({
+    clientId: z.string().min(1).max(128),
+  })
+  .strict();
+
+export const ProviderCheckHealthRequestSchema = z
+  .object({
+    providerId: z.string().min(1).max(64),
+  })
+  .strict();
+
+export const EvidenceListRequestSchema = z
+  .object({
+    limit: z.number().int().min(1).max(200).default(50),
+  })
+  .strict();
+
+export interface OAuthClientSummary {
+  readonly clientId: string;
+  readonly clientName: string;
+  readonly redirectUris: readonly string[];
+  readonly createdAtMs: number;
+  readonly approvedByOwner: boolean;
+}
+
+export interface ConnectionStatusSnapshot {
+  readonly ok: true;
+  readonly mcpRunning: boolean;
+  readonly port: number | null;
+  readonly bindUrl: string | null;
+  readonly publicBaseUrl: string | null;
+  readonly mcpEndpointUrl: string | null;
+  readonly tunnelRunning: boolean;
+  readonly tunnelUrl: string | null;
+  readonly tunnelError: string | null;
+  readonly mcpDataDir: string;
+  readonly clients: readonly OAuthClientSummary[];
+}
+
+export interface PairingCodeSnapshot {
+  readonly ok: true;
+  readonly pairingId: string;
+  readonly pairingCode: string;
+  readonly expiresAtUtc: string;
+  readonly maxAttempts: number;
+}
+
+export interface ProviderHealthCheckResult {
+  readonly ok: true;
+  readonly providerId: string;
+  readonly status: 'READY' | 'MISCONFIGURED' | 'UNAVAILABLE';
+  readonly message: string;
+}
+
+export interface EvidenceSummaryItem {
+  readonly evidenceId: string;
+  readonly timestampUtc: string;
+  readonly producedByRole: string;
+  readonly executionPath: string;
+  readonly sessionId: string;
+  readonly correlationId: string;
+  readonly integrityStatus: string;
+  readonly payload: Record<string, unknown>;
+}
+
+export type ProjectSetMcpApprovalRequest = z.infer<typeof ProjectSetMcpApprovalRequestSchema>;
+export type ConnectionStartMcpRequest = z.infer<typeof ConnectionStartMcpRequestSchema>;
+export type ConnectionRevokeClientRequest = z.infer<typeof ConnectionRevokeClientRequestSchema>;
+export type ProviderCheckHealthRequest = z.infer<typeof ProviderCheckHealthRequestSchema>;
+export type EvidenceListRequest = z.infer<typeof EvidenceListRequestSchema>;
 
 export type PingCoreRequest = z.infer<typeof PingCoreRequestSchema>;
 export type PingCoreResponse = z.infer<typeof PingCoreResponseSchema>;
