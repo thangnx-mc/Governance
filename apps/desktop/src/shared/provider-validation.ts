@@ -1,0 +1,73 @@
+export const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<string, string>> = {
+  'antigravity-cli': 'agy-plan-only',
+  'openai-compatible': '',
+  anthropic: '',
+};
+
+export type ProviderModelValidationResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: 'INVALID_PROVIDER_MODEL_PAIR'; readonly message: string };
+
+export function validateProviderModelPair(
+  providerId: string,
+  modelId: string | undefined,
+): ProviderModelValidationResult {
+  const provider = providerId.trim();
+  const model = (modelId ?? '').trim();
+
+  if (provider === 'antigravity-cli') {
+    if (model && model !== 'agy-plan-only') {
+      return {
+        ok: false,
+        code: 'INVALID_PROVIDER_MODEL_PAIR',
+        message: `Provider "antigravity-cli" chỉ hỗ trợ model "agy-plan-only" (không dùng "${model}").`,
+      };
+    }
+    return { ok: true };
+  }
+
+  if (provider === 'openai-compatible') {
+    if (model === 'agy-plan-only') {
+      return {
+        ok: false,
+        code: 'INVALID_PROVIDER_MODEL_PAIR',
+        message: 'Không thể dùng model "agy-plan-only" cho provider "openai-compatible". Hãy nhập tên model hợp lệ (ví dụ: qwen2.5-coder:7b).',
+      };
+    }
+    return { ok: true };
+  }
+
+  if (provider === 'anthropic') {
+    if (model === 'agy-plan-only') {
+      return {
+        ok: false,
+        code: 'INVALID_PROVIDER_MODEL_PAIR',
+        message: 'Không thể dùng model "agy-plan-only" cho provider "anthropic". Hãy nhập model Claude (ví dụ: claude-sonnet-4-20250514).',
+      };
+    }
+    if (model && !/^claude-/i.test(model)) {
+      return {
+        ok: false,
+        code: 'INVALID_PROVIDER_MODEL_PAIR',
+        message: `Provider "anthropic" yêu cầu model bắt đầu bằng "claude-" (không hợp lệ: "${model}").`,
+      };
+    }
+    return { ok: true };
+  }
+
+  return { ok: true };
+}
+
+export function validateRoleBindings(roleBindings: {
+  readonly ORCHESTRATOR: string;
+  readonly EXECUTOR: string;
+}): ProviderModelValidationResult {
+  if (roleBindings.EXECUTOR.trim() === 'antigravity-cli') {
+    return {
+      ok: false,
+      code: 'INVALID_PROVIDER_MODEL_PAIR',
+      message: 'Không thể chọn "antigravity-cli" làm Model thực thi (chỉ dùng cho lập kế hoạch/chat).',
+    };
+  }
+  return { ok: true };
+}

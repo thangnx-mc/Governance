@@ -254,10 +254,18 @@ function handleValidatedWorkerIpc<TInput>(
     try {
       return await callCoreWorker(workerType, { payload: parsed.data as Record<string, unknown> });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -337,10 +345,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('get-workspace-tree');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -357,10 +373,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('get-settings');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -405,10 +429,18 @@ function registerIpcHandlers(): void {
         payload: parsed.data as Record<string, unknown>,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -478,10 +510,18 @@ function registerIpcHandlers(): void {
         payload: parsed.data as Record<string, unknown>,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -526,10 +566,18 @@ function registerIpcHandlers(): void {
         payload: parsed.data as Record<string, unknown>,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -577,10 +625,18 @@ function registerIpcHandlers(): void {
         payload: parsed.data as Record<string, unknown>,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -644,10 +700,18 @@ function registerIpcHandlers(): void {
         payload: parsed.data as Record<string, unknown>,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -660,10 +724,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('list-registered-providers');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -691,10 +763,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('gateway-list-pending-approvals');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -739,10 +819,18 @@ function registerIpcHandlers(): void {
         payload: parsed.data as Record<string, unknown>,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -774,10 +862,18 @@ function registerIpcHandlers(): void {
       }
       return await callCoreWorker('gateway-reset-kill-switch');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -785,10 +881,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('gateway-get-status');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -847,10 +951,18 @@ function registerIpcHandlers(): void {
         payload: parsed.data as Record<string, unknown>,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -861,10 +973,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('terminal-list');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -887,10 +1007,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('orchestrator-list-runs');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -950,10 +1078,18 @@ function registerIpcHandlers(): void {
         },
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -1033,10 +1169,18 @@ function registerIpcHandlers(): void {
         payload: { ...parsed.data, ownerApproved: true },
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -1045,10 +1189,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('connection-get-status');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -1063,10 +1215,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('connection-stop-mcp');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -1075,10 +1235,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('connection-start-tunnel', {}, 30_000);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -1087,10 +1255,18 @@ function registerIpcHandlers(): void {
     try {
       return await callCoreWorker('connection-stop-tunnel');
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -1120,10 +1296,18 @@ function registerIpcHandlers(): void {
         payload: { ownerApproved: true },
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });
@@ -1161,10 +1345,18 @@ function registerIpcHandlers(): void {
         payload: { ...parsed.data, ownerApproved: true },
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('INVALID_PROVIDER_MODEL_PAIR:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_MODEL_PAIR',
+          message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
       return {
         ok: false,
         code: 'CORE_WORKER_ERROR',
-        message: err instanceof Error ? err.message : String(err),
+        message: msg,
       } satisfies IpcErrorResponse;
     }
   });

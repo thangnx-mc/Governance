@@ -10,6 +10,7 @@ import {
   type ProviderEvent,
 } from '@governance/providers';
 import type { ChatMessageRecord, ChatStreamPushEvent, RegisteredProviderSummary } from '../shared/ipc-schema.ts';
+import { DEFAULT_MODELS_BY_PROVIDER, validateProviderModelPair } from '../shared/provider-validation.ts';
 import type { DesktopStore } from './desktop-store.ts';
 
 /**
@@ -267,7 +268,11 @@ export class ChatRuntime {
     const settings = this.#store.getSettings();
     const providerId = input.providerId ?? settings.activeProviderId;
     const configuredModel = settings.providerConfigs[providerId]?.model?.trim();
-    const modelId = configuredModel || settings.activeModelId;
+    const modelId = configuredModel || settings.activeModelId || DEFAULT_MODELS_BY_PROVIDER[providerId] || '';
+    const pairCheck = validateProviderModelPair(providerId, modelId);
+    if (!pairCheck.ok) {
+      throw new Error(`${pairCheck.code}: ${pairCheck.message}`);
+    }
 
     const adapter = this.#registry.get(providerId);
     if (!adapter) {

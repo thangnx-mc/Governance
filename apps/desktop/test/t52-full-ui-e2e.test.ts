@@ -180,11 +180,14 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   });
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.waitForSelector('[data-testid="workspace-empty-state"]', { timeout: 15_000 });
+  await page.waitForSelector('[data-testid="empty-pick-projects-root-btn"]', { timeout: 10_000 });
+  assert.equal(await page.locator('[data-testid="boot-loading-state"]').count(), 0);
+  assert.equal(await page.locator('[data-testid="orchestrator-panel"]').count(), 0);
 
   // 0. Capture empty/unconfigured state (06-error.png)
   await page.screenshot({ path: path.join(screenshotsDir, '06-error.png') });
 
-  // 1. Projects tab: Pick Projects Root via native dialog -> Approve MCP on daily-proj -> capture 02-projects.png -> Verify revoke & re-approve
+  // 1. Projects tab: Pick Projects Root -> open MCP scope picker before native dialog -> Approve MCP on daily-proj -> capture 02-projects.png -> Verify revoke & re-approve
   await page.click('[data-testid="nav-projects"]');
   await page.waitForSelector('[data-testid="projects-panel"]', { timeout: 10_000 });
   await page.click('[data-testid="pick-projects-root-btn"]');
@@ -192,9 +195,14 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   await page.waitForSelector('[data-testid="projects-row-notes-repo"]', { timeout: 10_000 });
 
   await page.click('[data-testid="approve-mcp-btn-daily-proj"]');
+  await page.waitForSelector('[data-testid="mcp-scope-picker-daily-proj"]', { timeout: 10_000 });
+  assert.equal(loadAllVerifiedWorkspaceApprovals(mcpDataDir).length, 0);
+  await page.click('[data-testid="confirm-mcp-scope-btn"]');
   await page.waitForSelector('[data-testid="revoke-mcp-btn-daily-proj"]', { timeout: 10_000 });
   const approvedList = loadAllVerifiedWorkspaceApprovals(mcpDataDir);
   assert.equal(approvedList.length, 1);
+  assert.ok(approvedList[0]!.allowedReadRoots.includes('README.md'));
+  assert.ok(approvedList[0]!.allowedDocRoots.includes('docs'));
 
   await page.screenshot({ path: path.join(screenshotsDir, '02-projects.png') });
 
@@ -203,20 +211,36 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   assert.equal(loadAllVerifiedWorkspaceApprovals(mcpDataDir).length, 0);
 
   await page.click('[data-testid="approve-mcp-btn-daily-proj"]');
+  await page.waitForSelector('[data-testid="mcp-scope-picker-daily-proj"]', { timeout: 10_000 });
+  await page.click('[data-testid="confirm-mcp-scope-btn"]');
   await page.waitForSelector('[data-testid="revoke-mcp-btn-daily-proj"]', { timeout: 10_000 });
 
-  // 2. Connections tab: Start MCP + Start Tunnel -> URL shown -> Register OAuth Client -> capture 03-connection.png (BEFORE creating pairing code) -> Create Pairing Code -> Revoke Client -> Stop
+  // 2. Connections tab: verify 4-step locking -> Start MCP + Start Tunnel -> Register OAuth Client (pending section) -> capture 03-connection.png BEFORE pairing code -> Create Pairing Code -> Revoke Client -> Stop
   await page.click('[data-testid="nav-connections"]');
   await page.waitForSelector('[data-testid="connections-panel"]', { timeout: 10_000 });
+  assert.equal(await page.locator('[data-testid="toggle-tunnel-btn"]').isDisabled(), true);
+  assert.equal(await page.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), true);
+  assert.equal(await page.locator('[data-testid="create-pairing-code-btn"]').isDisabled(), true);
 
   const startMcpRes = await page.evaluate(() => window.governance.connectionStartMcp({ port: 0 }));
   assert.equal(startMcpRes.ok, true);
+  await page.click('[data-testid="refresh-connection-btn"]');
+  await page.waitForFunction(
+    () => !(document.querySelector('[data-testid="toggle-tunnel-btn"]') as HTMLButtonElement | null)?.disabled,
+    undefined,
+    { timeout: 10_000 },
+  );
+  assert.equal(await page.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), true);
+  assert.equal(await page.locator('[data-testid="create-pairing-code-btn"]').isDisabled(), true);
+
   await page.click('[data-testid="toggle-tunnel-btn"]');
   await page.waitForFunction(
     () => (document.querySelector('[data-testid="mcp-url-display"]')?.textContent ?? '').includes('https://t52-daily-demo.trycloudflare.com/mcp'),
     undefined,
     { timeout: 15_000 },
   );
+  assert.equal(await page.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), false);
+  assert.equal(await page.locator('[data-testid="create-pairing-code-btn"]').isDisabled(), false);
 
   const connStatus = await page.evaluate(() => window.governance.connectionGetStatus());
   assert.equal(connStatus.ok, true);
@@ -233,7 +257,7 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   const regJson = (await regResp.json()) as { client_id: string };
 
   await page.click('[data-testid="refresh-connection-btn"]');
-  await page.waitForSelector('[data-testid="oauth-client-row"]', { timeout: 10_000 });
+  await page.waitForSelector('[data-testid="clients-pending-section"] [data-testid="oauth-client-row"]', { timeout: 10_000 });
   await page.screenshot({ path: path.join(screenshotsDir, '03-connection.png') });
 
   await page.click('[data-testid="create-pairing-code-btn"]');
@@ -254,15 +278,68 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
     { timeout: 10_000 },
   );
 
-  // 3. Settings & Model Connection Test tab -> 04-models.png
+  // 3. Settings & Model Connection Test tab -> test invalid provider/model pairs -> valid config -> 04-models.png
   await page.click('[data-testid="open-settings-btn"]');
   await page.waitForSelector('[data-testid="settings-panel"]', { timeout: 10_000 });
+
+  // Invalid pair test 1 (UI): openai-compatible + agy-plan-only
+  await page.fill('[data-testid="settings-openai-model-input"]', 'agy-plan-only');
+  await page.click('[data-testid="save-provider-config-btn"]');
+  await page.waitForSelector('[data-testid="provider-config-error"]', { timeout: 5_000 });
+
+  // Invalid pair test 2 (UI): anthropic + gpt-4o
+  await page.fill('[data-testid="settings-openai-model-input"]', 'qwen2.5-coder:7b');
+  await page.fill('[data-testid="settings-anthropic-model-input"]', 'gpt-4o');
+  await page.click('[data-testid="save-provider-config-btn"]');
+  await page.waitForSelector('[data-testid="provider-config-error"]', { timeout: 5_000 });
+
+  // Invalid pair test 3 (IPC fail-closed): EXECUTOR = antigravity-cli & openai-compatible = agy-plan-only
+  const badRoleRes = await page.evaluate(() =>
+    window.governance.updateGlobalSettings({
+      roleBindings: { ORCHESTRATOR: 'antigravity-cli', EXECUTOR: 'antigravity-cli' },
+    }),
+  );
+  assert.equal(badRoleRes.ok, false);
+  if (!badRoleRes.ok) assert.equal(badRoleRes.code, 'INVALID_PROVIDER_MODEL_PAIR');
+
+  const badPairRes = await page.evaluate(() =>
+    window.governance.updateGlobalSettings({
+      providerConfigs: { 'openai-compatible': { model: 'agy-plan-only' } },
+    }),
+  );
+  assert.equal(badPairRes.ok, false);
+  if (!badPairRes.ok) assert.equal(badPairRes.code, 'INVALID_PROVIDER_MODEL_PAIR');
+
+  // Valid configuration
+  await page.fill('[data-testid="settings-anthropic-model-input"]', '');
   await page.selectOption('[data-testid="settings-provider-select"]', 'openai-compatible');
   await page.selectOption('[data-testid="settings-executor-select"]', 'openai-compatible');
   await page.fill('[data-testid="settings-openai-baseurl-input"]', mockLlm.baseUrl);
   await page.fill('[data-testid="settings-openai-model-input"]', 'qwen2.5-coder:7b');
   await page.click('[data-testid="save-provider-config-btn"]');
   await page.waitForSelector('[data-testid="provider-config-msg"]', { timeout: 10_000 });
+  assert.ok(((await page.textContent('[data-testid="settings-chat-active-model"]')) ?? '').includes('qwen2.5-coder:7b'));
+  assert.ok(((await page.textContent('[data-testid="settings-executor-active-model"]')) ?? '').includes('qwen2.5-coder:7b'));
+
+  // Switching provider automatically updates active chat model
+  await page.selectOption('[data-testid="settings-provider-select"]', 'antigravity-cli');
+  await page.waitForFunction(
+    () => (document.querySelector('[data-testid="settings-chat-active-model"]')?.textContent ?? '').includes('agy-plan-only'),
+    undefined,
+    { timeout: 5_000 },
+  );
+  await page.selectOption('[data-testid="settings-provider-select"]', 'openai-compatible');
+  await page.waitForFunction(
+    () => (document.querySelector('[data-testid="settings-chat-active-model"]')?.textContent ?? '').includes('qwen2.5-coder:7b'),
+    undefined,
+    { timeout: 5_000 },
+  );
+
+  // Multiline project policy rules (allow / ask / deny)
+  await page.fill('[data-testid="project-allow-rules-input"]', 'git status\ngit diff');
+  await page.fill('[data-testid="project-ask-rules-input"]', 'npm test');
+  await page.fill('[data-testid="project-deny-rules-input"]', 'secrets');
+  await page.click('[data-testid="save-project-policy-btn"]');
 
   await page.selectOption('[data-testid="test-provider-select"]', 'openai-compatible');
   await page.click('[data-testid="test-provider-health-btn"]');
@@ -274,7 +351,6 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   await page.screenshot({ path: path.join(screenshotsDir, '04-models.png') });
 
   // 4. Main Workspace (Project/Session tree + Chat conversation) -> 01-main.png
-  await page.click('[data-testid="open-settings-btn"]');
   await page.click('[data-testid="nav-workspace"]');
   await page.click('[data-testid="new-session-btn-daily-proj"]');
   await page.waitForSelector('[data-testid="chat-panel"]', { timeout: 10_000 });
@@ -326,7 +402,8 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   assert.equal(await page.locator('[data-testid="kill-switch-btn"]').isVisible(), true);
   await page.screenshot({ path: path.join(screenshotsDir, '05-work.png') });
 
-  // 6. Logs tab verification (no screenshot)
+  // 6. Logs panel verification inside Workspace (no screenshot)
+  await page.click('[data-testid="nav-workspace"]');
   await page.click('[data-testid="open-logs-btn"]');
   await page.waitForSelector('[data-testid="event-log-panel"]', { timeout: 10_000 });
 });

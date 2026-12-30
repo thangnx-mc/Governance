@@ -4,6 +4,11 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { writeSecretDpapiFile } from '@governance/core';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
+import {
+  DEFAULT_MODELS_BY_PROVIDER,
+  validateProviderModelPair,
+  validateRoleBindings,
+} from '../shared/provider-validation.ts';
 import type {
   ChatMessageRecord,
   EventBusEnvelope,
@@ -433,30 +438,63 @@ export class DesktopStore {
     roleBindings?: { ORCHESTRATOR: string; EXECUTOR: string };
     providerConfigs?: Record<string, { baseUrl?: string; model?: string }>;
   }): SettingsSnapshot {
+    const current = this.getSettings();
+    const nextProviderId = input.activeProviderId ?? current.activeProviderId;
+
+    if (input.roleBindings) {
+      const rbCheck = validateRoleBindings(input.roleBindings);
+      if (!rbCheck.ok) {
+        throw new Error(`${rbCheck.code}: ${rbCheck.message}`);
+      }
+    }
+
+    const mergedConfigs: Record<string, { baseUrl?: string; model?: string }> = { ...current.providerConfigs };
+    if (input.providerConfigs) {
+      for (const [k, v] of Object.entries(input.providerConfigs)) {
+        if (v.model !== undefined) {
+          const pairCheck = validateProviderModelPair(k, v.model);
+          if (!pairCheck.ok) {
+            throw new Error(`${pairCheck.code}: ${pairCheck.message}`);
+          }
+        }
+        mergedConfigs[k] = {
+          ...(mergedConfigs[k] ?? {}),
+          ...(v.baseUrl !== undefined ? { baseUrl: v.baseUrl } : {}),
+          ...(v.model !== undefined ? { model: v.model } : {}),
+        };
+      }
+    }
+
+    if (input.activeModelId !== undefined) {
+      const activePairCheck = validateProviderModelPair(nextProviderId, input.activeModelId);
+      if (!activePairCheck.ok) {
+        throw new Error(`${activePairCheck.code}: ${activePairCheck.message}`);
+      }
+    }
+
     if (input.globalDefaultPermissionMode) {
       this.#setConfigValue('global_default_permission_mode', input.globalDefaultPermissionMode);
     }
     if (input.activeProviderId) {
       this.#setConfigValue('active_provider_id', input.activeProviderId);
     }
-    if (input.activeModelId) {
-      this.#setConfigValue('active_model_id', input.activeModelId);
-    }
     if (input.roleBindings) {
       this.#setConfigValue('role_bindings_json', JSON.stringify(input.roleBindings));
     }
     if (input.providerConfigs) {
-      const current = this.getSettings().providerConfigs;
-      const merged: Record<string, { baseUrl?: string; model?: string }> = { ...current };
-      for (const [k, v] of Object.entries(input.providerConfigs)) {
-        merged[k] = {
-          ...(merged[k] ?? {}),
-          ...(v.baseUrl !== undefined ? { baseUrl: v.baseUrl } : {}),
-          ...(v.model !== undefined ? { model: v.model } : {}),
-        };
-      }
-      this.#setConfigValue('provider_configs_json', JSON.stringify(merged));
+      this.#setConfigValue('provider_configs_json', JSON.stringify(mergedConfigs));
     }
+
+    if (input.activeModelId !== undefined) {
+      this.#setConfigValue('active_model_id', input.activeModelId);
+    } else if (input.activeProviderId || input.providerConfigs?.[nextProviderId]?.model !== undefined) {
+      const syncedModel =
+        mergedConfigs[nextProviderId]?.model?.trim() ||
+        DEFAULT_MODELS_BY_PROVIDER[nextProviderId] ||
+        '';
+      this.#setConfigValue('active_model_id', syncedModel);
+    }
+
     return this.getSettings();
   }
 
