@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2026-12-30 · **Task tiếp theo:** T60 (Kiểm thử bảo mật)
+**Cập nhật:** 2026-12-30 · **Task tiếp theo:** T61 (ĐÃ DỪNG TRƯỚC T61 CHỜ TECH LEAD REVIEW)
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -44,4 +44,5 @@
 | T45W | DONE | `8f74a00` | Nối dây thật Phase 4 vào `core-worker`, IPC, UI (`App.tsx`), MCP server (`%LOCALAPPDATA%\Governance\bridge`), ánh xạ đường dẫn chuẩn, trả `QUEUED` + `requestId` ngay, hộp thoại native hiện đủ diff, `WORK_REQUEST` chạy task thật, E2E `T45W-1..2` và `111/111` test đạt (`reports/T45W.md`). **Tech Lead duyệt nối dây, yêu cầu làm `T45X` trước `T50`.** |
 | T45X | DONE | `6e9ea74` | Đăng ký adapter `openai-compatible` (hỗ trợ Ollama loopback không cần key) & `anthropic` vào app, Settings chỉnh `baseUrl`/`model`/`key`, chỉ đăng ký `fake` khi `GOVERNANCE_ENABLE_FAKE_ADAPTER=1`, bỏ mọi fallback về `fake`, trả `NO_EXECUTOR_ADAPTER` fail-closed khi chưa có model Executor dùng được (không báo `COMPLETED`, không tạo evidence), E2E thật `T45X-1..2` và `113/113` test đạt. |
 | T50 | DONE | `8ceea9b` | Thêm `EventBus` (`apps/desktop/src/core-worker/event-bus.ts`) lưu bền SQLite (`DESKTOP_SCHEMA_VERSION = 4`, bảng `event_bus` với `seq` đơn điệu tăng), che secret, gộp chunk 50 Hz (20 ms), nối vào `Orchestrator`, `ExecutorLoop`, `TerminalManager`, `ChatRuntime` + giao diện Logs tìm kiếm được; `T50-1..2` và `115/115` test đạt. |
-| T51 | DONE | `pending` | Thêm Split View (`split-view-container`, `primary-session-pane`, `secondary-session-pane`), thẻ delegation nối tới session con qua dữ liệu `EventBus` thật (`DELEGATION_SENT`, `EXECUTOR_TOOL_CALL`, `EXECUTOR_REPORT`), E2E qua Electron App + server OpenAI-compatible loopback và `116/116` test đạt. |
+| T51 | DONE | `cd5baa3` | Thêm Split View (`split-view-container`, `primary-session-pane`, `secondary-session-pane`), thẻ delegation nối tới session con qua dữ liệu `EventBus` thật (`DELEGATION_SENT`, `EXECUTOR_TOOL_CALL`, `EXECUTOR_REPORT`), E2E qua Electron App + server OpenAI-compatible loopback và `116/116` test đạt. |
+| T60 | DONE | `pending` | Chạy ma trận kiểm thử bảo mật negative trên Electron App thật (`apps/desktop/test/t60-security-negative-matrix.test.ts`) và tổng hợp toàn bộ kết quả bảo mật (`0` Critical, `0` High) vào `reports/PHASE-6.md`; `117/117` test và toàn bộ bộ lệnh chuẩn đạt. **ĐÃ DỪNG TRƯỚC T61.** |
