@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { sha256Hex, writeFileAtomic } from '@governance/core';
+import { readSecretDpapiFile, sha256Hex, writeFileAtomic, writeSecretDpapiFile } from '@governance/core';
 import { loadVerifiedOAuthPairingGrants } from '@governance/owner-cli/loader';
 
 export const DEFAULT_ALLOWED_REDIRECT_URIS = [
@@ -51,12 +51,19 @@ interface AuthCodeRecord {
 }
 
 interface RefreshTokenRecord {
-  token: string;
+  tokenHashHex: string;
   clientId: string;
   scopes: string[];
   resource: string;
   expiresAtMs: number;
   consumed: boolean;
+}
+
+interface PersistedOAuthState {
+  version: 1;
+  approvedClients: RegisteredClient[];
+  revokedClients: string[];
+  refreshTokens: RefreshTokenRecord[];
 }
 
 export interface VerifiedAccessToken {
@@ -112,8 +119,124 @@ export class GovernanceOAuthProvider {
       options.allowedRedirectUris ?? DEFAULT_ALLOWED_REDIRECT_URIS,
     );
     this.#maxRegisteredClients = options.maxRegisteredClients ?? DEFAULT_MAX_REGISTERED_CLIENTS;
-    this.#signingKey = options.signingKey ?? crypto.randomBytes(32);
     this.#nowFn = options.nowFn ?? (() => Date.now());
+    this.#signingKey = this.#loadOrCreateSigningKey(options.signingKey);
+    this.#loadPersistedState();
+  }
+
+  #signingKeyPath(): string {
+    return path.join(path.resolve(this.#dataDir!), 'secrets', 'oauth-signing-key.dpapi.json');
+  }
+
+  #statePath(): string {
+    return path.join(path.resolve(this.#dataDir!), 'secrets', 'oauth-state.dpapi.json');
+  }
+
+  #loadOrCreateSigningKey(explicitKey?: Buffer): Buffer {
+    if (explicitKey) {
+      return explicitKey;
+    }
+    if (!this.#dataDir) {
+      return crypto.randomBytes(32);
+    }
+    const keyPath = this.#signingKeyPath();
+    if (fs.existsSync(keyPath)) {
+      const hex = readSecretDpapiFile(keyPath).trim();
+      if (!/^[a-f0-9]{64}$/i.test(hex)) {
+        throw new Error('CORRUPTED_OAUTH_SIGNING_KEY');
+      }
+      return Buffer.from(hex, 'hex');
+    }
+    const generated = crypto.randomBytes(32);
+    writeSecretDpapiFile(keyPath, generated.toString('hex'));
+    return generated;
+  }
+
+  #loadPersistedState(): void {
+    if (!this.#dataDir) return;
+    const stPath = this.#statePath();
+    if (!fs.existsSync(stPath)) return;
+    const raw = readSecretDpapiFile(stPath);
+    const parsed = JSON.parse(raw) as Partial<PersistedOAuthState> | null;
+    if (!parsed || parsed.version !== 1) {
+      throw new Error('CORRUPTED_OAUTH_STATE');
+    }
+    if (Array.isArray(parsed.revokedClients)) {
+      for (const id of parsed.revokedClients) {
+        if (typeof id === 'string' && id) {
+          this.#revokedClients.add(id);
+        }
+      }
+    }
+    if (Array.isArray(parsed.approvedClients)) {
+      for (const c of parsed.approvedClients) {
+        if (
+          c &&
+          typeof c.clientId === 'string' &&
+          c.approvedByOwner === true &&
+          !this.#revokedClients.has(c.clientId) &&
+          Array.isArray(c.redirectUris)
+        ) {
+          this.#clients.set(c.clientId, {
+            clientId: c.clientId,
+            clientName: typeof c.clientName === 'string' ? c.clientName : 'MCP Client',
+            redirectUris: [...c.redirectUris],
+            createdAtMs: typeof c.createdAtMs === 'number' ? c.createdAtMs : this.#nowFn(),
+            approvedByOwner: true,
+          });
+        }
+      }
+    }
+    if (Array.isArray(parsed.refreshTokens)) {
+      const now = this.#nowFn();
+      for (const rt of parsed.refreshTokens) {
+        if (
+          rt &&
+          typeof rt.tokenHashHex === 'string' &&
+          /^[a-f0-9]{64}$/i.test(rt.tokenHashHex) &&
+          typeof rt.clientId === 'string' &&
+          !this.#revokedClients.has(rt.clientId) &&
+          Array.isArray(rt.scopes) &&
+          typeof rt.resource === 'string' &&
+          typeof rt.expiresAtMs === 'number' &&
+          rt.expiresAtMs > now
+        ) {
+          this.#refreshTokens.set(rt.tokenHashHex, {
+            tokenHashHex: rt.tokenHashHex,
+            clientId: rt.clientId,
+            scopes: [...rt.scopes],
+            resource: rt.resource,
+            expiresAtMs: rt.expiresAtMs,
+            consumed: Boolean(rt.consumed),
+          });
+        }
+      }
+    }
+  }
+
+  #persistState(): void {
+    if (!this.#dataDir) return;
+    const now = this.#nowFn();
+    const approvedClients = Array.from(this.#clients.values())
+      .filter((c) => c.approvedByOwner && !this.#revokedClients.has(c.clientId))
+      .map((c) => ({ ...c, redirectUris: [...c.redirectUris] }));
+    const refreshTokens = Array.from(this.#refreshTokens.values())
+      .filter((rt) => !this.#revokedClients.has(rt.clientId) && rt.expiresAtMs > now)
+      .map((rt) => ({
+        tokenHashHex: rt.tokenHashHex,
+        clientId: rt.clientId,
+        scopes: [...rt.scopes],
+        resource: rt.resource,
+        expiresAtMs: rt.expiresAtMs,
+        consumed: rt.consumed,
+      }));
+    const payload: PersistedOAuthState = {
+      version: 1,
+      approvedClients,
+      revokedClients: Array.from(this.#revokedClients),
+      refreshTokens,
+    };
+    writeSecretDpapiFile(this.#statePath(), JSON.stringify(payload));
   }
 
   getProtectedResourceMetadata() {
@@ -316,6 +439,7 @@ export class GovernanceOAuthProvider {
     this.#writePairingState(state);
 
     validated.client.approvedByOwner = true;
+    this.#persistState();
 
     const code = `ac_${base64UrlEncode(crypto.randomBytes(24))}`;
     this.#authCodes.set(code, {
@@ -371,13 +495,23 @@ export class GovernanceOAuthProvider {
 
     if (grantType === 'refresh_token') {
       const rt = params.refresh_token ?? '';
-      const record = this.#refreshTokens.get(rt);
-      if (!record || record.consumed || record.expiresAtMs <= now) {
-        if (record) record.consumed = true;
+      const tokenHashHex = rt ? sha256Hex(rt) : '';
+      const record = tokenHashHex ? this.#refreshTokens.get(tokenHashHex) : undefined;
+      if (
+        !record ||
+        record.consumed ||
+        record.expiresAtMs <= now ||
+        this.#revokedClients.has(record.clientId)
+      ) {
+        if (record) {
+          record.consumed = true;
+          this.#persistState();
+        }
         throw new OAuthHttpError(400, 'invalid_grant', 'Invalid, expired, or replayed refresh_token');
       }
       record.consumed = true;
       if (params.client_id && params.client_id !== record.clientId) {
+        this.#persistState();
         throw new OAuthHttpError(400, 'invalid_grant', 'client_id mismatch');
       }
       return this.#mintTokenPair(record.clientId, record.scopes, record.resource);
@@ -409,14 +543,16 @@ export class GovernanceOAuthProvider {
     const accessToken = `${signingInput}.${sig}`;
 
     const refreshToken = `rt_${base64UrlEncode(crypto.randomBytes(24))}`;
-    this.#refreshTokens.set(refreshToken, {
-      token: refreshToken,
+    const tokenHashHex = sha256Hex(refreshToken);
+    this.#refreshTokens.set(tokenHashHex, {
+      tokenHashHex,
       clientId,
       scopes,
       resource,
       expiresAtMs: this.#nowFn() + 24 * 3600_000,
       consumed: false,
     });
+    this.#persistState();
 
     return {
       access_token: accessToken,
@@ -503,6 +639,7 @@ export class GovernanceOAuthProvider {
         rt.consumed = true;
       }
     }
+    this.#persistState();
     return existed;
   }
 }

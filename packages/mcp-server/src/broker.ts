@@ -34,6 +34,7 @@ export interface BrokerHandlerRequest {
   canonicalRootPath?: string;
   payload: Record<string, unknown>;
   correlationId?: string;
+  expiresAtMs?: number;
 }
 
 export interface BrokerHandlerResponse {
@@ -84,7 +85,8 @@ interface BrokerRow {
   evidence_id: string | null;
 }
 
-const DEFAULT_TTL_MS = 30_000;
+export const DEFAULT_BROKER_TTL_MS = 5 * 60_000;
+const DEFAULT_TTL_MS = DEFAULT_BROKER_TTL_MS;
 
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) {
@@ -340,6 +342,7 @@ export class ModeABroker {
         ...(meta.canonicalRootPath ? { canonicalRootPath: meta.canonicalRootPath } : {}),
         payload,
         correlationId: meta.correlationId,
+        expiresAtMs,
       };
       const bodyStr = JSON.stringify(reqBody);
       const ts = Date.now();
@@ -414,6 +417,7 @@ export class ModeABroker {
             ...(meta.canonicalRootPath ? { canonicalRootPath: meta.canonicalRootPath } : {}),
             payload,
             correlationId: meta.correlationId,
+            expiresAtMs,
           }),
         )
         .then(
@@ -581,7 +585,7 @@ export class ModeABroker {
         error: `Execution request not found: ${requestId}`,
       };
     }
-    let current = this.expireIfNeeded(row);
+    let current = row;
     if ((current.status === 'QUEUED' || current.status === 'CLAIMED') && this.bridgeDataDir) {
       const descriptor = readBridgeDescriptor(this.bridgeDataDir);
       if (descriptor) {
@@ -648,6 +652,17 @@ export class ModeABroker {
                    WHERE request_id = ?`,
                 )
                 .run(nowIso, nowIso, nowIso, remote.error ?? 'HANDLER_FAILED', remote.evidenceId ?? null, requestId);
+            } else if (remote.status === 'EXPIRED') {
+              this.db
+                .prepare(
+                  `UPDATE broker_requests
+                   SET status = 'EXPIRED',
+                       completed_at_utc = COALESCE(completed_at_utc, ?),
+                       responded_at_utc = COALESCE(responded_at_utc, ?),
+                       error_text = COALESCE(error_text, ?)
+                   WHERE request_id = ?`,
+                )
+                .run(nowIso, nowIso, remote.error ?? 'REQUEST_EXPIRED', requestId);
             }
             current = this.db
               .prepare('SELECT * FROM broker_requests WHERE request_id = ?')
@@ -658,6 +673,7 @@ export class ModeABroker {
         }
       }
     }
+    current = this.expireIfNeeded(current);
     return rowToRecord(current);
   }
 

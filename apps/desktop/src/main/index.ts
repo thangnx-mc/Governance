@@ -178,9 +178,38 @@ function startCoreWorker(): void {
     if (msg.type === 'broker-approval-request') {
       const requestId = String(msg.requestId ?? '');
       const summary = String(msg.summary ?? 'Approve external MCP request?');
-      const detail = String(msg.detail ?? '');
+      const expiresAtMs =
+        typeof msg.expiresAtMs === 'number' && Number.isFinite(msg.expiresAtMs)
+          ? msg.expiresAtMs
+          : null;
+      const baseDetail = String(msg.detail ?? '');
+      const detail =
+        expiresAtMs !== null
+          ? `${baseDetail}\n\nHạn chờ duyệt: ${new Date(expiresAtMs).toLocaleTimeString('vi-VN')}`
+          : baseDetail;
       void confirmNativeDialog('Confirm External MCP Request', summary, detail)
-        .then((approved) => {
+        .then(async (approved) => {
+          if (approved && expiresAtMs !== null && Date.now() > expiresAtMs) {
+            worker?.postMessage({
+              type: 'broker-approval-decision',
+              payload: { requestId, approved: false },
+            });
+            const expiredOpts = {
+              type: 'warning' as const,
+              buttons: ['OK'],
+              defaultId: 0,
+              noLink: true,
+              title: 'Yêu cầu đã hết hạn',
+              message: 'Yêu cầu đã hết hạn chờ duyệt và không được thực thi.',
+              detail: `Mã yêu cầu: ${requestId}`,
+            };
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              await dialog.showMessageBox(mainWindow, expiredOpts);
+            } else {
+              await dialog.showMessageBox(expiredOpts);
+            }
+            return;
+          }
           worker?.postMessage({
             type: 'broker-approval-decision',
             payload: { requestId, approved },

@@ -182,6 +182,7 @@ export class ConnectionManager {
   #dnsProbeGen = 0;
   #publicUrlMode: PublicUrlMode = 'TAILSCALE_FUNNEL';
   #customPublicBaseUrl: string | null = null;
+  #tunnelStoppedByKillSwitch = false;
 
   constructor(options?: string | ConnectionManagerOptions) {
     const opts: ConnectionManagerOptions =
@@ -299,6 +300,7 @@ export class ConnectionManager {
       customPublicBaseUrl: this.#customPublicBaseUrl,
       activeTunnelKind: tunnelRunning ? this.#activeTunnelKind : null,
       tunnelRunning,
+      tunnelStoppedByKillSwitch: this.#tunnelStoppedByKillSwitch && !tunnelRunning,
       tunnelUrl: this.#tunnelUrl,
       tunnelDnsState: this.#tunnelDnsState,
       tunnelReady,
@@ -353,6 +355,7 @@ export class ConnectionManager {
 
     if (input.mode === 'CUSTOM_PUBLIC_URL' || modeChanged) {
       this.#cancelDnsProbe();
+      this.#tunnelStoppedByKillSwitch = false;
       this.#tunnelDnsState = 'IDLE';
       this.#tunnelDnsLastCheckedAtUtc = null;
       this.#tunnelError = null;
@@ -411,6 +414,7 @@ export class ConnectionManager {
     const targetPort = this.#mcpPort ?? 3871;
 
     this.#cancelDnsProbe();
+    this.#tunnelStoppedByKillSwitch = false;
     this.#tunnelError = null;
     this.#tunnelGuidance = null;
     this.#tunnelUrl = null;
@@ -522,9 +526,11 @@ export class ConnectionManager {
     return this.getStatus();
   }
 
-  async stopTunnel(): Promise<ConnectionStatusSnapshot> {
+  async stopTunnel(options?: { byKillSwitch?: boolean }): Promise<ConnectionStatusSnapshot> {
     this.#cancelDnsProbe();
     const proc = this.#tunnelProc;
+    const wasRunning = Boolean(proc && proc.exitCode === null && !proc.killed);
+    this.#tunnelStoppedByKillSwitch = Boolean(options?.byKillSwitch && wasRunning);
     this.#tunnelProc = null;
     this.#activeTunnelKind = null;
     this.#tunnelUrl = null;

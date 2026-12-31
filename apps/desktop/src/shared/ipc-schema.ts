@@ -613,6 +613,7 @@ export interface ConnectionStatusSnapshot {
   readonly customPublicBaseUrl: string | null;
   readonly activeTunnelKind: 'TAILSCALE_FUNNEL' | 'QUICK_TUNNEL' | null;
   readonly tunnelRunning: boolean;
+  readonly tunnelStoppedByKillSwitch: boolean;
   readonly tunnelUrl: string | null;
   readonly tunnelDnsState: 'IDLE' | 'WAITING_DNS' | 'READY' | 'FAILED';
   readonly tunnelReady: boolean;

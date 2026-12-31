@@ -290,3 +290,165 @@ test('T12: Loopback HTTP MCP + OAuth 2.1 PKCE positive E2E and negative security
     await srv.close();
   }
 });
+
+test('T52T-3: OAuth signing key, approved clients, hashed refresh tokens, and revocations persist across restarts via DPAPI', async (t) => {
+  const dir = createIsolatedTestDir(t, 't52t-oauth-persist');
+  const dataDir = path.join(dir, 'data');
+  const publicBaseUrl = 'https://owner-pc.tailnet.ts.net';
+
+  const srv1 = await createGovernanceHttpMcpServer({
+    dataDir,
+    publicBaseUrl,
+    allowedOrigins: ['https://chatgpt.com'],
+  });
+
+  const regRes = await fetch(`${srv1.baseUrl}/oauth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Host: 'owner-pc.tailnet.ts.net' },
+    body: JSON.stringify({
+      client_name: 'Persistent ChatGPT Client',
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'],
+    }),
+  });
+  assert.equal(regRes.status, 201);
+  const reg = (await regRes.json()) as { client_id: string };
+
+  const verifier = crypto.randomBytes(32).toString('base64url');
+  const pairing = createOAuthPairingCode({ dataDir }, { stdinIsTty: true, stdoutIsTty: true });
+  const authRes = await fetch(`${srv1.baseUrl}/oauth/authorize`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Host: 'owner-pc.tailnet.ts.net',
+      Origin: publicBaseUrl,
+    },
+    redirect: 'manual',
+    body: new URLSearchParams({
+      client_id: reg.client_id,
+      redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+      code_challenge: computeS256Challenge(verifier),
+      code_challenge_method: 'S256',
+      scope: 'mcp:read',
+      resource: publicBaseUrl,
+      pairing_code: pairing.pairingCode,
+    }),
+  });
+  assert.equal(authRes.status, 302);
+  const code = new URL(authRes.headers.get('location') ?? '').searchParams.get('code') ?? '';
+
+  const tokRes = await fetch(`${srv1.baseUrl}/oauth/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Host: 'owner-pc.tailnet.ts.net' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      client_id: reg.client_id,
+      redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect',
+      code_verifier: verifier,
+      resource: publicBaseUrl,
+    }),
+  });
+  assert.equal(tokRes.status, 200);
+  const tok1 = (await tokRes.json()) as { access_token: string; refresh_token: string };
+  assert.ok(tok1.access_token && tok1.refresh_token);
+
+  // Verify DPAPI files exist and do NOT contain plaintext refresh token
+  const keyFile = path.join(dataDir, 'secrets', 'oauth-signing-key.dpapi.json');
+  const stateFile = path.join(dataDir, 'secrets', 'oauth-state.dpapi.json');
+  assert.equal(fs.existsSync(keyFile), true);
+  assert.equal(fs.existsSync(stateFile), true);
+  const rawKeyJson = fs.readFileSync(keyFile, 'utf8');
+  const rawStateJson = fs.readFileSync(stateFile, 'utf8');
+  assert.ok(rawKeyJson.includes('ciphertextBase64') || rawKeyJson.includes('dpapi'));
+  assert.ok(rawStateJson.includes('ciphertextBase64') || rawStateJson.includes('dpapi'));
+  assert.equal(rawStateJson.includes(tok1.refresh_token), false);
+
+  await srv1.close();
+
+  // Restart #2 on the same dataDir & publicBaseUrl
+  const srv2 = await createGovernanceHttpMcpServer({
+    dataDir,
+    publicBaseUrl,
+    allowedOrigins: ['https://chatgpt.com'],
+  });
+  try {
+    const mcpCheck1 = await fetch(`${srv2.baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        Host: 'owner-pc.tailnet.ts.net',
+        Origin: 'https://chatgpt.com',
+        Authorization: `Bearer ${tok1.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    assert.equal(mcpCheck1.status, 200);
+
+    // Exchange old refresh token on restarted server
+    const refreshRes = await fetch(`${srv2.baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Host: 'owner-pc.tailnet.ts.net' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: tok1.refresh_token,
+        client_id: reg.client_id,
+      }),
+    });
+    assert.equal(refreshRes.status, 200);
+    const tok2 = (await refreshRes.json()) as { access_token: string; refresh_token: string };
+
+    // Replay old refresh token -> rejected
+    const replayRes = await fetch(`${srv2.baseUrl}/oauth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Host: 'owner-pc.tailnet.ts.net' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: tok1.refresh_token,
+        client_id: reg.client_id,
+      }),
+    });
+    assert.equal(replayRes.status, 400);
+
+    // Revoke client and restart #3
+    assert.equal(srv2.oauth.revokeClient(reg.client_id), true);
+    await srv2.close();
+
+    const srv3 = await createGovernanceHttpMcpServer({
+      dataDir,
+      publicBaseUrl,
+      allowedOrigins: ['https://chatgpt.com'],
+    });
+    try {
+      assert.equal(srv3.oauth.listRegisteredClients().some((c) => c.clientId === reg.client_id), false);
+
+      const revokedMcpRes = await fetch(`${srv3.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Host: 'owner-pc.tailnet.ts.net',
+          Origin: 'https://chatgpt.com',
+          Authorization: `Bearer ${tok2.access_token}`,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      });
+      assert.equal(revokedMcpRes.status, 401);
+
+      const revokedRefreshRes = await fetch(`${srv3.baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Host: 'owner-pc.tailnet.ts.net' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: tok2.refresh_token,
+          client_id: reg.client_id,
+        }),
+      });
+      assert.equal(revokedRefreshRes.status, 400);
+    } finally {
+      await srv3.close();
+    }
+  } finally {
+    await srv2.close().catch(() => {});
+  }
+});

@@ -1045,9 +1045,7 @@ export function App() {
                   : await window.governance.gatewayActivateKillSwitch({ reason: 'UI_OWNER_CLICK' });
                 if (res.ok) {
                   setKillSwitchActive(res.killSwitchActive);
-                  if (res.killSwitchActive) {
-                    void refreshConnection();
-                  }
+                  void refreshConnection();
                 }
               }}
               style={{
@@ -1112,6 +1110,44 @@ export function App() {
               }}
             >
               Đang khởi động hệ thống...
+            </div>
+          ) : null}
+
+          {!isBooting && connectionStatus?.tunnelStoppedByKillSwitch && !connectionStatus.tunnelRunning ? (
+            <div
+              data-testid="tunnel-killswitch-notice"
+              style={{
+                padding: '8px 12px',
+                background: '#451a03',
+                border: '1px solid #f59e0b',
+                borderRadius: '6px',
+                color: '#fde68a',
+                fontSize: '12px',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '8px',
+                flexShrink: 0,
+              }}
+            >
+              <span>Tunnel đã tắt do Dừng khẩn cấp và không tự bật lại. Vào Kết nối để bật lại.</span>
+              {activeTab !== 'connections' ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('connections')}
+                  style={{
+                    fontSize: '12px',
+                    background: '#92400e',
+                    color: '#fff',
+                    border: '1px solid #f59e0b',
+                    borderRadius: '4px',
+                    padding: '4px 8px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  Mở Kết nối
+                </button>
+              ) : null}
             </div>
           ) : null}
 

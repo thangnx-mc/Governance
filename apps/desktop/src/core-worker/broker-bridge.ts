@@ -20,6 +20,7 @@ export interface BrokerApprovalPrompt {
   readonly matchedProjectId: string;
   readonly matchedProjectName: string;
   readonly diffPreview: string;
+  readonly expiresAtMs: number;
 }
 
 export type BrokerOwnerApprovalCallback = (prompt: BrokerApprovalPrompt) => Promise<boolean>;
@@ -32,6 +33,7 @@ export type BrokerWorkRequestRunner = (input: {
 
 interface TrackedBrokerRequest {
   status: BrokerRequestStatus;
+  expiresAtMs: number;
   result?: unknown;
   error?: string;
   evidenceId?: string;
@@ -71,6 +73,7 @@ export class DesktopBrokerBridge {
   readonly #seenNonces = new Map<string, number>();
   readonly #requests = new Map<string, TrackedBrokerRequest>();
   readonly #secret: string;
+  readonly #nowFn: () => number;
   #server: http.Server | null = null;
   #url: string | null = null;
 
@@ -82,6 +85,7 @@ export class DesktopBrokerBridge {
     onWorkRequestRun?: BrokerWorkRequestRunner;
     audit?: AuditAndEvidenceStore;
     redactor?: SecretRedactor;
+    nowFn?: () => number;
   }) {
     this.#store = deps.store;
     this.#gateway = deps.gateway;
@@ -91,6 +95,7 @@ export class DesktopBrokerBridge {
     this.#onOwnerApproval = deps.onOwnerApproval ?? (async () => false);
     this.#onWorkRequestRun = deps.onWorkRequestRun;
     this.#secret = ensureBridgeSecret(this.#bridgeDir);
+    this.#nowFn = deps.nowFn ?? (() => Date.now());
   }
 
   getBridgeDir(): string {
@@ -198,6 +203,10 @@ export class DesktopBrokerBridge {
       res.end(JSON.stringify({ ok: false, code: 'NOT_FOUND' }));
       return;
     }
+    if (entry.status === 'QUEUED' && this.#nowFn() > entry.expiresAtMs) {
+      entry.status = 'EXPIRED';
+      entry.error = entry.error ?? 'REQUEST_EXPIRED';
+    }
     const evidenceRecord = entry.evidenceId ? this.#audit.getEvidence(entry.evidenceId) : null;
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, ...entry, ...(evidenceRecord ? { evidenceRecord } : {}) }));
@@ -297,7 +306,11 @@ export class DesktopBrokerBridge {
     }
 
     const diffPreview = this.#buildDiffPreview(parsedReq, matchedProject.canonicalPath);
-    this.#requests.set(parsedReq.requestId, { status: 'QUEUED' });
+    const expiresAtMs =
+      typeof parsedReq.expiresAtMs === 'number' && Number.isFinite(parsedReq.expiresAtMs)
+        ? parsedReq.expiresAtMs
+        : this.#nowFn() + 5 * 60_000;
+    this.#requests.set(parsedReq.requestId, { status: 'QUEUED', expiresAtMs });
 
     res.writeHead(202, { 'Content-Type': 'application/json' });
     res.end(
@@ -321,6 +334,21 @@ export class DesktopBrokerBridge {
     const tracked = this.#requests.get(parsedReq.requestId);
     if (!tracked) return;
 
+    if (this.#nowFn() > tracked.expiresAtMs) {
+      this.#audit.appendAudit({
+        correlationId: parsedReq.requestId,
+        actor: 'SYSTEM',
+        role: 'SYSTEM',
+        eventType: 'PERMISSION_EVALUATED',
+        decision: 'DENY',
+        outcome: 'BROKER_REQUEST_EXPIRED',
+        details: { requestId: parsedReq.requestId, type: parsedReq.type, projectId: matchedProjectId },
+      });
+      tracked.status = 'EXPIRED';
+      tracked.error = 'REQUEST_EXPIRED';
+      return;
+    }
+
     let approved = false;
     try {
       approved = await this.#onOwnerApproval({
@@ -328,9 +356,25 @@ export class DesktopBrokerBridge {
         matchedProjectId,
         matchedProjectName,
         diffPreview,
+        expiresAtMs: tracked.expiresAtMs,
       });
     } catch {
       approved = false;
+    }
+
+    if (this.#nowFn() > tracked.expiresAtMs) {
+      this.#audit.appendAudit({
+        correlationId: parsedReq.requestId,
+        actor: 'OWNER',
+        role: 'OWNER',
+        eventType: 'PERMISSION_EVALUATED',
+        decision: 'DENY',
+        outcome: approved ? 'BROKER_REQUEST_EXPIRED_LATE_CONFIRM' : 'BROKER_REQUEST_EXPIRED',
+        details: { requestId: parsedReq.requestId, type: parsedReq.type, projectId: matchedProjectId },
+      });
+      tracked.status = 'EXPIRED';
+      tracked.error = 'REQUEST_EXPIRED';
+      return;
     }
 
     if (!approved) {

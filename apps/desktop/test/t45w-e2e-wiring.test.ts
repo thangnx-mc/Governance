@@ -354,6 +354,69 @@ test('T45W-2: Real Electron App + Real MCP Server E2E: approve, deny, WORK_REQUE
   assert.equal(mismatchRes.ok, false);
   assert.equal(mismatchRes.code, 'WORKSPACE_PROJECT_MISMATCH');
 
+  // 4b. Late Confirm after expiry -> must NOT write file, returns EXPIRED, and notifies Owner
+  await app.evaluate(({ dialog }) => {
+    (globalThis as Record<string, unknown>).__t52tLateDialogs = [];
+    let callCount = 0;
+    dialog.showMessageBox = (async (winOrOpts: unknown, maybeOpts?: unknown) => {
+      const opts = (maybeOpts ?? winOrOpts) as { title?: string; message?: string; detail?: string };
+      ((globalThis as Record<string, unknown>).__t52tLateDialogs as unknown[]).push({
+        title: opts.title ?? '',
+        message: opts.message ?? '',
+        detail: opts.detail ?? '',
+      });
+      callCount += 1;
+      if (callCount === 1) {
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+      return { response: 0, checkboxChecked: false };
+    }) as typeof dialog.showMessageBox;
+  });
+
+  const lateDispatch = parseToolJson(
+    (await client.callTool({
+      name: 'apply_app_code_change',
+      arguments: {
+        workspaceId: 'ws-e2e',
+        summary: 'Late confirm after expiry',
+        files: [{ path: 'late-confirm-must-not-exist.txt', content: 'should-not-write\n' }],
+        ttlMs: 2500,
+      },
+    })) as { content: Array<{ type: string; text?: string }> },
+  );
+  assert.equal(lateDispatch.status, 'QUEUED');
+
+  let lateStatus = parseToolJson(
+    (await client.callTool({
+      name: 'get_execution_status',
+      arguments: { requestId: lateDispatch.requestId },
+    })) as { content: Array<{ type: string; text?: string }> },
+  );
+  for (let i = 0; i < 60 && (lateStatus.status === 'QUEUED' || lateStatus.status === 'CLAIMED'); i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    lateStatus = parseToolJson(
+      (await client.callTool({
+        name: 'get_execution_status',
+        arguments: { requestId: lateDispatch.requestId },
+      })) as { content: Array<{ type: string; text?: string }> },
+    );
+  }
+  assert.equal(lateStatus.ok, false);
+  assert.equal(lateStatus.status, 'EXPIRED');
+  assert.equal(fs.existsSync(path.join(projDir, 'late-confirm-must-not-exist.txt')), false);
+  let lateDialogs: Array<{ title: string; message: string }> = [];
+  for (let i = 0; i < 30; i++) {
+    lateDialogs = await app.evaluate(
+      () => (globalThis as Record<string, unknown>).__t52tLateDialogs as Array<{ title: string; message: string }>,
+    );
+    if (lateDialogs.some((d) => d.title.includes('hết hạn') || d.message.includes('hết hạn'))) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.ok(
+    lateDialogs.some((d) => d.title.includes('hết hạn') || d.message.includes('hết hạn')),
+    'Owner must be notified when Confirm is clicked after request expiry',
+  );
+
   // 5. App offline -> APP_OFFLINE
   await app.close();
   for (let i = 0; i < 20 && fs.existsSync(path.join(bridgeDir, 'broker-app-bridge.json')); i++) {

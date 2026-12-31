@@ -110,7 +110,7 @@ const terminalManager = new TerminalManager(desktopStore, {
 executionGateway = new ExecutionGateway(desktopStore, {
   onKillSwitchActivated: () => {
     terminalManager.closeAll();
-    void connectionManager.stopTunnel();
+    void connectionManager.stopTunnel({ byKillSwitch: true });
     return chatRuntime.stopAllTurns();
   },
 });
@@ -152,6 +152,7 @@ function getOrCreateBrokerBridge(): DesktopBrokerBridge {
           requestId: prompt.request.requestId,
           summary: `External MCP ${prompt.request.type} for project ${prompt.matchedProjectName} (${prompt.matchedProjectId})`,
           detail: prompt.diffPreview,
+          expiresAtMs: prompt.expiresAtMs,
         });
       });
     },

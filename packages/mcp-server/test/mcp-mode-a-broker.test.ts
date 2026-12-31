@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import { createOAuthPairingCode } from '@governance/owner-cli';
 import { createIsolatedTestDir } from '../../core/test/test-workspace.ts';
-import { computeS256Challenge, createGovernanceHttpMcpServer } from '../src/index.ts';
+import {
+  computeS256Challenge,
+  createGovernanceHttpMcpServer,
+  ensureBridgeSecret,
+  ModeABroker,
+  verifyBridgeRequest,
+  writeBridgeDescriptor,
+} from '../src/index.ts';
 
 async function getAccessToken(baseUrl: string, dataDir: string, scope: string): Promise<string> {
   const regRes = await fetch(`${baseUrl}/oauth/register`, {
@@ -234,5 +242,137 @@ test('T15: Mode A SQLite WAL broker fails closed APP_OFFLINE, enforces scopes, h
   await new Promise((resolve) => setTimeout(resolve, 130));
   } finally {
     await httpServer.close();
+  }
+});
+
+test('T52T-1: ModeABroker defaults to 5-min TTL, forwards expiresAtMs, and queries app status before marking EXPIRED', async (t) => {
+  const dir = createIsolatedTestDir(t, 't52t-broker-status');
+  const dataDir = path.join(dir, 'data');
+  const bridgeDir = path.join(dir, 'bridge');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(bridgeDir, { recursive: true });
+
+  const secret = ensureBridgeSecret(bridgeDir);
+  const seenNonces = new Map<string, number>();
+  const dispatchedBodies: Array<Record<string, unknown>> = [];
+  const bridgeStates = new Map<string, Record<string, unknown>>();
+
+  const bridgeServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8');
+      const auth = verifyBridgeRequest({
+        secret,
+        timestampHeader: typeof req.headers['x-gov-timestamp'] === 'string' ? req.headers['x-gov-timestamp'] : undefined,
+        nonceHeader: typeof req.headers['x-gov-nonce'] === 'string' ? req.headers['x-gov-nonce'] : undefined,
+        signatureHeader: typeof req.headers['x-gov-signature'] === 'string' ? req.headers['x-gov-signature'] : undefined,
+        bodyStr,
+        seenNonces,
+      });
+      if (!auth.ok) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: auth.reason }));
+        return;
+      }
+      const parsed = JSON.parse(bodyStr) as Record<string, unknown>;
+      if (req.url === '/bridge/dispatch') {
+        dispatchedBodies.push(parsed);
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, accepted: true, status: 'QUEUED', requestId: parsed.requestId }));
+        return;
+      }
+      if (req.url === '/bridge/status') {
+        const st = bridgeStates.get(String(parsed.requestId)) ?? { status: 'QUEUED' };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...st }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => bridgeServer.listen(0, '127.0.0.1', resolve));
+  const bridgeAddr = bridgeServer.address() as { port: number };
+  writeBridgeDescriptor(bridgeDir, {
+    url: `http://127.0.0.1:${bridgeAddr.port}/bridge/dispatch`,
+    pid: process.pid,
+    startedAtUtc: new Date().toISOString(),
+  });
+
+  let fakeNowMs = 1_700_000_000_000;
+  const broker = new ModeABroker({ dataDir, nowFn: () => fakeNowMs });
+  broker.enableAuthenticatedLocalBridge(bridgeDir);
+
+  try {
+
+  // Case 1: Default TTL is 5 minutes (300_000 ms) and expiresAtMs is forwarded to app bridge
+  const defaultDispatch = await broker.applyAppCodeChange({
+    workspaceId: 'ws-t52t',
+    summary: 'Default TTL check',
+    files: [{ path: 'a.txt', content: 'hi' }],
+  });
+  assert.equal(defaultDispatch.ok, true);
+  assert.equal(dispatchedBodies.length, 1);
+  assert.equal(dispatchedBodies[0]!.expiresAtMs, 1_700_000_000_000 + 300_000);
+
+  // Case 2: App COMPLETED before expiry, but broker is queried AFTER expiresAtMs -> must return COMPLETED + evidenceId
+  const completedDispatch = await broker.applyAppCodeChange({
+    workspaceId: 'ws-t52t',
+    summary: 'Completed late poll',
+    files: [{ path: 'b.txt', content: 'ok' }],
+    ttlMs: 150,
+  });
+  assert.equal(completedDispatch.ok, true);
+  bridgeStates.set(completedDispatch.requestId, {
+    status: 'COMPLETED',
+    evidenceId: 'ev_late_poll_1',
+    result: { written: ['b.txt'] },
+  });
+  fakeNowMs += 500;
+  const completedLate = await broker.getExecutionStatusAsync(completedDispatch.requestId);
+  assert.equal(completedLate.ok, true);
+  assert.equal(completedLate.status, 'COMPLETED');
+  assert.equal(completedLate.evidenceId, 'ev_late_poll_1');
+
+  // Case 3: App FAILED with OWNER_APPROVAL_DENIED, queried AFTER expiresAtMs -> must return FAILED + OWNER_APPROVAL_DENIED
+  const deniedDispatch = await broker.applyAppCodeChange({
+    workspaceId: 'ws-t52t',
+    summary: 'Denied late poll',
+    files: [{ path: 'c.txt', content: 'no' }],
+    ttlMs: 150,
+  });
+  assert.equal(deniedDispatch.ok, true);
+  bridgeStates.set(deniedDispatch.requestId, {
+    status: 'FAILED',
+    error: 'OWNER_APPROVAL_DENIED',
+  });
+  fakeNowMs += 500;
+  const deniedLate = await broker.getExecutionStatusAsync(deniedDispatch.requestId);
+  assert.equal(deniedLate.ok, false);
+  assert.equal(deniedLate.status, 'FAILED');
+  assert.equal(deniedLate.error, 'OWNER_APPROVAL_DENIED');
+
+  // Case 4: App still QUEUED after expiry -> falls back to EXPIRED
+  const stillQueued = await broker.applyAppCodeChange({
+    workspaceId: 'ws-t52t',
+    summary: 'Still queued after expiry',
+    files: [{ path: 'd.txt', content: 'exp' }],
+    ttlMs: 150,
+  });
+  assert.equal(stillQueued.ok, true);
+  bridgeStates.set(stillQueued.requestId, { status: 'QUEUED' });
+  fakeNowMs += 500;
+  const expiredRes = await broker.getExecutionStatusAsync(stillQueued.requestId);
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.status, 'EXPIRED');
+  assert.equal(expiredRes.code, 'EXPIRED');
+  } finally {
+    broker.close();
+    await new Promise<void>((resolve) => {
+      bridgeServer.closeAllConnections?.();
+      bridgeServer.close(() => resolve());
+    });
   }
 });

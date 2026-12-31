@@ -709,4 +709,24 @@ setInterval(() => {}, 1000);
     }
   }
   assert.equal(alive, false);
+
+  // T52T-4: Resetting Kill Switch must NOT auto-restart tunnel and must display "Vào Kết nối để bật lại"
+  await appOk.evaluate(({ dialog }) => {
+    dialog.showMessageBox = (async () => ({ response: 0, checkboxChecked: false })) as typeof dialog.showMessageBox;
+  });
+  await pageOk.click('[data-testid="kill-switch-btn"]');
+  await pageOk.waitForFunction(
+    () => (document.querySelector('[data-testid="kill-switch-btn"]')?.textContent ?? '').includes('Dừng khẩn cấp'),
+    undefined,
+    { timeout: 10_000 },
+  );
+  await new Promise((r) => setTimeout(r, 300));
+  const afterResetStatus = await pageOk.evaluate(() => window.governance.connectionGetStatus());
+  assert.equal(afterResetStatus.ok, true);
+  if (afterResetStatus.ok) {
+    assert.equal(afterResetStatus.tunnelRunning, false);
+    assert.equal((afterResetStatus as { tunnelStoppedByKillSwitch?: boolean }).tunnelStoppedByKillSwitch, true);
+  }
+  const noticeText = (await pageOk.textContent('[data-testid="tunnel-killswitch-notice"]')) ?? '';
+  assert.ok(noticeText.includes('Vào Kết nối để bật lại'));
 });
