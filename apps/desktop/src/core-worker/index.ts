@@ -145,11 +145,21 @@ function getOrCreateBrokerBridge(): DesktopBrokerBridge {
     audit: workerAudit,
     onOwnerApproval: (prompt) => {
       if (!parentPort) return Promise.resolve(false);
+      const filePaths =
+        prompt.request.type === 'APP_CODE_CHANGE' && Array.isArray(prompt.request.payload.files)
+          ? (prompt.request.payload.files as Array<{ path?: unknown }>)
+              .map((f) => (typeof f?.path === 'string' ? f.path : ''))
+              .filter(Boolean)
+          : [];
       return new Promise<boolean>((resolve) => {
         pendingBrokerApprovals.set(prompt.request.requestId, resolve);
         parentPort.postMessage({
           type: 'broker-approval-request',
           requestId: prompt.request.requestId,
+          requestType: prompt.request.type,
+          projectId: prompt.matchedProjectId,
+          projectName: prompt.matchedProjectName,
+          filePaths,
           summary: `External MCP ${prompt.request.type} for project ${prompt.matchedProjectName} (${prompt.matchedProjectId})`,
           detail: prompt.diffPreview,
           expiresAtMs: prompt.expiresAtMs,

@@ -1,0 +1,255 @@
+export const DENY_BUTTON_LABEL = 'Từ chối' as const;
+
+export interface NativeApprovalDialogOptions {
+  readonly type: 'warning';
+  readonly buttons: readonly [string, typeof DENY_BUTTON_LABEL];
+  readonly defaultId: 1;
+  readonly cancelId: 1;
+  readonly noLink: true;
+  readonly title: string;
+  readonly message: string;
+  readonly detail: string;
+}
+
+function buildApprovalDialogOptions(input: {
+  readonly title: string;
+  readonly message: string;
+  readonly detail: string;
+  readonly approveLabel: string;
+}): NativeApprovalDialogOptions {
+  const label = input.approveLabel.trim();
+  if (!label || label.toLowerCase() === 'confirm' || label.toLowerCase() === 'ok') {
+    throw new Error(`INVALID_APPROVAL_BUTTON_LABEL: ${input.approveLabel}`);
+  }
+  return {
+    type: 'warning',
+    buttons: [label, DENY_BUTTON_LABEL],
+    defaultId: 1,
+    cancelId: 1,
+    noLink: true,
+    title: input.title,
+    message: input.message,
+    detail: input.detail,
+  };
+}
+
+export function buildBrokerApprovalDialogOptions(input: {
+  readonly requestType: 'WORK_REQUEST' | 'APP_CODE_CHANGE';
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly filePaths: readonly string[];
+  readonly diffPreview: string;
+  readonly expiresAtMs: number | null;
+}): NativeApprovalDialogOptions {
+  const count = input.filePaths.length;
+  const isCodeChange = input.requestType === 'APP_CODE_CHANGE';
+  const approveLabel = isCodeChange
+    ? count > 0
+      ? `Ghi ${count} file`
+      : 'Ghi file'
+    : 'Chạy yêu cầu công việc';
+
+  const fileListText =
+    count > 0 ? input.filePaths.join(', ') : '(không có danh sách file)';
+  const deadlineLine =
+    input.expiresAtMs !== null
+      ? `\n\nHạn chờ duyệt: ${new Date(input.expiresAtMs).toLocaleTimeString('vi-VN')}`
+      : '';
+
+  return buildApprovalDialogOptions({
+    title: `[AI bên ngoài (MCP)] ${isCodeChange ? `Ghi ${count} file` : 'Chạy công việc'} — Project: ${input.projectName}`,
+    message:
+      `CẢNH BÁO: Yêu cầu này đến từ AI bên ngoài qua MCP.\n` +
+      `Project: ${input.projectName} (${input.projectId})\n` +
+      (isCodeChange
+        ? `Số file thay đổi: ${count} (${fileListText})`
+        : `Loại yêu cầu: WORK_REQUEST`),
+    detail:
+      `Nguồn: AI bên ngoài (MCP)\n` +
+      `Project: ${input.projectName} (${input.projectId})\n` +
+      `Danh sách file: ${fileListText}\n\n` +
+      `${input.diffPreview}${deadlineLine}`,
+    approveLabel,
+  });
+}
+
+export function buildGatewayActionDialogOptions(input: {
+  readonly kind: 'WRITE_FILE' | 'RUN_COMMAND';
+  readonly projectId?: string;
+  readonly summary: string;
+  readonly actionHash: string;
+  readonly detail: string;
+}): NativeApprovalDialogOptions {
+  const isWrite = input.kind === 'WRITE_FILE';
+  const projectLabel = input.projectId ?? '(unknown)';
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] ${isWrite ? 'Ghi 1 file' : 'Chạy lệnh'} — Project: ${projectLabel}`,
+    message: `${isWrite ? 'Ghi 1 file' : 'Chạy lệnh'} trong project ${projectLabel}: ${input.summary}?`,
+    detail:
+      `Nguồn: Trong ứng dụng (Execution Gateway)\n` +
+      `Project: ${projectLabel}\n` +
+      `Đối tượng: ${input.summary}\n` +
+      `Action Hash: ${input.actionHash}\n\n` +
+      `${input.detail}`,
+    approveLabel: isWrite ? 'Ghi 1 file' : 'Chạy lệnh',
+  });
+}
+
+export function buildWorktreeMergeDialogOptions(input: {
+  readonly projectId?: string;
+  readonly branchName: string;
+  readonly targetBranch: string;
+  readonly filesChanged: readonly string[];
+  readonly diffText: string;
+}): NativeApprovalDialogOptions {
+  const count = input.filesChanged.length;
+  const approveLabel = count > 0 ? `Merge ${count} file` : 'Merge nhánh';
+  const projectLabel = input.projectId ?? input.branchName;
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Merge ${count} file vào ${input.targetBranch} — ${projectLabel}`,
+    message: `Merge nhánh ${input.branchName} vào ${input.targetBranch}?`,
+    detail:
+      `Nguồn: Trong ứng dụng (Worktree Merge)\n` +
+      `Nhánh: ${input.branchName} -> ${input.targetBranch}\n` +
+      `Danh sách file: ${input.filesChanged.join(', ') || '(none)'}\n\n` +
+      `Diff:\n${input.diffText}`,
+    approveLabel,
+  });
+}
+
+export function buildGlobalPermissionLoosenDialogOptions(input: {
+  readonly currentMode: string;
+  readonly requestedMode: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: '[Trong ứng dụng] Nới quyền mặc định toàn cục',
+    message: `Nới quyền Global Default từ ${input.currentMode} lên ${input.requestedMode}?`,
+    detail: `Nguồn: Trong ứng dụng (Settings)\nHiện tại: ${input.currentMode}\nYêu cầu: ${input.requestedMode}`,
+    approveLabel: 'Nới quyền mặc định',
+  });
+}
+
+export function buildProjectPolicyLoosenDialogOptions(input: {
+  readonly projectId: string;
+  readonly prevMode: string;
+  readonly nextMode: string;
+  readonly prevAllow: readonly string[];
+  readonly nextAllow: readonly string[];
+  readonly prevAsk: readonly string[];
+  readonly nextAsk: readonly string[];
+  readonly prevDeny: readonly string[];
+  readonly nextDeny: readonly string[];
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Nới quyền bảo mật — Project: ${input.projectId}`,
+    message: `Nới chính sách bảo mật cho project ${input.projectId}?`,
+    detail: [
+      `Nguồn: Trong ứng dụng (Project Policy)`,
+      `Project: ${input.projectId}`,
+      `Mode: ${input.prevMode} -> ${input.nextMode}`,
+      `Allow rules: ${JSON.stringify(input.prevAllow)} -> ${JSON.stringify(input.nextAllow)}`,
+      `Ask rules: ${JSON.stringify(input.prevAsk)} -> ${JSON.stringify(input.nextAsk)}`,
+      `Deny rules: ${JSON.stringify(input.prevDeny)} -> ${JSON.stringify(input.nextDeny)}`,
+    ].join('\n'),
+    approveLabel: 'Nới quyền project',
+  });
+}
+
+export function buildSessionPermissionLoosenDialogOptions(input: {
+  readonly sessionId: string;
+  readonly currentMode: string;
+  readonly requestedMode: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Nới quyền phiên chat (${input.sessionId})`,
+    message: `Nới quyền phiên ${input.sessionId} từ ${input.currentMode} lên ${input.requestedMode}?`,
+    detail: `Nguồn: Trong ứng dụng (Session)\nSession: ${input.sessionId}\nHiện tại: ${input.currentMode}\nYêu cầu: ${input.requestedMode}`,
+    approveLabel: 'Nới quyền phiên',
+  });
+}
+
+export function buildSessionPermissionResetDialogOptions(input: {
+  readonly sessionId: string;
+  readonly currentMode: string;
+  readonly globalDefaultMode: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Đặt lại quyền phiên chat (${input.sessionId})`,
+    message: `Đặt lại quyền phiên ${input.sessionId} từ ${input.currentMode} về Global Default (${input.globalDefaultMode})?`,
+    detail: `Nguồn: Trong ứng dụng (Session)\nSession: ${input.sessionId}\nHiện tại: ${input.currentMode}\nGlobal Default: ${input.globalDefaultMode}`,
+    approveLabel: 'Đặt lại quyền phiên',
+  });
+}
+
+export function buildCliAgentTurnDialogOptions(input: {
+  readonly displayName: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Chạy 1 lượt CLI Agent (${input.displayName}) — KHÔNG phải sandbox`,
+    message: `Cho phép CLI agent (${input.displayName}) chạy 1 lượt lập kế hoạch/tư vấn?`,
+    detail:
+      'Nguồn: Trong ứng dụng (CLI Adapter)\n' +
+      'WARNING: Git worktree and --sandbox are NOT a security sandbox. CLI agent runs with --mode plan --sandbox --disable-slash-commands in isolated app dataDir and is restricted to planning/advisory only (never Executor).',
+    approveLabel: 'Chạy 1 lượt CLI',
+  });
+}
+
+export function buildKillSwitchResetDialogOptions(): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: '[Trong ứng dụng] Tắt Dừng khẩn cấp (Reset Kill Switch)',
+    message: 'Mở lại Execution Gateway sau Dừng khẩn cấp?',
+    detail: 'Nguồn: Trong ứng dụng (Kill Switch)\nThao tác này cho phép các hành động được chính sách cho phép chạy lại.',
+    approveLabel: 'Mở lại hệ thống',
+  });
+}
+
+export function buildTerminalCreateDialogOptions(input: {
+  readonly projectId: string;
+  readonly cwdRelative?: string;
+  readonly cols: number;
+  readonly rows: number;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Mở Terminal tương tác — Project: ${input.projectId}`,
+    message: `Mở Terminal ConPTY (cmd.exe) cho project ${input.projectId}?`,
+    detail: `Nguồn: Trong ứng dụng (Terminal)\nProject: ${input.projectId}\nCwd: ${input.cwdRelative || '<project root>'}\nKích thước: ${input.cols}x${input.rows}`,
+    approveLabel: 'Mở Terminal',
+  });
+}
+
+export function buildProjectMcpApprovalDialogOptions(input: {
+  readonly projectId: string;
+  readonly approved: boolean;
+  readonly allowedReadRoots?: readonly string[];
+  readonly allowedDocRoots?: readonly string[];
+}): NativeApprovalDialogOptions {
+  const actionLabel = input.approved ? 'Cấp quyền MCP' : 'Thu hồi MCP';
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] ${actionLabel} — Project: ${input.projectId}`,
+    message: `${actionLabel} cho project ${input.projectId}?`,
+    detail: input.approved
+      ? `Nguồn: Trong ứng dụng (Projects)\nProject: ${input.projectId}\nRead roots: ${(input.allowedReadRoots ?? ['README.md', 'docs', 'reports']).join(', ')}\nDoc roots: ${(input.allowedDocRoots ?? ['docs']).join(', ')}`
+      : `Nguồn: Trong ứng dụng (Projects)\nProject: ${input.projectId}\nMCP server sẽ không còn quyền truy cập project này.`,
+    approveLabel: actionLabel,
+  });
+}
+
+export function buildCreatePairingCodeDialogOptions(): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: '[Trong ứng dụng] Tạo mã ghép nối MCP',
+    message: 'Tạo mã ghép nối OAuth dùng một lần (hết hạn sau 5 phút)?',
+    detail: 'Nguồn: Trong ứng dụng (Kết nối)\nChỉ cấp mã này cho client AI bên ngoài mà bạn tin cậy (ví dụ ChatGPT Web).',
+    approveLabel: 'Tạo mã ghép nối',
+  });
+}
+
+export function buildRevokeClientDialogOptions(input: {
+  readonly clientId: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Thu hồi quyền Client MCP (${input.clientId})`,
+    message: `Thu hồi token và ngắt quyền của client ${input.clientId}?`,
+    detail: `Nguồn: Trong ứng dụng (Kết nối)\nClient ID: ${input.clientId}`,
+    approveLabel: 'Thu hồi client',
+  });
+}

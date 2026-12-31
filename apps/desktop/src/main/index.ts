@@ -5,6 +5,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, utilityProcess, type UtilityProcess } from 'electron';
 import type { z } from 'zod';
+import {
+  buildBrokerApprovalDialogOptions,
+  buildCliAgentTurnDialogOptions,
+  buildCreatePairingCodeDialogOptions,
+  buildGatewayActionDialogOptions,
+  buildGlobalPermissionLoosenDialogOptions,
+  buildKillSwitchResetDialogOptions,
+  buildProjectMcpApprovalDialogOptions,
+  buildProjectPolicyLoosenDialogOptions,
+  buildRevokeClientDialogOptions,
+  buildSessionPermissionLoosenDialogOptions,
+  buildSessionPermissionResetDialogOptions,
+  buildTerminalCreateDialogOptions,
+  buildWorktreeMergeDialogOptions,
+  type NativeApprovalDialogOptions,
+} from '../shared/approval-dialogs.ts';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import {
   ArchiveSessionRequestSchema,
@@ -59,20 +75,16 @@ const MODE_RANK: Record<PermissionMode, number> = {
   TURBO: 2,
 };
 
-async function confirmNativeDialog(title: string, message: string, detail: string): Promise<boolean> {
-  const opts = {
-    type: 'warning' as const,
-    buttons: ['Confirm', 'Cancel'],
+async function confirmNativeDialog(opts: NativeApprovalDialogOptions): Promise<boolean> {
+  const safeOpts: NativeApprovalDialogOptions = {
+    ...opts,
     defaultId: 1,
     cancelId: 1,
     noLink: true,
-    title,
-    message,
-    detail,
   };
   const res = mainWindow && !mainWindow.isDestroyed()
-    ? await dialog.showMessageBox(mainWindow, opts)
-    : await dialog.showMessageBox(opts);
+    ? await dialog.showMessageBox(mainWindow, safeOpts as unknown as Electron.MessageBoxOptions)
+    : await dialog.showMessageBox(safeOpts as unknown as Electron.MessageBoxOptions);
   return res.response === 0;
 }
 
@@ -178,17 +190,26 @@ function startCoreWorker(): void {
     }
     if (msg.type === 'broker-approval-request') {
       const requestId = String(msg.requestId ?? '');
-      const summary = String(msg.summary ?? 'Approve external MCP request?');
+      const requestType = msg.requestType === 'WORK_REQUEST' ? 'WORK_REQUEST' : 'APP_CODE_CHANGE';
+      const projectId = String(msg.projectId ?? '');
+      const projectName = String(msg.projectName ?? projectId);
+      const filePaths = Array.isArray(msg.filePaths)
+        ? msg.filePaths.filter((p): p is string => typeof p === 'string')
+        : [];
       const expiresAtMs =
         typeof msg.expiresAtMs === 'number' && Number.isFinite(msg.expiresAtMs)
           ? msg.expiresAtMs
           : null;
       const baseDetail = String(msg.detail ?? '');
-      const detail =
-        expiresAtMs !== null
-          ? `${baseDetail}\n\nHạn chờ duyệt: ${new Date(expiresAtMs).toLocaleTimeString('vi-VN')}`
-          : baseDetail;
-      void confirmNativeDialog('Confirm External MCP Request', summary, detail)
+      const dialogOpts = buildBrokerApprovalDialogOptions({
+        requestType,
+        projectId,
+        projectName,
+        filePaths,
+        diffPreview: baseDetail,
+        expiresAtMs,
+      });
+      void confirmNativeDialog(dialogOpts)
         .then(async (approved) => {
           if (approved && expiresAtMs !== null && Date.now() > expiresAtMs) {
             worker?.postMessage({
@@ -443,9 +464,10 @@ function registerIpcHandlers(): void {
           MODE_RANK[current.globalDefaultPermissionMode]
         ) {
           const confirmed = await confirmNativeDialog(
-            'Confirm Global Permission Loosening',
-            `Loosen Global Default permission mode from ${current.globalDefaultPermissionMode} to ${parsed.data.globalDefaultPermissionMode}?`,
-            `Current: ${current.globalDefaultPermissionMode}\nRequested: ${parsed.data.globalDefaultPermissionMode}`,
+            buildGlobalPermissionLoosenDialogOptions({
+              currentMode: current.globalDefaultPermissionMode,
+              requestedMode: parsed.data.globalDefaultPermissionMode,
+            }),
           );
           if (!confirmed) {
             return {
@@ -520,14 +542,17 @@ function registerIpcHandlers(): void {
       const removedAsk = prev.askRules.some((r) => !nextAsk.has(r));
       if (modeLoosened || addedAllow || removedDeny || removedAsk) {
         const confirmed = await confirmNativeDialog(
-          'Confirm Project Policy Loosening',
-          `Loosen security policy for project ${next.projectId}?`,
-          [
-            `Mode: ${prev.permissionMode} -> ${next.permissionMode}`,
-            `Allow rules: ${JSON.stringify(prev.allowRules)} -> ${JSON.stringify(next.allowRules)}`,
-            `Ask rules: ${JSON.stringify(prev.askRules)} -> ${JSON.stringify(next.askRules)}`,
-            `Deny rules: ${JSON.stringify(prev.denyRules)} -> ${JSON.stringify(next.denyRules)}`,
-          ].join('\n'),
+          buildProjectPolicyLoosenDialogOptions({
+            projectId: next.projectId,
+            prevMode: prev.permissionMode,
+            nextMode: next.permissionMode,
+            prevAllow: prev.allowRules,
+            nextAllow: next.allowRules,
+            prevAsk: prev.askRules,
+            nextAsk: next.askRules,
+            prevDeny: prev.denyRules,
+            nextDeny: next.denyRules,
+          }),
         );
         if (!confirmed) {
           return {
@@ -581,9 +606,11 @@ function registerIpcHandlers(): void {
         MODE_RANK[parsed.data.permissionMode] > MODE_RANK[cur.session.permissionMode]
       ) {
         const confirmed = await confirmNativeDialog(
-          'Confirm Session Permission Loosening',
-          `Loosen session ${parsed.data.sessionId} permission mode from ${cur.session.permissionMode} to ${parsed.data.permissionMode}?`,
-          `Current: ${cur.session.permissionMode}\nRequested: ${parsed.data.permissionMode}`,
+          buildSessionPermissionLoosenDialogOptions({
+            sessionId: parsed.data.sessionId,
+            currentMode: cur.session.permissionMode,
+            requestedMode: parsed.data.permissionMode,
+          }),
         );
         if (!confirmed) {
           return {
@@ -640,9 +667,11 @@ function registerIpcHandlers(): void {
         MODE_RANK[settings.globalDefaultPermissionMode] > MODE_RANK[cur.session.permissionMode]
       ) {
         const confirmed = await confirmNativeDialog(
-          'Confirm Session Permission Reset',
-          `Reset session ${parsed.data.sessionId} from ${cur.session.permissionMode} to Global Default (${settings.globalDefaultPermissionMode})?`,
-          `Current: ${cur.session.permissionMode}\nGlobal Default: ${settings.globalDefaultPermissionMode}`,
+          buildSessionPermissionResetDialogOptions({
+            sessionId: parsed.data.sessionId,
+            currentMode: cur.session.permissionMode,
+            globalDefaultMode: settings.globalDefaultPermissionMode,
+          }),
         );
         if (!confirmed) {
           return {
@@ -707,9 +736,7 @@ function registerIpcHandlers(): void {
 
       if (provider?.kind === 'CLI') {
         const confirmed = await confirmNativeDialog(
-          'Confirm CLI Agent Turn (NOT a Sandbox)',
-          `Allow CLI agent (${provider.displayName}) to run a plan/advisory turn?`,
-          'WARNING: Git worktree and --sandbox are NOT a security sandbox. CLI agent runs with --mode plan --sandbox --disable-slash-commands in isolated app dataDir and is restricted to planning/advisory only (never Executor).',
+          buildCliAgentTurnDialogOptions({ displayName: provider.displayName }),
         );
         await callCoreWorker('cli-audit-event', {
           payload: {
@@ -833,9 +860,13 @@ function registerIpcHandlers(): void {
         );
         if (pendingRes.approval && pendingRes.approval.actionHash === parsed.data.actionHash) {
           const confirmed = await confirmNativeDialog(
-            'Confirm Action Execution',
-            `Approve ${pendingRes.approval.kind} (${pendingRes.approval.summary})?`,
-            `Action Hash: ${pendingRes.approval.actionHash}\n${pendingRes.approval.detail}`,
+            buildGatewayActionDialogOptions({
+              kind: pendingRes.approval.kind === 'WRITE_FILE' ? 'WRITE_FILE' : 'RUN_COMMAND',
+              projectId: pendingRes.approval.projectId,
+              summary: pendingRes.approval.summary,
+              actionHash: pendingRes.approval.actionHash,
+              detail: pendingRes.approval.detail,
+            }),
           );
           if (!confirmed) {
             return {
@@ -879,11 +910,7 @@ function registerIpcHandlers(): void {
       } satisfies IpcErrorResponse;
     }
     try {
-      const confirmed = await confirmNativeDialog(
-        'Confirm Kill Switch Reset',
-        'Reset Kill Switch and re-enable Execution Gateway?',
-        'This will allow subsequent policy-evaluated actions to run again.',
-      );
+      const confirmed = await confirmNativeDialog(buildKillSwitchResetDialogOptions());
       if (!confirmed) {
         return {
           ok: false,
@@ -960,9 +987,12 @@ function registerIpcHandlers(): void {
         } satisfies IpcErrorResponse;
       }
       const confirmed = await confirmNativeDialog(
-        'Confirm Interactive Terminal',
-        `Start supervised ConPTY terminal (cmd.exe) for project ${parsed.data.projectId}?`,
-        `Project: ${parsed.data.projectId}\nCwd: ${parsed.data.cwdRelative || '<project root>'}\nSize: ${parsed.data.cols}x${parsed.data.rows}`,
+        buildTerminalCreateDialogOptions({
+          projectId: parsed.data.projectId,
+          cwdRelative: parsed.data.cwdRelative,
+          cols: parsed.data.cols,
+          rows: parsed.data.rows,
+        }),
       );
       if (!confirmed) {
         await callCoreWorker('terminal-record-denied', {
@@ -1090,9 +1120,12 @@ function registerIpcHandlers(): void {
       }
       const r = pendingRes.review;
       const confirmed = await confirmNativeDialog(
-        'Confirm Worktree Merge to Main Branch',
-        `Merge ${r.branchName} into ${r.targetBranch}?`,
-        `Files: ${r.filesChanged.join(', ') || '(none)'}\n\nDiff:\n${r.diffText}`,
+        buildWorktreeMergeDialogOptions({
+          branchName: r.branchName,
+          targetBranch: r.targetBranch,
+          filesChanged: r.filesChanged,
+          diffText: r.diffText,
+        }),
       );
       if (!confirmed) {
         return {
@@ -1180,13 +1213,13 @@ function registerIpcHandlers(): void {
         message: parsed.error.issues.map((i) => i.message).join('; '),
       } satisfies IpcErrorResponse;
     }
-    const actionLabel = parsed.data.approved ? 'Duyệt quyền truy cập MCP' : 'Thu hồi quyền truy cập MCP';
     const confirmed = await confirmNativeDialog(
-      actionLabel,
-      `${actionLabel} cho project ${parsed.data.projectId}?`,
-      parsed.data.approved
-        ? `Project: ${parsed.data.projectId}\nRead roots: ${(parsed.data.allowedReadRoots ?? ['README.md', 'docs', 'reports']).join(', ')}\nDoc roots: ${(parsed.data.allowedDocRoots ?? ['docs']).join(', ')}`
-        : `Project: ${parsed.data.projectId}\nMCP server sẽ không còn quyền truy cập project này.`,
+      buildProjectMcpApprovalDialogOptions({
+        projectId: parsed.data.projectId,
+        approved: parsed.data.approved,
+        allowedReadRoots: parsed.data.allowedReadRoots,
+        allowedDocRoots: parsed.data.allowedDocRoots,
+      }),
     );
     if (!confirmed) {
       return {
@@ -1309,11 +1342,7 @@ function registerIpcHandlers(): void {
         message: 'Pairing code generation must originate from the trusted primary window',
       } satisfies IpcErrorResponse;
     }
-    const confirmed = await confirmNativeDialog(
-      'Tạo mã ghép nối MCP',
-      'Tạo mã ghép nối OAuth dùng một lần (hết hạn sau 5 phút)?',
-      'Chỉ cấp mã này cho client AI bên ngoài mà bạn tin cậy (ví dụ ChatGPT Web).',
-    );
+    const confirmed = await confirmNativeDialog(buildCreatePairingCodeDialogOptions());
     if (!confirmed) {
       return {
         ok: false,
@@ -1359,9 +1388,7 @@ function registerIpcHandlers(): void {
       } satisfies IpcErrorResponse;
     }
     const confirmed = await confirmNativeDialog(
-      'Thu hồi quyền Client MCP',
-      `Thu hồi token và ngắt quyền của client ${parsed.data.clientId}?`,
-      `Client ID: ${parsed.data.clientId}`,
+      buildRevokeClientDialogOptions({ clientId: parsed.data.clientId }),
     );
     if (!confirmed) {
       return {

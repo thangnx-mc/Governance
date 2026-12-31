@@ -208,11 +208,23 @@ test('T45W-2: Real Electron App + Real MCP Server E2E: approve, deny, WORK_REQUE
   await app.evaluate(({ dialog }) => {
     (globalThis as Record<string, unknown>).__t45wBridgeDialogs = [];
     dialog.showMessageBox = (async (winOrOpts: unknown, maybeOpts?: unknown) => {
-      const opts = (maybeOpts ?? winOrOpts) as { title?: string; message?: string; detail?: string };
+      const opts = (maybeOpts ?? winOrOpts) as {
+        title?: string;
+        message?: string;
+        detail?: string;
+        buttons?: string[];
+        defaultId?: number;
+        cancelId?: number;
+        noLink?: boolean;
+      };
       ((globalThis as Record<string, unknown>).__t45wBridgeDialogs as unknown[]).push({
         title: opts.title ?? '',
         message: opts.message ?? '',
         detail: opts.detail ?? '',
+        buttons: opts.buttons ?? [],
+        defaultId: opts.defaultId,
+        cancelId: opts.cancelId,
+        noLink: opts.noLink,
       });
       return { response: 0, checkboxChecked: false };
     }) as typeof dialog.showMessageBox;
@@ -252,7 +264,28 @@ test('T45W-2: Real Electron App + Real MCP Server E2E: approve, deny, WORK_REQUE
   assert.ok(typeof statusRes.evidenceId === 'string');
   assert.equal(fs.readFileSync(path.join(projDir, 'e2e-change.txt'), 'utf8'), 'approved-e2e-line\n');
 
-  const bridgeDialogs = await app.evaluate(() => (globalThis as Record<string, unknown>).__t45wBridgeDialogs as Array<{ detail: string }>);
+  const bridgeDialogs = await app.evaluate(
+    () =>
+      (globalThis as Record<string, unknown>).__t45wBridgeDialogs as Array<{
+        title: string;
+        message: string;
+        detail: string;
+        buttons: string[];
+        defaultId?: number;
+        cancelId?: number;
+        noLink?: boolean;
+      }>,
+  );
+  const firstBridgeDialog = bridgeDialogs[0]!;
+  assert.ok(firstBridgeDialog);
+  assert.deepEqual(firstBridgeDialog.buttons, ['Ghi 1 file', 'Từ chối']);
+  assert.equal(firstBridgeDialog.defaultId, 1);
+  assert.equal(firstBridgeDialog.cancelId, 1);
+  assert.equal(firstBridgeDialog.noLink, true);
+  assert.ok(firstBridgeDialog.title.includes('AI bên ngoài (MCP)'));
+  assert.ok(firstBridgeDialog.title.includes('e2e-proj'));
+  assert.ok(firstBridgeDialog.message.includes('CẢNH BÁO'));
+  assert.ok(firstBridgeDialog.detail.includes('e2e-change.txt'));
   assert.ok(bridgeDialogs.some((d) => d.detail.includes('+ approved-e2e-line')), 'Owner dialog must display full diff');
 
   const evRes = parseToolJson(
