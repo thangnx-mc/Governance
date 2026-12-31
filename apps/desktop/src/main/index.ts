@@ -116,6 +116,7 @@ function startCoreWorker(): void {
     env: {
       ...process.env,
       GOVERNANCE_DATA_DIR: resolvedDataDir,
+      GOVERNANCE_IS_PACKAGED: app.isPackaged ? '1' : '0',
     },
     serviceName: 'governance-core-worker',
     stdio: 'pipe',

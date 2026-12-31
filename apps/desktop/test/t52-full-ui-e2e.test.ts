@@ -241,6 +241,8 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   // 2. Connections tab: verify 4-step locking -> select Cloudflare Quick Tunnel backup -> Start MCP + Start Tunnel -> Register OAuth Client (pending section) -> capture 03-connection.png BEFORE pairing code -> Create Pairing Code -> Revoke Client -> Stop
   await page.click('[data-testid="nav-connections"]');
   await page.waitForSelector('[data-testid="connections-panel"]', { timeout: 10_000 });
+  const docToolsNote = (await page.textContent('[data-testid="connections-doc-tools-note"]')) ?? '';
+  assert.ok(docToolsNote.includes('ghi thẳng trong thư mục được phép, không hỏi'));
   await page.click('[data-testid="connection-mode-quick"]');
   assert.equal(await page.locator('[data-testid="toggle-tunnel-btn"]').isDisabled(), true);
   assert.equal(await page.locator('[data-testid="copy-mcp-url-btn"]').isDisabled(), true);

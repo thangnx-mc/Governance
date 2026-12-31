@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AuditAndEvidenceStore, GovernanceStorage } from '@governance/core';
-import { FakeProviderAdapter } from '@governance/providers';
+import { FakeProviderAdapter } from '@governance/providers/testing';
 import { DesktopStore } from '../src/core-worker/desktop-store.ts';
 import { ExecutionGateway } from '../src/core-worker/execution-gateway.ts';
 import { Orchestrator } from '../src/core-worker/orchestrator.ts';

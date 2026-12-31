@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2026-12-31 · **Task tiếp theo:** Chờ Tech Lead review T52T và Owner thử tay trước khi mở T61
+**Cập nhật:** 2026-12-31 · **Task tiếp theo:** Chờ Tech Lead review T61 và Owner cài thử `Governance-Setup.exe` trên Windows 11 trước khi mở `T62`
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -49,4 +49,5 @@
 | T52 | DONE | `a675b1e` / `7299f2e` | UI hoàn chỉnh cho Owner dùng hằng ngày không cần PowerShell (`scripts/create-desktop-shortcut.ps1`, chọn thư mục tổng + duyệt/thu hồi MCP qua hộp thoại native, bật/tắt MCP Server & Cloudflare Tunnel + tạo mã ghép nối + thu hồi client, kiểm tra kết nối model, lịch sử Evidence, giao diện tiếng Việt, 6 ảnh chụp + `reports/T52.md`, `118/118` test đạt). |
 | T52R | DONE | `a952710` | Tinh chỉnh UI tiếng Việt, tách khối model Chat/Thực thi, kiểm tra cặp provider/model hợp lệ, làm gọn thanh điều hướng & chụp lại 6 ảnh. |
 | T52S | DONE | `9f0c0f0` / `15954be` | Tailscale Funnel làm tunnel chính (`tailscale funnel <port>` foreground), Cloudflare Quick Tunnel dự phòng (trì hoãn DNS 30s đầu + kiểm tra metadata OAuth HTTP 200), địa chỉ công khai riêng, hướng dẫn tiếng Việt và `ADR-31`. |
-| T52T | DONE | `HEAD` | Hạn chờ Owner duyệt 5 phút (`300_000` ms) truyền sang app và chặn thực thi khi Confirm muộn, Broker hỏi trạng thái app trước khi tự đánh `EXPIRED` (trả `COMPLETED` + evidence hoặc `OWNER_APPROVAL_DENIED`), lưu bền OAuth (signing key + approved clients + hash SHA-256 refresh token + revocation) bằng DPAPI, và không tự bật lại tunnel sau Dừng khẩn cấp (hiện `"Vào Kết nối để bật lại"`). **ĐÃ DỪNG TRƯỚC T61.** |
+| T52T | DONE | `52fe759` | Hạn chờ Owner duyệt 5 phút (`300_000` ms) truyền sang app và chặn thực thi khi Confirm muộn, Broker hỏi trạng thái app trước khi tự đánh `EXPIRED` (trả `COMPLETED` + evidence hoặc `OWNER_APPROVAL_DENIED`), lưu bền OAuth (signing key + approved clients + hash SHA-256 refresh token + revocation) bằng DPAPI, và không tự bật lại tunnel sau Dừng khẩn cấp (hiện `"Vào Kết nối để bật lại"`). |
+| T61 | DONE | `HEAD` | Đóng gói bộ cài NSIS per-user `Governance-Setup.exe` (không cần admin, không chứng chỉ, giữ nguyên `%LOCALAPPDATA%\Governance` khi nâng cấp/gỡ trừ khi Owner chọn xoá), tách `FakeProviderAdapter` khỏi sản phẩm, kiểm tra chữ ký Ed25519 + staging + rollback (`UpdateManager`), ghi chú nhóm tool tài liệu ở màn Kết nối, và viết `reports/T61.md`. **ĐÃ DỪNG TRƯỚC T62.** |

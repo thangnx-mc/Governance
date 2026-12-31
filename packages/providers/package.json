@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./dist/fake-adapter.d.ts",
+      "default": "./dist/fake-adapter.js"
     }
   },
   "files": [

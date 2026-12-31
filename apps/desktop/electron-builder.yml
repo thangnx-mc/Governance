@@ -1,0 +1,29 @@
+appId: com.governance.desktop
+productName: Governance
+electronVersion: 45.8.2
+asar: true
+files:
+  - "**/*"
+  - "!**/fake-adapter.*"
+  - "!**/*.test.*"
+directories:
+  app: .stage-app
+  output: release
+  buildResources: build
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  signAndEditExecutable: false
+nsis:
+  artifactName: Governance-Setup.exe
+  oneClick: false
+  perMachine: false
+  allowElevation: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  include: build/installer.nsh
+  uninstallDisplayName: Governance

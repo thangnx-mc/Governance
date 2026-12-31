@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  FakeProviderAdapter,
   ProviderError,
   ProviderRegistry,
   validateCapabilityManifest,
@@ -9,6 +8,7 @@ import {
   type IProviderAdapter,
   type ProviderEvent,
 } from '../src/index.ts';
+import { FakeProviderAdapter } from '../src/fake-adapter.ts';
 
 const SAMPLE_SESSION = {
   sessionId: 'sess_1',

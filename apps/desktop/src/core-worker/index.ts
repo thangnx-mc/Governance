@@ -1034,18 +1034,18 @@ parentPort.on('message', (event) => {
   }
 });
 
-parentPort.postMessage({
-  type: 'ready',
-  ok: true,
-  inUtilityProcess: true,
-  sqliteSchemaVersion: initialSchemaVersion,
-  dataDir: path.resolve(dataDir),
-  projectsRootDir: desktopStore.getProjectsRootDir(),
-});
-
-setImmediate(() => {
+void (async () => {
+  await chatRuntime.registerTestFakeAdapterIfEnabled();
+  parentPort.postMessage({
+    type: 'ready',
+    ok: true,
+    inUtilityProcess: true,
+    sqliteSchemaVersion: initialSchemaVersion,
+    dataDir: path.resolve(dataDir),
+    projectsRootDir: desktopStore.getProjectsRootDir(),
+  });
   void getOrCreateBrokerBridge().start(0);
-});
+})();
 
 process.on('SIGTERM', () => {
   const stopBridge = brokerBridge ? brokerBridge.stop() : Promise.resolve();

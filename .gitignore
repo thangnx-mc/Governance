@@ -28,3 +28,5 @@ implementation/desktop/packaging/dist/
 *.suo
 dist/
 *.tsbuildinfo
+apps/desktop/release/
+apps/desktop/.stage-app/

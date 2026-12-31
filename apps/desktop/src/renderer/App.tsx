@@ -2255,6 +2255,20 @@ export function App() {
                 </button>
               </div>
 
+              <div
+                data-testid="connections-doc-tools-note"
+                style={{
+                  padding: '8px 10px',
+                  background: '#0f172a',
+                  border: '1px solid #334155',
+                  borderRadius: '6px',
+                  fontSize: '12px',
+                  color: '#cbd5e1',
+                }}
+              >
+                <strong>Quyền ghi của AI ngoài:</strong> Nhóm tool tài liệu (<code>create_doc_file</code>, <code>update_doc_file</code>, <code>patch_doc_file</code>) ghi thẳng trong thư mục được phép, không hỏi (tự động sao lưu và ghi evidence). Yêu cầu sửa mã nguồn / công việc luôn chờ bạn duyệt qua hộp thoại của ứng dụng.
+              </div>
+
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
                 <span style={{ fontSize: '12px', color: '#94a3b8' }}>Loại tunnel / địa chỉ:</span>
                 <button
