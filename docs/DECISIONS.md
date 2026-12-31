@@ -86,6 +86,11 @@ Sản phẩm đóng gói dùng JavaScript đã biên dịch, không trỏ `expor
 
 - **Lưu ý thực tế:** Tại thời điểm ghi quyết định (2026-12-30), `tailscale.exe` chưa được cài trên máy hiện tại nên chỉ mới kiểm chứng bằng `tailscale` giả trong E2E; phần lưu client/token OAuth qua lần khởi động lại app đang đề xuất phương án lưu DPAPI trước khi triển khai.
 
+### ADR-32 — Hoãn tự cập nhật (Auto-Update) sang sau V1
+- **Trạng thái:** `ARCHITECT DELEGATED` (Tech Lead quyết định trước T62 ngày 2027-01-01).
+- **Quyết định:** Hoãn tính năng tự cập nhật trong ứng dụng (`auto-update` kiểm chữ ký Ed25519, staging, rollback) sang sau V1. Ở V1, Owner nâng cấp bằng cách chạy lại bộ cài `Governance-Setup.exe` (giữ nguyên toàn bộ dữ liệu và khoá trong `%LOCALAPPDATA%\Governance`).
+- **Thực thi:** Gỡ bỏ `update-manager.ts`, `update-public-key.ts`, `scripts/sign-update-manifest.mjs` và test `T61-1` khỏi bản phát hành V1. Xác nhận không lưu bất kỳ khoá riêng Ed25519 nào trong repository hoặc trên đĩa.
+
 ---
 
 ## Governance — Risk Register
