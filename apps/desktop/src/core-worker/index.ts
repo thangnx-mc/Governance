@@ -79,6 +79,9 @@ interface WorkerRequest {
     | 'connection-revoke-client'
     | 'provider-check-health'
     | 'provider-list-models'
+    | 'usage-get-summary'
+    | 'session-get-context-status'
+    | 'session-compact-history'
     | 'evidence-list';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
@@ -1016,6 +1019,26 @@ parentPort.on('message', (event) => {
             message: err instanceof Error ? err.message : String(err),
           }),
         );
+      return;
+    }
+
+    if (msg.type === 'usage-get-summary') {
+      parentPort.postMessage({ id: msg.id, ...desktopStore.getUsageSummary() });
+      return;
+    }
+
+    if (msg.type === 'session-get-context-status') {
+      const sessionId = String(msg.payload?.sessionId ?? '');
+      parentPort.postMessage({ id: msg.id, ...desktopStore.getSessionContextStatus(sessionId) });
+      return;
+    }
+
+    if (msg.type === 'session-compact-history') {
+      const sessionId = String(msg.payload?.sessionId ?? '');
+      const mode = msg.payload?.mode === 'SUMMARIZE' ? 'SUMMARIZE' : 'TRIM';
+      const keepRecent = Number(msg.payload?.keepRecent ?? 4);
+      const res = desktopStore.compactSessionHistory(sessionId, mode, keepRecent);
+      parentPort.postMessage({ id: msg.id, ok: true, ...res });
       return;
     }
 

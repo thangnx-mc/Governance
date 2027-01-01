@@ -73,6 +73,9 @@ contextBridge.exposeInMainWorld('governance', {
   connectionRevokeClient: (req) => ipcRenderer.invoke('gov:connection-revoke-client', req),
   providerCheckHealth: (req) => ipcRenderer.invoke('gov:provider-check-health', req),
   providerListModels: (req) => ipcRenderer.invoke('gov:provider-list-models', req),
+  usageGetSummary: () => ipcRenderer.invoke('gov:usage-get-summary'),
+  sessionGetContextStatus: (req) => ipcRenderer.invoke('gov:session-get-context-status', req),
+  sessionCompactHistory: (req) => ipcRenderer.invoke('gov:session-compact-history', req),
   evidenceList: (req) => ipcRenderer.invoke('gov:evidence-list', req),
   openExternalUrl: (req) => ipcRenderer.invoke('gov:open-external-url', req),
 });

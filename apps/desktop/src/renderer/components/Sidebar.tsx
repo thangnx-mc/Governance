@@ -236,6 +236,15 @@ export function Sidebar({
           </button>
           <button
             type="button"
+            data-testid="nav-usage"
+            className={`nav-item-btn${activeTab === 'usage' ? ' active' : ''}`}
+            style={{ padding: '5px 8px', fontSize: '12.5px' }}
+            onClick={() => onSelectTab('usage')}
+          >
+            <span>Sử dụng</span>
+          </button>
+          <button
+            type="button"
             data-testid="open-settings-btn"
             className={`nav-item-btn${activeTab === 'settings' ? ' active' : ''}`}
             style={{ padding: '5px 8px', fontSize: '12.5px' }}

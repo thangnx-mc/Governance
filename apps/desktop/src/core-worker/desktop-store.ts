@@ -5,6 +5,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { writeSecretDpapiFile } from '@governance/core';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import {
+  CONTEXT_WARNING_RATIO,
+  estimateTokensFromText,
+  getKnownContextWindowTokens,
+} from '../shared/context-limits.ts';
+import {
   DEFAULT_BASE_URLS_BY_PROVIDER,
   DEFAULT_MODELS_BY_PROVIDER,
   extractBaseUrlHost,
@@ -21,12 +26,15 @@ import type {
   ProjectPolicyRecord,
   ProjectRecord,
   SaveProviderSecretResponse,
+  SessionContextStatus,
   SessionRecord,
   SettingsSnapshot,
+  UsageBreakdownRow,
+  UsageSummarySnapshot,
   WorkspaceTreeResponse,
 } from '../shared/ipc-schema.ts';
 
-export const DESKTOP_SCHEMA_VERSION = 5;
+export const DESKTOP_SCHEMA_VERSION = 6;
 
 function normalizeCompare(p: string): string {
   const resolved = path.resolve(p);
@@ -228,6 +236,41 @@ export class DesktopStore {
           this.db.exec('ALTER TABLE provider_secrets_meta ADD COLUMN bound_host TEXT;');
         }
         this.db.exec('PRAGMA user_version = 5;');
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+
+    if (currentVersion < 6) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS usage_events (
+            usage_id TEXT PRIMARY KEY,
+            timestamp_utc TEXT NOT NULL,
+            local_day TEXT NOT NULL,
+            session_id TEXT,
+            project_id TEXT,
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            estimated INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL CHECK (status IN ('OK', 'ERROR')),
+            error_code TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_usage_events_day ON usage_events(local_day);
+          CREATE INDEX IF NOT EXISTS idx_usage_events_session ON usage_events(session_id);
+          CREATE INDEX IF NOT EXISTS idx_usage_events_provider ON usage_events(provider_id);
+          PRAGMA user_version = 6;
+        `);
         this.db.exec('COMMIT;');
       } catch (err) {
         try {
@@ -1047,6 +1090,280 @@ export class DesktopStore {
       eventType: String(r.event_type),
       payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
     }));
+  }
+
+  recordUsageEvent(input: {
+    sessionId?: string | null;
+    projectId?: string | null;
+    providerId: string;
+    modelId: string;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimated: boolean;
+    status: 'OK' | 'ERROR';
+    errorCode?: string | null;
+  }): void {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const localDay = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    this.db
+      .prepare(
+        `INSERT INTO usage_events (
+          usage_id, timestamp_utc, local_day, session_id, project_id,
+          provider_id, model_id, input_tokens, output_tokens, total_tokens,
+          estimated, status, error_code
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        `usg_${crypto.randomUUID()}`,
+        now.toISOString(),
+        localDay,
+        input.sessionId ?? null,
+        input.projectId ?? null,
+        input.providerId,
+        input.modelId || '(chưa đặt)',
+        Math.max(0, Math.round(input.inputTokens)),
+        Math.max(0, Math.round(input.outputTokens)),
+        Math.max(0, Math.round(input.totalTokens)),
+        input.estimated ? 1 : 0,
+        input.status,
+        input.errorCode ?? null,
+      );
+  }
+
+  getUsageSummary(): UsageSummarySnapshot {
+    const rows = this.db
+      .prepare(
+        `SELECT u.*, s.title AS session_title
+         FROM usage_events u
+         LEFT JOIN sessions s ON s.session_id = u.session_id
+         ORDER BY u.timestamp_utc DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let totalTokens = 0;
+    let estimatedTokens = 0;
+    let hasEstimated = false;
+    let totalRequests = 0;
+    let errorCount = 0;
+
+    type Acc = {
+      key: string;
+      label: string;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      estimatedTokens: number;
+      hasEstimated: boolean;
+      requestCount: number;
+      errorCount: number;
+    };
+
+    const sessionMap = new Map<string, Acc>();
+    const dayMap = new Map<string, Acc>();
+    const providerMap = new Map<string, Acc>();
+
+    const addTo = (
+      map: Map<string, Acc>,
+      key: string,
+      label: string,
+      inp: number,
+      out: number,
+      tot: number,
+      est: boolean,
+      isErr: boolean,
+    ) => {
+      const existing = map.get(key) ?? {
+        key,
+        label,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedTokens: 0,
+        hasEstimated: false,
+        requestCount: 0,
+        errorCount: 0,
+      };
+      existing.inputTokens += inp;
+      existing.outputTokens += out;
+      existing.totalTokens += tot;
+      if (est) {
+        existing.estimatedTokens += tot;
+        existing.hasEstimated = true;
+      }
+      existing.requestCount += 1;
+      if (isErr) existing.errorCount += 1;
+      map.set(key, existing);
+    };
+
+    for (const r of rows) {
+      const inp = Number(r.input_tokens ?? 0);
+      const out = Number(r.output_tokens ?? 0);
+      const tot = Number(r.total_tokens ?? 0);
+      const est = Number(r.estimated ?? 0) === 1;
+      const isErr = String(r.status) === 'ERROR';
+
+      totalInputTokens += inp;
+      totalOutputTokens += out;
+      totalTokens += tot;
+      if (est) {
+        estimatedTokens += tot;
+        hasEstimated = true;
+      }
+      totalRequests += 1;
+      if (isErr) errorCount += 1;
+
+      const sessKey = r.session_id ? String(r.session_id) : '(không gắn phiên)';
+      const sessLabel = r.session_title ? String(r.session_title) : sessKey;
+      addTo(sessionMap, sessKey, sessLabel, inp, out, tot, est, isErr);
+
+      const dayKey = String(r.local_day);
+      addTo(dayMap, dayKey, dayKey, inp, out, tot, est, isErr);
+
+      const provKey = String(r.provider_id);
+      addTo(providerMap, provKey, provKey, inp, out, tot, est, isErr);
+    }
+
+    const toSorted = (m: Map<string, Acc>): UsageBreakdownRow[] => Array.from(m.values());
+    return {
+      ok: true,
+      totalInputTokens,
+      totalOutputTokens,
+      totalTokens,
+      estimatedTokens,
+      hasEstimated,
+      totalRequests,
+      errorCount,
+      bySession: toSorted(sessionMap),
+      byDay: toSorted(dayMap),
+      byProvider: toSorted(providerMap),
+    };
+  }
+
+  getSessionContextStatus(sessionId: string): SessionContextStatus {
+    const existing = this.#getSessionRow(sessionId);
+    if (!existing) {
+      throw new Error(`SESSION_NOT_FOUND: ${sessionId}`);
+    }
+    const settings = this.getSettings();
+    const providerId = settings.activeProviderId;
+    const modelId =
+      settings.providerConfigs[providerId]?.model?.trim() ||
+      settings.activeModelId ||
+      DEFAULT_MODELS_BY_PROVIDER[providerId] ||
+      '';
+
+    const messages = this.listSessionMessages(sessionId);
+    const charTokens = messages.reduce((sum, m) => sum + estimateTokensFromText(m.content), 0);
+
+    const lastUsage = this.db
+      .prepare(
+        `SELECT total_tokens, estimated FROM usage_events
+         WHERE session_id = ?
+         ORDER BY timestamp_utc DESC LIMIT 1`,
+      )
+      .get(sessionId) as { total_tokens: number; estimated: number } | undefined;
+
+    const lastTurnTokens = lastUsage ? Number(lastUsage.total_tokens ?? 0) : 0;
+    const lastTurnEstimated = lastUsage ? Number(lastUsage.estimated ?? 0) === 1 : false;
+
+    const contextUsedTokens = charTokens;
+    const contextEstimated = true;
+    const contextLimitTokens = getKnownContextWindowTokens(modelId);
+    const nearLimit =
+      contextLimitTokens !== null
+        ? contextUsedTokens >= Math.floor(contextLimitTokens * CONTEXT_WARNING_RATIO)
+        : contextUsedTokens >= 32_000;
+
+    return {
+      ok: true,
+      sessionId,
+      providerId,
+      modelId,
+      contextUsedTokens,
+      contextEstimated,
+      contextLimitTokens,
+      nearLimit,
+      lastTurnTokens,
+      lastTurnEstimated,
+      messageCount: messages.length,
+    };
+  }
+
+  compactSessionHistory(
+    sessionId: string,
+    mode: 'TRIM' | 'SUMMARIZE',
+    keepRecent = 4,
+  ): {
+    removedCount: number;
+    remainingCount: number;
+    messages: ChatMessageRecord[];
+    contextStatus: SessionContextStatus;
+  } {
+    const existing = this.#getSessionRow(sessionId);
+    if (!existing) {
+      throw new Error(`SESSION_NOT_FOUND: ${sessionId}`);
+    }
+    const all = this.listSessionMessages(sessionId);
+    if (all.length <= keepRecent) {
+      return {
+        removedCount: 0,
+        remainingCount: all.length,
+        messages: all,
+        contextStatus: this.getSessionContextStatus(sessionId),
+      };
+    }
+
+    const cutoffIndex = all.length - keepRecent;
+    const toRemove = all.slice(0, cutoffIndex);
+    const removeIds = toRemove.map((m) => m.messageId);
+
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const delStmt = this.db.prepare('DELETE FROM chat_messages WHERE message_id = ?');
+      for (const id of removeIds) {
+        delStmt.run(id);
+      }
+      if (mode === 'SUMMARIZE') {
+        const snippetLines = toRemove
+          .slice(-6)
+          .map((m) => {
+            const who = m.role === 'user' ? 'Bạn' : m.role === 'assistant' ? 'Trợ lý' : 'Hệ thống';
+            const compact = m.content.replace(/\s+/g, ' ').trim().slice(0, 120);
+            return `- ${who}: ${compact}`;
+          })
+          .join('\n');
+        const summaryText = `[Tóm tắt lịch sử trước đó (${toRemove.length} tin nhắn đã rút gọn)]\n${snippetLines}`;
+        const minKeptSeq = all[cutoffIndex]?.seq ?? 1;
+        const summarySeq = Math.max(0, minKeptSeq - 1);
+        this.db
+          .prepare(
+            `INSERT INTO chat_messages (
+              message_id, session_id, seq, role, content, status, provider_id, created_at_utc
+            ) VALUES (?, ?, ?, 'system', ?, 'COMPLETED', NULL, ?)`,
+          )
+          .run(`msg_${crypto.randomUUID()}`, sessionId, summarySeq, summaryText, new Date().toISOString());
+      }
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    const remaining = this.listSessionMessages(sessionId);
+    return {
+      removedCount: toRemove.length,
+      remainingCount: remaining.length,
+      messages: remaining,
+      contextStatus: this.getSessionContextStatus(sessionId),
+    };
   }
 
   close(): void {

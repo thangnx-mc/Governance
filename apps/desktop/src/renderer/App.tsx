@@ -12,9 +12,11 @@ import type {
   ProjectFileEntry,
   ProjectPolicyRecord,
   ProjectRecord,
+  SessionContextStatus,
   SessionRecord,
   SettingsSnapshot,
   TerminalSessionSummary,
+  UsageSummarySnapshot,
 } from '../shared/ipc-schema.ts';
 import {
   GEMINI_OPENAI_COMPATIBLE_BASE_URL,
@@ -39,6 +41,7 @@ import { Sidebar } from './components/Sidebar.tsx';
 import { ConnectionsScreen } from './screens/ConnectionsScreen.tsx';
 import { ProjectsScreen } from './screens/ProjectsScreen.tsx';
 import { SettingsScreen } from './screens/SettingsScreen.tsx';
+import { UsageScreen } from './screens/UsageScreen.tsx';
 import { WorkScreen } from './screens/WorkScreen.tsx';
 import {
   NAV_TITLES,
@@ -121,6 +124,8 @@ export function App() {
   const [customPublicUrlInput, setCustomPublicUrlInput] = useState('');
   const [hideUnderscoreFolders, setHideUnderscoreFolders] = useState(true);
   const [evidenceItems, setEvidenceItems] = useState<readonly EvidenceSummaryItem[]>([]);
+  const [sessionContextStatus, setSessionContextStatus] = useState<SessionContextStatus | null>(null);
+  const [usageSummary, setUsageSummary] = useState<UsageSummarySnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -208,6 +213,26 @@ export function App() {
       setEvidenceItems(res.evidence);
     } else {
       setError(`${res.code}: ${res.message}`);
+    }
+  }, []);
+
+  const refreshUsageSummary = useCallback(async () => {
+    const res = await window.governance.usageGetSummary();
+    if (res.ok) {
+      setUsageSummary(res);
+    } else {
+      setError(`${res.code}: ${res.message}`);
+    }
+  }, []);
+
+  const refreshSessionContext = useCallback(async (sessionId: string | null) => {
+    if (!sessionId) {
+      setSessionContextStatus(null);
+      return;
+    }
+    const res = await window.governance.sessionGetContextStatus({ sessionId });
+    if (res.ok) {
+      setSessionContextStatus(res);
     }
   }, []);
 
@@ -369,6 +394,7 @@ export function App() {
         setIsStreaming(res.messages.some((m) => m.status === 'STREAMING'));
       }
     });
+    void refreshSessionContext(selectedSessionId);
     void window.governance.eventBusQuery({ parentSessionId: selectedSessionId, limit: 200 }).then((res) => {
       if (!active) return;
       if (res.ok) {
@@ -439,10 +465,11 @@ export function App() {
       );
       if (ev.eventType === 'TURN_COMPLETE') {
         setIsStreaming(false);
+        void refreshSessionContext(ev.sessionId);
       }
     });
     return unsubscribe;
-  }, [selectedSessionId]);
+  }, [refreshSessionContext, selectedSessionId]);
 
   const refreshEventLogs = useCallback(
     async (queryText?: string) => {
@@ -758,8 +785,9 @@ export function App() {
         void refreshEvidence();
       }
       if (tab === 'connections') void refreshConnection();
+      if (tab === 'usage') void refreshUsageSummary();
     },
-    [refreshConnection, refreshEvidence, refreshGateway, refreshTree],
+    [refreshConnection, refreshEvidence, refreshGateway, refreshTree, refreshUsageSummary],
   );
 
   const handleSelectRightTab = useCallback(
@@ -1075,7 +1103,22 @@ export function App() {
                 delegationCards={delegationCards}
                 chatInput={chatInput}
                 isStreaming={isStreaming}
+                contextStatus={sessionContextStatus}
                 onPickProjectsRoot={() => void handlePickProjectsRoot()}
+                onCompactHistory={async (mode) => {
+                  if (!selectedSession) return;
+                  const res = await window.governance.sessionCompactHistory({
+                    sessionId: selectedSession.sessionId,
+                    mode,
+                    keepRecent: 4,
+                  });
+                  if (res.ok) {
+                    setMessages(res.messages);
+                    setSessionContextStatus(res.contextStatus);
+                  } else {
+                    setError(`${res.code}: ${res.message}`);
+                  }
+                }}
                 onSelectProjectInComposer={(projectId) => {
                   const existing = sessions.find((s) => s.projectId === projectId && !s.archived);
                   if (existing) {
@@ -1209,6 +1252,15 @@ export function App() {
                 onSetConnectionStatus={setConnectionStatus}
                 onRefreshConnection={refreshConnection}
                 onError={setError}
+              />
+            </div>
+          ) : null}
+
+          {!isBooting && activeTab === 'usage' ? (
+            <div className="legacy-screen-scroll">
+              <UsageScreen
+                summary={usageSummary}
+                onRefresh={() => void refreshUsageSummary()}
               />
             </div>
           ) : null}

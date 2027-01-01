@@ -47,6 +47,9 @@ import type {
   SaveProviderSecretRequest,
   SaveProviderSecretResponse,
   SendChatMessageRequest,
+  SessionCompactHistoryRequest,
+  SessionContextStatus,
+  SessionGetContextStatusRequest,
   SessionRecord,
   SetProjectsRootRequest,
   SetSessionPermissionModeRequest,
@@ -60,6 +63,7 @@ import type {
   TerminalWriteRequest,
   UpdateGlobalSettingsRequest,
   UpdateProjectPolicyRequest,
+  UsageSummarySnapshot,
   WorkspaceTreeResponse,
   WorktreeApproveMergeRequest,
 } from '../shared/ipc-schema.ts';
@@ -185,6 +189,22 @@ export interface GovernanceBridge {
   providerListModels(
     req: ProviderListModelsRequest,
   ): Promise<ProviderListModelsResult | IpcErrorResponse>;
+  usageGetSummary(): Promise<UsageSummarySnapshot | IpcErrorResponse>;
+  sessionGetContextStatus(
+    req: SessionGetContextStatusRequest,
+  ): Promise<SessionContextStatus | IpcErrorResponse>;
+  sessionCompactHistory(
+    req: SessionCompactHistoryRequest,
+  ): Promise<
+    | {
+        ok: true;
+        removedCount: number;
+        remainingCount: number;
+        messages: readonly ChatMessageRecord[];
+        contextStatus: SessionContextStatus;
+      }
+    | IpcErrorResponse
+  >;
   evidenceList(
     req: EvidenceListRequest,
   ): Promise<{ ok: true; evidence: readonly EvidenceSummaryItem[] } | IpcErrorResponse>;

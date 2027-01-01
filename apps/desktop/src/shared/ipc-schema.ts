@@ -55,6 +55,9 @@ export const IPC_CHANNELS = {
   CONNECTION_REVOKE_CLIENT: 'gov:connection-revoke-client',
   PROVIDER_CHECK_HEALTH: 'gov:provider-check-health',
   PROVIDER_LIST_MODELS: 'gov:provider-list-models',
+  USAGE_GET_SUMMARY: 'gov:usage-get-summary',
+  SESSION_GET_CONTEXT_STATUS: 'gov:session-get-context-status',
+  SESSION_COMPACT_HISTORY: 'gov:session-compact-history',
   EVIDENCE_LIST: 'gov:evidence-list',
   OPEN_EXTERNAL_URL: 'gov:open-external-url',
 } as const;
@@ -447,6 +450,52 @@ export interface ChatStreamPushEvent {
   readonly errorMessage?: string;
   readonly finishReason?: string;
   readonly status: 'STREAMING' | 'COMPLETED' | 'CANCELLED' | 'ERROR';
+  readonly usage?: {
+    readonly inputTokens: number;
+    readonly outputTokens: number;
+    readonly totalTokens: number;
+    readonly estimated: boolean;
+  };
+}
+
+export interface SessionContextStatus {
+  readonly ok: true;
+  readonly sessionId: string;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly contextUsedTokens: number;
+  readonly contextEstimated: boolean;
+  readonly contextLimitTokens: number | null;
+  readonly nearLimit: boolean;
+  readonly lastTurnTokens: number;
+  readonly lastTurnEstimated: boolean;
+  readonly messageCount: number;
+}
+
+export interface UsageBreakdownRow {
+  readonly key: string;
+  readonly label: string;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  readonly estimatedTokens: number;
+  readonly hasEstimated: boolean;
+  readonly requestCount: number;
+  readonly errorCount: number;
+}
+
+export interface UsageSummarySnapshot {
+  readonly ok: true;
+  readonly totalInputTokens: number;
+  readonly totalOutputTokens: number;
+  readonly totalTokens: number;
+  readonly estimatedTokens: number;
+  readonly hasEstimated: boolean;
+  readonly totalRequests: number;
+  readonly errorCount: number;
+  readonly bySession: readonly UsageBreakdownRow[];
+  readonly byDay: readonly UsageBreakdownRow[];
+  readonly byProvider: readonly UsageBreakdownRow[];
 }
 
 export interface RegisteredProviderSummary {
@@ -600,6 +649,20 @@ export const ProviderListModelsRequestSchema = z
   })
   .strict();
 
+export const SessionGetContextStatusRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+  })
+  .strict();
+
+export const SessionCompactHistoryRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    mode: z.enum(['TRIM', 'SUMMARIZE']),
+    keepRecent: z.number().int().min(1).max(20).default(4),
+  })
+  .strict();
+
 export const EvidenceListRequestSchema = z
   .object({
     limit: z.number().int().min(1).max(200).default(50),
@@ -673,6 +736,8 @@ export type ConnectionStartMcpRequest = z.infer<typeof ConnectionStartMcpRequest
 export type ConnectionRevokeClientRequest = z.infer<typeof ConnectionRevokeClientRequestSchema>;
 export type ProviderCheckHealthRequest = z.infer<typeof ProviderCheckHealthRequestSchema>;
 export type ProviderListModelsRequest = z.infer<typeof ProviderListModelsRequestSchema>;
+export type SessionGetContextStatusRequest = z.infer<typeof SessionGetContextStatusRequestSchema>;
+export type SessionCompactHistoryRequest = z.infer<typeof SessionCompactHistoryRequestSchema>;
 export type EvidenceListRequest = z.infer<typeof EvidenceListRequestSchema>;
 
 export type PingCoreRequest = z.infer<typeof PingCoreRequestSchema>;

@@ -58,6 +58,8 @@ import {
   ResetSessionPermissionModeRequestSchema,
   SaveProviderSecretRequestSchema,
   SendChatMessageRequestSchema,
+  SessionCompactHistoryRequestSchema,
+  SessionGetContextStatusRequestSchema,
   SetProjectsRootRequestSchema,
   SetSessionPermissionModeRequestSchema,
   StopChatTurnRequestSchema,
@@ -1488,6 +1490,30 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.PROVIDER_LIST_MODELS,
     ProviderListModelsRequestSchema,
     'provider-list-models',
+  );
+
+  ipcMain.handle(IPC_CHANNELS.USAGE_GET_SUMMARY, async () => {
+    try {
+      return await callCoreWorker('usage-get-summary');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'USAGE_SUMMARY_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.SESSION_GET_CONTEXT_STATUS,
+    SessionGetContextStatusRequestSchema,
+    'session-get-context-status',
+  );
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.SESSION_COMPACT_HISTORY,
+    SessionCompactHistoryRequestSchema,
+    'session-compact-history',
   );
 
   handleValidatedWorkerIpc(

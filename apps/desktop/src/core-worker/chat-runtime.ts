@@ -9,6 +9,7 @@ import {
   type IProviderAdapter,
   type ProviderEvent,
 } from '@governance/providers';
+import { estimateTokensFromText } from '../shared/context-limits.ts';
 import type { ChatMessageRecord, ChatStreamPushEvent, RegisteredProviderSummary } from '../shared/ipc-schema.ts';
 import {
   DEFAULT_BASE_URLS_BY_PROVIDER,
@@ -376,6 +377,8 @@ export class ChatRuntime {
       let accumulated = '';
       let finalStatus: 'COMPLETED' | 'CANCELLED' | 'ERROR' = 'COMPLETED';
       let finishReason = 'STOP';
+      let errorCode: string | null = null;
+      let realUsage: { inputTokens: number; outputTokens: number; totalTokens: number } | null = null;
       try {
         const stream = adapter.startTurn(
           {
@@ -409,9 +412,16 @@ export class ChatRuntime {
               delta: safeDelta,
               status: 'STREAMING',
             });
+          } else if (rawEv.type === 'USAGE') {
+            realUsage = {
+              inputTokens: rawEv.inputTokens,
+              outputTokens: rawEv.outputTokens,
+              totalTokens: rawEv.totalTokens,
+            };
           } else if (rawEv.type === 'ERROR') {
             finalStatus = 'ERROR';
             finishReason = 'ERROR';
+            errorCode = rawEv.code;
             const safeErr = this.#redactor.redactString(`${rawEv.code}: ${rawEv.message}`);
             accumulated = accumulated ? `${accumulated}\n[${safeErr}]` : `[${safeErr}]`;
             this.#store.updateMessage(assistantMessage.messageId, {
@@ -446,6 +456,7 @@ export class ChatRuntime {
         } else {
           finalStatus = 'ERROR';
           finishReason = 'ERROR';
+          errorCode = 'UNEXPECTED_ERROR';
           const safeErr = this.#redactor.redactString(err instanceof Error ? err.message : String(err));
           accumulated = accumulated ? `${accumulated}\n[${safeErr}]` : `[${safeErr}]`;
           emitEvent({
@@ -462,12 +473,42 @@ export class ChatRuntime {
           content: accumulated,
           status: finalStatus,
         });
+        const estInput =
+          history.reduce((sum, h) => sum + estimateTokensFromText(h.content), 0) +
+          estimateTokensFromText(sanitizedPrompt);
+        const estOutput = estimateTokensFromText(accumulated);
+        const usagePayload = realUsage
+          ? {
+              inputTokens: realUsage.inputTokens,
+              outputTokens: realUsage.outputTokens,
+              totalTokens: realUsage.totalTokens,
+              estimated: false,
+            }
+          : {
+              inputTokens: estInput,
+              outputTokens: estOutput,
+              totalTokens: estInput + estOutput,
+              estimated: true,
+            };
+        this.#store.recordUsageEvent({
+          sessionId: session.sessionId,
+          projectId: session.projectId,
+          providerId,
+          modelId,
+          inputTokens: usagePayload.inputTokens,
+          outputTokens: usagePayload.outputTokens,
+          totalTokens: usagePayload.totalTokens,
+          estimated: usagePayload.estimated,
+          status: finalStatus === 'ERROR' ? 'ERROR' : 'OK',
+          errorCode,
+        });
         emitEvent({
           sessionId: input.sessionId,
           messageId: assistantMessage.messageId,
           eventType: 'TURN_COMPLETE',
           finishReason,
           status: finalStatus,
+          usage: usagePayload,
         });
       }
     })();

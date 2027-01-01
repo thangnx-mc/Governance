@@ -3,12 +3,14 @@ import type {
   EventBusEnvelope,
   PermissionMode,
   ProjectRecord,
+  SessionContextStatus,
   SessionRecord,
 } from '../../shared/ipc-schema.ts';
 import {
   formatLocalTime,
   formatMessageStatusVi,
   formatPermissionSourceVi,
+  formatProviderDisplay,
 } from '../utils/formatters.ts';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
@@ -33,7 +35,9 @@ interface ChatWorkspaceProps {
   readonly delegationCards: readonly DelegationCardItem[];
   readonly chatInput: string;
   readonly isStreaming: boolean;
+  readonly contextStatus: SessionContextStatus | null;
   readonly onPickProjectsRoot: () => void;
+  readonly onCompactHistory: (mode: 'TRIM' | 'SUMMARIZE') => void;
   readonly onSelectProjectInComposer: (projectId: string) => void;
   readonly onChangePermissionMode: (mode: PermissionMode) => void;
   readonly onResetPermissionMode: () => void;
@@ -55,7 +59,9 @@ export function ChatWorkspace({
   delegationCards,
   chatInput,
   isStreaming,
+  contextStatus,
   onPickProjectsRoot,
+  onCompactHistory,
   onSelectProjectInComposer,
   onChangePermissionMode,
   onResetPermissionMode,
@@ -273,6 +279,94 @@ export function ChatWorkspace({
                 </div>
               </div>
             </div>
+
+            {contextStatus ? (
+              <div
+                style={{
+                  maxWidth: '820px',
+                  margin: '6px auto 0',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '6px',
+                }}
+              >
+                <div
+                  data-testid="composer-status-bar"
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '8px',
+                    fontSize: '11.5px',
+                    color: 'var(--text-muted)',
+                    padding: '0 4px',
+                  }}
+                >
+                  <span>
+                    {formatProviderDisplay(contextStatus.providerId)} ·{' '}
+                    <strong style={{ color: 'var(--text-secondary)' }}>
+                      {contextStatus.modelId || '(chưa đặt model)'}
+                    </strong>
+                  </span>
+                  <span>
+                    Ngữ cảnh:{' '}
+                    {contextStatus.contextUsedTokens.toLocaleString('vi-VN')}
+                    {contextStatus.contextLimitTokens !== null
+                      ? ` / ${contextStatus.contextLimitTokens.toLocaleString('vi-VN')} token`
+                      : ' token (chưa rõ giới hạn)'}
+                    {contextStatus.contextEstimated ? ' (ước lượng)' : ''}
+                    {' · '}
+                    Lượt này: {contextStatus.lastTurnTokens.toLocaleString('vi-VN')} token
+                    {contextStatus.lastTurnTokens > 0 && contextStatus.lastTurnEstimated
+                      ? ' (ước lượng)'
+                      : ''}
+                  </span>
+                </div>
+
+                {contextStatus.nearLimit ? (
+                  <div
+                    data-testid="context-near-limit-banner"
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '8px',
+                      padding: '6px 10px',
+                      borderRadius: '8px',
+                      border: '1px solid var(--warn)',
+                      background: 'var(--bg-surface)',
+                      fontSize: '12px',
+                    }}
+                  >
+                    <span style={{ color: 'var(--warn)', fontWeight: 500 }}>
+                      Ngữ cảnh phiên chat sắp đầy ({contextStatus.messageCount} tin nhắn). Bạn có thể rút gọn để tiếp tục ổn định:
+                    </span>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        type="button"
+                        data-testid="summarize-history-btn"
+                        className="btn-secondary"
+                        style={{ height: '24px', padding: '0 8px', fontSize: '11px' }}
+                        onClick={() => onCompactHistory('SUMMARIZE')}
+                      >
+                        Tóm tắt lịch sử
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="trim-history-btn"
+                        className="btn-secondary"
+                        style={{ height: '24px', padding: '0 8px', fontSize: '11px' }}
+                        onClick={() => onCompactHistory('TRIM')}
+                      >
+                        Cắt bớt lịch sử cũ
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </div>
       </div>

@@ -5,7 +5,7 @@ import type {
   SessionRecord,
 } from '../../shared/ipc-schema.ts';
 
-export type NavTab = 'workspace' | 'projects' | 'work' | 'connections' | 'settings';
+export type NavTab = 'workspace' | 'projects' | 'work' | 'connections' | 'usage' | 'settings';
 export type RightPanelTab = 'agent' | 'files' | 'terminal' | 'logs';
 export type ThemeMode = 'light' | 'dark';
 
@@ -14,6 +14,7 @@ export const NAV_TITLES: Record<NavTab, string> = {
   projects: 'Dự án',
   work: 'Công việc',
   connections: 'Kết nối',
+  usage: 'Sử dụng',
   settings: 'Cài đặt',
 };
 
