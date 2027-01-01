@@ -1,6 +1,6 @@
 # T79 · Thiết kế hệ thống Mở rộng (MCP Server, Skill, Plugin)
 
-**Trạng thái:** CHỈ THIẾT KẾ — CHƯA CÀI ĐẶT CODE (`T79`, V1.2). Chờ Tech Lead review trước khi triển khai ở V1.3+.
+**Trạng thái:** ĐÃ DUYỆT (V1.3 triển khai **Skill từ thư mục cục bộ** + **MCP Server HTTP rồi stdio**; **Plugin từ kho Git để sau**).
 
 ---
 
@@ -78,16 +78,22 @@ Cho phép Owner mở rộng năng lực của Governance Desktop theo 3 khái ni
 1. **Không truyền Secret cho tiến trình ngoài:**
    - Tiến trình `stdio` MCP server khởi chạy với **môi trường tối giản (strict env allowlist)**: chỉ giữ biến hệ thống tối thiểu (`SystemRoot`, `PATH` đã loại `cwd`, `TEMP`/`TMP`, `ComSpec`) và các biến cấu hình không nhạy cảm được Owner khai báo rõ.
    - **TUYỆT ĐỐI KHÔNG** truyền API key DPAPI của Governance (`openai-compatible`, `gemini`, `anthropic`), khoá ký OAuth, token kết nối ChatGPT Web, hay toàn bộ `process.env` của app vào tiến trình `stdio` hoặc header HTTP của MCP server ngoài.
-2. **Mọi tool MCP mặc định là `"Hỏi"` (`ASK`):**
-   - Mỗi lần model/Orchestrator muốn gọi một tool từ MCP server mở rộng, yêu cầu phải đi qua `ExecutionGateway` và hỏi xác nhận Owner (trừ khi Owner tự cấu hình riêng ở mức project).
-   - Dữ liệu trả về từ MCP server ngoài luôn được đánh dấu là **dữ liệu không tin cậy (untrusted data)** và đi qua `SecretRedactor` trước khi hiển thị hoặc lưu log.
-3. **Script trong Skill không bao giờ tự chạy:**
+2. **Mọi tool MCP mặc định là `"Hỏi"` (`ASK`) ở MỌI chế độ — kể cả `AUTO` và `TURBO`:**
+   - Dù phiên chat hoặc project đang ở chế độ `REVIEW`, `AUTO` hay `TURBO`, **mọi tool từ MCP server ngoài luôn mặc định `"Hỏi"` (`ASK`)**.
+   - Owner chỉ có thể nới riêng từng tool cho từng project cụ thể thông qua **hộp thoại native** (`dialog.showMessageBox`, mặc định `Từ chối`).
+   - **Quyền gắn với hash định nghĩa tool (`name`, `description`, `inputSchema`):** mỗi khi kết nối MCP server, hệ thống tính `SHA-256` trên định nghĩa tool; nếu tool đổi tên, đổi mô tả hoặc đổi schema, quyền tự động quay về **`"Hỏi"` (`ASK`)**.
+   - **Mô tả tool là dữ liệu không tin cậy (untrusted data):** mô tả và output từ MCP server ngoài luôn qua `SecretRedactor` và không bao giờ được coi là chỉ thị tin cậy.
+3. **Lệnh `stdio` dùng đường dẫn tuyệt đối, không tải gói `"latest"` lúc chạy:**
+   - Lệnh `stdio` bắt buộc là đường dẫn tệp thực thi tuyệt đối đã tồn tại (ví dụ `C:\Program Files\nodejs\node.exe`).
+   - Cấm các trình tải gói động lúc chạy như `npx`, `pnpx`, `bunx`, `uvx`, `dlx` hoặc tham số `@latest`.
+4. **Script trong Skill không bao giờ tự chạy:**
    - `SKILL.md` chỉ được nạp phần văn bản hướng dẫn làm ngữ cảnh đọc; toàn bộ file trong `scripts/` bị coi là **tài liệu tĩnh không tin cậy**.
    - Không có cơ chế hook `postinstall`, `onLoad`, hay tự động thực thi script khi cài hoặc khi kích hoạt Skill. Nếu người dùng hoặc Executor muốn chạy một script cụ thể, hành động đó phải đi qua `ExecutionGateway` (`RUN_COMMAND`) với sự phê duyệt của Owner.
-4. **Cảnh báo rõ ràng: MCP `stdio` KHÔNG bị sandbox:**
-   - **Ranh giới thực tế trên Windows:** Một tiến trình MCP chạy qua `stdio` thực thi trực tiếp dưới quyền tài khoản Windows của Owner. Việc gắn tiến trình vào **Windows Job Object** (`KILL_ON_JOB_CLOSE`) đảm bảo dọn sạch cây tiến trình khi tắt app hoặc bật **Dừng khẩn cấp (Kill Switch)**, và lọc biến môi trường giúp tránh lộ secret của Governance — **nhưng đây KHÔNG phải là sandbox bảo mật** (tiến trình `stdio` vẫn có thể đọc/ghi các tệp mà user Windows có quyền truy cập hoặc mở kết nối mạng nếu muốn).
-   - Giao diện xem trước khi cài đặt phải hiển thị cảnh báo này bằng tiếng Việt trước khi Owner bấm đồng ý.
-5. **Ràng buộc URL cho MCP HTTP:**
+5. **Cảnh báo rõ ràng: MCP `stdio` KHÔNG bị sandbox và CÓ THỂ giải mã secret DPAPI:**
+   - **Ranh giới thực tế trên Windows:** Một tiến trình MCP chạy qua `stdio` thực thi trực tiếp dưới **cùng tài khoản Windows của Owner**, do đó **nó CÓ THỂ tự giải mã các tệp secret DPAPI (`CurrentUser`) của Governance trên đĩa** (ví dụ `%LOCALAPPDATA%\Governance\secrets\*.dpapi.json`), đọc/ghi tệp mà user Windows có quyền truy cập, hoặc mở kết nối mạng.
+   - Việc gắn tiến trình vào **Windows Job Object** (`KILL_ON_JOB_CLOSE`) đảm bảo dọn sạch cây tiến trình khi tắt app hoặc bật **Dừng khẩn cấp (Kill Switch)**, và lọc biến môi trường giúp tránh truyền thẳng secret qua env — **nhưng đây KHÔNG phải là sandbox bảo mật**.
+   - Giao diện xem trước và hộp thoại native khi thêm MCP `stdio` phải hiển thị cảnh báo này bằng tiếng Việt trước khi Owner bấm đồng ý.
+6. **Ràng buộc URL cho MCP HTTP:**
    - Áp dụng lại quy tắc T75: bắt buộc `https://`, chỉ cho phép `http://` với loopback (`127.0.0.1`, `localhost`, `[::1]`), chặn redirect sang host khác, và hỏi hộp thoại native khi đổi host.
 
 ---

@@ -336,3 +336,30 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
   2. Nguyên tắc bắt buộc: xem trước và xác nhận native khi cài; mỗi tool mặc định **"Hỏi"** (`ASK`); tiến trình ngoài không nhận secret; script trong skill không tự chạy; nêu rõ **MCP `stdio` không bị sandbox**.
   3. Ghi cấu hình máy Owner và đề xuất model Ollama vào `docs/HARDWARE-AND-LOCAL-MODELS.md` (không cài gì).
 - **Đạt khi:** `docs/DESIGN-EXTENSIONS.md`, `reports/V1.2.md`, `doc-link-check` đạt và **DỪNG** chờ Tech Lead review thiết kế T79.
+
+
+## V1.3 — Sửa lịch sử ExecutorLoop & Triển khai Mở rộng (Skill cục bộ + MCP HTTP/stdio)
+
+### T80 · Sửa lịch sử `ExecutorLoop` & cập nhật `DESIGN-EXTENSIONS`
+- **Người làm:** Agent
+- **Việc:**
+  1. Viết test thất bại trước trong `executor-loop.test.ts` với server giả chỉ trả `tool_calls` không có text qua nhiều lượt.
+  2. Sửa `ExecutorLoop`: luôn lưu mục tiêu ban đầu, mọi lệnh gọi tool và kết quả tool vào `history`, kể cả khi model không trả text.
+  3. Cập nhật `docs/DESIGN-EXTENSIONS.md` theo review Tech Lead (MCP `stdio` chạy cùng user có thể giải mã DPAPI; tool ngoài luôn `"Hỏi"` ở cả `AUTO` và `TURBO`; quyền gắn hash định nghĩa tool; lệnh `stdio` dùng đường dẫn tuyệt đối không tải `"latest"` lúc chạy).
+- **Đạt khi:** Test `T80-1` đỏ → xanh; commit riêng.
+
+### T81 · Skill từ thư mục cục bộ & nền tảng màn Mở rộng
+- **Người làm:** Agent
+- **Việc:**
+  1. Nâng schema SQLite lên `DESKTOP_SCHEMA_VERSION = 7` (`installed_skills`, `external_mcp_servers`, `external_mcp_tool_approvals`).
+  2. Chọn thư mục cục bộ chứa `SKILL.md` → xem trước (cảnh báo nếu có `scripts/`) → xác nhận native (`Từ chối` mặc định) → cài vào `dataDir` → bật/tắt/xoá; không bao giờ tự chạy script.
+  3. Thêm màn **Mở rộng** (`ExtensionsScreen`) vào sidebar và `Ctrl+K`.
+- **Đạt khi:** Test đơn vị + E2E Skill cục bộ (script không tự chạy) đạt.
+
+### T82 · MCP Server ngoài (`HTTP` rồi `stdio`)
+- **Người làm:** Agent
+- **Việc:**
+  1. Hỗ trợ thêm MCP server `HTTP` (HTTPS / loopback HTTP) và `stdio` (đường dẫn tuyệt đối, cấm `npx`/`uvx`/`@latest`, env tối giản không secret, cảnh báo DPAPI & không sandbox trong hộp thoại native, Kill Switch diệt tiến trình `stdio`).
+  2. Tải danh sách tool (mô tả qua `SecretRedactor`, đánh dấu không tin cậy), gắn hash SHA-256 định nghĩa tool (`name`, `description`, `inputSchema`).
+  3. Tool ngoài luôn `"Hỏi"` ở mọi chế độ (`REVIEW`/`AUTO`/`TURBO`), chỉ nới từng tool theo từng project qua hộp thoại native; đổi định nghĩa tool tự quay về `"Hỏi"`. Plugin từ Git để sau.
+- **Đạt khi:** E2E thật cho cả `HTTP` và `stdio` đạt, viết `reports/V1.3.md`, commit, push, DỪNG.

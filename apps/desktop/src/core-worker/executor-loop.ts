@@ -329,10 +329,19 @@ export class ExecutorLoop {
           }
         }
 
+        history.push({ role: 'user', content: nextPrompt });
         if (turnText) {
           lastAssistantSummary = turnText;
-          history.push({ role: 'user', content: nextPrompt });
-          history.push({ role: 'assistant', content: turnText });
+        }
+        if (turnText || pendingIntents.length > 0) {
+          const toolCallSummary =
+            pendingIntents.length > 0
+              ? `[TOOL_CALLS]\n${pendingIntents
+                  .map((intent) => `- ${intent.toolName}(${this.#redactor.redactString(stableJson(intent.arguments))})`)
+                  .join('\n')}`
+              : '';
+          const assistantContent = [turnText.trim(), toolCallSummary].filter(Boolean).join('\n\n');
+          history.push({ role: 'assistant', content: assistantContent });
         }
 
         if (turnError && pendingIntents.length === 0) {

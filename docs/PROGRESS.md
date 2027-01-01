@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Dừng sau `T79` — Chờ Tech Lead review thiết kế `docs/DESIGN-EXTENSIONS.md` (chi tiết tại `reports/V1.2.md`)
+**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Triển khai `V1.3` (`T80` → `T81` → `T82`)
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -61,4 +61,5 @@
 | T76 | DONE | `41d1863` | Thêm preset **Google Gemini** (`https://generativelanguage.googleapis.com/v1beta/openai`), suy đường dẫn `/models` và `/chat/completions` theo `baseUrl` không nối cứng `/v1`, tải danh sách model về Cài đặt, chuẩn hoá lỗi `401`/`403`/`429`/quota tiếng Việt, thử lại `429` có giới hạn, dùng được cho Chat và Executor (giữ nguyên rào chắn T75), ghi cấu hình máy Owner & đề xuất Ollama vào `docs/HARDWARE-AND-LOCAL-MODELS.md`. Test thật với API key Gemini của Owner: `WAITING_OWNER`. |
 | T77 | DONE | `5c51bb4` | Thêm thanh trạng thái dưới ô nhập (provider/model, ngữ cảnh, token lượt này, ghi rõ `(ước lượng)` và `"chưa rõ giới hạn"` khi không biết giới hạn), cảnh báo sắp đầy ngữ cảnh kèm **Tóm tắt lịch sử** / **Cắt bớt lịch sử cũ**, bảng `usage_events` (`DESKTOP_SCHEMA_VERSION = 6`), và màn **Sử dụng** (`UsageScreen`) thống kê theo phiên, ngày, provider, lượt gọi và lỗi; E2E `t77-usage-and-context.test.ts` đạt. |
 | T78 | DONE | `16476c6` | Lịch sử công việc (`WorkScreen`) ghi rõ việc gì và danh sách file từ `payload`, tóm tắt diff dài trong hộp thoại native kèm danh sách file (`summarizeDiffForNativeDialog`), nút **"Xem đầy đủ diff"** với thanh nút duyệt luôn nhìn thấy, thêm `Mở màn Sử dụng` vào `Ctrl+K`, dọn mục giới hạn cũ trong `README.md`; `t78-ux-polish.test.ts` (`3/3`) đạt. |
-| T79 | DONE (DESIGN ONLY) | `HEAD` | Viết tài liệu thiết kế `docs/DESIGN-EXTENSIONS.md` (MCP server `stdio`/`HTTP`, Skill `SKILL.md`, Plugin từ thư mục/Git, xem trước & xác nhận native, tool mặc định `Hỏi`, không truyền secret cho tiến trình ngoài, script skill không tự chạy, nêu rõ MCP `stdio` không bị sandbox) và `reports/V1.2.md`. **DỪNG chờ Tech Lead review.** |
+| T79 | DONE (DESIGN ONLY) | `e26aba7` | Viết tài liệu thiết kế `docs/DESIGN-EXTENSIONS.md` (MCP server `stdio`/`HTTP`, Skill `SKILL.md`, Plugin từ thư mục/Git, xem trước & xác nhận native, tool mặc định `Hỏi`, không truyền secret cho tiến trình ngoài, script skill không tự chạy, nêu rõ MCP `stdio` không bị sandbox) và `reports/V1.2.md`. **DỪNG chờ Tech Lead review.** |
+| T80 | DONE | `HEAD` | Sửa `ExecutorLoop` luôn lưu mục tiêu, mọi lệnh gọi tool và kết quả vào `history` kể cả khi model chỉ trả `tool_calls` không có text (`T80-1` TDD đỏ → xanh), và cập nhật `docs/DESIGN-EXTENSIONS.md` theo review Tech Lead. |

@@ -245,3 +245,85 @@ test('T42-4: Non-loopback OpenAI-compatible without API key fails closed as MISC
   });
   assert.equal(await adapter.checkHealth(), 'MISCONFIGURED');
 });
+
+test('T80-1: ExecutorLoop preserves original goal, all tool_calls, and tool results in history even when model returns no text', async (t) => {
+  const env = setupEnv('gov-t80-history-');
+  const capturedRequests: Array<{ messages: Array<{ role: string; content: string }> }> = [];
+
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c.toString('utf8')));
+    req.on('end', () => {
+      const parsed = JSON.parse(body) as { messages: Array<{ role: string; content: string }> };
+      capturedRequests.push(parsed);
+      const turn = capturedRequests.length;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const emit = (deltaObj: Record<string, unknown>, finishReason: string | null = null) => {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [{ index: 0, delta: deltaObj, finish_reason: finishReason }],
+          })}\n\n`,
+        );
+      };
+      if (turn === 1) {
+        // Pure tool_calls with NO content text
+        emit({
+          tool_calls: [
+            { index: 0, id: 'tc_1', function: { name: 'read_file', arguments: JSON.stringify({ relativePath: 'hello.txt' }) } },
+          ],
+        });
+        emit({}, 'tool_calls');
+      } else if (turn === 2) {
+        // Pure tool_calls with NO content text
+        emit({
+          tool_calls: [
+            { index: 0, id: 'tc_2', function: { name: 'write_file', arguments: JSON.stringify({ relativePath: 'hello.txt', content: 't80-after\n' }) } },
+          ],
+        });
+        emit({}, 'tool_calls');
+      } else {
+        emit({ content: 'Done after tool-only turns.' }, 'stop');
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    env.gateway.closeAll();
+    env.store.close();
+    fs.rmSync(env.tempRoot, { recursive: true, force: true });
+  });
+
+  const adapter = new OpenAiCompatibleAdapter({
+    adapterId: 't80-loopback',
+    displayName: 'T80 Loopback',
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    defaultModel: 'qwen2.5-coder:3b',
+    allowNoAuthOnLoopback: true,
+  });
+
+  const report = await env.loop.runTask(
+    {
+      taskId: 'task-t80',
+      projectId: env.project.projectId,
+      sessionId: env.session.sessionId,
+      goal: 'UNIQUE_GOAL_T80_PRESERVE_ME',
+    },
+    adapter,
+  );
+
+  assert.equal(report.status, 'COMPLETED');
+  assert.equal(capturedRequests.length, 3);
+  const lastMessages = capturedRequests[2]!.messages.map((m) => `${m.role}:${m.content}`).join('\n');
+  assert.ok(lastMessages.includes('UNIQUE_GOAL_T80_PRESERVE_ME'), 'Final request must retain original goal');
+  assert.ok(lastMessages.includes('read_file'), 'Final request must retain turn 1 tool call');
+  assert.ok(lastMessages.includes('[UNTRUSTED_TOOL_OUTPUT tool="read_file"]'), 'Final request must retain turn 1 tool result');
+  assert.ok(lastMessages.includes('write_file'), 'Final request must retain turn 2 tool call');
+  assert.ok(lastMessages.includes('[UNTRUSTED_TOOL_OUTPUT tool="write_file"]'), 'Final request must retain turn 2 tool result');
+});
