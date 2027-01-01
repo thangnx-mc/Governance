@@ -6,7 +6,10 @@ import type {
   ProviderHealthCheckResult,
   SettingsSnapshot,
 } from '../../shared/ipc-schema.ts';
-import { DEFAULT_MODELS_BY_PROVIDER } from '../../shared/provider-validation.ts';
+import {
+  DEFAULT_MODELS_BY_PROVIDER,
+  GEMINI_OPENAI_COMPATIBLE_BASE_URL,
+} from '../../shared/provider-validation.ts';
 import { formatProviderDisplay, getProviderModelValue } from '../utils/formatters.ts';
 
 interface SettingsScreenProps {
@@ -15,6 +18,8 @@ interface SettingsScreenProps {
   readonly executorProviderInput: string;
   readonly openaiBaseUrlInput: string;
   readonly openaiModelInput: string;
+  readonly geminiBaseUrlInput: string;
+  readonly geminiModelInput: string;
   readonly anthropicBaseUrlInput: string;
   readonly anthropicModelInput: string;
   readonly mcpBaseUrlInput: string;
@@ -33,6 +38,8 @@ interface SettingsScreenProps {
   readonly onSetExecutorProviderInput: (val: string) => void;
   readonly onSetOpenaiBaseUrlInput: (val: string) => void;
   readonly onSetOpenaiModelInput: (val: string) => void;
+  readonly onSetGeminiBaseUrlInput: (val: string) => void;
+  readonly onSetGeminiModelInput: (val: string) => void;
   readonly onSetAnthropicBaseUrlInput: (val: string) => void;
   readonly onSetAnthropicModelInput: (val: string) => void;
   readonly onSetMcpBaseUrlInput: (val: string) => void;
@@ -57,6 +64,8 @@ export function SettingsScreen({
   executorProviderInput,
   openaiBaseUrlInput,
   openaiModelInput,
+  geminiBaseUrlInput,
+  geminiModelInput,
   anthropicBaseUrlInput,
   anthropicModelInput,
   mcpBaseUrlInput,
@@ -75,6 +84,8 @@ export function SettingsScreen({
   onSetExecutorProviderInput,
   onSetOpenaiBaseUrlInput,
   onSetOpenaiModelInput,
+  onSetGeminiBaseUrlInput,
+  onSetGeminiModelInput,
   onSetAnthropicBaseUrlInput,
   onSetAnthropicModelInput,
   onSetMcpBaseUrlInput,
@@ -94,15 +105,18 @@ export function SettingsScreen({
 }: SettingsScreenProps) {
   const [healthTestProviderId, setHealthTestProviderId] = useState('openai-compatible');
   const [healthTestResult, setHealthTestResult] = useState<ProviderHealthCheckResult | null>(null);
+  const [geminiModels, setGeminiModels] = useState<readonly string[]>([]);
+  const [openaiModels, setOpenaiModels] = useState<readonly string[]>([]);
+  const [modelsListStatus, setModelsListStatus] = useState<string | null>(null);
 
   const activeChatModel =
-    getProviderModelValue(settings.activeProviderId, openaiModelInput, anthropicModelInput, mcpToolInput) ||
+    getProviderModelValue(settings.activeProviderId, openaiModelInput, anthropicModelInput, mcpToolInput, geminiModelInput) ||
     settings.activeModelId ||
     DEFAULT_MODELS_BY_PROVIDER[settings.activeProviderId] ||
     '(Chưa nhập model)';
 
   const activeExecutorModel = executorProviderInput
-    ? getProviderModelValue(executorProviderInput, openaiModelInput, anthropicModelInput, mcpToolInput) || '(Chưa nhập model)'
+    ? getProviderModelValue(executorProviderInput, openaiModelInput, anthropicModelInput, mcpToolInput, geminiModelInput) || '(Chưa nhập model)'
     : '(Chưa cấu hình)';
 
   return (
@@ -122,7 +136,7 @@ export function SettingsScreen({
                   const nextProvider = e.target.value;
                   onSetProviderConfigError(null);
                   const nextModel =
-                    getProviderModelValue(nextProvider, openaiModelInput, anthropicModelInput, mcpToolInput) ||
+                    getProviderModelValue(nextProvider, openaiModelInput, anthropicModelInput, mcpToolInput, geminiModelInput) ||
                     DEFAULT_MODELS_BY_PROVIDER[nextProvider] ||
                     '';
                   const res = await window.governance.updateGlobalSettings({
@@ -135,6 +149,7 @@ export function SettingsScreen({
               >
                 <option value="antigravity-cli">Antigravity CLI (chỉ lập kế hoạch)</option>
                 <option value="openai-compatible">OpenAI-compatible / Ollama</option>
+                <option value="gemini">Google Gemini</option>
                 <option value="anthropic">Anthropic Claude</option>
                 <option value="mcp-client">MCP Client ngoài (chỉ tư vấn / chat)</option>
               </select>
@@ -160,6 +175,7 @@ export function SettingsScreen({
               >
                 <option value="">(Chưa cấu hình — chặn thực thi)</option>
                 <option value="openai-compatible">OpenAI-compatible / Ollama</option>
+                <option value="gemini">Google Gemini</option>
                 <option value="anthropic">Anthropic Claude</option>
               </select>
             </div>
@@ -186,11 +202,113 @@ export function SettingsScreen({
               data-testid="settings-openai-model-input"
               value={openaiModelInput}
               onChange={(e) => onSetOpenaiModelInput(e.target.value)}
-              placeholder="ví dụ: qwen2.5-coder:7b"
+              placeholder="ví dụ: qwen2.5-coder:3b"
               className="field-input"
               style={{ width: '190px' }}
+              list="openai-models-datalist"
             />
+            <datalist id="openai-models-datalist">
+              {openaiModels.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+            <button
+              type="button"
+              data-testid="fetch-openai-models-btn"
+              className="btn-secondary"
+              style={{ height: '30px', fontSize: '12px' }}
+              onClick={async () => {
+                setModelsListStatus(null);
+                const res = await window.governance.providerListModels({ providerId: 'openai-compatible' });
+                if (res.ok) {
+                  setOpenaiModels(res.models);
+                  if (res.models.length > 0 && !openaiModelInput.trim()) {
+                    onSetOpenaiModelInput(res.models[0]!);
+                  }
+                  setModelsListStatus(`Đã tải ${res.models.length} model từ OpenAI-compatible.`);
+                } else {
+                  setModelsListStatus(`${res.code}: ${res.message}`);
+                }
+              }}
+            >
+              Tải model
+            </button>
           </div>
+
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+            <label style={{ fontSize: '12px', minWidth: '175px' }}>Google Gemini Base URL:</label>
+            <input
+              data-testid="settings-gemini-baseurl-input"
+              value={geminiBaseUrlInput}
+              onChange={(e) => onSetGeminiBaseUrlInput(e.target.value)}
+              placeholder={GEMINI_OPENAI_COMPATIBLE_BASE_URL}
+              className="field-input"
+              style={{ width: '240px' }}
+            />
+            <label style={{ fontSize: '12px' }}>Model:</label>
+            <input
+              data-testid="settings-gemini-model-input"
+              value={geminiModelInput}
+              onChange={(e) => onSetGeminiModelInput(e.target.value)}
+              placeholder="gemini-2.5-flash"
+              className="field-input"
+              style={{ width: '170px' }}
+            />
+            {geminiModels.length > 0 ? (
+              <select
+                data-testid="settings-gemini-model-select"
+                className="field-select"
+                value={geminiModelInput}
+                onChange={(e) => onSetGeminiModelInput(e.target.value)}
+              >
+                {geminiModels.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+            <button
+              type="button"
+              data-testid="fetch-gemini-models-btn"
+              className="btn-secondary"
+              style={{ height: '30px', fontSize: '12px' }}
+              onClick={async () => {
+                setModelsListStatus(null);
+                const res = await window.governance.providerListModels({ providerId: 'gemini' });
+                if (res.ok) {
+                  setGeminiModels(res.models);
+                  if (res.models.length > 0 && !res.models.includes(geminiModelInput.trim())) {
+                    onSetGeminiModelInput(res.models[0]!);
+                  }
+                  setModelsListStatus(`Đã tải ${res.models.length} model Google Gemini.`);
+                } else {
+                  setModelsListStatus(`${res.code}: ${res.message}`);
+                }
+              }}
+            >
+              Tải danh sách model
+            </button>
+            <button
+              type="button"
+              data-testid="preset-google-gemini-btn"
+              className="btn-secondary"
+              style={{ height: '30px', fontSize: '12px' }}
+              onClick={() => {
+                onSetGeminiBaseUrlInput(GEMINI_OPENAI_COMPATIBLE_BASE_URL);
+                if (!geminiModelInput.trim()) {
+                  onSetGeminiModelInput('gemini-2.5-flash');
+                }
+              }}
+            >
+              Preset Gemini
+            </button>
+          </div>
+          {modelsListStatus ? (
+            <div data-testid="models-list-status" className="screen-muted" style={{ fontSize: '12px' }}>
+              {modelsListStatus}
+            </div>
+          ) : null}
 
           <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
             <label style={{ fontSize: '12px', minWidth: '175px' }}>Anthropic Base URL:</label>
@@ -268,6 +386,7 @@ export function SettingsScreen({
               onChange={(e) => setHealthTestProviderId(e.target.value)}
             >
               <option value="openai-compatible">OpenAI-compatible / Ollama</option>
+              <option value="gemini">Google Gemini</option>
               <option value="anthropic">Anthropic Claude</option>
               <option value="antigravity-cli">Antigravity CLI</option>
               <option value="mcp-client">MCP Client ngoài</option>
@@ -314,6 +433,7 @@ export function SettingsScreen({
             onChange={(e) => onSetSecretProviderId(e.target.value)}
           >
             <option value="openai-compatible">OpenAI-compatible / Ollama</option>
+            <option value="gemini">Google Gemini</option>
             <option value="anthropic">Anthropic Claude</option>
           </select>
           <input

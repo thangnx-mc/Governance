@@ -299,3 +299,40 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
 - **Việc:** Lập bảng yêu cầu → test → kết quả.
 - **Đầu ra:** Bảng truy vết
 - **Đạt khi:** Yêu cầu nào không có bằng chứng thì ghi CHƯA ĐẠT
+
+
+## V1.2 — Gemini, Theo dõi trạng thái, Dọn trải nghiệm & Thiết kế Mở rộng
+
+### T76 · Gemini
+- **Người làm:** Agent + Owner (`WAITING_OWNER` cho chạy thật với API key)
+- **Việc:**
+  1. Preset **Google Gemini** dùng endpoint OpenAI-compatible chính thức (`https://generativelanguage.googleapis.com/v1beta/openai/`), đường dẫn `models` và `chat/completions` suy theo `baseUrl` của provider, **không nối cứng `/v1`**.
+  2. Gọi endpoint danh sách model (`GET .../models`) để hiển thị danh sách model cho phép chọn trong Cài đặt.
+  3. Chuẩn hoá thông báo lỗi HTTP `401`, `403`, `429` và hết hạn mức sang tiếng Việt dễ hiểu (che secret); với `429`, thử lại có giãn cách (tôn trọng `Retry-After` có giới hạn trần) và giới hạn số lần thử.
+  4. Dùng được cho cả **Chat** và **Executor**, giữ nguyên toàn bộ rào chắn bảo mật T75 (hộp thoại native khi đổi host, chỉ HTTPS hoặc HTTP loopback, chặn redirect sang host khác, gắn API key theo host).
+- **Đạt khi:** Test adapter + E2E qua Electron App với server loopback giả lập đạt; phần chạy thật với API key của Owner ghi `WAITING_OWNER`.
+
+### T77 · Theo dõi trạng thái
+- **Người làm:** Agent
+- **Việc:**
+  1. Thanh trạng thái gọn ngay dưới ô nhập chat: provider/model đang dùng, context đã dùng / giới hạn, token lượt này.
+  2. Màn **Sử dụng**: thống kê token theo phiên chat, theo ngày, theo provider, tổng lượt gọi và số lỗi.
+  3. Số ước lượng **phải ghi rõ `(ước lượng)`**; model không rõ giới hạn context thì **không bịa**, hiển thị `"chưa rõ giới hạn"`.
+  4. Khi gần đầy context thì hiện cảnh báo và cho phép **Tóm tắt lịch sử** hoặc **Cắt bớt lịch sử cũ** (không xoá audit/evidence).
+- **Đạt khi:** E2E qua Electron App kiểm tra đủ thanh trạng thái, màn Sử dụng, nhãn ước lượng/không rõ giới hạn, và tóm tắt/cắt lịch sử đạt.
+
+### T78 · Dọn trải nghiệm
+- **Người làm:** Agent
+- **Việc:**
+  1. Lịch sử công việc (`WorkScreen`) ghi rõ **việc gì, file nào** từ payload bằng chứng.
+  2. Diff dài: xem đầy đủ trong app, hộp thoại native tóm tắt kèm danh sách file; nút duyệt luôn nhìn thấy.
+  3. Tự rà các luồng chính, sửa lỗi nhỏ, liệt kê đầy đủ trong `reports/V1.2.md`.
+- **Đạt khi:** Test đơn vị + E2E kiểm tra lịch sử chi tiết, diff dài và hộp thoại native đạt.
+
+### T79 · Mở rộng (CHỈ THIẾT KẾ, chưa code)
+- **Người làm:** Agent (thiết kế) · Tech Lead (review)
+- **Việc:**
+  1. Viết `docs/DESIGN-EXTENSIONS.md` cho: thêm MCP server (`stdio` / `HTTP`), skill (`SKILL.md`), và plugin (gói gồm MCP server + skill), cài từ thư mục cục bộ hoặc Git.
+  2. Nguyên tắc bắt buộc: xem trước và xác nhận native khi cài; mỗi tool mặc định **"Hỏi"** (`ASK`); tiến trình ngoài không nhận secret; script trong skill không tự chạy; nêu rõ **MCP `stdio` không bị sandbox**.
+  3. Ghi cấu hình máy Owner và đề xuất model Ollama vào `docs/HARDWARE-AND-LOCAL-MODELS.md` (không cài gì).
+- **Đạt khi:** `docs/DESIGN-EXTENSIONS.md`, `reports/V1.2.md`, `doc-link-check` đạt và **DỪNG** chờ Tech Lead review thiết kế T79.

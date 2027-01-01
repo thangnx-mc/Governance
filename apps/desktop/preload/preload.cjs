@@ -72,6 +72,7 @@ contextBridge.exposeInMainWorld('governance', {
   connectionCreatePairingCode: () => ipcRenderer.invoke('gov:connection-create-pairing-code'),
   connectionRevokeClient: (req) => ipcRenderer.invoke('gov:connection-revoke-client', req),
   providerCheckHealth: (req) => ipcRenderer.invoke('gov:provider-check-health', req),
+  providerListModels: (req) => ipcRenderer.invoke('gov:provider-list-models', req),
   evidenceList: (req) => ipcRenderer.invoke('gov:evidence-list', req),
   openExternalUrl: (req) => ipcRenderer.invoke('gov:open-external-url', req),
 });

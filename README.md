@@ -57,4 +57,5 @@ npm run doc-link-check
 | [docs/TASKS.md](docs/TASKS.md) | Task tuần tự |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | Tiến độ hiện tại |
 | [docs/RUNBOOK-T16.md](docs/RUNBOOK-T16.md) | Hướng dẫn T16: tunnel & kết nối ChatGPT Web |
+| [docs/HARDWARE-AND-LOCAL-MODELS.md](docs/HARDWARE-AND-LOCAL-MODELS.md) | Thông số phần cứng máy Owner & đề xuất model Ollama |
 | [reports/T62.md](reports/T62.md) | Bảng truy vết nghiệm thu PRD/NFR (T62) |

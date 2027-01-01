@@ -152,6 +152,93 @@ export async function safeProviderFetch(url: string | URL, init?: RequestInit): 
   return resp;
 }
 
+export function resolveOpenAiEndpointUrl(
+  baseUrl: string,
+  explicitPath: string | undefined,
+  defaultSuffix: '/models' | '/chat/completions',
+): string {
+  const normalizedBase = baseUrl.trim().replace(/\/+$/, '');
+  if (explicitPath && explicitPath.trim().length > 0) {
+    const cleanPath = explicitPath.trim().startsWith('/') ? explicitPath.trim() : `/${explicitPath.trim()}`;
+    return `${normalizedBase}${cleanPath}`;
+  }
+  let pathname = '/';
+  try {
+    pathname = new URL(normalizedBase).pathname || '/';
+  } catch {
+    pathname = '/';
+  }
+  const hasPrefixPath = pathname !== '/' && pathname !== '';
+  return hasPrefixPath ? `${normalizedBase}${defaultSuffix}` : `${normalizedBase}/v1${defaultSuffix}`;
+}
+
+export function formatProviderHttpErrorVi(
+  status: number,
+  redactedBody: string,
+  providerLabel?: string,
+): { readonly code: string; readonly message: string; readonly retryable: boolean } {
+  const prefix = providerLabel ? `[${providerLabel}] ` : '';
+  if (status === 401) {
+    return {
+      code: 'HTTP_401',
+      message: `${prefix}API key không hợp lệ hoặc đã hết hạn (401). Hãy kiểm tra lại API key trong Cài đặt.`,
+      retryable: false,
+    };
+  }
+  if (status === 403) {
+    return {
+      code: 'HTTP_403',
+      message: `${prefix}Không có quyền truy cập model hoặc endpoint này (403). Kiểm tra lại API key và quyền dự án.`,
+      retryable: false,
+    };
+  }
+  const isQuotaExhausted = /\b(insufficient_quota|quota|resource_exhausted|billing)\b/i.test(redactedBody);
+  if (status === 429 || isQuotaExhausted) {
+    return {
+      code: `HTTP_${status || 429}`,
+      message: isQuotaExhausted
+        ? `${prefix}Đã hết hạn mức sử dụng (quota) của API key (${status || 429}). Vui lòng kiểm tra gói hoặc hạn mức trên nhà cung cấp.`
+        : `${prefix}Quá giới hạn tốc độ yêu cầu (429) sau nhiều lần thử lại. Vui lòng đợi một lát rồi thử lại.`,
+      retryable: status === 429,
+    };
+  }
+  return {
+    code: `HTTP_${status}`,
+    message: redactedBody || `${prefix}Lỗi HTTP ${status}`,
+    retryable: status >= 500,
+  };
+}
+
+function parseRetryAfterMs(headerVal: string | null, maxDelayMs: number): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(maxDelayMs, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now();
+    return Math.min(maxDelayMs, Math.max(0, delta));
+  }
+  return null;
+}
+
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return;
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export interface OpenAiCompatibleAdapterOptions {
   readonly adapterId: string;
   readonly displayName: string;
@@ -162,6 +249,9 @@ export interface OpenAiCompatibleAdapterOptions {
   readonly version?: string;
   readonly healthPath?: string;
   readonly chatPath?: string;
+  readonly maxRetries?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly maxRetryDelayMs?: number;
   readonly logger?: (line: string) => void;
 }
 
@@ -175,8 +265,11 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
   private readonly defaultModel: string;
   private readonly apiKeySecretPath?: string;
   private readonly allowNoAuthOnLoopback: boolean;
-  private readonly healthPath: string;
-  private readonly chatPath: string;
+  private readonly healthPath?: string;
+  private readonly chatPath?: string;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly maxRetryDelayMs: number;
   private readonly logger?: (line: string) => void;
   private readonly redactor = new SecretRedactor();
 
@@ -185,8 +278,11 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
     this.defaultModel = options.defaultModel;
     this.apiKeySecretPath = options.apiKeySecretPath;
     this.allowNoAuthOnLoopback = options.allowNoAuthOnLoopback === true;
-    this.healthPath = options.healthPath ?? '/v1/models';
-    this.chatPath = options.chatPath ?? '/v1/chat/completions';
+    this.healthPath = options.healthPath;
+    this.chatPath = options.chatPath;
+    this.maxRetries = Math.max(0, options.maxRetries ?? 3);
+    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? 500);
+    this.maxRetryDelayMs = Math.max(50, options.maxRetryDelayMs ?? 8_000);
     this.logger = options.logger;
     this.manifest = validateCapabilityManifest({
       adapterId: options.adapterId,
@@ -231,6 +327,86 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
     );
   }
 
+  async #fetchWith429Retry(
+    url: string,
+    init: RequestInit,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    let attempt = 0;
+    while (true) {
+      const resp = await safeProviderFetch(url, init);
+      if (resp.status !== 429 || attempt >= this.maxRetries || signal?.aborted) {
+        return resp;
+      }
+      const retryAfterMs = parseRetryAfterMs(resp.headers.get('retry-after'), this.maxRetryDelayMs);
+      const backoffMs =
+        retryAfterMs ?? Math.min(this.maxRetryDelayMs, this.retryBaseDelayMs * 2 ** attempt);
+      attempt += 1;
+      this.logger?.(
+        `[${this.manifest.adapterId}] HTTP 429; retrying attempt ${attempt}/${this.maxRetries} after ${backoffMs}ms`,
+      );
+      await resp.text().catch(() => '');
+      await sleepAbortable(backoffMs, signal);
+    }
+  }
+
+  async listModels(
+    signal?: AbortSignal,
+  ): Promise<
+    | { readonly ok: true; readonly models: string[] }
+    | { readonly ok: false; readonly code: string; readonly message: string }
+  > {
+    let auth: { apiKey: string; headers: Record<string, string> };
+    try {
+      auth = this.#resolveAuthHeader();
+    } catch (err) {
+      const msg = this.redactor.redactString(err instanceof Error ? err.message : String(err));
+      return { ok: false, code: 'MISCONFIGURED', message: msg };
+    }
+    const modelsUrl = resolveOpenAiEndpointUrl(this.baseUrl, this.healthPath, '/models');
+    try {
+      const resp = await this.#fetchWith429Retry(
+        modelsUrl,
+        { method: 'GET', headers: auth.headers, signal },
+        signal,
+      );
+      if (!resp.ok) {
+        const rawError = await resp.text().catch(() => '');
+        const redacted = redactWithKey(rawError || `HTTP ${resp.status}`, auth.apiKey, this.redactor);
+        const formatted = formatProviderHttpErrorVi(resp.status, redacted, this.manifest.displayName);
+        return { ok: false, code: formatted.code, message: formatted.message };
+      }
+      const body = (await resp.json()) as {
+        data?: Array<{ id?: string }>;
+        models?: Array<{ id?: string; name?: string }>;
+      };
+      const rawIds: string[] = [];
+      if (Array.isArray(body.data)) {
+        for (const item of body.data) {
+          if (typeof item?.id === 'string' && item.id.trim()) {
+            rawIds.push(item.id.trim());
+          }
+        }
+      } else if (Array.isArray(body.models)) {
+        for (const item of body.models) {
+          const raw = typeof item?.id === 'string' ? item.id : typeof item?.name === 'string' ? item.name : '';
+          if (raw.trim()) rawIds.push(raw.trim());
+        }
+      }
+      const normalized = Array.from(
+        new Set(rawIds.map((id) => id.replace(/^models\//i, ''))),
+      ).sort((a, b) => a.localeCompare(b));
+      return { ok: true, models: normalized };
+    } catch (err) {
+      const msg = redactWithKey(
+        err instanceof Error ? err.message : String(err),
+        auth.apiKey,
+        this.redactor,
+      );
+      return { ok: false, code: 'UNAVAILABLE', message: msg };
+    }
+  }
+
   async checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus> {
     let auth: { apiKey: string; headers: Record<string, string> };
     try {
@@ -239,7 +415,8 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
       return 'MISCONFIGURED';
     }
     try {
-      const resp = await safeProviderFetch(`${this.baseUrl}${this.healthPath}`, {
+      const modelsUrl = resolveOpenAiEndpointUrl(this.baseUrl, this.healthPath, '/models');
+      const resp = await safeProviderFetch(modelsUrl, {
         method: 'GET',
         headers: auth.headers,
         signal,
@@ -298,25 +475,31 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
       ...(policyContext.maxOutputTokens !== undefined ? { max_tokens: policyContext.maxOutputTokens } : {}),
     };
 
-    const response = await safeProviderFetch(`${this.baseUrl}${this.chatPath}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...auth.headers,
+    const chatUrl = resolveOpenAiEndpointUrl(this.baseUrl, this.chatPath, '/chat/completions');
+    const response = await this.#fetchWith429Retry(
+      chatUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...auth.headers,
+        },
+        body: JSON.stringify(payload),
+        signal,
       },
-      body: JSON.stringify(payload),
       signal,
-    });
+    );
 
     if (!response.ok) {
       const rawError = await response.text().catch(() => '');
       const redacted = redactWithKey(rawError || `HTTP ${response.status}`, apiKey, this.redactor);
-      this.logger?.(`[${this.manifest.adapterId}] HTTP ${response.status}: ${redacted}`);
+      const formatted = formatProviderHttpErrorVi(response.status, redacted, this.manifest.displayName);
+      this.logger?.(`[${this.manifest.adapterId}] ${formatted.code}: ${formatted.message}`);
       yield {
         type: 'ERROR',
-        code: `HTTP_${response.status}`,
-        message: redacted,
-        retryable: response.status >= 500 || response.status === 429,
+        code: formatted.code,
+        message: formatted.message,
+        retryable: formatted.retryable,
         timestampUtc: new Date().toISOString(),
       };
       yield {

@@ -10,7 +10,11 @@ import {
   type ProviderEvent,
 } from '@governance/providers';
 import type { ChatMessageRecord, ChatStreamPushEvent, RegisteredProviderSummary } from '../shared/ipc-schema.ts';
-import { DEFAULT_MODELS_BY_PROVIDER, validateProviderModelPair } from '../shared/provider-validation.ts';
+import {
+  DEFAULT_BASE_URLS_BY_PROVIDER,
+  DEFAULT_MODELS_BY_PROVIDER,
+  validateProviderModelPair,
+} from '../shared/provider-validation.ts';
 import type { DesktopStore } from './desktop-store.ts';
 
 /**
@@ -114,6 +118,7 @@ export class ChatRuntime {
   refreshApiAdapters(): void {
     const settings = this.#store.getSettings();
     const openaiCfg = settings.providerConfigs['openai-compatible'] ?? {};
+    const geminiCfg = settings.providerConfigs.gemini ?? {};
     const anthropicCfg = settings.providerConfigs.anthropic ?? {};
 
     this.#registry.unregister('openai-compatible');
@@ -125,6 +130,22 @@ export class ChatRuntime {
         defaultModel: openaiCfg.model?.trim() || '',
         apiKeySecretPath: this.#store.hasProviderSecret('openai-compatible')
           ? this.#store.getProviderSecretPath('openai-compatible')
+          : undefined,
+        allowNoAuthOnLoopback: true,
+      }),
+    );
+
+    this.#registry.unregister('gemini');
+    this.#registry.register(
+      new OpenAiCompatibleAdapter({
+        adapterId: 'gemini',
+        displayName: 'Google Gemini (OpenAI-compatible)',
+        baseUrl: geminiCfg.baseUrl?.trim() || DEFAULT_BASE_URLS_BY_PROVIDER.gemini!,
+        defaultModel: geminiCfg.model?.trim() || DEFAULT_MODELS_BY_PROVIDER.gemini!,
+        healthPath: '/models',
+        chatPath: '/chat/completions',
+        apiKeySecretPath: this.#store.hasProviderSecret('gemini')
+          ? this.#store.getProviderSecretPath('gemini')
           : undefined,
         allowNoAuthOnLoopback: true,
       }),
@@ -174,14 +195,14 @@ export class ChatRuntime {
       return null;
     }
 
-    if (candidateId === 'openai-compatible') {
-      const cfg = settings.providerConfigs['openai-compatible'] ?? {};
+    if (candidateId === 'openai-compatible' || candidateId === 'gemini') {
+      const cfg = settings.providerConfigs[candidateId] ?? {};
       const baseUrl = cfg.baseUrl?.trim() || '';
       const model = cfg.model?.trim() || '';
       if (!baseUrl || !model) {
         return null;
       }
-      if (!isLoopbackBaseUrl(baseUrl) && !this.#store.hasProviderSecret('openai-compatible')) {
+      if (!isLoopbackBaseUrl(baseUrl) && !this.#store.hasProviderSecret(candidateId)) {
         return null;
       }
       return { adapter, providerId: candidateId, modelId: model };
@@ -226,6 +247,36 @@ export class ChatRuntime {
 
   getAdapter(providerId: string) {
     return this.#registry.get(providerId);
+  }
+
+  async listProviderModels(providerId: string): Promise<
+    | { readonly ok: true; readonly providerId: string; readonly models: string[] }
+    | { readonly ok: false; readonly code: string; readonly message: string }
+  > {
+    this.refreshApiAdapters();
+    const adapter = this.#registry.get(providerId);
+    if (!adapter || !(adapter instanceof OpenAiCompatibleAdapter)) {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_MODEL_LIST',
+        message: `Provider "${providerId}" không hỗ trợ tải danh sách model tự động.`,
+      };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const res = await adapter.listModels(controller.signal);
+      if (!res.ok) {
+        return res;
+      }
+      return {
+        ok: true,
+        providerId,
+        models: res.models,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async checkProviderHealth(providerId: string): Promise<{

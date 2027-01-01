@@ -39,6 +39,8 @@ import type {
   ProjectSetMcpApprovalRequest,
   ProviderCheckHealthRequest,
   ProviderHealthCheckResult,
+  ProviderListModelsRequest,
+  ProviderListModelsResult,
   ReadProjectFileRequest,
   RegisteredProviderSummary,
   ResetSessionPermissionModeRequest,
@@ -180,6 +182,9 @@ export interface GovernanceBridge {
   providerCheckHealth(
     req: ProviderCheckHealthRequest,
   ): Promise<ProviderHealthCheckResult | IpcErrorResponse>;
+  providerListModels(
+    req: ProviderListModelsRequest,
+  ): Promise<ProviderListModelsResult | IpcErrorResponse>;
   evidenceList(
     req: EvidenceListRequest,
   ): Promise<{ ok: true; evidence: readonly EvidenceSummaryItem[] } | IpcErrorResponse>;

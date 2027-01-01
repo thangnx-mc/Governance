@@ -17,6 +17,7 @@ import type {
   TerminalSessionSummary,
 } from '../shared/ipc-schema.ts';
 import {
+  GEMINI_OPENAI_COMPATIBLE_BASE_URL,
   validateProviderBaseUrl,
   validateProviderModelPair,
   validateRoleBindings,
@@ -75,6 +76,8 @@ export function App() {
   const [executorProviderInput, setExecutorProviderInput] = useState('');
   const [openaiBaseUrlInput, setOpenaiBaseUrlInput] = useState('http://127.0.0.1:11434');
   const [openaiModelInput, setOpenaiModelInput] = useState('');
+  const [geminiBaseUrlInput, setGeminiBaseUrlInput] = useState(GEMINI_OPENAI_COMPATIBLE_BASE_URL);
+  const [geminiModelInput, setGeminiModelInput] = useState('gemini-2.5-flash');
   const [anthropicBaseUrlInput, setAnthropicBaseUrlInput] = useState('https://api.anthropic.com');
   const [anthropicModelInput, setAnthropicModelInput] = useState('');
   const [mcpBaseUrlInput, setMcpBaseUrlInput] = useState('');
@@ -151,6 +154,8 @@ export function App() {
     setExecutorProviderInput(s.roleBindings.EXECUTOR ?? '');
     setOpenaiBaseUrlInput(s.providerConfigs['openai-compatible']?.baseUrl ?? 'http://127.0.0.1:11434');
     setOpenaiModelInput(s.providerConfigs['openai-compatible']?.model ?? '');
+    setGeminiBaseUrlInput(s.providerConfigs.gemini?.baseUrl ?? GEMINI_OPENAI_COMPATIBLE_BASE_URL);
+    setGeminiModelInput(s.providerConfigs.gemini?.model ?? 'gemini-2.5-flash');
     setAnthropicBaseUrlInput(s.providerConfigs.anthropic?.baseUrl ?? 'https://api.anthropic.com');
     setAnthropicModelInput(s.providerConfigs.anthropic?.model ?? '');
     setMcpBaseUrlInput(s.providerConfigs['mcp-client']?.baseUrl ?? '');
@@ -687,13 +692,19 @@ export function App() {
       return;
     }
 
+    const geminiCheck = validateProviderModelPair('gemini', geminiModelInput);
+    if (!geminiCheck.ok) {
+      setProviderConfigError(geminiCheck.message);
+      return;
+    }
+
     const anthropicCheck = validateProviderModelPair('anthropic', anthropicModelInput);
     if (!anthropicCheck.ok) {
       setProviderConfigError(anthropicCheck.message);
       return;
     }
 
-    for (const rawUrl of [openaiBaseUrlInput, anthropicBaseUrlInput, mcpBaseUrlInput]) {
+    for (const rawUrl of [openaiBaseUrlInput, geminiBaseUrlInput, anthropicBaseUrlInput, mcpBaseUrlInput]) {
       if (rawUrl.trim()) {
         const urlCheck = validateProviderBaseUrl(rawUrl.trim());
         if (!urlCheck.ok) {
@@ -712,6 +723,10 @@ export function App() {
         'openai-compatible': {
           baseUrl: openaiBaseUrlInput.trim() || undefined,
           model: openaiModelInput.trim(),
+        },
+        gemini: {
+          baseUrl: geminiBaseUrlInput.trim() || undefined,
+          model: geminiModelInput.trim(),
         },
         anthropic: {
           baseUrl: anthropicBaseUrlInput.trim() || undefined,
@@ -1206,6 +1221,8 @@ export function App() {
                 executorProviderInput={executorProviderInput}
                 openaiBaseUrlInput={openaiBaseUrlInput}
                 openaiModelInput={openaiModelInput}
+                geminiBaseUrlInput={geminiBaseUrlInput}
+                geminiModelInput={geminiModelInput}
                 anthropicBaseUrlInput={anthropicBaseUrlInput}
                 anthropicModelInput={anthropicModelInput}
                 mcpBaseUrlInput={mcpBaseUrlInput}
@@ -1224,6 +1241,8 @@ export function App() {
                 onSetExecutorProviderInput={setExecutorProviderInput}
                 onSetOpenaiBaseUrlInput={setOpenaiBaseUrlInput}
                 onSetOpenaiModelInput={setOpenaiModelInput}
+                onSetGeminiBaseUrlInput={setGeminiBaseUrlInput}
+                onSetGeminiModelInput={setGeminiModelInput}
                 onSetAnthropicBaseUrlInput={setAnthropicBaseUrlInput}
                 onSetAnthropicModelInput={setAnthropicModelInput}
                 onSetMcpBaseUrlInput={setMcpBaseUrlInput}

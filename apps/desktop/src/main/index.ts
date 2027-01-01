@@ -53,6 +53,7 @@ import {
   PingCoreRequestSchema,
   ProjectSetMcpApprovalRequestSchema,
   ProviderCheckHealthRequestSchema,
+  ProviderListModelsRequestSchema,
   ReadProjectFileRequestSchema,
   ResetSessionPermissionModeRequestSchema,
   SaveProviderSecretRequestSchema,
@@ -471,7 +472,7 @@ function registerIpcHandlers(): void {
           : null;
 
       if (parsed.data.providerConfigs && current) {
-        for (const pid of ['openai-compatible', 'anthropic', 'mcp-client'] as const) {
+        for (const pid of ['openai-compatible', 'gemini', 'anthropic', 'mcp-client'] as const) {
           const nextUrlRaw = parsed.data.providerConfigs[pid]?.baseUrl;
           if (nextUrlRaw === undefined) continue;
           const nextUrl = nextUrlRaw.trim();
@@ -1481,6 +1482,12 @@ function registerIpcHandlers(): void {
     IPC_CHANNELS.PROVIDER_CHECK_HEALTH,
     ProviderCheckHealthRequestSchema,
     'provider-check-health',
+  );
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.PROVIDER_LIST_MODELS,
+    ProviderListModelsRequestSchema,
+    'provider-list-models',
   );
 
   handleValidatedWorkerIpc(

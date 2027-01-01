@@ -78,6 +78,7 @@ interface WorkerRequest {
     | 'connection-create-pairing-code'
     | 'connection-revoke-client'
     | 'provider-check-health'
+    | 'provider-list-models'
     | 'evidence-list';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
@@ -996,6 +997,22 @@ parentPort.on('message', (event) => {
             id: msg.id,
             ok: false,
             code: 'PROVIDER_HEALTH_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return;
+    }
+
+    if (msg.type === 'provider-list-models') {
+      const providerId = String(msg.payload?.providerId ?? '');
+      void chatRuntime
+        .listProviderModels(providerId)
+        .then((res) => parentPort.postMessage({ id: msg.id, ...res }))
+        .catch((err) =>
+          parentPort.postMessage({
+            id: msg.id,
+            ok: false,
+            code: 'PROVIDER_LIST_MODELS_ERROR',
             message: err instanceof Error ? err.message : String(err),
           }),
         );

@@ -77,6 +77,7 @@ export function formatEvidenceSentenceVi(ev: EvidenceSummaryItem): string {
 export function formatProviderDisplay(providerId: string): string {
   if (providerId === 'antigravity-cli') return 'Antigravity CLI (chỉ lập kế hoạch)';
   if (providerId === 'openai-compatible') return 'OpenAI-compatible / Ollama';
+  if (providerId === 'gemini') return 'Google Gemini';
   if (providerId === 'anthropic') return 'Anthropic Claude';
   if (providerId === 'mcp-client') return 'MCP Client ngoài (chỉ tư vấn / chat)';
   return providerId || 'Chưa cấu hình';
@@ -87,9 +88,11 @@ export function getProviderModelValue(
   openaiModel: string,
   anthropicModel: string,
   mcpToolName = '',
+  geminiModel = '',
 ): string {
   if (providerId === 'antigravity-cli') return 'agy-plan-only';
   if (providerId === 'openai-compatible') return openaiModel.trim();
+  if (providerId === 'gemini') return geminiModel.trim() || 'gemini-2.5-flash';
   if (providerId === 'anthropic') return anthropicModel.trim();
   if (providerId === 'mcp-client') return mcpToolName.trim() || 'ask';
   return '';

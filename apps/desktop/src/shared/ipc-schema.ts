@@ -54,6 +54,7 @@ export const IPC_CHANNELS = {
   CONNECTION_CREATE_PAIRING_CODE: 'gov:connection-create-pairing-code',
   CONNECTION_REVOKE_CLIENT: 'gov:connection-revoke-client',
   PROVIDER_CHECK_HEALTH: 'gov:provider-check-health',
+  PROVIDER_LIST_MODELS: 'gov:provider-list-models',
   EVIDENCE_LIST: 'gov:evidence-list',
   OPEN_EXTERNAL_URL: 'gov:open-external-url',
 } as const;
@@ -593,6 +594,12 @@ export const ProviderCheckHealthRequestSchema = z
   })
   .strict();
 
+export const ProviderListModelsRequestSchema = z
+  .object({
+    providerId: z.string().min(1).max(64),
+  })
+  .strict();
+
 export const EvidenceListRequestSchema = z
   .object({
     limit: z.number().int().min(1).max(200).default(50),
@@ -644,6 +651,12 @@ export interface ProviderHealthCheckResult {
   readonly message: string;
 }
 
+export interface ProviderListModelsResult {
+  readonly ok: true;
+  readonly providerId: string;
+  readonly models: readonly string[];
+}
+
 export interface EvidenceSummaryItem {
   readonly evidenceId: string;
   readonly timestampUtc: string;
@@ -659,6 +672,7 @@ export type ProjectSetMcpApprovalRequest = z.infer<typeof ProjectSetMcpApprovalR
 export type ConnectionStartMcpRequest = z.infer<typeof ConnectionStartMcpRequestSchema>;
 export type ConnectionRevokeClientRequest = z.infer<typeof ConnectionRevokeClientRequestSchema>;
 export type ProviderCheckHealthRequest = z.infer<typeof ProviderCheckHealthRequestSchema>;
+export type ProviderListModelsRequest = z.infer<typeof ProviderListModelsRequestSchema>;
 export type EvidenceListRequest = z.infer<typeof EvidenceListRequestSchema>;
 
 export type PingCoreRequest = z.infer<typeof PingCoreRequestSchema>;

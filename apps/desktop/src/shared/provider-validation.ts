@@ -1,12 +1,17 @@
+export const GEMINI_OPENAI_COMPATIBLE_BASE_URL =
+  'https://generativelanguage.googleapis.com/v1beta/openai';
+
 export const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<string, string>> = {
   'antigravity-cli': 'agy-plan-only',
   'openai-compatible': '',
+  gemini: 'gemini-2.5-flash',
   anthropic: '',
   'mcp-client': '',
 };
 
 export const DEFAULT_BASE_URLS_BY_PROVIDER: Readonly<Record<string, string>> = {
   'openai-compatible': 'http://127.0.0.1:11434',
+  gemini: GEMINI_OPENAI_COMPATIBLE_BASE_URL,
   anthropic: 'https://api.anthropic.com',
   'mcp-client': '',
 };
@@ -90,12 +95,12 @@ export function validateProviderModelPair(
     return { ok: true };
   }
 
-  if (provider === 'openai-compatible') {
+  if (provider === 'openai-compatible' || provider === 'gemini') {
     if (model === 'agy-plan-only') {
       return {
         ok: false,
         code: 'INVALID_PROVIDER_MODEL_PAIR',
-        message: 'Không thể dùng model "agy-plan-only" cho provider "openai-compatible". Hãy nhập tên model hợp lệ (ví dụ: qwen2.5-coder:7b).',
+        message: `Không thể dùng model "agy-plan-only" cho provider "${provider}". Hãy nhập tên model hợp lệ (ví dụ: ${provider === 'gemini' ? 'gemini-2.5-flash' : 'qwen2.5-coder:7b'}).`,
       };
     }
     return { ok: true };

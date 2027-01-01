@@ -446,10 +446,15 @@ export class DesktopStore {
 
     const defaultProviderConfigs: Record<string, { baseUrl?: string; model?: string }> = {
       'openai-compatible': { baseUrl: 'http://127.0.0.1:11434', model: '' },
+      gemini: {
+        baseUrl: DEFAULT_BASE_URLS_BY_PROVIDER.gemini,
+        model: DEFAULT_MODELS_BY_PROVIDER.gemini,
+      },
       anthropic: { baseUrl: 'https://api.anthropic.com', model: '' },
     };
     const providerConfigs: Record<string, { baseUrl?: string; model?: string }> = {
       'openai-compatible': { ...defaultProviderConfigs['openai-compatible'] },
+      gemini: { ...defaultProviderConfigs.gemini },
       anthropic: { ...defaultProviderConfigs.anthropic },
     };
     try {
@@ -478,7 +483,7 @@ export class DesktopStore {
       configuredMap.set(r.provider_id, Number(r.configured) === 1);
     }
     const knownProviders = Array.from(
-      new Set(['antigravity-cli', 'openai-compatible', 'anthropic', ...configuredMap.keys()]),
+      new Set(['antigravity-cli', 'openai-compatible', 'gemini', 'anthropic', ...configuredMap.keys()]),
     );
     const providerSecrets = knownProviders.map((providerId) => {
       const secretPath = this.getProviderSecretPath(providerId);
