@@ -3,6 +3,7 @@ import {
   AnthropicApiAdapter,
   createAntigravityCliAdapter,
   isLoopbackBaseUrl,
+  McpClientProviderAdapter,
   OpenAiCompatibleAdapter,
   ProviderRegistry,
   type IProviderAdapter,
@@ -139,6 +140,19 @@ export class ChatRuntime {
         apiKeySecretPath: this.#store.getProviderSecretPath('anthropic'),
       }),
     );
+
+    const mcpCfg = settings.providerConfigs['mcp-client'] ?? {};
+    this.#registry.unregister('mcp-client');
+    if (mcpCfg.baseUrl?.trim()) {
+      this.#registry.register(
+        new McpClientProviderAdapter({
+          adapterId: 'mcp-client',
+          displayName: 'External MCP Server (Chat/Advisory)',
+          endpointUrl: mcpCfg.baseUrl.trim(),
+          toolName: mcpCfg.model?.trim() || 'ask',
+        }),
+      );
+    }
   }
 
   resolveExecutorAdapter(

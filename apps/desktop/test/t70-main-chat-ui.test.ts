@@ -193,13 +193,17 @@ test('T70 Stage 1: Main chat UI (Light & Dark, SafeMarkdown, external link promp
   assert.equal(extDialog.cancelId, 1);
   assert.ok(String(extDialog.detail ?? '').includes('https://example.com/architecture'));
 
-  // Test right panel tabs (Tệp & Diff, Terminal, Nhật ký, Tiến trình)
+  // Verify right panel starts closed by default, then open via topbar buttons
+  assert.equal(await page.locator('[data-testid="right-inspector-panel"]').count(), 0);
   await page.click('[data-testid="open-inspector-btn"]');
   await page.waitForSelector('[data-testid="file-inspector-panel"]');
   await page.click('[data-testid="open-logs-btn"]');
   await page.waitForSelector('[data-testid="event-log-panel"]');
   await page.click('[data-testid="right-tab-agent"]');
   await page.waitForSelector('[data-testid="orchestrator-panel"]');
+  // Close right panel again so main chat screenshot is clean & focused
+  await page.click('[data-testid="toggle-right-panel-btn"]');
+  assert.equal(await page.locator('[data-testid="right-inspector-panel"]').count(), 0);
 
   // Test Ctrl+K Command Palette
   await page.keyboard.press('Control+k');
@@ -239,8 +243,7 @@ test('T70 Stage 1: Main chat UI (Light & Dark, SafeMarkdown, external link promp
   } else {
     // Still test theme toggle even without screenshot dir
     await page.click('[data-testid="theme-toggle-btn"]');
-    const toggledTheme = await page.evaluate(() => document.documentElement.dataset.theme);
-    assert.equal(toggledTheme, 'light');
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
   }
 
   assert.deepEqual(externalRequests, []);

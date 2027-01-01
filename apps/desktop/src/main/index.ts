@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, shell, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell, utilityProcess, type UtilityProcess } from 'electron';
 import type { z } from 'zod';
 import {
   buildBrokerApprovalDialogOptions,
@@ -1481,6 +1481,7 @@ function createMainWindow(): BrowserWindow {
     height: 800,
     minWidth: 960,
     minHeight: 640,
+    autoHideMenuBar: true,
     show: process.env.GOVERNANCE_HEADLESS !== '1',
     webPreferences: {
       preload: preloadPath,
@@ -1490,6 +1491,7 @@ function createMainWindow(): BrowserWindow {
       webSecurity: true,
     },
   });
+  win.removeMenu();
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith('file://')) {
@@ -1502,6 +1504,7 @@ function createMainWindow(): BrowserWindow {
 }
 
 app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
   startCoreWorker();
   registerIpcHandlers();
   createMainWindow();

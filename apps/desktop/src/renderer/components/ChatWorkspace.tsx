@@ -42,6 +42,7 @@ interface ChatWorkspaceProps {
   readonly onStopChat: () => void;
   readonly onOpenSplitSession: (sessionId: string) => void;
   readonly onCloseSplitSession: () => void;
+  readonly onOpenFile?: (relativePath: string, line?: number) => void;
 }
 
 export function ChatWorkspace({
@@ -63,6 +64,7 @@ export function ChatWorkspace({
   onStopChat,
   onOpenSplitSession,
   onCloseSplitSession,
+  onOpenFile,
 }: ChatWorkspaceProps) {
   if (!selectedSession) {
     return (
@@ -89,7 +91,7 @@ export function ChatWorkspace({
             <>
               <div style={{ fontSize: '16px', fontWeight: 600 }}>Chưa chọn phiên chat</div>
               <div style={{ fontSize: '13px', color: 'var(--text-secondary)' }}>
-                Chọn một phiên ở thanh bên trái hoặc bấm &quot;+ Chat mới&quot; để bắt đầu hội thoại.
+                Chọn một phiên ở thanh bên trái hoặc bấm &quot;Chat mới&quot; để bắt đầu hội thoại.
               </div>
             </>
           )}
@@ -137,7 +139,7 @@ export function ChatWorkspace({
                         <div className="chat-bubble-user">{m.content}</div>
                       ) : (
                         <div className="chat-bubble-assistant">
-                          <SafeMarkdown content={m.content} />
+                          <SafeMarkdown content={m.content} onOpenFile={onOpenFile} />
                         </div>
                       )}
                     </div>
@@ -243,17 +245,7 @@ export function ChatWorkspace({
                       >
                         Về mặc định
                       </button>
-                    ) : (
-                      <button
-                        type="button"
-                        data-testid="reset-session-permission-btn"
-                        className="icon-btn"
-                        style={{ height: '28px', padding: '0 8px', fontSize: '11px' }}
-                        onClick={onResetPermissionMode}
-                      >
-                        Về mặc định
-                      </button>
-                    )}
+                    ) : null}
                   </div>
                 </div>
 
@@ -262,7 +254,7 @@ export function ChatWorkspace({
                     <button
                       type="button"
                       data-testid="chat-stop-btn"
-                      className="btn-secondary"
+                      className="kill-btn active"
                       onClick={onStopChat}
                     >
                       Dừng
@@ -270,23 +262,14 @@ export function ChatWorkspace({
                   ) : (
                     <button
                       type="button"
-                      data-testid="chat-stop-btn"
-                      className="btn-secondary"
-                      disabled
-                      onClick={onStopChat}
+                      data-testid="chat-send-btn"
+                      className="btn-primary"
+                      disabled={!chatInput.trim()}
+                      onClick={onSendChat}
                     >
-                      Dừng
+                      Gửi
                     </button>
                   )}
-                  <button
-                    type="button"
-                    data-testid="chat-send-btn"
-                    className="btn-primary"
-                    disabled={isStreaming || !chatInput.trim()}
-                    onClick={onSendChat}
-                  >
-                    Gửi
-                  </button>
                 </div>
               </div>
             </div>

@@ -1,10 +1,24 @@
 export type InlineToken =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'code'; readonly text: string }
+  | { readonly type: 'fileRef'; readonly path: string; readonly line?: number; readonly label: string }
   | { readonly type: 'bold'; readonly children: readonly InlineToken[] }
   | { readonly type: 'italic'; readonly children: readonly InlineToken[] }
   | { readonly type: 'strike'; readonly children: readonly InlineToken[] }
   | { readonly type: 'link'; readonly label: string; readonly href: string };
+
+const FILE_REF_RE = /^([a-zA-Z0-9_.\-/\\]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|txt|css|html|yml|yaml|sql|py|rs|go|sh|ps1))(?::(\d+))?$/;
+
+export function parseProjectFileRef(raw: string): { path: string; line?: number } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('://')) return null;
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-zA-Z]:/.test(trimmed)) return null;
+  const match = FILE_REF_RE.exec(trimmed);
+  if (!match) return null;
+  const normalizedPath = match[1]!.replace(/\\/g, '/');
+  const line = match[2] ? Number.parseInt(match[2], 10) : undefined;
+  return Number.isFinite(line) ? { path: normalizedPath, line } : { path: normalizedPath };
+}
 
 export type MarkdownBlock =
   | { readonly type: 'heading'; readonly level: 1 | 2 | 3; readonly children: readonly InlineToken[] }
@@ -48,11 +62,22 @@ export function parseInlineMarkdown(input: string, depth = 0): InlineToken[] {
   };
 
   while (i < input.length) {
-    // Inline code `...`
+    // Inline code `...` (check safe relative file reference for T71)
     if (input[i] === '`') {
       const end = input.indexOf('`', i + 1);
       if (end !== -1) {
-        tokens.push({ type: 'code', text: input.slice(i + 1, end) });
+        const codeText = input.slice(i + 1, end);
+        const fileRef = parseProjectFileRef(codeText);
+        if (fileRef) {
+          tokens.push({
+            type: 'fileRef',
+            path: fileRef.path,
+            line: fileRef.line,
+            label: codeText,
+          });
+        } else {
+          tokens.push({ type: 'code', text: codeText });
+        }
         i = end + 1;
         continue;
       }

@@ -28,33 +28,22 @@ export function WorkScreen({
   onApproveMerge,
 }: WorkScreenProps) {
   return (
-    <div data-testid="work-panel" style={{ display: 'flex', flexDirection: 'column', gap: '12px', color: '#e2e8f0' }}>
-      <div
-        data-testid="pending-approvals-section"
-        style={{
-          padding: '14px',
-          background: '#111827',
-          border: '1px solid #334155',
-          borderRadius: '8px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '10px',
-        }}
-      >
+    <div data-testid="work-panel" className="screen-container">
+      <div data-testid="pending-approvals-section" className="screen-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h2 style={{ margin: 0, fontSize: '16px' }}>Chờ bạn duyệt ({totalPendingCount})</h2>
+          <h2 className="screen-title">Chờ bạn duyệt ({totalPendingCount})</h2>
           <button
             type="button"
             data-testid="refresh-evidence-btn"
+            className="btn-secondary"
             onClick={onRefresh}
-            style={{ fontSize: '11px', background: '#1e293b', color: '#cbd5e1', border: '1px solid #334155', borderRadius: '4px', padding: '4px 8px', cursor: 'pointer' }}
           >
             Làm mới
           </button>
         </div>
 
         {totalPendingCount === 0 ? (
-          <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+          <div className="screen-muted">
             Hiện không có lệnh hoặc thay đổi nhánh nào đang chờ bạn duyệt.
           </div>
         ) : null}
@@ -63,21 +52,14 @@ export function WorkScreen({
           <div
             key={apr.approvalId}
             data-testid="approval-card"
-            style={{
-              padding: '10px 12px',
-              background: '#1e1b4b',
-              border: '1px solid #6366f1',
-              borderRadius: '6px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '6px',
-            }}
+            className="screen-subcard"
+            style={{ borderColor: 'var(--accent)' }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
               <div style={{ fontSize: '13px' }}>
                 <div style={{ fontWeight: 600 }}>Yêu cầu duyệt thực thi</div>
                 <div>{apr.summary}</div>
-                <div style={{ fontSize: '11px', color: '#cbd5e1', marginTop: '2px' }}>
+                <div className="screen-muted" style={{ marginTop: '2px' }}>
                   Hết hạn lúc: {formatLocalTime(apr.expiresAtUtc)}
                 </div>
               </div>
@@ -85,24 +67,25 @@ export function WorkScreen({
                 <button
                   type="button"
                   data-testid="approve-action-btn"
+                  className="btn-primary"
+                  style={{ background: 'var(--success)', color: '#fff' }}
                   onClick={() => void onDecideApproval(apr.approvalId, apr.actionHash, true)}
-                  style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer', fontSize: '12px' }}
                 >
                   Duyệt
                 </button>
                 <button
                   type="button"
                   data-testid="deny-action-btn"
+                  className="kill-btn active"
                   onClick={() => void onDecideApproval(apr.approvalId, apr.actionHash, false)}
-                  style={{ background: '#dc2626', color: '#fff', border: 'none', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer', fontSize: '12px' }}
                 >
                   Từ chối
                 </button>
               </div>
             </div>
-            <details style={{ fontSize: '11px', color: '#cbd5e1' }}>
+            <details className="screen-muted" style={{ fontSize: '11.5px' }}>
               <summary style={{ cursor: 'pointer' }}>Chi tiết kỹ thuật</summary>
-              <div style={{ marginTop: '4px' }}>
+              <div style={{ marginTop: '4px', wordBreak: 'break-all' }}>
                 Mã duyệt: {apr.approvalId} | Nguồn: {apr.actor} | Hash: {apr.actionHash}
               </div>
             </details>
@@ -110,28 +93,17 @@ export function WorkScreen({
         ))}
 
         {pendingMerges.map(({ run, merge }) => (
-          <div
-            key={merge.mergeId}
-            style={{
-              padding: '10px 12px',
-              background: '#0b1220',
-              border: '1px solid #334155',
-              borderRadius: '6px',
-              fontSize: '12px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '6px',
-            }}
-          >
+          <div key={merge.mergeId} className="screen-subcard">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-              <div>
-                <strong>Chờ duyệt gộp nhánh:</strong> {run.goal} ({merge.branchName} → {merge.targetBranch})
+              <div style={{ fontSize: '13px' }}>
+                <strong>Chờ duyệt gộp nhánh:</strong> {run.goal} (<code>{merge.branchName}</code> → <code>{merge.targetBranch}</code>)
               </div>
               <button
                 type="button"
                 data-testid="approve-merge-btn"
+                className="btn-primary"
+                style={{ background: 'var(--success)', color: '#fff' }}
                 onClick={() => void onApproveMerge(merge.mergeId, merge.mergeHash)}
-                style={{ background: '#16a34a', color: '#fff', border: 'none', borderRadius: '4px', padding: '5px 10px', cursor: 'pointer', fontSize: '12px' }}
               >
                 Duyệt gộp nhánh
               </button>
@@ -140,10 +112,13 @@ export function WorkScreen({
               data-testid="merge-diff-preview"
               style={{
                 margin: 0,
-                padding: '8px',
-                background: '#020617',
-                borderRadius: '4px',
-                maxHeight: '140px',
+                padding: '8px 10px',
+                background: 'var(--bg-code)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '6px',
+                fontFamily: 'var(--font-mono)',
+                fontSize: '12px',
+                maxHeight: '160px',
                 overflow: 'auto',
                 whiteSpace: 'pre-wrap',
               }}
@@ -154,51 +129,34 @@ export function WorkScreen({
         ))}
       </div>
 
-      <div
-        style={{
-          padding: '14px',
-          background: '#111827',
-          border: '1px solid #334155',
-          borderRadius: '8px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '10px',
-        }}
-      >
-        <h2 style={{ margin: 0, fontSize: '16px' }}>Lịch sử hoạt động &amp; Bằng chứng</h2>
-        <div data-testid="evidence-list" style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+      <div className="screen-card">
+        <h2 className="screen-title">Lịch sử hoạt động &amp; Bằng chứng</h2>
+        <div data-testid="evidence-list" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
           {evidenceItems.length === 0 ? (
-            <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+            <div className="screen-muted">
               Chưa có lịch sử hoạt động nào. Khi hoàn thành tác vụ hoặc gộp nhánh, lịch sử sẽ hiển thị tại đây.
             </div>
           ) : (
             evidenceItems.map((ev) => (
-              <div
-                key={ev.evidenceId}
-                data-testid="evidence-row"
-                style={{
-                  padding: '10px',
-                  background: '#0b1220',
-                  border: '1px solid #1e293b',
-                  borderRadius: '6px',
-                  fontSize: '12px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '4px',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+              <div key={ev.evidenceId} data-testid="evidence-row" className="screen-subcard">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
                   <span>{formatEvidenceSentenceVi(ev)}</span>
-                  <span style={{ color: ev.integrityStatus === 'VERIFIED' ? '#4ade80' : '#fbbf24', fontWeight: 600 }}>
+                  <span
+                    style={{
+                      color: ev.integrityStatus === 'VERIFIED' ? 'var(--success)' : 'var(--warn)',
+                      fontWeight: 600,
+                      fontSize: '12px',
+                    }}
+                  >
                     {ev.integrityStatus === 'VERIFIED' ? 'Đã xác minh' : 'Chờ xác minh'}
                   </span>
                 </div>
-                <div style={{ color: '#94a3b8', fontSize: '11px' }}>
+                <div className="screen-muted" style={{ fontSize: '11.5px' }}>
                   Thời gian: {formatLocalTime(ev.timestampUtc)}
                 </div>
-                <details style={{ fontSize: '11px', color: '#94a3b8' }}>
+                <details className="screen-muted" style={{ fontSize: '11.5px' }}>
                   <summary style={{ cursor: 'pointer' }}>Chi tiết kỹ thuật</summary>
-                  <div style={{ marginTop: '4px' }}>
+                  <div style={{ marginTop: '4px', wordBreak: 'break-all' }}>
                     Mã bằng chứng: {ev.evidenceId} | Vai trò: {ev.producedByRole} | Đường dẫn: {ev.executionPath} | Liên kết: {ev.correlationId}
                   </div>
                 </details>

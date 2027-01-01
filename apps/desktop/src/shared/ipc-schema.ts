@@ -327,10 +327,14 @@ export const OrchestratorRunTaskRequestSchema = z
   .object({
     projectId: z.string().min(1).max(128),
     parentSessionId: z.string().min(1).max(128),
-    goal: z.string().min(1).max(4000),
+    goal: z.string().min(1).max(4000).optional(),
+    goals: z.array(z.string().min(1).max(4000)).min(1).max(5).optional(),
     providerId: z.string().min(1).max(128).optional(),
   })
-  .strict();
+  .strict()
+  .refine((d) => Boolean(d.goal) || (Array.isArray(d.goals) && d.goals.length > 0), {
+    message: 'Either goal or goals must be provided',
+  });
 
 export const OrchestratorStopRequestSchema = z
   .object({

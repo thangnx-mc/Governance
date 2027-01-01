@@ -359,6 +359,7 @@ test('T45X-2: Real Electron App + loopback OpenAI-compatible mock server execute
   await page.waitForSelector(`[data-testid="session-item-${sess.session.sessionId}"]`, { timeout: 15_000 });
   await page.click(`[data-testid="session-item-${sess.session.sessionId}"]`);
 
+  await page.click('[data-testid="toggle-right-panel-btn"]');
   await page.fill('[data-testid="orchestrator-goal-input"]', 'Write t45x-real-adapter.txt via OpenAI-compatible');
   await page.click('[data-testid="delegate-task-btn"]');
 

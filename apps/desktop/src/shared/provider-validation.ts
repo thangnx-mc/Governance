@@ -2,6 +2,7 @@ export const DEFAULT_MODELS_BY_PROVIDER: Readonly<Record<string, string>> = {
   'antigravity-cli': 'agy-plan-only',
   'openai-compatible': '',
   anthropic: '',
+  'mcp-client': '',
 };
 
 export type ProviderModelValidationResult =
@@ -62,11 +63,19 @@ export function validateRoleBindings(roleBindings: {
   readonly ORCHESTRATOR: string;
   readonly EXECUTOR: string;
 }): ProviderModelValidationResult {
-  if (roleBindings.EXECUTOR.trim() === 'antigravity-cli') {
+  const exec = roleBindings.EXECUTOR.trim();
+  if (exec === 'antigravity-cli') {
     return {
       ok: false,
       code: 'INVALID_PROVIDER_MODEL_PAIR',
       message: 'Không thể chọn "antigravity-cli" làm Model thực thi (chỉ dùng cho lập kế hoạch/chat).',
+    };
+  }
+  if (exec === 'mcp-client') {
+    return {
+      ok: false,
+      code: 'INVALID_PROVIDER_MODEL_PAIR',
+      message: 'Không thể chọn "mcp-client" làm Model thực thi (chỉ dùng cho tư vấn/chat).',
     };
   }
   return { ok: true };

@@ -402,6 +402,7 @@ test('T52: Complete daily-use Vietnamese UI E2E (Projects, MCP/Tunnel Connection
   await page.screenshot({ path: path.join(screenshotsDir, '01-main.png') });
 
   // 5. Work & Evidence tab (Pending approval + Worktree diff/merge + Evidence + Kill Switch) -> 05-work.png
+  await page.click('[data-testid="toggle-right-panel-btn"]');
   await page.fill('[data-testid="orchestrator-goal-input"]', 'Create t52-ui.txt');
   await page.click('[data-testid="delegate-task-btn"]');
   await page.waitForSelector('[data-testid="approve-merge-btn"]', { timeout: 20_000 });

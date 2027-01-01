@@ -149,7 +149,8 @@ test('T51: Split View links Orchestrator delegation card to side-by-side Executo
   await page.waitForSelector(`[data-testid="session-item-${sess.session.sessionId}"]`, { timeout: 15_000 });
   await page.click(`[data-testid="session-item-${sess.session.sessionId}"]`);
 
-  // Delegate task
+  // Delegate task (open right panel first since it defaults to closed in T70)
+  await page.click('[data-testid="toggle-right-panel-btn"]');
   await page.fill('[data-testid="orchestrator-goal-input"]', 'Create t51-split.txt');
   await page.click('[data-testid="delegate-task-btn"]');
 

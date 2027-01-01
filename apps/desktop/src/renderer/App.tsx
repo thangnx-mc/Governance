@@ -22,6 +22,16 @@ import {
 } from '../shared/provider-validation.ts';
 import { ChatWorkspace, type DelegationCardItem } from './components/ChatWorkspace.tsx';
 import { CommandPalette, type CommandPaletteItem } from './components/CommandPalette.tsx';
+import {
+  IconFiles,
+  IconLogs,
+  IconMoon,
+  IconPanelRight,
+  IconSearch,
+  IconSidebar,
+  IconSun,
+  IconTerminal,
+} from './components/Icons.tsx';
 import { RightInspectorPanel } from './components/RightInspectorPanel.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { ConnectionsScreen } from './screens/ConnectionsScreen.tsx';
@@ -48,7 +58,7 @@ function getInitialTheme(): ThemeMode {
 export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [rightPanelOpen, setRightPanelOpen] = useState(false);
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('agent');
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
 
@@ -66,6 +76,8 @@ export function App() {
   const [openaiModelInput, setOpenaiModelInput] = useState('');
   const [anthropicBaseUrlInput, setAnthropicBaseUrlInput] = useState('https://api.anthropic.com');
   const [anthropicModelInput, setAnthropicModelInput] = useState('');
+  const [mcpBaseUrlInput, setMcpBaseUrlInput] = useState('');
+  const [mcpToolInput, setMcpToolInput] = useState('ask');
   const [providerConfigMsg, setProviderConfigMsg] = useState<string | null>(null);
   const [providerConfigError, setProviderConfigError] = useState<string | null>(null);
   const [secretProviderId, setSecretProviderId] = useState('openai-compatible');
@@ -82,6 +94,7 @@ export function App() {
   const [isStreaming, setIsStreaming] = useState(false);
 
   const [inspectorEntries, setInspectorEntries] = useState<readonly ProjectFileEntry[]>([]);
+  const [inspectorActiveFile, setInspectorActiveFile] = useState<{ readonly path: string; readonly line?: number } | null>(null);
   const [inspectorFileText, setInspectorFileText] = useState<string>('');
   const [inspectorDiffText, setInspectorDiffText] = useState<string>('');
   const [killSwitchActive, setKillSwitchActive] = useState(false);
@@ -139,6 +152,8 @@ export function App() {
     setOpenaiModelInput(s.providerConfigs['openai-compatible']?.model ?? '');
     setAnthropicBaseUrlInput(s.providerConfigs.anthropic?.baseUrl ?? 'https://api.anthropic.com');
     setAnthropicModelInput(s.providerConfigs.anthropic?.model ?? '');
+    setMcpBaseUrlInput(s.providerConfigs['mcp-client']?.baseUrl ?? '');
+    setMcpToolInput(s.providerConfigs['mcp-client']?.model ?? 'ask');
   }, []);
 
   const refreshSettings = useCallback(async () => {
@@ -392,6 +407,10 @@ export function App() {
         const rest = prev.filter((r) => r.runId !== ev.runId);
         return [ev.summary, ...rest];
       });
+      if (ev.summary.status === 'RUNNING' || ev.summary.pendingMerges.some((m) => !m.consumed)) {
+        setRightPanelOpen(true);
+        setRightPanelTab('agent');
+      }
     });
     return () => unsub();
   }, []);
@@ -568,17 +587,36 @@ export function App() {
     }
     if (diffRes.ok) {
       setInspectorDiffText(diffRes.diffText);
+      if (diffRes.diffText.trim()) {
+        setRightPanelOpen(true);
+      }
     }
   }, []);
 
-  async function handleReadInspectorFile(projectId: string, relativePath: string) {
-    const res = await window.governance.readProjectFile({ projectId, relativePath });
-    if (res.ok) {
-      setInspectorFileText(res.fileText);
-    } else {
-      setError(`${res.code}: ${res.message}`);
-    }
-  }
+  const handleReadInspectorFile = useCallback(
+    async (projectId: string, relativePath: string, line?: number) => {
+      const res = await window.governance.readProjectFile({ projectId, relativePath });
+      if (res.ok) {
+        setInspectorActiveFile({ path: relativePath, line });
+        setInspectorFileText(res.fileText);
+      } else {
+        setError(`${res.code}: ${res.message}`);
+      }
+    },
+    [],
+  );
+
+  const handleOpenFileFromOutput = useCallback(
+    (relativePath: string, line?: number) => {
+      const targetProjId = selectedSession?.projectId ?? policyProjectId ?? projects[0]?.projectId;
+      if (!targetProjId) return;
+      setRightPanelOpen(true);
+      setRightPanelTab('files');
+      void handleOpenInspector(targetProjId);
+      void handleReadInspectorFile(targetProjId, relativePath, line);
+    },
+    [handleOpenInspector, handleReadInspectorFile, policyProjectId, projects, selectedSession?.projectId],
+  );
 
   async function handleSaveSecret() {
     if (!secretInput.trim()) return;
@@ -667,6 +705,10 @@ export function App() {
         anthropic: {
           baseUrl: anthropicBaseUrlInput.trim() || undefined,
           model: anthropicModelInput.trim(),
+        },
+        'mcp-client': {
+          baseUrl: mcpBaseUrlInput.trim() || undefined,
+          model: mcpToolInput.trim() || 'ask',
         },
       },
     });
@@ -840,11 +882,12 @@ export function App() {
               <button
                 type="button"
                 data-testid="expand-sidebar-btn"
-                className="icon-btn"
+                className="icon-only-btn"
+                aria-label="Mở thanh bên"
                 title="Mở thanh bên (Ctrl+B)"
                 onClick={() => setSidebarCollapsed(false)}
               >
-                Thanh bên
+                <IconSidebar />
               </button>
             ) : null}
             <h1 className="topbar-title">{NAV_TITLES[activeTab]}</h1>
@@ -858,25 +901,66 @@ export function App() {
               type="button"
               data-testid="command-palette-trigger"
               className="icon-btn"
+              aria-label="Tìm nhanh"
+              title="Tìm nhanh (Ctrl+K)"
               onClick={() => setCommandPaletteOpen(true)}
             >
-              <span>Tìm nhanh</span>
+              <IconSearch />
               <span className="kbd-hint">Ctrl+K</span>
             </button>
+
+            {activeTab === 'workspace' ? (
+              <>
+                <button
+                  type="button"
+                  data-testid="open-inspector-btn"
+                  disabled={projects.length === 0}
+                  className={`icon-only-btn${rightPanelOpen && rightPanelTab === 'files' ? ' active' : ''}`}
+                  aria-label="Tệp & Diff"
+                  title="Tệp & Diff"
+                  onClick={() => handleSelectRightTab('files')}
+                >
+                  <IconFiles />
+                </button>
+                <button
+                  type="button"
+                  data-testid="open-terminal-btn"
+                  disabled={projects.length === 0}
+                  className={`icon-only-btn${rightPanelOpen && rightPanelTab === 'terminal' ? ' active' : ''}`}
+                  aria-label="Terminal"
+                  title="Terminal"
+                  onClick={() => handleSelectRightTab('terminal')}
+                >
+                  <IconTerminal />
+                </button>
+                <button
+                  type="button"
+                  data-testid="open-logs-btn"
+                  className={`icon-only-btn${rightPanelOpen && rightPanelTab === 'logs' ? ' active' : ''}`}
+                  aria-label="Nhật ký"
+                  title="Nhật ký"
+                  onClick={() => handleSelectRightTab('logs')}
+                >
+                  <IconLogs />
+                </button>
+              </>
+            ) : null}
 
             <button
               type="button"
               data-testid="theme-toggle-btn"
-              className="icon-btn"
+              className="icon-only-btn"
+              aria-label={theme === 'dark' ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
+              title={theme === 'dark' ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
               onClick={toggleTheme}
             >
-              {theme === 'dark' ? 'Sáng' : 'Tối'}
+              {theme === 'dark' ? <IconSun /> : <IconMoon />}
             </button>
 
             <button
               type="button"
               data-testid="refresh-gateway-btn"
-              className={`icon-btn${totalPendingCount > 0 ? ' active' : ''}`}
+              className={`pending-pill-btn${totalPendingCount > 0 ? ' has-pending' : ''}`}
               onClick={() => {
                 void refreshGateway();
                 void refreshEvidence();
@@ -907,11 +991,12 @@ export function App() {
               <button
                 type="button"
                 data-testid="toggle-right-panel-btn"
-                className={`icon-btn${rightPanelOpen ? ' active' : ''}`}
-                title="Đóng/mở bảng kiểm tra (Ctrl+\)"
+                className={`icon-only-btn${rightPanelOpen ? ' active' : ''}`}
+                aria-label="Đóng/mở bảng bên phải"
+                title="Đóng/mở bảng bên phải (Ctrl+\)"
                 onClick={() => setRightPanelOpen((prev) => !prev)}
               >
-                Bảng phải
+                <IconPanelRight />
               </button>
             ) : null}
           </div>
@@ -992,6 +1077,7 @@ export function App() {
                 onStopChat={() => void handleStopChat()}
                 onOpenSplitSession={(sessionId) => setSplitSessionId(sessionId)}
                 onCloseSplitSession={() => setSplitSessionId(null)}
+                onOpenFile={handleOpenFileFromOutput}
               />
 
               <RightInspectorPanel
@@ -1001,6 +1087,7 @@ export function App() {
                 selectedSession={selectedSession}
                 selectedProjectId={inspectorProjectId}
                 inspectorEntries={inspectorEntries}
+                inspectorActiveFile={inspectorActiveFile}
                 inspectorFileText={inspectorFileText}
                 inspectorDiffText={inspectorDiffText}
                 activeTerminal={activeTerminal}
@@ -1044,6 +1131,15 @@ export function App() {
                     projectId: selectedSession.projectId,
                     parentSessionId: selectedSession.sessionId,
                     goal,
+                  });
+                  if (!res.ok) setError(`${res.code}: ${res.message}`);
+                }}
+                onDelegateParallelTasks={async (goals) => {
+                  if (!selectedSession || goals.length === 0) return;
+                  const res = await window.governance.orchestratorRunTask({
+                    projectId: selectedSession.projectId,
+                    parentSessionId: selectedSession.sessionId,
+                    goals: [...goals],
                   });
                   if (!res.ok) setError(`${res.code}: ${res.message}`);
                 }}
@@ -1099,6 +1195,8 @@ export function App() {
                 openaiModelInput={openaiModelInput}
                 anthropicBaseUrlInput={anthropicBaseUrlInput}
                 anthropicModelInput={anthropicModelInput}
+                mcpBaseUrlInput={mcpBaseUrlInput}
+                mcpToolInput={mcpToolInput}
                 providerConfigMsg={providerConfigMsg}
                 providerConfigError={providerConfigError}
                 secretProviderId={secretProviderId}
@@ -1115,6 +1213,8 @@ export function App() {
                 onSetOpenaiModelInput={setOpenaiModelInput}
                 onSetAnthropicBaseUrlInput={setAnthropicBaseUrlInput}
                 onSetAnthropicModelInput={setAnthropicModelInput}
+                onSetMcpBaseUrlInput={setMcpBaseUrlInput}
+                onSetMcpToolInput={setMcpToolInput}
                 onSetProviderConfigError={setProviderConfigError}
                 onSaveProviderSettings={handleSaveProviderSettings}
                 onSetSecretProviderId={setSecretProviderId}

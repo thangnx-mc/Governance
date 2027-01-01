@@ -4,15 +4,18 @@ import {
   type InlineToken,
   type MarkdownBlock,
 } from '../utils/markdown-parser.ts';
+import { IconCheck, IconCopy } from './Icons.tsx';
 
 interface SafeMarkdownProps {
   readonly content: string;
   readonly onOpenExternalUrl?: (url: string) => void;
+  readonly onOpenFile?: (relativePath: string, line?: number) => void;
 }
 
 function renderInline(
   tokens: readonly InlineToken[],
   onOpenExternalUrl?: (url: string) => void,
+  onOpenFile?: (relativePath: string, line?: number) => void,
 ): ReactNode[] {
   return tokens.map((token, idx) => {
     switch (token.type) {
@@ -24,12 +27,30 @@ function renderInline(
             {token.text}
           </code>
         );
+      case 'fileRef':
+        return onOpenFile ? (
+          <button
+            key={idx}
+            type="button"
+            className="md-file-link"
+            data-testid="md-file-link"
+            data-file-path={token.path}
+            title={`Mở tệp ${token.path}${token.line ? ` (dòng ${token.line})` : ''}`}
+            onClick={() => onOpenFile(token.path, token.line)}
+          >
+            {token.label}
+          </button>
+        ) : (
+          <code key={idx} className="md-inline-code">
+            {token.label}
+          </code>
+        );
       case 'bold':
-        return <strong key={idx}>{renderInline(token.children, onOpenExternalUrl)}</strong>;
+        return <strong key={idx}>{renderInline(token.children, onOpenExternalUrl, onOpenFile)}</strong>;
       case 'italic':
-        return <em key={idx}>{renderInline(token.children, onOpenExternalUrl)}</em>;
+        return <em key={idx}>{renderInline(token.children, onOpenExternalUrl, onOpenFile)}</em>;
       case 'strike':
-        return <del key={idx}>{renderInline(token.children, onOpenExternalUrl)}</del>;
+        return <del key={idx}>{renderInline(token.children, onOpenExternalUrl, onOpenFile)}</del>;
       case 'link':
         return (
           <a
@@ -74,9 +95,11 @@ function CodeBlock({ language, code }: { readonly language: string; readonly cod
           type="button"
           className="md-copy-btn"
           data-testid="code-copy-btn"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}
           onClick={() => void handleCopy()}
         >
-          {copied ? 'Đã sao chép' : 'Sao chép'}
+          {copied ? <IconCheck /> : <IconCopy />}
+          <span>{copied ? 'Đã sao chép' : 'Sao chép'}</span>
         </button>
       </div>
       <pre className="md-code-pre">
@@ -90,10 +113,11 @@ function renderBlock(
   block: MarkdownBlock,
   idx: number,
   onOpenExternalUrl?: (url: string) => void,
+  onOpenFile?: (relativePath: string, line?: number) => void,
 ): ReactNode {
   switch (block.type) {
     case 'heading': {
-      const children = renderInline(block.children, onOpenExternalUrl);
+      const children = renderInline(block.children, onOpenExternalUrl, onOpenFile);
       if (block.level === 1) return <h1 key={idx}>{children}</h1>;
       if (block.level === 2) return <h2 key={idx}>{children}</h2>;
       return <h3 key={idx}>{children}</h3>;
@@ -101,7 +125,7 @@ function renderBlock(
     case 'paragraph':
       return (
         <p key={idx} style={{ whiteSpace: 'pre-wrap' }}>
-          {renderInline(block.children, onOpenExternalUrl)}
+          {renderInline(block.children, onOpenExternalUrl, onOpenFile)}
         </p>
       );
     case 'code':
@@ -110,7 +134,7 @@ function renderBlock(
       return (
         <ul key={idx}>
           {block.items.map((item, itemIdx) => (
-            <li key={itemIdx}>{renderInline(item, onOpenExternalUrl)}</li>
+            <li key={itemIdx}>{renderInline(item, onOpenExternalUrl, onOpenFile)}</li>
           ))}
         </ul>
       );
@@ -118,25 +142,25 @@ function renderBlock(
       return (
         <ol key={idx}>
           {block.items.map((item, itemIdx) => (
-            <li key={itemIdx}>{renderInline(item, onOpenExternalUrl)}</li>
+            <li key={itemIdx}>{renderInline(item, onOpenExternalUrl, onOpenFile)}</li>
           ))}
         </ol>
       );
     case 'blockquote':
-      return <blockquote key={idx}>{renderInline(block.children, onOpenExternalUrl)}</blockquote>;
+      return <blockquote key={idx}>{renderInline(block.children, onOpenExternalUrl, onOpenFile)}</blockquote>;
     case 'hr':
       return <hr key={idx} />;
   }
 }
 
-export function SafeMarkdown({ content, onOpenExternalUrl }: SafeMarkdownProps) {
+export function SafeMarkdown({ content, onOpenExternalUrl, onOpenFile }: SafeMarkdownProps) {
   const blocks = parseMarkdownBlocks(content);
   if (blocks.length === 0) {
     return <div className="md-content">{content}</div>;
   }
   return (
     <div className="md-content" data-testid="safe-markdown">
-      {blocks.map((block, idx) => renderBlock(block, idx, onOpenExternalUrl))}
+      {blocks.map((block, idx) => renderBlock(block, idx, onOpenExternalUrl, onOpenFile))}
     </div>
   );
 }

@@ -648,7 +648,15 @@ parentPort.on('message', (event) => {
     if (msg.type === 'orchestrator-run-task') {
       const projectId = String(msg.payload?.projectId ?? '');
       const parentSessionId = String(msg.payload?.parentSessionId ?? '');
-      const goal = String(msg.payload?.goal ?? '');
+      const rawGoals = Array.isArray(msg.payload?.goals)
+        ? msg.payload.goals.filter((g): g is string => typeof g === 'string' && g.trim().length > 0).map((g) => g.trim())
+        : [];
+      const singleGoal = String(msg.payload?.goal ?? '').trim();
+      const goalList = rawGoals.length > 0 ? rawGoals : singleGoal ? [singleGoal] : [];
+      const goal =
+        goalList.length > 1
+          ? `[${goalList.length} tác vụ song song] ${goalList.join(' | ')}`
+          : goalList[0] ?? '';
       const requestedProviderId =
         typeof msg.payload?.providerId === 'string' ? msg.payload.providerId : undefined;
       const project = desktopStore.getProjectById(projectId);
@@ -687,14 +695,12 @@ parentPort.on('message', (event) => {
           projectId,
           projectRoot: project.canonicalPath,
           parentSessionId,
-          assignments: [
-            {
-              taskId: `task_${runId.slice(4, 12)}`,
-              goal,
-              adapter: resolved.adapter,
-              modelId: resolved.modelId,
-            },
-          ],
+          assignments: goalList.map((itemGoal, idx) => ({
+            taskId: `task_${runId.slice(4, 10)}_${idx + 1}`,
+            goal: itemGoal,
+            adapter: resolved.adapter,
+            modelId: resolved.modelId,
+          })),
           signal: controller.signal,
         })
         .then((res) => {

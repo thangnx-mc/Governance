@@ -78,6 +78,7 @@ export function formatProviderDisplay(providerId: string): string {
   if (providerId === 'antigravity-cli') return 'Antigravity CLI (chỉ lập kế hoạch)';
   if (providerId === 'openai-compatible') return 'OpenAI-compatible / Ollama';
   if (providerId === 'anthropic') return 'Anthropic Claude';
+  if (providerId === 'mcp-client') return 'MCP Client ngoài (chỉ tư vấn / chat)';
   return providerId || 'Chưa cấu hình';
 }
 
@@ -85,9 +86,11 @@ export function getProviderModelValue(
   providerId: string,
   openaiModel: string,
   anthropicModel: string,
+  mcpToolName = '',
 ): string {
   if (providerId === 'antigravity-cli') return 'agy-plan-only';
   if (providerId === 'openai-compatible') return openaiModel.trim();
   if (providerId === 'anthropic') return anthropicModel.trim();
+  if (providerId === 'mcp-client') return mcpToolName.trim() || 'ask';
   return '';
 }

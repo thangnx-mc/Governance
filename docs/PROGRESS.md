@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Chờ Tech Lead & Owner duyệt `T70` Giai đoạn 1 (màn chat chính Sáng/Tối tại `C:\PROJECT\ui-review\01-main-light.png`, `01-main-dark.png`) trước khi làm các màn còn lại & `T71`–`T74`
+**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Hoàn tất `V1.1` (`T70`–`T74`) — Chờ Tech Lead & Owner nghiệm thu (chi tiết tại `reports/V1.1.md`, ảnh chụp tại `C:\PROJECT\ui-review\`)
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -52,4 +52,8 @@
 | T52T | DONE | `52fe759` | Hạn chờ Owner duyệt 5 phút (`300_000` ms) truyền sang app và chặn thực thi khi Confirm muộn, Broker hỏi trạng thái app trước khi tự đánh `EXPIRED` (trả `COMPLETED` + evidence hoặc `OWNER_APPROVAL_DENIED`), lưu bền OAuth (signing key + approved clients + hash SHA-256 refresh token + revocation) bằng DPAPI, và không tự bật lại tunnel sau Dừng khẩn cấp (hiện `"Vào Kết nối để bật lại"`). |
 | T61 | DONE | `d002427` / `297afbc` | Đóng gói bộ cài NSIS per-user `Governance-Setup.exe` (không cần admin, không chứng chỉ, giữ nguyên `%LOCALAPPDATA%\Governance`), tách `FakeProviderAdapter` khỏi sản phẩm, ghi chú nhóm tool tài liệu ở màn Kết nối, siết toàn bộ 13 hộp thoại duyệt native mặc định `Từ chối` (`297afbc`), và viết `reports/T61.md`. |
 | T62 | DONE | `5cde368` | Hoãn tự cập nhật sang sau V1 (`ADR-32`), gỡ `update-manager`/`update-public-key`/`sign-update-manifest`/`T61-1`, build lại `Governance-Setup.exe`, cập nhật `README.md` (cài đặt, kết nối ChatGPT, giới hạn đã biết), và lập bảng truy vết 50 yêu cầu PRD/NFR trong `reports/T62.md` (`45` ĐẠT, `4` CHƯA ĐẠT, `1` CHỜ OWNER). Tag `v1.0.0-rc1` đã gắn trên `5cde368`. |
-| T70 (Giai đoạn 1) | IN_PROGRESS — WAITING REVIEW | `pending` | Cài skill `frontend-design` (`719bc4d`), tách `App.tsx` thành component (`Sidebar`, `ChatWorkspace`, `RightInspectorPanel`, `CommandPalette`, `SafeMarkdown`, `screens/*`), thiết kế lại màn chat chính (Sáng/Tối, `Ctrl+K`, phím tắt, code copy, chặn HTML thô, hỏi xác nhận khi mở link ngoài), chụp `01-main-light.png` & `01-main-dark.png` vào `C:\PROJECT\ui-review\`. **ĐÃ DỪNG chờ duyệt trước khi làm các màn còn lại.** |
+| T70 | DONE | `737a338` / `HEAD` | Thiết kế lại toàn bộ UI (`Sidebar`, `ChatWorkspace`, `RightInspectorPanel` mặc định đóng & kéo chỉnh độ rộng, `CommandPalette` `Ctrl+K`, `SafeMarkdown`, icon SVG nội bộ, ẩn thanh menu Electron vẫn giữ Copy/Paste, 4 màn phụ đồng bộ Sáng/Tối, hộp thoại xác nhận link ngoài). |
+| T71 | DONE | `HEAD` | Liên kết tệp tương đối an toàn từ output markdown mở thẳng `Tệp & Diff` trong bảng phải (`parseProjectFileRef`, giữ nguyên confinement/redaction). |
+| T72 | DONE | `HEAD` | Hỗ trợ chạy nhiều Executor song song từ UI (`goals[]` qua `Orchestrator.runDelegatedPlan` trên các worktree tách biệt, duyệt merge từng nhánh). |
+| T73 | DONE | `HEAD` | Nối `McpClientProviderAdapter` vào app (`ChatRuntime`, `SettingsScreen` cấu hình Endpoint URL + tool + kiểm tra kết nối, chặn chọn làm `EXECUTOR`). |
+| T74 | DONE | `HEAD` | Đo độ trễ streaming token E2E trên Electron (`min=3ms`, `median=5ms`, `p95=9ms`, `max=9ms` < 100 ms); `130/130` test đạt (`reports/V1.1.md`). **ĐÃ DỪNG.** |

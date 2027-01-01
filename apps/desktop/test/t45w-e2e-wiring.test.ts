@@ -93,7 +93,8 @@ test('T45W-1: Electron App UI delegates task to Orchestrator/ExecutorLoop in iso
   await page.waitForSelector(`[data-testid="session-item-${sess.session.sessionId}"]`, { timeout: 15_000 });
   await page.click(`[data-testid="session-item-${sess.session.sessionId}"]`);
 
-  // Delegate task via Orchestrator UI
+  // Delegate task via Orchestrator UI (open right panel first since it defaults to closed in T70)
+  await page.click('[data-testid="toggle-right-panel-btn"]');
   await page.fill('[data-testid="orchestrator-goal-input"]', '[WRITE_FILE:hello-wt.txt:from-orchestrator]');
   await page.click('[data-testid="delegate-task-btn"]');
 
