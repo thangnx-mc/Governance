@@ -9,10 +9,21 @@ import type {
   ConnectionStatusSnapshot,
   CreateNestedSessionRequest,
   CreateRootSessionRequest,
+  DiscoveredMcpTool,
   EventBusEnvelope,
   EventBusQueryRequest,
   EvidenceListRequest,
   EvidenceSummaryItem,
+  ExtensionAddMcpServerRequest,
+  ExtensionCallMcpToolRequest,
+  ExtensionDiscoverMcpToolsRequest,
+  ExtensionRemoveMcpServerRequest,
+  ExtensionRemoveSkillRequest,
+  ExtensionSetToolPermissionRequest,
+  ExtensionSkillPathRequest,
+  ExtensionToggleSkillRequest,
+  ExternalMcpServerRecord,
+  ExternalMcpToolCallResult,
   ForkSessionRequest,
   GatewayActivateKillSwitchRequest,
   GatewayDecideApprovalRequest,
@@ -22,6 +33,7 @@ import type {
   GetProjectDiffRequest,
   GetProjectPolicyRequest,
   GetSessionMessagesRequest,
+  InstalledSkillRecord,
   IpcErrorResponse,
   ListProjectFilesRequest,
   OpenExternalUrlRequest,
@@ -54,6 +66,7 @@ import type {
   SetProjectsRootRequest,
   SetSessionPermissionModeRequest,
   SettingsSnapshot,
+  SkillPreviewSnapshot,
   StopChatTurnRequest,
   TerminalCloseRequest,
   TerminalCreateRequest,
@@ -205,6 +218,40 @@ export interface GovernanceBridge {
       }
     | IpcErrorResponse
   >;
+  extensionsPickSkillDir(): Promise<{ ok: true; sourcePath: string } | IpcErrorResponse>;
+  extensionsPreviewSkill(
+    req: ExtensionSkillPathRequest,
+  ): Promise<SkillPreviewSnapshot | IpcErrorResponse>;
+  extensionsInstallSkill(
+    req: ExtensionSkillPathRequest,
+  ): Promise<{ ok: true; skill: InstalledSkillRecord } | IpcErrorResponse>;
+  extensionsListSkills(): Promise<{ ok: true; skills: readonly InstalledSkillRecord[] } | IpcErrorResponse>;
+  extensionsToggleSkill(
+    req: ExtensionToggleSkillRequest,
+  ): Promise<{ ok: true; skill: InstalledSkillRecord } | IpcErrorResponse>;
+  extensionsRemoveSkill(
+    req: ExtensionRemoveSkillRequest,
+  ): Promise<{ ok: true; removed: boolean } | IpcErrorResponse>;
+  extensionsListMcpServers(): Promise<
+    { ok: true; servers: readonly ExternalMcpServerRecord[] } | IpcErrorResponse
+  >;
+  extensionsAddMcpServer(
+    req: ExtensionAddMcpServerRequest,
+  ): Promise<{ ok: true; server: ExternalMcpServerRecord } | IpcErrorResponse>;
+  extensionsRemoveMcpServer(
+    req: ExtensionRemoveMcpServerRequest,
+  ): Promise<{ ok: true; removed: boolean } | IpcErrorResponse>;
+  extensionsDiscoverMcpTools(
+    req: ExtensionDiscoverMcpToolsRequest,
+  ): Promise<
+    { ok: true; serverId: string; tools: readonly DiscoveredMcpTool[] } | IpcErrorResponse
+  >;
+  extensionsSetToolPermission(
+    req: ExtensionSetToolPermissionRequest,
+  ): Promise<{ ok: true; decision: 'ASK' | 'ALLOW' } | IpcErrorResponse>;
+  extensionsCallMcpTool(
+    req: ExtensionCallMcpToolRequest,
+  ): Promise<ExternalMcpToolCallResult | IpcErrorResponse>;
   evidenceList(
     req: EvidenceListRequest,
   ): Promise<{ ok: true; evidence: readonly EvidenceSummaryItem[] } | IpcErrorResponse>;

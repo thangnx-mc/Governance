@@ -22,6 +22,8 @@ import type {
   EventBusEnvelope,
   EventBusQueryRequest,
   EventBusSourceRole,
+  ExternalMcpServerRecord,
+  InstalledSkillRecord,
   PermissionMode,
   ProjectPolicyRecord,
   ProjectRecord,
@@ -34,7 +36,7 @@ import type {
   WorkspaceTreeResponse,
 } from '../shared/ipc-schema.ts';
 
-export const DESKTOP_SCHEMA_VERSION = 6;
+export const DESKTOP_SCHEMA_VERSION = 7;
 
 function normalizeCompare(p: string): string {
   const resolved = path.resolve(p);
@@ -270,6 +272,57 @@ export class DesktopStore {
           CREATE INDEX IF NOT EXISTS idx_usage_events_session ON usage_events(session_id);
           CREATE INDEX IF NOT EXISTS idx_usage_events_provider ON usage_events(provider_id);
           PRAGMA user_version = 6;
+        `);
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
+
+    if (currentVersion < 7) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS installed_skills (
+            skill_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            install_path TEXT NOT NULL,
+            has_scripts INTEGER NOT NULL DEFAULT 0,
+            script_files_json TEXT NOT NULL DEFAULT '[]',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            installed_at_utc TEXT NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS external_mcp_servers (
+            server_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            transport TEXT NOT NULL CHECK (transport IN ('HTTP', 'STDIO')),
+            endpoint_url TEXT,
+            command_path TEXT,
+            args_json TEXT NOT NULL DEFAULT '[]',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            installed_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL
+          );
+
+          CREATE TABLE IF NOT EXISTS external_mcp_tool_approvals (
+            project_id TEXT NOT NULL,
+            server_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            definition_hash TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK (decision IN ('ASK', 'ALLOW')),
+            updated_at_utc TEXT NOT NULL,
+            PRIMARY KEY (project_id, server_id, tool_name)
+          );
+
+          PRAGMA user_version = 7;
         `);
         this.db.exec('COMMIT;');
       } catch (err) {
@@ -1364,6 +1417,166 @@ export class DesktopStore {
       messages: remaining,
       contextStatus: this.getSessionContextStatus(sessionId),
     };
+  }
+
+  listInstalledSkills(): InstalledSkillRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM installed_skills ORDER BY installed_at_utc DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      skillId: String(r.skill_id),
+      name: String(r.name),
+      description: String(r.description),
+      sourcePath: String(r.source_path),
+      installPath: String(r.install_path),
+      hasScripts: Number(r.has_scripts) === 1,
+      scriptFiles: JSON.parse(String(r.script_files_json || '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      installedAtUtc: String(r.installed_at_utc),
+    }));
+  }
+
+  upsertInstalledSkill(skill: InstalledSkillRecord): InstalledSkillRecord {
+    this.db
+      .prepare(
+        `INSERT INTO installed_skills (
+          skill_id, name, description, source_path, install_path,
+          has_scripts, script_files_json, enabled, installed_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(skill_id) DO UPDATE SET
+          name = excluded.name,
+          description = excluded.description,
+          source_path = excluded.source_path,
+          install_path = excluded.install_path,
+          has_scripts = excluded.has_scripts,
+          script_files_json = excluded.script_files_json,
+          enabled = excluded.enabled,
+          installed_at_utc = excluded.installed_at_utc`,
+      )
+      .run(
+        skill.skillId,
+        skill.name,
+        skill.description,
+        skill.sourcePath,
+        skill.installPath,
+        skill.hasScripts ? 1 : 0,
+        JSON.stringify(skill.scriptFiles),
+        skill.enabled ? 1 : 0,
+        skill.installedAtUtc,
+      );
+    return skill;
+  }
+
+  setInstalledSkillEnabled(skillId: string, enabled: boolean): InstalledSkillRecord {
+    this.db.prepare('UPDATE installed_skills SET enabled = ? WHERE skill_id = ?').run(enabled ? 1 : 0, skillId);
+    const found = this.listInstalledSkills().find((s) => s.skillId === skillId);
+    if (!found) throw new Error(`SKILL_NOT_FOUND: ${skillId}`);
+    return found;
+  }
+
+  deleteInstalledSkill(skillId: string): InstalledSkillRecord | null {
+    const found = this.listInstalledSkills().find((s) => s.skillId === skillId) ?? null;
+    if (found) {
+      this.db.prepare('DELETE FROM installed_skills WHERE skill_id = ?').run(skillId);
+    }
+    return found;
+  }
+
+  listExternalMcpServers(): ExternalMcpServerRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM external_mcp_servers ORDER BY installed_at_utc DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      serverId: String(r.server_id),
+      name: String(r.name),
+      transport: String(r.transport) as 'HTTP' | 'STDIO',
+      endpointUrl: r.endpoint_url ? String(r.endpoint_url) : null,
+      commandPath: r.command_path ? String(r.command_path) : null,
+      args: JSON.parse(String(r.args_json || '[]')) as string[],
+      enabled: Number(r.enabled) === 1,
+      installedAtUtc: String(r.installed_at_utc),
+      updatedAtUtc: String(r.updated_at_utc),
+    }));
+  }
+
+  getExternalMcpServer(serverId: string): ExternalMcpServerRecord | null {
+    return this.listExternalMcpServers().find((s) => s.serverId === serverId) ?? null;
+  }
+
+  insertExternalMcpServer(server: ExternalMcpServerRecord): ExternalMcpServerRecord {
+    this.db
+      .prepare(
+        `INSERT INTO external_mcp_servers (
+          server_id, name, transport, endpoint_url, command_path,
+          args_json, enabled, installed_at_utc, updated_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        server.serverId,
+        server.name,
+        server.transport,
+        server.endpointUrl,
+        server.commandPath,
+        JSON.stringify(server.args),
+        server.enabled ? 1 : 0,
+        server.installedAtUtc,
+        server.updatedAtUtc,
+      );
+    return server;
+  }
+
+  deleteExternalMcpServer(serverId: string): ExternalMcpServerRecord | null {
+    const existing = this.getExternalMcpServer(serverId);
+    if (existing) {
+      this.db.prepare('DELETE FROM external_mcp_tool_approvals WHERE server_id = ?').run(serverId);
+      this.db.prepare('DELETE FROM external_mcp_servers WHERE server_id = ?').run(serverId);
+    }
+    return existing;
+  }
+
+  getExternalMcpToolApproval(
+    projectId: string,
+    serverId: string,
+    toolName: string,
+  ): { definitionHash: string; decision: 'ASK' | 'ALLOW' } | null {
+    const row = this.db
+      .prepare(
+        `SELECT definition_hash, decision FROM external_mcp_tool_approvals
+         WHERE project_id = ? AND server_id = ? AND tool_name = ?`,
+      )
+      .get(projectId, serverId, toolName) as { definition_hash: string; decision: string } | undefined;
+    if (!row) return null;
+    return {
+      definitionHash: String(row.definition_hash),
+      decision: row.decision === 'ALLOW' ? 'ALLOW' : 'ASK',
+    };
+  }
+
+  setExternalMcpToolApproval(input: {
+    projectId: string;
+    serverId: string;
+    toolName: string;
+    definitionHash: string;
+    decision: 'ASK' | 'ALLOW';
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO external_mcp_tool_approvals (
+          project_id, server_id, tool_name, definition_hash, decision, updated_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_id, server_id, tool_name) DO UPDATE SET
+          definition_hash = excluded.definition_hash,
+          decision = excluded.decision,
+          updated_at_utc = excluded.updated_at_utc`,
+      )
+      .run(
+        input.projectId,
+        input.serverId,
+        input.toolName,
+        input.definitionHash,
+        input.decision,
+        new Date().toISOString(),
+      );
   }
 
   close(): void {

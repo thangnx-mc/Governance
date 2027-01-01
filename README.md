@@ -59,3 +59,4 @@ npm run doc-link-check
 | [docs/DESIGN-EXTENSIONS.md](docs/DESIGN-EXTENSIONS.md) | Thiết kế T79: mở rộng MCP server, Skill, Plugin (chỉ thiết kế) |
 | [reports/T62.md](reports/T62.md) | Bảng truy vết nghiệm thu PRD/NFR (T62) |
 | [reports/V1.2.md](reports/V1.2.md) | Báo cáo V1.2 (T76–T79) |
+| [reports/V1.3.md](reports/V1.3.md) | Báo cáo V1.3 (T80–T82) |

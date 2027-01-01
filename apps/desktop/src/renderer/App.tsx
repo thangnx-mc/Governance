@@ -5,6 +5,8 @@ import type {
   ConnectionStatusSnapshot,
   EventBusEnvelope,
   EvidenceSummaryItem,
+  ExternalMcpServerRecord,
+  InstalledSkillRecord,
   OrchestratorRunSummary,
   PendingApprovalSummary,
   PermissionMode,
@@ -39,6 +41,7 @@ import {
 import { RightInspectorPanel } from './components/RightInspectorPanel.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { ConnectionsScreen } from './screens/ConnectionsScreen.tsx';
+import { ExtensionsScreen } from './screens/ExtensionsScreen.tsx';
 import { ProjectsScreen } from './screens/ProjectsScreen.tsx';
 import { SettingsScreen } from './screens/SettingsScreen.tsx';
 import { UsageScreen } from './screens/UsageScreen.tsx';
@@ -126,6 +129,8 @@ export function App() {
   const [evidenceItems, setEvidenceItems] = useState<readonly EvidenceSummaryItem[]>([]);
   const [sessionContextStatus, setSessionContextStatus] = useState<SessionContextStatus | null>(null);
   const [usageSummary, setUsageSummary] = useState<UsageSummarySnapshot | null>(null);
+  const [installedSkills, setInstalledSkills] = useState<readonly InstalledSkillRecord[]>([]);
+  const [externalMcpServers, setExternalMcpServers] = useState<readonly ExternalMcpServerRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -223,6 +228,15 @@ export function App() {
     } else {
       setError(`${res.code}: ${res.message}`);
     }
+  }, []);
+
+  const refreshExtensions = useCallback(async () => {
+    const [sk, mcp] = await Promise.all([
+      window.governance.extensionsListSkills(),
+      window.governance.extensionsListMcpServers(),
+    ]);
+    if (sk.ok) setInstalledSkills(sk.skills);
+    if (mcp.ok) setExternalMcpServers(mcp.servers);
   }, []);
 
   const refreshSessionContext = useCallback(async (sessionId: string | null) => {
@@ -786,8 +800,9 @@ export function App() {
       }
       if (tab === 'connections') void refreshConnection();
       if (tab === 'usage') void refreshUsageSummary();
+      if (tab === 'extensions') void refreshExtensions();
     },
-    [refreshConnection, refreshEvidence, refreshGateway, refreshTree, refreshUsageSummary],
+    [refreshConnection, refreshEvidence, refreshExtensions, refreshGateway, refreshTree, refreshUsageSummary],
   );
 
   const handleSelectRightTab = useCallback(
@@ -854,6 +869,12 @@ export function App() {
         label: 'Mở màn Sử dụng',
         subtitle: 'Điều hướng',
         onExecute: () => handleSelectTab('usage'),
+      },
+      {
+        id: 'nav-extensions',
+        label: 'Mở màn Mở rộng',
+        subtitle: 'Điều hướng',
+        onExecute: () => handleSelectTab('extensions'),
       },
       {
         id: 'nav-settings',
@@ -1267,6 +1288,18 @@ export function App() {
               <UsageScreen
                 summary={usageSummary}
                 onRefresh={() => void refreshUsageSummary()}
+              />
+            </div>
+          ) : null}
+
+          {!isBooting && activeTab === 'extensions' ? (
+            <div className="legacy-screen-scroll">
+              <ExtensionsScreen
+                projects={projects}
+                skills={installedSkills}
+                mcpServers={externalMcpServers}
+                onRefresh={refreshExtensions}
+                onError={setError}
               />
             </div>
           ) : null}

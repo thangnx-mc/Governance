@@ -58,6 +58,18 @@ export const IPC_CHANNELS = {
   USAGE_GET_SUMMARY: 'gov:usage-get-summary',
   SESSION_GET_CONTEXT_STATUS: 'gov:session-get-context-status',
   SESSION_COMPACT_HISTORY: 'gov:session-compact-history',
+  EXTENSIONS_PICK_SKILL_DIR: 'gov:extensions-pick-skill-dir',
+  EXTENSIONS_PREVIEW_SKILL: 'gov:extensions-preview-skill',
+  EXTENSIONS_INSTALL_SKILL: 'gov:extensions-install-skill',
+  EXTENSIONS_LIST_SKILLS: 'gov:extensions-list-skills',
+  EXTENSIONS_TOGGLE_SKILL: 'gov:extensions-toggle-skill',
+  EXTENSIONS_REMOVE_SKILL: 'gov:extensions-remove-skill',
+  EXTENSIONS_LIST_MCP_SERVERS: 'gov:extensions-list-mcp-servers',
+  EXTENSIONS_ADD_MCP_SERVER: 'gov:extensions-add-mcp-server',
+  EXTENSIONS_REMOVE_MCP_SERVER: 'gov:extensions-remove-mcp-server',
+  EXTENSIONS_DISCOVER_MCP_TOOLS: 'gov:extensions-discover-mcp-tools',
+  EXTENSIONS_SET_TOOL_PERMISSION: 'gov:extensions-set-tool-permission',
+  EXTENSIONS_CALL_MCP_TOOL: 'gov:extensions-call-mcp-tool',
   EVIDENCE_LIST: 'gov:evidence-list',
   OPEN_EXTERNAL_URL: 'gov:open-external-url',
 } as const;
@@ -663,6 +675,68 @@ export const SessionCompactHistoryRequestSchema = z
   })
   .strict();
 
+export const ExtensionSkillPathRequestSchema = z
+  .object({
+    sourcePath: z.string().min(1).max(1024),
+  })
+  .strict();
+
+export const ExtensionToggleSkillRequestSchema = z
+  .object({
+    skillId: z.string().min(1).max(128),
+    enabled: z.boolean(),
+  })
+  .strict();
+
+export const ExtensionRemoveSkillRequestSchema = z
+  .object({
+    skillId: z.string().min(1).max(128),
+  })
+  .strict();
+
+export const ExtensionAddMcpServerRequestSchema = z
+  .object({
+    name: z.string().min(1).max(128),
+    transport: z.enum(['HTTP', 'STDIO']),
+    endpointUrl: z.string().max(512).optional(),
+    commandPath: z.string().max(1024).optional(),
+    args: z.array(z.string().max(512)).max(32).default([]),
+  })
+  .strict();
+
+export const ExtensionRemoveMcpServerRequestSchema = z
+  .object({
+    serverId: z.string().min(1).max(128),
+  })
+  .strict();
+
+export const ExtensionDiscoverMcpToolsRequestSchema = z
+  .object({
+    serverId: z.string().min(1).max(128),
+    projectId: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+
+export const ExtensionSetToolPermissionRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    serverId: z.string().min(1).max(128),
+    toolName: z.string().min(1).max(128),
+    definitionHash: z.string().regex(/^[a-f0-9]{64}$/),
+    decision: z.enum(['ASK', 'ALLOW']),
+    untrustedDescription: z.string().max(2048).optional(),
+  })
+  .strict();
+
+export const ExtensionCallMcpToolRequestSchema = z
+  .object({
+    projectId: z.string().min(1).max(128),
+    serverId: z.string().min(1).max(128),
+    toolName: z.string().min(1).max(128),
+    arguments: z.record(z.string(), z.unknown()).default({}),
+  })
+  .strict();
+
 export const EvidenceListRequestSchema = z
   .object({
     limit: z.number().int().min(1).max(200).default(50),
@@ -734,6 +808,68 @@ export interface EvidenceSummaryItem {
 export type ProjectSetMcpApprovalRequest = z.infer<typeof ProjectSetMcpApprovalRequestSchema>;
 export type ConnectionStartMcpRequest = z.infer<typeof ConnectionStartMcpRequestSchema>;
 export type ConnectionRevokeClientRequest = z.infer<typeof ConnectionRevokeClientRequestSchema>;
+export interface InstalledSkillRecord {
+  readonly skillId: string;
+  readonly name: string;
+  readonly description: string;
+  readonly sourcePath: string;
+  readonly installPath: string;
+  readonly hasScripts: boolean;
+  readonly scriptFiles: readonly string[];
+  readonly enabled: boolean;
+  readonly installedAtUtc: string;
+}
+
+export interface SkillPreviewSnapshot {
+  readonly ok: true;
+  readonly name: string;
+  readonly description: string;
+  readonly sourcePath: string;
+  readonly hasScripts: boolean;
+  readonly scriptFiles: readonly string[];
+  readonly referenceFiles: readonly string[];
+  readonly bodyPreview: string;
+}
+
+export interface ExternalMcpServerRecord {
+  readonly serverId: string;
+  readonly name: string;
+  readonly transport: 'HTTP' | 'STDIO';
+  readonly endpointUrl: string | null;
+  readonly commandPath: string | null;
+  readonly args: readonly string[];
+  readonly enabled: boolean;
+  readonly installedAtUtc: string;
+  readonly updatedAtUtc: string;
+}
+
+export interface DiscoveredMcpTool {
+  readonly toolName: string;
+  readonly description: string;
+  readonly descriptionUntrusted: true;
+  readonly inputSchema: unknown;
+  readonly definitionHash: string;
+  readonly effectivePermission: 'ASK' | 'ALLOW';
+  readonly hashChanged: boolean;
+}
+
+export interface ExternalMcpToolCallResult {
+  readonly ok: true;
+  readonly serverId: string;
+  readonly toolName: string;
+  readonly framedOutput: string;
+  readonly isError: boolean;
+  readonly evidenceId: string;
+}
+
+export type ExtensionSkillPathRequest = z.infer<typeof ExtensionSkillPathRequestSchema>;
+export type ExtensionToggleSkillRequest = z.infer<typeof ExtensionToggleSkillRequestSchema>;
+export type ExtensionRemoveSkillRequest = z.infer<typeof ExtensionRemoveSkillRequestSchema>;
+export type ExtensionAddMcpServerRequest = z.infer<typeof ExtensionAddMcpServerRequestSchema>;
+export type ExtensionRemoveMcpServerRequest = z.infer<typeof ExtensionRemoveMcpServerRequestSchema>;
+export type ExtensionDiscoverMcpToolsRequest = z.infer<typeof ExtensionDiscoverMcpToolsRequestSchema>;
+export type ExtensionSetToolPermissionRequest = z.infer<typeof ExtensionSetToolPermissionRequestSchema>;
+export type ExtensionCallMcpToolRequest = z.infer<typeof ExtensionCallMcpToolRequestSchema>;
 export type ProviderCheckHealthRequest = z.infer<typeof ProviderCheckHealthRequestSchema>;
 export type ProviderListModelsRequest = z.infer<typeof ProviderListModelsRequestSchema>;
 export type SessionGetContextStatusRequest = z.infer<typeof SessionGetContextStatusRequestSchema>;

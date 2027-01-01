@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Triển khai `V1.3` (`T80` → `T81` → `T82`)
+**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Hoàn tất `V1.3` (`T80`–`T82`) — Dừng chờ Tech Lead review (chi tiết tại `reports/V1.3.md`)
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -62,4 +62,6 @@
 | T77 | DONE | `5c51bb4` | Thêm thanh trạng thái dưới ô nhập (provider/model, ngữ cảnh, token lượt này, ghi rõ `(ước lượng)` và `"chưa rõ giới hạn"` khi không biết giới hạn), cảnh báo sắp đầy ngữ cảnh kèm **Tóm tắt lịch sử** / **Cắt bớt lịch sử cũ**, bảng `usage_events` (`DESKTOP_SCHEMA_VERSION = 6`), và màn **Sử dụng** (`UsageScreen`) thống kê theo phiên, ngày, provider, lượt gọi và lỗi; E2E `t77-usage-and-context.test.ts` đạt. |
 | T78 | DONE | `16476c6` | Lịch sử công việc (`WorkScreen`) ghi rõ việc gì và danh sách file từ `payload`, tóm tắt diff dài trong hộp thoại native kèm danh sách file (`summarizeDiffForNativeDialog`), nút **"Xem đầy đủ diff"** với thanh nút duyệt luôn nhìn thấy, thêm `Mở màn Sử dụng` vào `Ctrl+K`, dọn mục giới hạn cũ trong `README.md`; `t78-ux-polish.test.ts` (`3/3`) đạt. |
 | T79 | DONE (DESIGN ONLY) | `e26aba7` | Viết tài liệu thiết kế `docs/DESIGN-EXTENSIONS.md` (MCP server `stdio`/`HTTP`, Skill `SKILL.md`, Plugin từ thư mục/Git, xem trước & xác nhận native, tool mặc định `Hỏi`, không truyền secret cho tiến trình ngoài, script skill không tự chạy, nêu rõ MCP `stdio` không bị sandbox) và `reports/V1.2.md`. **DỪNG chờ Tech Lead review.** |
-| T80 | DONE | `HEAD` | Sửa `ExecutorLoop` luôn lưu mục tiêu, mọi lệnh gọi tool và kết quả vào `history` kể cả khi model chỉ trả `tool_calls` không có text (`T80-1` TDD đỏ → xanh), và cập nhật `docs/DESIGN-EXTENSIONS.md` theo review Tech Lead. |
+| T80 | DONE | `216470c` | Sửa `ExecutorLoop` luôn lưu mục tiêu, mọi lệnh gọi tool và kết quả vào `history` kể cả khi model chỉ trả `tool_calls` không có text (`T80-1` TDD đỏ → xanh), và cập nhật `docs/DESIGN-EXTENSIONS.md` theo review Tech Lead. |
+| T81 | DONE | `HEAD` | Thêm `DESKTOP_SCHEMA_VERSION = 7`, cài/xem trước/bật/tắt/xoá Skill cục bộ (`SKILL.md`, script không bao giờ tự chạy) và màn **Mở rộng** (`ExtensionsScreen`). |
+| T82 | DONE | `HEAD` | Thêm MCP Server ngoài (`HTTP` và `stdio` đường dẫn tuyệt đối, env sạch, cảnh báo DPAPI & không sandbox), tool mặc định `"Hỏi"` ở mọi chế độ kể cả `TURBO`, quyền gắn hash SHA-256 định nghĩa tool; Plugin từ Git để sau. |

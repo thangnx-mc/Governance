@@ -17,6 +17,7 @@ import { DesktopStore } from './desktop-store.ts';
 import { EventBus } from './event-bus.ts';
 import { ExecutionGateway } from './execution-gateway.ts';
 import { ExecutorLoop } from './executor-loop.ts';
+import { ExtensionsManager } from './extensions-manager.ts';
 import { getProjectDiff, listProjectFiles, readProjectFile } from './file-inspector.ts';
 import { Orchestrator } from './orchestrator.ts';
 import { WorktreeIsolationManager } from './worktree-isolation.ts';
@@ -82,6 +83,17 @@ interface WorkerRequest {
     | 'usage-get-summary'
     | 'session-get-context-status'
     | 'session-compact-history'
+    | 'extensions-preview-skill'
+    | 'extensions-install-skill'
+    | 'extensions-list-skills'
+    | 'extensions-toggle-skill'
+    | 'extensions-remove-skill'
+    | 'extensions-list-mcp-servers'
+    | 'extensions-add-mcp-server'
+    | 'extensions-remove-mcp-server'
+    | 'extensions-discover-mcp-tools'
+    | 'extensions-set-tool-permission'
+    | 'extensions-call-mcp-tool'
     | 'evidence-list';
   readonly payload?: Record<string, unknown>;
   readonly nonce?: string;
@@ -111,9 +123,15 @@ let executionGateway!: ExecutionGateway;
 const terminalManager = new TerminalManager(desktopStore, {
   isKillSwitchActive: () => executionGateway?.getStatus().killSwitchActive ?? false,
 });
+const extensionsManager = new ExtensionsManager({
+  store: desktopStore,
+  audit: workerAudit,
+  isKillSwitchActive: () => executionGateway?.getStatus().killSwitchActive ?? false,
+});
 executionGateway = new ExecutionGateway(desktopStore, {
   onKillSwitchActivated: () => {
     terminalManager.closeAll();
+    extensionsManager.terminateAllStdio();
     void connectionManager.stopTunnel({ byKillSwitch: true });
     return chatRuntime.stopAllTurns();
   },
@@ -247,6 +265,7 @@ parentPort.on('message', (event) => {
     void Promise.allSettled([stopBridge, stopConn]).finally(() => {
       eventBus.dispose();
       terminalManager.closeAll();
+      extensionsManager.terminateAllStdio();
       executionGateway.closeAll();
       desktopStore.close();
       storage.close();
@@ -1042,6 +1061,114 @@ parentPort.on('message', (event) => {
       return;
     }
 
+    if (msg.type === 'extensions-preview-skill') {
+      const sourcePath = String(msg.payload?.sourcePath ?? '');
+      parentPort.postMessage({ id: msg.id, ...extensionsManager.previewLocalSkill(sourcePath) });
+      return;
+    }
+
+    if (msg.type === 'extensions-install-skill') {
+      const sourcePath = String(msg.payload?.sourcePath ?? '');
+      const ownerApproved = Boolean(msg.payload?.ownerApproved);
+      const skill = extensionsManager.installLocalSkill({ sourcePath, ownerApproved });
+      parentPort.postMessage({ id: msg.id, ok: true, skill });
+      return;
+    }
+
+    if (msg.type === 'extensions-list-skills') {
+      parentPort.postMessage({ id: msg.id, ok: true, skills: extensionsManager.listSkills() });
+      return;
+    }
+
+    if (msg.type === 'extensions-toggle-skill') {
+      const skillId = String(msg.payload?.skillId ?? '');
+      const enabled = Boolean(msg.payload?.enabled);
+      const skill = extensionsManager.toggleSkill(skillId, enabled);
+      parentPort.postMessage({ id: msg.id, ok: true, skill });
+      return;
+    }
+
+    if (msg.type === 'extensions-remove-skill') {
+      const skillId = String(msg.payload?.skillId ?? '');
+      parentPort.postMessage({ id: msg.id, ok: true, ...extensionsManager.removeSkill(skillId) });
+      return;
+    }
+
+    if (msg.type === 'extensions-list-mcp-servers') {
+      parentPort.postMessage({ id: msg.id, ok: true, servers: extensionsManager.listMcpServers() });
+      return;
+    }
+
+    if (msg.type === 'extensions-add-mcp-server') {
+      const server = extensionsManager.addMcpServer({
+        name: String(msg.payload?.name ?? ''),
+        transport: msg.payload?.transport === 'STDIO' ? 'STDIO' : 'HTTP',
+        endpointUrl: typeof msg.payload?.endpointUrl === 'string' ? msg.payload.endpointUrl : undefined,
+        commandPath: typeof msg.payload?.commandPath === 'string' ? msg.payload.commandPath : undefined,
+        args: Array.isArray(msg.payload?.args) ? msg.payload.args.map(String) : [],
+        ownerApproved: Boolean(msg.payload?.ownerApproved),
+      });
+      parentPort.postMessage({ id: msg.id, ok: true, server });
+      return;
+    }
+
+    if (msg.type === 'extensions-remove-mcp-server') {
+      const serverId = String(msg.payload?.serverId ?? '');
+      parentPort.postMessage({ id: msg.id, ok: true, ...extensionsManager.removeMcpServer(serverId) });
+      return;
+    }
+
+    if (msg.type === 'extensions-discover-mcp-tools') {
+      const serverId = String(msg.payload?.serverId ?? '');
+      const projectId = typeof msg.payload?.projectId === 'string' ? msg.payload.projectId : undefined;
+      void extensionsManager
+        .discoverMcpTools(serverId, projectId)
+        .then((tools) => parentPort.postMessage({ id: msg.id, ok: true, serverId, tools }))
+        .catch((err) =>
+          parentPort.postMessage({
+            id: msg.id,
+            ok: false,
+            code: 'MCP_DISCOVER_ERROR',
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      return;
+    }
+
+    if (msg.type === 'extensions-set-tool-permission') {
+      const res = extensionsManager.setExternalToolPermission({
+        projectId: String(msg.payload?.projectId ?? ''),
+        serverId: String(msg.payload?.serverId ?? ''),
+        toolName: String(msg.payload?.toolName ?? ''),
+        definitionHash: String(msg.payload?.definitionHash ?? ''),
+        decision: msg.payload?.decision === 'ALLOW' ? 'ALLOW' : 'ASK',
+        ownerApproved: Boolean(msg.payload?.ownerApproved),
+      });
+      parentPort.postMessage({ id: msg.id, ...res });
+      return;
+    }
+
+    if (msg.type === 'extensions-call-mcp-tool') {
+      void extensionsManager
+        .callExternalMcpTool({
+          projectId: String(msg.payload?.projectId ?? ''),
+          serverId: String(msg.payload?.serverId ?? ''),
+          toolName: String(msg.payload?.toolName ?? ''),
+          arguments:
+            msg.payload?.arguments && typeof msg.payload.arguments === 'object'
+              ? (msg.payload.arguments as Record<string, unknown>)
+              : {},
+          ownerApproved: Boolean(msg.payload?.ownerApproved),
+        })
+        .then((res) => parentPort.postMessage({ id: msg.id, ...res }))
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          const code = message.split(':')[0] || 'EXTERNAL_MCP_CALL_ERROR';
+          parentPort.postMessage({ id: msg.id, ok: false, code, message });
+        });
+      return;
+    }
+
     if (msg.type === 'evidence-list') {
       const limit = Math.min(Math.max(Number(msg.payload?.limit ?? 50), 1), 200);
       const evDir = path.join(path.resolve(dataDir), 'evidence');
@@ -1109,6 +1236,7 @@ process.on('SIGTERM', () => {
   void Promise.allSettled([stopBridge, stopConn]).finally(() => {
     eventBus.dispose();
     terminalManager.closeAll();
+    extensionsManager.terminateAllStdio();
     executionGateway.closeAll();
     desktopStore.close();
     storage.close();

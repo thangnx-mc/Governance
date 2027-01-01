@@ -6,11 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell, utilityProcess, type UtilityProcess } from 'electron';
 import type { z } from 'zod';
 import {
+  buildAddMcpServerDialogOptions,
   buildBrokerApprovalDialogOptions,
   buildCliAgentTurnDialogOptions,
   buildCreatePairingCodeDialogOptions,
+  buildExternalMcpToolAllowDialogOptions,
+  buildExternalMcpToolCallDialogOptions,
   buildGatewayActionDialogOptions,
   buildGlobalPermissionLoosenDialogOptions,
+  buildInstallSkillDialogOptions,
   buildKillSwitchResetDialogOptions,
   buildOpenExternalUrlDialogOptions,
   buildProjectMcpApprovalDialogOptions,
@@ -38,6 +42,14 @@ import {
   CreateRootSessionRequestSchema,
   EventBusQueryRequestSchema,
   EvidenceListRequestSchema,
+  ExtensionAddMcpServerRequestSchema,
+  ExtensionCallMcpToolRequestSchema,
+  ExtensionDiscoverMcpToolsRequestSchema,
+  ExtensionRemoveMcpServerRequestSchema,
+  ExtensionRemoveSkillRequestSchema,
+  ExtensionSetToolPermissionRequestSchema,
+  ExtensionSkillPathRequestSchema,
+  ExtensionToggleSkillRequestSchema,
   ForkSessionRequestSchema,
   GatewayActivateKillSwitchRequestSchema,
   GatewayDecideApprovalRequestSchema,
@@ -1515,6 +1527,250 @@ function registerIpcHandlers(): void {
     SessionCompactHistoryRequestSchema,
     'session-compact-history',
   );
+
+  ipcMain.handle(IPC_CHANNELS.EXTENSIONS_PICK_SKILL_DIR, async () => {
+    if (!mainWindow) {
+      return { ok: false, code: 'WINDOW_NOT_READY', message: 'Main window is not ready' } satisfies IpcErrorResponse;
+    }
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: 'Chọn thư mục chứa SKILL.md',
+      properties: ['openDirectory'],
+    });
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return { ok: false, code: 'PICK_CANCELLED', message: 'Đã huỷ chọn thư mục skill' } satisfies IpcErrorResponse;
+    }
+    return { ok: true, sourcePath: picked.filePaths[0]! };
+  });
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.EXTENSIONS_PREVIEW_SKILL,
+    ExtensionSkillPathRequestSchema,
+    'extensions-preview-skill',
+  );
+
+  ipcMain.handle(IPC_CHANNELS.EXTENSIONS_INSTALL_SKILL, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return { ok: false, code: 'UNTRUSTED_SENDER', message: 'Untrusted sender' } satisfies IpcErrorResponse;
+    }
+    const parsed = ExtensionSkillPathRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      const preview = await callCoreWorker<{
+        ok: true;
+        name: string;
+        sourcePath: string;
+        hasScripts: boolean;
+        scriptFiles: string[];
+      }>('extensions-preview-skill', { payload: parsed.data });
+      const confirmed = await confirmNativeDialog(
+        buildInstallSkillDialogOptions({
+          name: preview.name,
+          sourcePath: preview.sourcePath,
+          hasScripts: preview.hasScripts,
+          scriptFiles: preview.scriptFiles,
+        }),
+      );
+      if (!confirmed) {
+        return {
+          ok: false,
+          code: 'OWNER_DIALOG_CANCELLED',
+          message: 'Owner đã từ chối cài đặt Skill.',
+        } satisfies IpcErrorResponse;
+      }
+      return await callCoreWorker('extensions-install-skill', {
+        payload: { sourcePath: parsed.data.sourcePath, ownerApproved: true },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, code: msg.split(':')[0] || 'INSTALL_SKILL_ERROR', message: msg } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.EXTENSIONS_LIST_SKILLS, async () => {
+    try {
+      return await callCoreWorker('extensions-list-skills');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'LIST_SKILLS_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.EXTENSIONS_TOGGLE_SKILL,
+    ExtensionToggleSkillRequestSchema,
+    'extensions-toggle-skill',
+  );
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.EXTENSIONS_REMOVE_SKILL,
+    ExtensionRemoveSkillRequestSchema,
+    'extensions-remove-skill',
+  );
+
+  ipcMain.handle(IPC_CHANNELS.EXTENSIONS_LIST_MCP_SERVERS, async () => {
+    try {
+      return await callCoreWorker('extensions-list-mcp-servers');
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'LIST_MCP_SERVERS_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.EXTENSIONS_ADD_MCP_SERVER, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return { ok: false, code: 'UNTRUSTED_SENDER', message: 'Untrusted sender' } satisfies IpcErrorResponse;
+    }
+    const parsed = ExtensionAddMcpServerRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    const targetLabel =
+      parsed.data.transport === 'HTTP'
+        ? parsed.data.endpointUrl || ''
+        : `${parsed.data.commandPath || ''} ${parsed.data.args.join(' ')}`.trim();
+    const confirmed = await confirmNativeDialog(
+      buildAddMcpServerDialogOptions({
+        name: parsed.data.name,
+        transport: parsed.data.transport,
+        targetLabel,
+      }),
+    );
+    if (!confirmed) {
+      return {
+        ok: false,
+        code: 'OWNER_DIALOG_CANCELLED',
+        message: 'Owner đã từ chối thêm MCP Server.',
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      return await callCoreWorker('extensions-add-mcp-server', {
+        payload: { ...parsed.data, ownerApproved: true },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, code: msg.split(':')[0] || 'ADD_MCP_SERVER_ERROR', message: msg } satisfies IpcErrorResponse;
+    }
+  });
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.EXTENSIONS_REMOVE_MCP_SERVER,
+    ExtensionRemoveMcpServerRequestSchema,
+    'extensions-remove-mcp-server',
+  );
+
+  handleValidatedWorkerIpc(
+    IPC_CHANNELS.EXTENSIONS_DISCOVER_MCP_TOOLS,
+    ExtensionDiscoverMcpToolsRequestSchema,
+    'extensions-discover-mcp-tools',
+  );
+
+  ipcMain.handle(IPC_CHANNELS.EXTENSIONS_SET_TOOL_PERMISSION, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return { ok: false, code: 'UNTRUSTED_SENDER', message: 'Untrusted sender' } satisfies IpcErrorResponse;
+    }
+    const parsed = ExtensionSetToolPermissionRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    let ownerApproved = false;
+    if (parsed.data.decision === 'ALLOW') {
+      const confirmed = await confirmNativeDialog(
+        buildExternalMcpToolAllowDialogOptions({
+          projectId: parsed.data.projectId,
+          serverName: parsed.data.serverId,
+          toolName: parsed.data.toolName,
+          untrustedDescription: parsed.data.untrustedDescription ?? '',
+          definitionHash: parsed.data.definitionHash,
+        }),
+      );
+      if (!confirmed) {
+        return {
+          ok: false,
+          code: 'OWNER_DIALOG_CANCELLED',
+          message: 'Owner đã từ chối cấp quyền cho tool MCP.',
+        } satisfies IpcErrorResponse;
+      }
+      ownerApproved = true;
+    }
+    try {
+      return await callCoreWorker('extensions-set-tool-permission', {
+        payload: { ...parsed.data, ownerApproved },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, code: msg.split(':')[0] || 'SET_TOOL_PERM_ERROR', message: msg } satisfies IpcErrorResponse;
+    }
+  });
+
+  ipcMain.handle(IPC_CHANNELS.EXTENSIONS_CALL_MCP_TOOL, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return { ok: false, code: 'UNTRUSTED_SENDER', message: 'Untrusted sender' } satisfies IpcErrorResponse;
+    }
+    const parsed = ExtensionCallMcpToolRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      const first = await callCoreWorker<{
+        ok: boolean;
+        code?: string;
+        serverName?: string;
+        toolName?: string;
+        untrustedDescription?: string;
+      }>('extensions-call-mcp-tool', {
+        payload: { ...parsed.data, ownerApproved: false },
+      });
+      if (!first.ok && first.code === 'APPROVAL_REQUIRED') {
+        const confirmed = await confirmNativeDialog(
+          buildExternalMcpToolCallDialogOptions({
+            projectId: parsed.data.projectId,
+            serverName: first.serverName ?? parsed.data.serverId,
+            toolName: parsed.data.toolName,
+            untrustedDescription: first.untrustedDescription ?? '',
+            argsPreview: JSON.stringify(parsed.data.arguments, null, 2).slice(0, 800),
+          }),
+        );
+        if (!confirmed) {
+          return {
+            ok: false,
+            code: 'OWNER_DIALOG_CANCELLED',
+            message: 'Owner đã từ chối chạy tool MCP.',
+          } satisfies IpcErrorResponse;
+        }
+        return await callCoreWorker('extensions-call-mcp-tool', {
+          payload: { ...parsed.data, ownerApproved: true },
+        });
+      }
+      return first;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, code: msg.split(':')[0] || 'CALL_MCP_TOOL_ERROR', message: msg } satisfies IpcErrorResponse;
+    }
+  });
 
   handleValidatedWorkerIpc(
     IPC_CHANNELS.EVIDENCE_LIST,

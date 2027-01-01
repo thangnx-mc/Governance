@@ -309,3 +309,89 @@ export function buildProviderBaseUrlChangeDialogOptions(input: {
     approveLabel: 'Đổi máy chủ',
   });
 }
+
+export function buildInstallSkillDialogOptions(input: {
+  readonly name: string;
+  readonly sourcePath: string;
+  readonly hasScripts: boolean;
+  readonly scriptFiles: readonly string[];
+}): NativeApprovalDialogOptions {
+  const scriptWarn = input.hasScripts
+    ? `\n\nCẢNH BÁO: Thư mục này có chứa ${input.scriptFiles.length} script (${input.scriptFiles.slice(0, 5).join(', ')}). ` +
+      'Ứng dụng KHÔNG BAO GIỜ tự động chạy các script này.'
+    : '';
+  return buildApprovalDialogOptions({
+    title: `[Mở rộng] Cài đặt Skill "${input.name}"`,
+    message: `Cài đặt Skill "${input.name}" từ thư mục cục bộ?`,
+    detail:
+      `Nguồn: Thư mục cục bộ\n` +
+      `Đường dẫn: ${input.sourcePath}\n` +
+      `Chỉ nạp hướng dẫn SKILL.md và tài liệu tham chiếu tĩnh.${scriptWarn}`,
+    approveLabel: 'Cài đặt Skill',
+  });
+}
+
+export function buildAddMcpServerDialogOptions(input: {
+  readonly name: string;
+  readonly transport: 'HTTP' | 'STDIO';
+  readonly targetLabel: string;
+}): NativeApprovalDialogOptions {
+  const securityWarning =
+    input.transport === 'STDIO'
+      ? '\n\nCẢNH BÁO BẢO MẬT NGHIÊM TRỌNG:\n' +
+        '- MCP stdio KHÔNG bị sandbox trên Windows.\n' +
+        '- Tiến trình chạy dưới cùng tài khoản Windows của bạn nên CÓ THỂ tự giải mã các tệp secret DPAPI của Governance trên đĩa và đọc/ghi tệp của bạn.\n' +
+        '- Mọi tool của server này luôn mặc định "Hỏi" ở mọi chế độ (kể cả AUTO và TURBO).'
+      : '\n\nLưu ý: Mọi tool của MCP server ngoài luôn mặc định "Hỏi" ở mọi chế độ (kể cả AUTO và TURBO).';
+  return buildApprovalDialogOptions({
+    title: `[Mở rộng] Thêm MCP Server (${input.transport}) — ${input.name}`,
+    message: `Xác nhận thêm MCP Server "${input.name}" (${input.transport})?`,
+    detail:
+      `Tên: ${input.name}\n` +
+      `Giao thức: ${input.transport}\n` +
+      `Đích: ${input.targetLabel}` +
+      securityWarning,
+    approveLabel: 'Thêm MCP Server',
+  });
+}
+
+export function buildExternalMcpToolAllowDialogOptions(input: {
+  readonly projectId: string;
+  readonly serverName: string;
+  readonly toolName: string;
+  readonly untrustedDescription: string;
+  readonly definitionHash: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Mở rộng] Cho phép tool MCP "${input.toolName}" cho dự án`,
+    message: `Cho phép tool "${input.toolName}" (${input.serverName}) chạy không hỏi trong dự án ${input.projectId}?`,
+    detail:
+      `Dự án: ${input.projectId}\n` +
+      `MCP Server: ${input.serverName}\n` +
+      `Tool: ${input.toolName}\n` +
+      `Hash định nghĩa: ${input.definitionHash}\n` +
+      `Mô tả (dữ liệu không tin cậy): ${input.untrustedDescription || '(không có)'}\n\n` +
+      'Quyền này chỉ áp dụng cho dự án trên và gắn với hash định nghĩa hiện tại. Nếu tool đổi tên, mô tả hoặc schema, quyền sẽ tự động quay về "Hỏi".',
+    approveLabel: 'Cho phép tool này',
+  });
+}
+
+export function buildExternalMcpToolCallDialogOptions(input: {
+  readonly projectId: string;
+  readonly serverName: string;
+  readonly toolName: string;
+  readonly untrustedDescription: string;
+  readonly argsPreview: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Mở rộng] Chạy tool MCP "${input.toolName}"`,
+    message: `Cho phép chạy tool "${input.toolName}" trên MCP Server "${input.serverName}"?`,
+    detail:
+      `Dự án: ${input.projectId}\n` +
+      `MCP Server: ${input.serverName}\n` +
+      `Tool: ${input.toolName}\n` +
+      `Mô tả (dữ liệu không tin cậy): ${input.untrustedDescription || '(không có)'}\n\n` +
+      `Tham số:\n${input.argsPreview}`,
+    approveLabel: 'Chạy tool MCP',
+  });
+}
