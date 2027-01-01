@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Hoàn tất `V1.1` (`T70`–`T74`) — Chờ Tech Lead & Owner nghiệm thu (chi tiết tại `reports/V1.1.md`, ảnh chụp tại `C:\PROJECT\ui-review\`)
+**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Hoàn tất `V1.1` (`T70`–`T75`, tag `v1.1.0-rc1`) — Chờ Tech Lead & Owner nghiệm thu (chi tiết tại `reports/V1.1.md`)
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -56,4 +56,5 @@
 | T71 | DONE | `HEAD` | Liên kết tệp tương đối an toàn từ output markdown mở thẳng `Tệp & Diff` trong bảng phải (`parseProjectFileRef`, giữ nguyên confinement/redaction). |
 | T72 | DONE | `HEAD` | Hỗ trợ chạy nhiều Executor song song từ UI (`goals[]` qua `Orchestrator.runDelegatedPlan` trên các worktree tách biệt, duyệt merge từng nhánh). |
 | T73 | DONE | `HEAD` | Nối `McpClientProviderAdapter` vào app (`ChatRuntime`, `SettingsScreen` cấu hình Endpoint URL + tool + kiểm tra kết nối, chặn chọn làm `EXECUTOR`). |
-| T74 | DONE | `HEAD` | Đo độ trễ streaming token E2E trên Electron (`min=3ms`, `median=5ms`, `p95=9ms`, `max=9ms` < 100 ms); `130/130` test đạt (`reports/V1.1.md`). **ĐÃ DỪNG.** |
+| T74 | DONE | `880c6c6` | Đo độ trễ streaming token E2E trên Electron (`min=3ms`, `median=5ms`, `p95=9ms`, `max=9ms` < 100 ms); `130/130` test đạt (`reports/V1.1.md`). |
+| T75 | DONE | `HEAD` | Siết bảo mật base URL provider (hộp thoại native mặc định `Từ chối` khi đổi host, bắt buộc `https:` hoặc `http:` loopback, chặn redirect sang host khác kèm key, gắn API key theo host và xoá key cũ khi đổi host), chỉnh UI nhỏ (thụt lề phiên chat dưới project, nút tắt MCP/Tunnel dùng kiểu trung tính), build lại `Governance-Setup.exe` và gắn tag `v1.1.0-rc1`. **ĐÃ DỪNG.** |

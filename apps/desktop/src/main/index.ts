@@ -15,6 +15,7 @@ import {
   buildOpenExternalUrlDialogOptions,
   buildProjectMcpApprovalDialogOptions,
   buildProjectPolicyLoosenDialogOptions,
+  buildProviderBaseUrlChangeDialogOptions,
   buildRevokeClientDialogOptions,
   buildSessionPermissionLoosenDialogOptions,
   buildSessionPermissionResetDialogOptions,
@@ -23,6 +24,11 @@ import {
   type NativeApprovalDialogOptions,
 } from '../shared/approval-dialogs.ts';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
+import {
+  DEFAULT_BASE_URLS_BY_PROVIDER,
+  extractBaseUrlHost,
+  validateProviderBaseUrl,
+} from '../shared/provider-validation.ts';
 import {
   ArchiveSessionRequestSchema,
   ConnectionRevokeClientRequestSchema,
@@ -459,8 +465,52 @@ function registerIpcHandlers(): void {
       } satisfies IpcErrorResponse;
     }
     try {
-      if (parsed.data.globalDefaultPermissionMode) {
-        const current = await callCoreWorker<SettingsSnapshot>('get-settings');
+      const current =
+        parsed.data.globalDefaultPermissionMode || parsed.data.providerConfigs
+          ? await callCoreWorker<SettingsSnapshot>('get-settings')
+          : null;
+
+      if (parsed.data.providerConfigs && current) {
+        for (const pid of ['openai-compatible', 'anthropic', 'mcp-client'] as const) {
+          const nextUrlRaw = parsed.data.providerConfigs[pid]?.baseUrl;
+          if (nextUrlRaw === undefined) continue;
+          const nextUrl = nextUrlRaw.trim();
+          if (!nextUrl) continue;
+          const urlCheck = validateProviderBaseUrl(nextUrl);
+          if (!urlCheck.ok) {
+            return {
+              ok: false,
+              code: urlCheck.code,
+              message: urlCheck.message,
+            } satisfies IpcErrorResponse;
+          }
+          const prevUrl =
+            current.providerConfigs[pid]?.baseUrl?.trim() ||
+            DEFAULT_BASE_URLS_BY_PROVIDER[pid] ||
+            '';
+          const prevHost = extractBaseUrlHost(prevUrl);
+          const nextHost = urlCheck.host;
+          if (nextHost && nextHost !== prevHost) {
+            const confirmed = await confirmNativeDialog(
+              buildProviderBaseUrlChangeDialogOptions({
+                providerId: pid,
+                previousBaseUrl: prevUrl,
+                nextBaseUrl: nextUrl,
+                nextHost,
+              }),
+            );
+            if (!confirmed) {
+              return {
+                ok: false,
+                code: 'OWNER_DIALOG_CANCELLED',
+                message: 'Owner cancelled provider host change dialog',
+              } satisfies IpcErrorResponse;
+            }
+          }
+        }
+      }
+
+      if (parsed.data.globalDefaultPermissionMode && current) {
         if (
           MODE_RANK[parsed.data.globalDefaultPermissionMode] >
           MODE_RANK[current.globalDefaultPermissionMode]
@@ -490,6 +540,13 @@ function registerIpcHandlers(): void {
           ok: false,
           code: 'INVALID_PROVIDER_MODEL_PAIR',
           message: msg.replace(/^INVALID_PROVIDER_MODEL_PAIR:\s*/, ''),
+        } satisfies IpcErrorResponse;
+      }
+      if (msg.startsWith('INVALID_PROVIDER_BASE_URL:')) {
+        return {
+          ok: false,
+          code: 'INVALID_PROVIDER_BASE_URL',
+          message: msg.replace(/^INVALID_PROVIDER_BASE_URL:\s*/, ''),
         } satisfies IpcErrorResponse;
       }
       return {

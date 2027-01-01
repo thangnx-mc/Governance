@@ -5,7 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { writeSecretDpapiFile } from '@governance/core';
 import { assertDataDirOutsideProjectsRoot } from '../shared/data-dir-guard.ts';
 import {
+  DEFAULT_BASE_URLS_BY_PROVIDER,
   DEFAULT_MODELS_BY_PROVIDER,
+  extractBaseUrlHost,
+  validateProviderBaseUrl,
   validateProviderModelPair,
   validateRoleBindings,
 } from '../shared/provider-validation.ts';
@@ -23,7 +26,7 @@ import type {
   WorkspaceTreeResponse,
 } from '../shared/ipc-schema.ts';
 
-export const DESKTOP_SCHEMA_VERSION = 4;
+export const DESKTOP_SCHEMA_VERSION = 5;
 
 function normalizeCompare(p: string): string {
   const resolved = path.resolve(p);
@@ -216,6 +219,25 @@ export class DesktopStore {
         throw err;
       }
     }
+
+    if (currentVersion < 5) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        const cols = this.db.prepare('PRAGMA table_info(provider_secrets_meta)').all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === 'bound_host')) {
+          this.db.exec('ALTER TABLE provider_secrets_meta ADD COLUMN bound_host TEXT;');
+        }
+        this.db.exec('PRAGMA user_version = 5;');
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
   }
 
   getProjectsRootDir(): string | null {
@@ -373,12 +395,34 @@ export class DesktopStore {
     this.#setConfigValue('connection_custom_public_base_url', cfg.customPublicBaseUrl ?? '');
   }
 
+  #getEffectiveProviderHost(
+    providerId: string,
+    providerConfigs?: Record<string, { baseUrl?: string; model?: string }>,
+  ): string {
+    const raw =
+      providerConfigs?.[providerId]?.baseUrl?.trim() ||
+      DEFAULT_BASE_URLS_BY_PROVIDER[providerId] ||
+      '';
+    return extractBaseUrlHost(raw);
+  }
+
   getProviderSecretPath(providerId: string): string {
     return path.join(this.dataDir, 'secrets', `${providerId}.dpapi.json`);
   }
 
   hasProviderSecret(providerId: string): boolean {
-    return fs.existsSync(this.getProviderSecretPath(providerId));
+    if (!fs.existsSync(this.getProviderSecretPath(providerId))) {
+      return false;
+    }
+    const row = this.db
+      .prepare('SELECT bound_host FROM provider_secrets_meta WHERE provider_id = ?')
+      .get(providerId) as { bound_host: string | null } | undefined;
+    const boundHost = (row?.bound_host ?? '').trim().toLowerCase();
+    if (!boundHost) {
+      return true;
+    }
+    const currentHost = this.#getEffectiveProviderHost(providerId, this.getSettings().providerConfigs);
+    return currentHost.length > 0 && boundHost === currentHost;
   }
 
   getSettings(): SettingsSnapshot {
@@ -438,7 +482,13 @@ export class DesktopStore {
     );
     const providerSecrets = knownProviders.map((providerId) => {
       const secretPath = this.getProviderSecretPath(providerId);
-      const configured = Boolean(configuredMap.get(providerId)) && fs.existsSync(secretPath);
+      const currentHost = this.#getEffectiveProviderHost(providerId, providerConfigs);
+      const row = this.db
+        .prepare('SELECT bound_host FROM provider_secrets_meta WHERE provider_id = ?')
+        .get(providerId) as { bound_host: string | null } | undefined;
+      const boundHost = (row?.bound_host ?? '').trim().toLowerCase();
+      const hostMatches = !boundHost || (currentHost.length > 0 && boundHost === currentHost);
+      const configured = Boolean(configuredMap.get(providerId)) && fs.existsSync(secretPath) && hostMatches;
       return {
         providerId,
         configured,
@@ -475,19 +525,31 @@ export class DesktopStore {
     }
 
     const mergedConfigs: Record<string, { baseUrl?: string; model?: string }> = { ...current.providerConfigs };
+    const hostChangedProviders: string[] = [];
     if (input.providerConfigs) {
       for (const [k, v] of Object.entries(input.providerConfigs)) {
+        if (v.baseUrl !== undefined && v.baseUrl.trim() !== '') {
+          const urlCheck = validateProviderBaseUrl(v.baseUrl);
+          if (!urlCheck.ok) {
+            throw new Error(`${urlCheck.code}: ${urlCheck.message}`);
+          }
+        }
         if (v.model !== undefined) {
           const pairCheck = validateProviderModelPair(k, v.model);
           if (!pairCheck.ok) {
             throw new Error(`${pairCheck.code}: ${pairCheck.message}`);
           }
         }
+        const prevHost = this.#getEffectiveProviderHost(k, current.providerConfigs);
         mergedConfigs[k] = {
           ...(mergedConfigs[k] ?? {}),
           ...(v.baseUrl !== undefined ? { baseUrl: v.baseUrl } : {}),
           ...(v.model !== undefined ? { model: v.model } : {}),
         };
+        const nextHost = this.#getEffectiveProviderHost(k, mergedConfigs);
+        if (v.baseUrl !== undefined && nextHost !== prevHost) {
+          hostChangedProviders.push(k);
+        }
       }
     }
 
@@ -509,6 +571,10 @@ export class DesktopStore {
     }
     if (input.providerConfigs) {
       this.#setConfigValue('provider_configs_json', JSON.stringify(mergedConfigs));
+      for (const pid of hostChangedProviders) {
+        fs.rmSync(this.getProviderSecretPath(pid), { force: true });
+        this.db.prepare('DELETE FROM provider_secrets_meta WHERE provider_id = ?').run(pid);
+      }
     }
 
     if (input.activeModelId !== undefined) {
@@ -527,14 +593,15 @@ export class DesktopStore {
   saveProviderSecret(providerId: string, apiKey: string): SaveProviderSecretResponse {
     const secretPath = path.join(this.dataDir, 'secrets', `${providerId}.dpapi.json`);
     writeSecretDpapiFile(secretPath, apiKey);
+    const boundHost = this.#getEffectiveProviderHost(providerId, this.getSettings().providerConfigs);
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO provider_secrets_meta (provider_id, configured, updated_at_utc)
-         VALUES (?, 1, ?)
-         ON CONFLICT(provider_id) DO UPDATE SET configured = 1, updated_at_utc = excluded.updated_at_utc`,
+        `INSERT INTO provider_secrets_meta (provider_id, configured, bound_host, updated_at_utc)
+         VALUES (?, 1, ?, ?)
+         ON CONFLICT(provider_id) DO UPDATE SET configured = 1, bound_host = excluded.bound_host, updated_at_utc = excluded.updated_at_utc`,
       )
-      .run(providerId, now);
+      .run(providerId, boundHost || null, now);
     return {
       ok: true,
       providerId,

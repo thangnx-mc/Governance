@@ -71,6 +71,87 @@ export function isLoopbackBaseUrl(baseUrl: string): boolean {
   }
 }
 
+export type ProviderBaseUrlValidationResult =
+  | { readonly ok: true; readonly normalizedUrl: string; readonly host: string; readonly isLoopback: boolean }
+  | { readonly ok: false; readonly code: 'INVALID_PROVIDER_BASE_URL'; readonly message: string };
+
+export function validateProviderBaseUrl(baseUrl: string): ProviderBaseUrlValidationResult {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      code: 'INVALID_PROVIDER_BASE_URL',
+      message: 'Địa chỉ máy chủ (base URL) không được để trống.',
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      code: 'INVALID_PROVIDER_BASE_URL',
+      message: `Địa chỉ máy chủ không hợp lệ: ${trimmed}`,
+    };
+  }
+  const loopback = isLoopbackBaseUrl(trimmed);
+  if (parsed.protocol === 'https:') {
+    return {
+      ok: true,
+      normalizedUrl: trimmed.replace(/\/+$/, ''),
+      host: parsed.host.toLowerCase(),
+      isLoopback: loopback,
+    };
+  }
+  if (parsed.protocol === 'http:' && loopback) {
+    return {
+      ok: true,
+      normalizedUrl: trimmed.replace(/\/+$/, ''),
+      host: parsed.host.toLowerCase(),
+      isLoopback: true,
+    };
+  }
+  return {
+    ok: false,
+    code: 'INVALID_PROVIDER_BASE_URL',
+    message: 'Bắt buộc dùng HTTPS cho máy chủ ngoài; chỉ cho phép HTTP với địa chỉ loopback (127.0.0.1, localhost, [::1]).',
+  };
+}
+
+export async function safeProviderFetch(url: string | URL, init?: RequestInit): Promise<Response> {
+  const initialStr = typeof url === 'string' ? url : url.toString();
+  const check = validateProviderBaseUrl(initialStr);
+  if (!check.ok) {
+    throw new ProviderError(check.code, check.message);
+  }
+  const initialUrl = new URL(initialStr);
+  const resp = await fetch(initialUrl, { ...init, redirect: 'manual' });
+  if (resp.status >= 300 && resp.status < 400) {
+    const location = resp.headers.get('location');
+    if (!location) {
+      throw new ProviderError('CROSS_HOST_REDIRECT_BLOCKED', 'Redirect missing Location header');
+    }
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(location, initialUrl);
+    } catch {
+      throw new ProviderError('CROSS_HOST_REDIRECT_BLOCKED', 'Redirect target URL is invalid');
+    }
+    const nextCheck = validateProviderBaseUrl(nextUrl.toString());
+    if (!nextCheck.ok) {
+      throw new ProviderError('CROSS_HOST_REDIRECT_BLOCKED', nextCheck.message);
+    }
+    if (nextUrl.host.toLowerCase() !== initialUrl.host.toLowerCase()) {
+      throw new ProviderError(
+        'CROSS_HOST_REDIRECT_BLOCKED',
+        `Blocked redirect from ${initialUrl.host} to different host ${nextUrl.host}`,
+      );
+    }
+    return await fetch(nextUrl, { ...init, redirect: 'manual' });
+  }
+  return resp;
+}
+
 export interface OpenAiCompatibleAdapterOptions {
   readonly adapterId: string;
   readonly displayName: string;
@@ -133,6 +214,10 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
   }
 
   #resolveAuthHeader(): { apiKey: string; headers: Record<string, string> } {
+    const urlCheck = validateProviderBaseUrl(this.baseUrl);
+    if (!urlCheck.ok) {
+      throw new ProviderError(urlCheck.code, urlCheck.message);
+    }
     if (this.apiKeySecretPath) {
       const apiKey = loadDpapiApiKey(this.apiKeySecretPath);
       return { apiKey, headers: { Authorization: `Bearer ${apiKey}` } };
@@ -154,7 +239,7 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
       return 'MISCONFIGURED';
     }
     try {
-      const resp = await fetch(`${this.baseUrl}${this.healthPath}`, {
+      const resp = await safeProviderFetch(`${this.baseUrl}${this.healthPath}`, {
         method: 'GET',
         headers: auth.headers,
         signal,
@@ -213,7 +298,7 @@ export class OpenAiCompatibleAdapter implements IProviderAdapter {
       ...(policyContext.maxOutputTokens !== undefined ? { max_tokens: policyContext.maxOutputTokens } : {}),
     };
 
-    const response = await fetch(`${this.baseUrl}${this.chatPath}`, {
+    const response = await safeProviderFetch(`${this.baseUrl}${this.chatPath}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -386,7 +471,7 @@ export interface AnthropicApiAdapterOptions {
   readonly displayName: string;
   readonly baseUrl: string;
   readonly defaultModel: string;
-  readonly apiKeySecretPath: string;
+  readonly apiKeySecretPath?: string;
   readonly version?: string;
   readonly anthropicVersion?: string;
   readonly logger?: (line: string) => void;
@@ -399,7 +484,7 @@ export class AnthropicApiAdapter implements IProviderAdapter {
   private readonly manifest: ProviderCapabilityManifest;
   private readonly baseUrl: string;
   private readonly defaultModel: string;
-  private readonly apiKeySecretPath: string;
+  private readonly apiKeySecretPath?: string;
   private readonly anthropicVersion: string;
   private readonly logger?: (line: string) => void;
   private readonly redactor = new SecretRedactor();
@@ -436,6 +521,13 @@ export class AnthropicApiAdapter implements IProviderAdapter {
   }
 
   async checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus> {
+    const urlCheck = validateProviderBaseUrl(this.baseUrl);
+    if (!urlCheck.ok) {
+      return 'MISCONFIGURED';
+    }
+    if (!this.apiKeySecretPath) {
+      return 'MISCONFIGURED';
+    }
     let apiKey: string;
     try {
       apiKey = loadDpapiApiKey(this.apiKeySecretPath);
@@ -443,7 +535,7 @@ export class AnthropicApiAdapter implements IProviderAdapter {
       return 'MISCONFIGURED';
     }
     try {
-      const resp = await fetch(`${this.baseUrl}/v1/models`, {
+      const resp = await safeProviderFetch(`${this.baseUrl}/v1/models`, {
         method: 'GET',
         headers: {
           'x-api-key': apiKey,
@@ -463,8 +555,27 @@ export class AnthropicApiAdapter implements IProviderAdapter {
     policyContext: ProviderPolicyContext,
     signal?: AbortSignal,
   ): AsyncIterable<ProviderEvent> {
+    const urlCheck = validateProviderBaseUrl(this.baseUrl);
+    if (!urlCheck.ok) {
+      yield {
+        type: 'ERROR',
+        code: 'MISCONFIGURED',
+        message: urlCheck.message,
+        retryable: false,
+        timestampUtc: new Date().toISOString(),
+      };
+      yield {
+        type: 'TURN_COMPLETE',
+        finishReason: 'ERROR',
+        timestampUtc: new Date().toISOString(),
+      };
+      return;
+    }
     let apiKey: string;
     try {
+      if (!this.apiKeySecretPath) {
+        throw new ProviderError('INVALID_MANIFEST', 'Anthropic API key is not configured for current host');
+      }
       apiKey = loadDpapiApiKey(this.apiKeySecretPath);
     } catch (err) {
       const msg = this.redactor.redactString(err instanceof Error ? err.message : String(err));
@@ -497,7 +608,7 @@ export class AnthropicApiAdapter implements IProviderAdapter {
       ...(sessionContext.systemPrompt ? { system: sessionContext.systemPrompt } : {}),
     };
 
-    const response = await fetch(`${this.baseUrl}/v1/messages`, {
+    const response = await safeProviderFetch(`${this.baseUrl}/v1/messages`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

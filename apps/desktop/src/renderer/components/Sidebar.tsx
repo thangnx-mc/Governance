@@ -151,7 +151,7 @@ export function Sidebar({
                   <div
                     key={sess.sessionId}
                     className="session-row"
-                    style={{ paddingLeft: sess.parentSessionId ? '12px' : '0px' }}
+                    style={{ paddingLeft: sess.parentSessionId ? '26px' : '14px' }}
                   >
                     <button
                       type="button"

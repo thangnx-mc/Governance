@@ -109,7 +109,9 @@ export type ProviderErrorCode =
   | 'INVALID_MANIFEST'
   | 'INVALID_PROVIDER_OUTPUT'
   | 'PROVIDER_CANCELLED'
-  | 'PROVIDER_OUTPUT_LIMIT_EXCEEDED';
+  | 'PROVIDER_OUTPUT_LIMIT_EXCEEDED'
+  | 'INVALID_PROVIDER_BASE_URL'
+  | 'CROSS_HOST_REDIRECT_BLOCKED';
 
 export class ProviderError extends Error {
   readonly code: ProviderErrorCode;

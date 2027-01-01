@@ -17,6 +17,7 @@ import type {
   TerminalSessionSummary,
 } from '../shared/ipc-schema.ts';
 import {
+  validateProviderBaseUrl,
   validateProviderModelPair,
   validateRoleBindings,
 } from '../shared/provider-validation.ts';
@@ -692,6 +693,16 @@ export function App() {
       return;
     }
 
+    for (const rawUrl of [openaiBaseUrlInput, anthropicBaseUrlInput, mcpBaseUrlInput]) {
+      if (rawUrl.trim()) {
+        const urlCheck = validateProviderBaseUrl(rawUrl.trim());
+        if (!urlCheck.ok) {
+          setProviderConfigError(urlCheck.message);
+          return;
+        }
+      }
+    }
+
     const res = await window.governance.updateGlobalSettings({
       roleBindings: {
         ORCHESTRATOR: settings.roleBindings.ORCHESTRATOR,
@@ -717,7 +728,9 @@ export function App() {
       setProviderConfigMsg('Đã lưu cấu hình provider và model.');
     } else {
       setProviderConfigError(`${res.code}: ${res.message}`);
-      setError(`${res.code}: ${res.message}`);
+      if (res.code !== 'OWNER_DIALOG_CANCELLED') {
+        setError(`${res.code}: ${res.message}`);
+      }
     }
   }
 

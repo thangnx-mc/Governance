@@ -2,6 +2,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { SecretRedactor } from '@governance/core';
+import { safeProviderFetch, validateProviderBaseUrl } from './api-adapters.ts';
 import {
   ProviderError,
   type IProviderAdapter,
@@ -103,12 +104,24 @@ export class McpClientProviderAdapter implements IProviderAdapter {
     if (this.createTransport) {
       return this.createTransport();
     }
-    return new StreamableHTTPClientTransport(new URL(this.endpointUrl));
+    const check = validateProviderBaseUrl(this.endpointUrl);
+    if (!check.ok) {
+      throw new ProviderError(check.code, check.message);
+    }
+    return new StreamableHTTPClientTransport(new URL(this.endpointUrl), {
+      fetch: safeProviderFetch as unknown as typeof fetch,
+    });
   }
 
   async checkHealth(signal?: AbortSignal): Promise<ProviderHealthStatus> {
     if (signal?.aborted) {
       return 'UNAVAILABLE';
+    }
+    if (!this.createTransport) {
+      const check = validateProviderBaseUrl(this.endpointUrl);
+      if (!check.ok) {
+        return 'UNAVAILABLE';
+      }
     }
     const client = new Client({ name: 'governance-mcp-adapter', version: this.manifest.version });
     const transport = this.buildTransport();
@@ -138,6 +151,24 @@ export class McpClientProviderAdapter implements IProviderAdapter {
       return;
     }
 
+    if (!this.createTransport) {
+      const check = validateProviderBaseUrl(this.endpointUrl);
+      if (!check.ok) {
+        yield {
+          type: 'ERROR',
+          code: 'MISCONFIGURED',
+          message: check.message,
+          retryable: false,
+          timestampUtc: new Date().toISOString(),
+        };
+        yield {
+          type: 'TURN_COMPLETE',
+          finishReason: 'ERROR',
+          timestampUtc: new Date().toISOString(),
+        };
+        return;
+      }
+    }
     const client = new Client({ name: 'governance-mcp-adapter', version: this.manifest.version });
     const transport = this.buildTransport();
     const timeoutMs = policyContext.timeoutMs ?? this.timeoutMs;

@@ -132,7 +132,7 @@ export function ConnectionsScreen({
               type="button"
               data-testid="toggle-mcp-btn"
               disabled={connectionBusy}
-              className={connectionStatus?.mcpRunning ? 'kill-btn active' : 'btn-primary'}
+              className={connectionStatus?.mcpRunning ? 'btn-secondary' : 'btn-primary'}
               onClick={async () => {
                 setConnectionBusy(true);
                 try {
@@ -254,7 +254,7 @@ export function ConnectionsScreen({
                 type="button"
                 data-testid="toggle-tunnel-btn"
                 disabled={connectionBusy || !connectionStatus?.mcpRunning}
-                className={connectionStatus?.tunnelRunning ? 'kill-btn active' : 'btn-primary'}
+                className={connectionStatus?.tunnelRunning ? 'btn-secondary' : 'btn-primary'}
                 onClick={async () => {
                   setConnectionBusy(true);
                   try {

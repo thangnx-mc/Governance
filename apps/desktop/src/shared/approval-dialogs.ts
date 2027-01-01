@@ -266,3 +266,23 @@ export function buildOpenExternalUrlDialogOptions(input: {
     approveLabel: 'Mở liên kết ngoài',
   });
 }
+
+export function buildProviderBaseUrlChangeDialogOptions(input: {
+  readonly providerId: string;
+  readonly previousBaseUrl: string;
+  readonly nextBaseUrl: string;
+  readonly nextHost: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Đổi máy chủ Provider (${input.providerId})`,
+    message: `Xác nhận đổi máy chủ của ${input.providerId} sang ${input.nextHost}?`,
+    detail:
+      `Nguồn: Trong ứng dụng (Cài đặt Provider)\n` +
+      `Provider: ${input.providerId}\n` +
+      `Máy chủ cũ: ${input.previousBaseUrl || '(chưa cấu hình)'}\n` +
+      `Máy chủ mới: ${input.nextBaseUrl} (host: ${input.nextHost})\n\n` +
+      `Cảnh báo: API key (nếu có) và nội dung chat sẽ được gửi tới: ${input.nextBaseUrl}.\n` +
+      'Key đã lưu cho máy chủ cũ sẽ bị vô hiệu hoá và bạn cần nhập lại key nếu máy chủ mới yêu cầu.',
+    approveLabel: 'Đổi máy chủ',
+  });
+}

@@ -137,7 +137,9 @@ export class ChatRuntime {
         displayName: 'Anthropic API',
         baseUrl: anthropicCfg.baseUrl?.trim() || 'https://api.anthropic.com',
         defaultModel: anthropicCfg.model?.trim() || '',
-        apiKeySecretPath: this.#store.getProviderSecretPath('anthropic'),
+        apiKeySecretPath: this.#store.hasProviderSecret('anthropic')
+          ? this.#store.getProviderSecretPath('anthropic')
+          : undefined,
       }),
     );
 
