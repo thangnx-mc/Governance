@@ -55,6 +55,7 @@ export const IPC_CHANNELS = {
   CONNECTION_REVOKE_CLIENT: 'gov:connection-revoke-client',
   PROVIDER_CHECK_HEALTH: 'gov:provider-check-health',
   EVIDENCE_LIST: 'gov:evidence-list',
+  OPEN_EXTERNAL_URL: 'gov:open-external-url',
 } as const;
 
 export const EventBusSourceRoleSchema = z.enum([
@@ -687,6 +688,13 @@ export type OrchestratorStopRequest = z.infer<typeof OrchestratorStopRequestSche
 export type WorktreeApproveMergeRequest = z.infer<typeof WorktreeApproveMergeRequestSchema>;
 export type AppStateResponse = z.infer<typeof AppStateResponseSchema>;
 export type ConnectionSetPublicUrlRequest = z.infer<typeof ConnectionSetPublicUrlRequestSchema>;
+
+export const OpenExternalUrlRequestSchema = z
+  .object({
+    url: z.string().min(1).max(2048),
+  })
+  .strict();
+export type OpenExternalUrlRequest = z.infer<typeof OpenExternalUrlRequestSchema>;
 
 export interface IpcErrorResponse {
   readonly ok: false;

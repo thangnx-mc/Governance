@@ -253,3 +253,16 @@ export function buildRevokeClientDialogOptions(input: {
     approveLabel: 'Thu hồi client',
   });
 }
+
+export function buildOpenExternalUrlDialogOptions(input: {
+  readonly url: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: '[Liên kết ngoài] Xác nhận mở trình duyệt',
+    message: 'Bạn có muốn mở liên kết ngoài này trong trình duyệt mặc định?',
+    detail:
+      `URL: ${input.url}\n\n` +
+      'Hãy kiểm tra kỹ tên miền trước khi đồng ý. Ứng dụng không tự động mở liên kết ngoài nếu bạn chưa xác nhận.',
+    approveLabel: 'Mở liên kết ngoài',
+  });
+}

@@ -24,6 +24,7 @@ import type {
   GetSessionMessagesRequest,
   IpcErrorResponse,
   ListProjectFilesRequest,
+  OpenExternalUrlRequest,
   OrchestratorPushEvent,
   OrchestratorRunSummary,
   OrchestratorRunTaskRequest,
@@ -182,6 +183,9 @@ export interface GovernanceBridge {
   evidenceList(
     req: EvidenceListRequest,
   ): Promise<{ ok: true; evidence: readonly EvidenceSummaryItem[] } | IpcErrorResponse>;
+  openExternalUrl(
+    req: OpenExternalUrlRequest,
+  ): Promise<{ ok: true; opened: boolean } | IpcErrorResponse>;
 }
 
 declare global {

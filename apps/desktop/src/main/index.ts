@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell, utilityProcess, type UtilityProcess } from 'electron';
 import type { z } from 'zod';
 import {
   buildBrokerApprovalDialogOptions,
@@ -12,6 +12,7 @@ import {
   buildGatewayActionDialogOptions,
   buildGlobalPermissionLoosenDialogOptions,
   buildKillSwitchResetDialogOptions,
+  buildOpenExternalUrlDialogOptions,
   buildProjectMcpApprovalDialogOptions,
   buildProjectPolicyLoosenDialogOptions,
   buildRevokeClientDialogOptions,
@@ -40,6 +41,7 @@ import {
   GetSessionMessagesRequestSchema,
   IPC_CHANNELS,
   ListProjectFilesRequestSchema,
+  OpenExternalUrlRequestSchema,
   OrchestratorRunTaskRequestSchema,
   OrchestratorStopRequestSchema,
   PingCoreRequestSchema,
@@ -1429,14 +1431,56 @@ function registerIpcHandlers(): void {
     EvidenceListRequestSchema,
     'evidence-list',
   );
+
+  ipcMain.handle(IPC_CHANNELS.OPEN_EXTERNAL_URL, async (_event, rawReq: unknown) => {
+    const parsed = OpenExternalUrlRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_REQUEST',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(parsed.data.url);
+    } catch {
+      return {
+        ok: false,
+        code: 'UNSAFE_EXTERNAL_URL',
+        message: 'Liên kết không hợp lệ.',
+      } satisfies IpcErrorResponse;
+    }
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      return {
+        ok: false,
+        code: 'UNSAFE_EXTERNAL_URL',
+        message: 'Chỉ cho phép liên kết http/https.',
+      } satisfies IpcErrorResponse;
+    }
+    const confirmed = await confirmNativeDialog(
+      buildOpenExternalUrlDialogOptions({ url: parsedUrl.toString() }),
+    );
+    if (!confirmed) {
+      return {
+        ok: false,
+        code: 'OWNER_DIALOG_CANCELLED',
+        message: 'Đã huỷ mở liên kết ngoài.',
+      } satisfies IpcErrorResponse;
+    }
+    await shell.openExternal(parsedUrl.toString());
+    return { ok: true, opened: true };
+  });
 }
 
 function createMainWindow(): BrowserWindow {
   const preloadPath = path.join(APP_ROOT, 'preload', 'preload.cjs');
   const rendererHtml = path.join(APP_ROOT, 'dist', 'renderer', 'index.html');
   const win = new BrowserWindow({
-    width: 1120,
-    height: 740,
+    width: 1280,
+    height: 800,
+    minWidth: 960,
+    minHeight: 640,
     show: process.env.GOVERNANCE_HEADLESS !== '1',
     webPreferences: {
       preload: preloadPath,
@@ -1445,6 +1489,12 @@ function createMainWindow(): BrowserWindow {
       nodeIntegration: false,
       webSecurity: true,
     },
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith('file://')) {
+      event.preventDefault();
+    }
   });
   void win.loadFile(rendererHtml);
   mainWindow = win;
