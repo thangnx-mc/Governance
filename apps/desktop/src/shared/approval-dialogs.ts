@@ -1,5 +1,28 @@
 export const DENY_BUTTON_LABEL = 'Từ chối' as const;
 
+export function summarizeDiffForNativeDialog(
+  diffText: string,
+  filePaths: readonly string[],
+  maxChars = 1400,
+): string {
+  const trimmed = diffText.trim();
+  if (!trimmed) return '(không có diff)';
+  if (trimmed.length <= maxChars) return trimmed;
+  const lines = trimmed.split(/\r?\n/);
+  let added = 0;
+  let removed = 0;
+  for (const line of lines) {
+    if (line.startsWith('+') && !line.startsWith('+++')) added += 1;
+    else if (line.startsWith('-') && !line.startsWith('---')) removed += 1;
+  }
+  const filesLine = filePaths.length > 0 ? filePaths.join(', ') : '(không rõ danh sách file)';
+  const head = trimmed.slice(0, maxChars);
+  return (
+    `[Tóm tắt diff dài: ${lines.length} dòng, +${added}/-${removed}, ${trimmed.length} ký tự | File: ${filesLine}]\n` +
+    `${head}\n... (Diff dài — xem đầy đủ trong ứng dụng Governance)`
+  );
+}
+
 export interface NativeApprovalDialogOptions {
   readonly type: 'warning';
   readonly buttons: readonly [string, typeof DENY_BUTTON_LABEL];
@@ -68,7 +91,7 @@ export function buildBrokerApprovalDialogOptions(input: {
       `Nguồn: AI bên ngoài (MCP)\n` +
       `Project: ${input.projectName} (${input.projectId})\n` +
       `Danh sách file: ${fileListText}\n\n` +
-      `${input.diffPreview}${deadlineLine}`,
+      `${summarizeDiffForNativeDialog(input.diffPreview, input.filePaths)}${deadlineLine}`,
     approveLabel,
   });
 }
@@ -90,7 +113,7 @@ export function buildGatewayActionDialogOptions(input: {
       `Project: ${projectLabel}\n` +
       `Đối tượng: ${input.summary}\n` +
       `Action Hash: ${input.actionHash}\n\n` +
-      `${input.detail}`,
+      `${summarizeDiffForNativeDialog(input.detail, [input.summary])}`,
     approveLabel: isWrite ? 'Ghi 1 file' : 'Chạy lệnh',
   });
 }
@@ -112,7 +135,7 @@ export function buildWorktreeMergeDialogOptions(input: {
       `Nguồn: Trong ứng dụng (Worktree Merge)\n` +
       `Nhánh: ${input.branchName} -> ${input.targetBranch}\n` +
       `Danh sách file: ${input.filesChanged.join(', ') || '(none)'}\n\n` +
-      `Diff:\n${input.diffText}`,
+      `Diff:\n${summarizeDiffForNativeDialog(input.diffText, input.filesChanged)}`,
     approveLabel,
   });
 }

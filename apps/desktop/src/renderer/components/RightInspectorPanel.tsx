@@ -77,6 +77,7 @@ export function RightInspectorPanel({
   const [panelWidth, setPanelWidth] = useState(380);
   const [parallelMode, setParallelMode] = useState(false);
   const [parallelGoalsInput, setParallelGoalsInput] = useState('');
+  const [expandedMergeIds, setExpandedMergeIds] = useState<Record<string, boolean>>({});
   const draggingRef = useRef(false);
 
   if (!open) return null;
@@ -266,52 +267,76 @@ export function RightInspectorPanel({
                           ) : null}
                         </div>
 
-                        {run.pendingMerges.map((m) => (
-                          <div
-                            key={m.mergeId}
-                            style={{
-                              padding: '6px',
-                              background: 'var(--bg-code)',
-                              border: '1px solid var(--border-subtle)',
-                              borderRadius: '6px',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: '6px',
-                            }}
-                          >
-                            <div style={{ fontSize: '11px' }}>
-                              Nhánh: <code>{m.branchName}</code> → <code>{m.targetBranch}</code> (
-                              {m.consumed ? 'Đã gộp' : 'Chờ duyệt gộp'})
-                            </div>
-                            <pre
-                              data-testid="merge-diff-preview"
+                        {run.pendingMerges.map((m) => {
+                          const isExpanded = Boolean(expandedMergeIds[m.mergeId]);
+                          const isLongDiff = (m.diffText ?? '').length > 600;
+                          return (
+                            <div
+                              key={m.mergeId}
                               style={{
-                                margin: 0,
                                 padding: '6px',
-                                background: 'var(--bg-canvas)',
-                                borderRadius: '4px',
-                                maxHeight: '140px',
-                                overflow: 'auto',
-                                whiteSpace: 'pre-wrap',
-                                fontFamily: 'var(--font-mono)',
-                                fontSize: '11px',
+                                background: 'var(--bg-code)',
+                                border: '1px solid var(--border-subtle)',
+                                borderRadius: '6px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '6px',
                               }}
                             >
-                              {m.diffText || '(không có thay đổi)'}
-                            </pre>
-                            {!m.consumed ? (
-                              <button
-                                type="button"
-                                data-testid="approve-merge-btn"
-                                className="btn-primary"
-                                style={{ background: 'var(--success)', color: '#fff' }}
-                                onClick={() => onApproveMerge(m.mergeId, m.mergeHash)}
+                              <div style={{ fontSize: '11px' }}>
+                                Nhánh: <code>{m.branchName}</code> → <code>{m.targetBranch}</code> (
+                                {m.consumed ? 'Đã gộp' : 'Chờ duyệt gộp'})
+                              </div>
+                              {!m.consumed || isLongDiff ? (
+                                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                  {!m.consumed ? (
+                                    <button
+                                      type="button"
+                                      data-testid="approve-merge-btn"
+                                      className="btn-primary"
+                                      style={{ background: 'var(--success)', color: '#fff' }}
+                                      onClick={() => onApproveMerge(m.mergeId, m.mergeHash)}
+                                    >
+                                      Duyệt gộp nhánh
+                                    </button>
+                                  ) : null}
+                                  {isLongDiff ? (
+                                    <button
+                                      type="button"
+                                      data-testid="toggle-full-diff-btn"
+                                      className="btn-secondary"
+                                      style={{ height: '28px', fontSize: '11px' }}
+                                      onClick={() =>
+                                        setExpandedMergeIds((prev) => ({
+                                          ...prev,
+                                          [m.mergeId]: !isExpanded,
+                                        }))
+                                      }
+                                    >
+                                      {isExpanded ? 'Thu gọn diff' : 'Xem đầy đủ diff'}
+                                    </button>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                              <pre
+                                data-testid="merge-diff-preview"
+                                style={{
+                                  margin: 0,
+                                  padding: '6px',
+                                  background: 'var(--bg-canvas)',
+                                  borderRadius: '4px',
+                                  maxHeight: isExpanded ? 'none' : '140px',
+                                  overflow: 'auto',
+                                  whiteSpace: 'pre-wrap',
+                                  fontFamily: 'var(--font-mono)',
+                                  fontSize: '11px',
+                                }}
                               >
-                                Duyệt gộp nhánh
-                              </button>
-                            ) : null}
-                          </div>
-                        ))}
+                                {m.diffText || '(không có thay đổi)'}
+                              </pre>
+                            </div>
+                          );
+                        })}
                       </div>
                     ))}
                   </div>

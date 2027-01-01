@@ -32,9 +32,7 @@ Trong ứng dụng Desktop, mở tab **Kết nối** và làm theo 4 bước tu�
 - **Tự cập nhật (Auto-Update) hoãn sau V1 (`ADR-32`):** Nâng cấp V1 thực hiện thủ công bằng `Governance-Setup.exe`.
 - **Không có chứng chỉ ký số thương mại (`ADR-28`):** Windows SmartScreen sẽ cảnh báo khi chạy bộ cài hoặc `Governance.exe`.
 - **Antigravity CLI (`agy`) chỉ lập kế hoạch (`ADR-29`, `ADR-30`):** Không làm Executor; `--sandbox` và Git worktree **không phải** sandbox bảo mật, nên mỗi lượt chạy CLI đều hỏi xác nhận native.
-- **Chưa nối đầy đủ vào UI Desktop:** `McpClientProviderAdapter` (mới kiểm thử ở lớp `packages/providers`) và chạy đồng thời nhiều Executor song song (mới kiểm thử ở lớp `Orchestrator`) chưa nối thành luồng giao diện Desktop hoàn chỉnh.
-- **Liên kết file từ log/output & benchmark độ trễ:** Chưa có liên kết bấm trực tiếp từ output của agent/terminal tới file; chưa có bài đo benchmark khẳng định ngưỡng `< 100 ms` cho stream UI.
-- **Thử nghiệm thực tế còn chờ Owner:** Chạy `agy` có đăng nhập thật (`T33`), Ollama thật (`T42`), Tailscale Funnel thật (`T52S`), và cài/nâng cấp/gỡ thử `Governance-Setup.exe` trên Windows 11 (`T61`).
+- **Thử nghiệm thực tế còn chờ Owner:** Chạy `agy` có đăng nhập thật (`T33`), Ollama thật (`T42`), Google Gemini API key thật (`T76`), Tailscale Funnel thật (`T52S`), và cài/nâng cấp/gỡ thử `Governance-Setup.exe` trên Windows 11 (`T61`).
 - **Trợ lý AI nội bộ (`DEF-01`):** Hoãn ngoài phạm vi V1.
 
 ## Chạy và kiểm tra

@@ -62,7 +62,12 @@ export function formatRunStatusVi(status: OrchestratorRunSummary['status']): str
   }
 }
 
-export function formatEvidenceSentenceVi(ev: EvidenceSummaryItem): string {
+export interface EvidenceDetailsVi {
+  readonly sentence: string;
+  readonly files: readonly string[];
+}
+
+export function extractEvidenceDetailsVi(ev: EvidenceSummaryItem): EvidenceDetailsVi {
   const roleVi =
     ev.producedByRole === 'OWNER'
       ? 'Chủ sở hữu'
@@ -72,7 +77,78 @@ export function formatEvidenceSentenceVi(ev: EvidenceSummaryItem): string {
           ? 'Trình thực thi'
           : ev.producedByRole;
   const pathVi = ev.executionPath === 'CORE_LOCAL' ? 'trên máy cục bộ' : 'qua kênh kết nối ngoài';
-  return `${roleVi} đã thực hiện một tác vụ ${pathVi} và ghi nhận bằng chứng.`;
+  const payload = ev.payload ?? {};
+
+  const filesSet = new Set<string>();
+  const addFile = (val: unknown) => {
+    if (typeof val === 'string' && val.trim()) filesSet.add(val.trim());
+  };
+  addFile(payload.relativePath);
+  addFile(payload.filePath);
+  addFile(payload.path);
+  if (Array.isArray(payload.filesChanged)) {
+    for (const f of payload.filesChanged) addFile(f);
+  }
+  if (Array.isArray(payload.files)) {
+    for (const f of payload.files) {
+      if (typeof f === 'string') addFile(f);
+      else if (f && typeof f === 'object') {
+        addFile((f as { path?: unknown; relativePath?: unknown }).path);
+        addFile((f as { path?: unknown; relativePath?: unknown }).relativePath);
+      }
+    }
+  }
+  const files = Array.from(filesSet);
+
+  const actionRaw =
+    (typeof payload.goal === 'string' && payload.goal.trim()) ||
+    (typeof payload.summary === 'string' && payload.summary.trim()) ||
+    (typeof payload.action === 'string' && payload.action.trim()) ||
+    (typeof payload.tool === 'string' && payload.tool.trim()) ||
+    (typeof payload.kind === 'string' && payload.kind.trim()) ||
+    (typeof payload.requestType === 'string' && payload.requestType.trim()) ||
+    '';
+
+  const branchName = typeof payload.branchName === 'string' ? payload.branchName.trim() : '';
+  const targetBranch = typeof payload.targetBranch === 'string' ? payload.targetBranch.trim() : '';
+  const commandText =
+    typeof payload.executable === 'string'
+      ? [payload.executable, ...(Array.isArray(payload.args) ? payload.args.map(String) : [])].join(' ')
+      : typeof payload.command === 'string'
+        ? payload.command.trim()
+        : '';
+
+  const filesSuffix =
+    files.length > 0
+      ? ` (${files.length} file: ${files.slice(0, 4).join(', ')}${files.length > 4 ? ', ...' : ''})`
+      : '';
+
+  if (branchName && targetBranch) {
+    return {
+      sentence: `${roleVi} đã gộp nhánh ${branchName} vào ${targetBranch}${filesSuffix}.`,
+      files,
+    };
+  }
+  if (commandText) {
+    return {
+      sentence: `${roleVi} đã chạy lệnh "${commandText}" ${pathVi}${filesSuffix}.`,
+      files,
+    };
+  }
+  if (actionRaw) {
+    return {
+      sentence: `${roleVi} đã thực hiện "${actionRaw}" ${pathVi}${filesSuffix}.`,
+      files,
+    };
+  }
+  return {
+    sentence: `${roleVi} đã thực hiện một tác vụ ${pathVi}${filesSuffix} và ghi nhận bằng chứng.`,
+    files,
+  };
+}
+
+export function formatEvidenceSentenceVi(ev: EvidenceSummaryItem): string {
+  return extractEvidenceDetailsVi(ev).sentence;
 }
 
 export function formatProviderDisplay(providerId: string): string {

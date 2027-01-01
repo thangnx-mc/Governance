@@ -850,6 +850,12 @@ export function App() {
         onExecute: () => handleSelectTab('connections'),
       },
       {
+        id: 'nav-usage',
+        label: 'Mở màn Sử dụng',
+        subtitle: 'Điều hướng',
+        onExecute: () => handleSelectTab('usage'),
+      },
+      {
         id: 'nav-settings',
         label: 'Mở màn Cài đặt',
         subtitle: 'Điều hướng',
