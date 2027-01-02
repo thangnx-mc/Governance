@@ -6,8 +6,18 @@ import type {
 } from '../../shared/ipc-schema.ts';
 
 export type NavTab = 'workspace' | 'projects' | 'work' | 'connections' | 'usage' | 'extensions' | 'settings';
+export type SettingsSection = 'models' | 'projects' | 'connections' | 'extensions' | 'usage' | 'work';
 export type RightPanelTab = 'agent' | 'files' | 'terminal' | 'logs';
 export type ThemeMode = 'light' | 'dark';
+
+export const SETTINGS_SECTION_TITLES: Record<SettingsSection, string> = {
+  models: 'Model & Quyền',
+  projects: 'Dự án',
+  connections: 'Kết nối',
+  extensions: 'Mở rộng',
+  usage: 'Sử dụng',
+  work: 'Lịch sử công việc',
+};
 
 export const NAV_TITLES: Record<NavTab, string> = {
   workspace: 'Làm việc',

@@ -9,6 +9,9 @@ export const IPC_CHANNELS = {
   CREATE_NESTED_SESSION: 'gov:create-nested-session',
   FORK_SESSION: 'gov:fork-session',
   ARCHIVE_SESSION: 'gov:archive-session',
+  RENAME_SESSION: 'gov:rename-session',
+  PIN_SESSION: 'gov:pin-session',
+  DELETE_SESSION: 'gov:delete-session',
   GET_SETTINGS: 'gov:get-settings',
   UPDATE_GLOBAL_SETTINGS: 'gov:update-global-settings',
   SAVE_PROVIDER_SECRET: 'gov:save-provider-secret',
@@ -178,6 +181,26 @@ export const ArchiveSessionRequestSchema = z
   .object({
     sessionId: z.string().min(1).max(128),
     archived: z.boolean(),
+  })
+  .strict();
+
+export const RenameSessionRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    title: z.string().min(1).max(200),
+  })
+  .strict();
+
+export const PinSessionRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    pinned: z.boolean(),
+  })
+  .strict();
+
+export const DeleteSessionRequestSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
   })
   .strict();
 
@@ -399,6 +422,7 @@ export interface SessionRecord {
   readonly permissionMode: PermissionMode;
   readonly permissionModeSource: 'INHERITED_DEFAULT' | 'EXPLICIT_OVERRIDE';
   readonly archived: boolean;
+  readonly pinned: boolean;
   readonly createdAtUtc: string;
   readonly updatedAtUtc: string;
 }
@@ -883,6 +907,9 @@ export type CreateRootSessionRequest = z.infer<typeof CreateRootSessionRequestSc
 export type CreateNestedSessionRequest = z.infer<typeof CreateNestedSessionRequestSchema>;
 export type ForkSessionRequest = z.infer<typeof ForkSessionRequestSchema>;
 export type ArchiveSessionRequest = z.infer<typeof ArchiveSessionRequestSchema>;
+export type RenameSessionRequest = z.infer<typeof RenameSessionRequestSchema>;
+export type PinSessionRequest = z.infer<typeof PinSessionRequestSchema>;
+export type DeleteSessionRequest = z.infer<typeof DeleteSessionRequestSchema>;
 export type UpdateGlobalSettingsRequest = z.infer<typeof UpdateGlobalSettingsRequestSchema>;
 export type SaveProviderSecretRequest = z.infer<typeof SaveProviderSecretRequestSchema>;
 export type GetProjectPolicyRequest = z.infer<typeof GetProjectPolicyRequestSchema>;

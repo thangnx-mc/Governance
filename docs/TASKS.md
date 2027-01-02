@@ -363,3 +363,25 @@ Làm đúng thứ tự, một task một lần. `PRD-x`/`NFR-x` là mã `REQ-*` 
   2. Tải danh sách tool (mô tả qua `SecretRedactor`, đánh dấu không tin cậy), gắn hash SHA-256 định nghĩa tool (`name`, `description`, `inputSchema`).
   3. Tool ngoài luôn `"Hỏi"` ở mọi chế độ (`REVIEW`/`AUTO`/`TURBO`), chỉ nới từng tool theo từng project qua hộp thoại native; đổi định nghĩa tool tự quay về `"Hỏi"`. Plugin từ Git để sau.
 - **Đạt khi:** E2E thật cho cả `HTTP` và `stdio` đạt, viết `reports/V1.3.md`, commit, push, DỪNG.
+
+
+## V2 — Giao diện làm việc thống nhất, Thao tác đầy đủ & Dùng được Mở rộng từ đầu tới cuối
+
+### T83 · Khung UI mới
+- **Người làm:** Agent · **Tham khảo:** `.agents/skills/frontend-design/SKILL.md`
+- **Việc:**
+  1. Thanh bên: `Chat mới`, `Tìm`, chat nhóm theo project, menu `⋯` (đổi tên, ghim, lưu trữ, xoá có xác nhận native — xoá chat chỉ xoá hội thoại, giữ nguyên audit/evidence). Đáy chỉ giữ `Chờ duyệt` và `Cài đặt`. Thu gọn được.
+  2. Gom `Dự án`, `Kết nối`, `Model`, `Mở rộng`, `Sử dụng`, `Lịch sử công việc` vào `Cài đặt`, có nhóm rõ ràng và ô tìm.
+  3. Màn chat: thanh trên tối giản (tên chat, trạng thái kết nối, mở panel, Dừng khẩn cấp). Ô nhập có nút `+`, chế độ quyền, chọn model, vòng context. Panel phải mặc định đóng.
+  4. Chụp `01-chat.png`, `02-sidebar-menu.png`, `03-settings.png` vào `C:\PROJECT\ui-review\` rồi **DỪNG** chờ duyệt.
+- **Đạt khi:** E2E `t83-v2-ui-shell.test.ts` đạt; 3 ảnh chụp rõ nét ở `1280x800`; dừng chờ duyệt trước T84.
+
+### T84 · Thao tác còn thiếu
+- **Người làm:** Agent
+- **Việc:** Bỏ project khỏi app (thu hồi MCP, KHÔNG xoá thư mục), tạo project mới trong thư mục tổng, xoá API key, đính kèm file trong project, sao chép/tạo lại câu trả lời, thông báo Windows khi có yêu cầu chờ duyệt, nhớ cửa sổ, chỉ một instance.
+- **Đạt khi:** Mọi thao tác có E2E đi qua UI thật.
+
+### T85 · Dùng được phần mở rộng
+- **Người làm:** Agent
+- **Việc:** Skill bật theo project được nạp vào chat và Executor; chat và Executor gọi được tool MCP ngoài qua `ExecutionGateway`, luôn `"Hỏi"` theo thiết kế; kết quả tool là dữ liệu không tin cậy.
+- **Đạt khi:** E2E từ đầu tới cuối qua UI thật đạt, commit từng task, push, ghi `reports/V2.md`.

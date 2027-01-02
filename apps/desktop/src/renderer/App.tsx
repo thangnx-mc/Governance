@@ -21,6 +21,7 @@ import type {
   UsageSummarySnapshot,
 } from '../shared/ipc-schema.ts';
 import {
+  DEFAULT_MODELS_BY_PROVIDER,
   GEMINI_OPENAI_COMPATIBLE_BASE_URL,
   validateProviderBaseUrl,
   validateProviderModelPair,
@@ -29,27 +30,25 @@ import {
 import { ChatWorkspace, type DelegationCardItem } from './components/ChatWorkspace.tsx';
 import { CommandPalette, type CommandPaletteItem } from './components/CommandPalette.tsx';
 import {
-  IconFiles,
-  IconLogs,
-  IconMoon,
   IconPanelRight,
-  IconSearch,
   IconSidebar,
-  IconSun,
-  IconTerminal,
 } from './components/Icons.tsx';
 import { RightInspectorPanel } from './components/RightInspectorPanel.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { ConnectionsScreen } from './screens/ConnectionsScreen.tsx';
 import { ExtensionsScreen } from './screens/ExtensionsScreen.tsx';
 import { ProjectsScreen } from './screens/ProjectsScreen.tsx';
+import { SettingsHubScreen } from './screens/SettingsHubScreen.tsx';
 import { SettingsScreen } from './screens/SettingsScreen.tsx';
 import { UsageScreen } from './screens/UsageScreen.tsx';
 import { WorkScreen } from './screens/WorkScreen.tsx';
 import {
   NAV_TITLES,
+  SETTINGS_SECTION_TITLES,
+  getProviderModelValue,
   type NavTab,
   type RightPanelTab,
+  type SettingsSection,
   type ThemeMode,
 } from './utils/formatters.ts';
 
@@ -78,6 +77,7 @@ export function App() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [settings, setSettings] = useState<SettingsSnapshot | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('workspace');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('models');
 
   const [executorProviderInput, setExecutorProviderInput] = useState('');
   const [openaiBaseUrlInput, setOpenaiBaseUrlInput] = useState('http://127.0.0.1:11434');
@@ -790,19 +790,110 @@ export function App() {
     }
   }
 
-  const handleSelectTab = useCallback(
-    (tab: NavTab) => {
-      setActiveTab(tab);
-      if (tab === 'projects') void refreshTree();
-      if (tab === 'work') {
+  const handleSelectSettingsSection = useCallback(
+    (section: SettingsSection) => {
+      setActiveTab('settings');
+      setSettingsSection(section);
+      if (section === 'projects') void refreshTree();
+      if (section === 'work') {
         void refreshGateway();
         void refreshEvidence();
       }
-      if (tab === 'connections') void refreshConnection();
-      if (tab === 'usage') void refreshUsageSummary();
-      if (tab === 'extensions') void refreshExtensions();
+      if (section === 'connections') void refreshConnection();
+      if (section === 'usage') void refreshUsageSummary();
+      if (section === 'extensions') void refreshExtensions();
     },
     [refreshConnection, refreshEvidence, refreshExtensions, refreshGateway, refreshTree, refreshUsageSummary],
+  );
+
+  const handleSelectTab = useCallback(
+    (tab: NavTab) => {
+      if (tab === 'workspace') {
+        setActiveTab('workspace');
+        return;
+      }
+      if (tab === 'settings') {
+        handleSelectSettingsSection(settingsSection);
+        return;
+      }
+      handleSelectSettingsSection(tab);
+    },
+    [handleSelectSettingsSection, settingsSection],
+  );
+
+  const handleRenameSession = useCallback(
+    async (sessionId: string, newTitle: string) => {
+      const res = await window.governance.renameSession({ sessionId, title: newTitle });
+      if (res.ok) await refreshTree();
+      else setError(`${res.code}: ${res.message}`);
+    },
+    [refreshTree],
+  );
+
+  const handlePinSession = useCallback(
+    async (sessionId: string, pinned: boolean) => {
+      const res = await window.governance.pinSession({ sessionId, pinned });
+      if (res.ok) await refreshTree();
+      else setError(`${res.code}: ${res.message}`);
+    },
+    [refreshTree],
+  );
+
+  const handleArchiveSession = useCallback(
+    async (sessionId: string, archived: boolean) => {
+      const res = await window.governance.archiveSession({ sessionId, archived });
+      if (res.ok) await refreshTree();
+      else setError(`${res.code}: ${res.message}`);
+    },
+    [refreshTree],
+  );
+
+  const handleDeleteSession = useCallback(
+    async (sessionId: string) => {
+      const res = await window.governance.deleteSession({ sessionId });
+      if (res.ok) {
+        if (selectedSessionId === sessionId) setSelectedSessionId(null);
+        if (splitSessionId === sessionId) setSplitSessionId(null);
+        await refreshTree();
+      } else if (res.code !== 'OWNER_DIALOG_CANCELLED') {
+        setError(`${res.code}: ${res.message}`);
+      }
+    },
+    [refreshTree, selectedSessionId, splitSessionId],
+  );
+
+  const handleSelectChatProvider = useCallback(
+    async (nextProvider: string) => {
+      const nextModel =
+        getProviderModelValue(
+          nextProvider,
+          openaiModelInput,
+          anthropicModelInput,
+          mcpToolInput,
+          geminiModelInput,
+        ) ||
+        DEFAULT_MODELS_BY_PROVIDER[nextProvider] ||
+        '';
+      const res = await window.governance.updateGlobalSettings({
+        activeProviderId: nextProvider,
+        activeModelId: nextModel,
+      });
+      if (res.ok) {
+        applySettingsSnapshot(res);
+        void refreshSessionContext(selectedSessionId);
+      } else {
+        setError(`${res.code}: ${res.message}`);
+      }
+    },
+    [
+      anthropicModelInput,
+      applySettingsSnapshot,
+      geminiModelInput,
+      mcpToolInput,
+      openaiModelInput,
+      refreshSessionContext,
+      selectedSessionId,
+    ],
   );
 
   const handleSelectRightTab = useCallback(
@@ -928,6 +1019,11 @@ export function App() {
 
   const activeProject = projects.find((p) => p.projectId === selectedSession?.projectId) ?? null;
   const inspectorProjectId = selectedSession?.projectId ?? policyProjectId ?? projects[0]?.projectId;
+  const connectionStatusLabel = connectionStatus?.tunnelReady
+    ? 'MCP: Sẵn sàng'
+    : connectionStatus?.mcpRunning
+      ? 'MCP: Đang chạy'
+      : 'MCP: Tắt';
 
   return (
     <div data-testid="workspace-shell" className="app-shell">
@@ -940,11 +1036,10 @@ export function App() {
         splitSessionId={splitSessionId}
         hideUnderscoreFolders={hideUnderscoreFolders}
         totalPendingCount={totalPendingCount}
-        appState={appState}
-        pingResult={pingResult}
         onToggleCollapse={() => setSidebarCollapsed((prev) => !prev)}
         onRefreshTree={() => void refreshTree()}
         onNewChat={handleNewChatShortcut}
+        onOpenSearchPalette={() => setCommandPaletteOpen(true)}
         onToggleHideUnderscore={() => setHideUnderscoreFolders((prev) => !prev)}
         onCreateSession={(projectId, projectName) => void handleCreateSession(projectId, projectName)}
         onSelectSession={(sessionId) => {
@@ -955,7 +1050,12 @@ export function App() {
           setSplitSessionId(sessionId);
           setActiveTab('workspace');
         }}
-        onSelectTab={handleSelectTab}
+        onRenameSession={handleRenameSession}
+        onPinSession={handlePinSession}
+        onArchiveSession={handleArchiveSession}
+        onDeleteSession={handleDeleteSession}
+        onOpenPendingApprovals={() => handleSelectSettingsSection('work')}
+        onOpenSettings={() => handleSelectSettingsSection(activeTab === 'settings' ? settingsSection : 'models')}
       />
 
       <main className="main-column">
@@ -973,7 +1073,11 @@ export function App() {
                 <IconSidebar />
               </button>
             ) : null}
-            <h1 className="topbar-title">{NAV_TITLES[activeTab]}</h1>
+            <h1 data-testid="topbar-chat-title" className="topbar-title">
+              {activeTab === 'workspace'
+                ? selectedSession?.title ?? 'Hội thoại mới'
+                : `${NAV_TITLES.settings} — ${SETTINGS_SECTION_TITLES[settingsSection]}`}
+            </h1>
             {activeTab === 'workspace' && activeProject ? (
               <span className="topbar-subtitle">/ {activeProject.name}</span>
             ) : null}
@@ -982,76 +1086,30 @@ export function App() {
           <div className="topbar-right">
             <button
               type="button"
-              data-testid="command-palette-trigger"
-              className="icon-btn"
-              aria-label="Tìm nhanh"
-              title="Tìm nhanh (Ctrl+K)"
-              onClick={() => setCommandPaletteOpen(true)}
+              data-testid="topbar-connection-status"
+              className="topbar-conn-pill"
+              title="Trạng thái kết nối MCP & Tunnel"
+              onClick={() => handleSelectSettingsSection('connections')}
             >
-              <IconSearch />
-              <span className="kbd-hint">Ctrl+K</span>
+              <span
+                className={`status-dot ${connectionStatus?.tunnelReady ? 'approved' : 'unapproved'}`}
+                aria-hidden="true"
+              />
+              <span>{connectionStatusLabel}</span>
             </button>
 
             {activeTab === 'workspace' ? (
-              <>
-                <button
-                  type="button"
-                  data-testid="open-inspector-btn"
-                  disabled={projects.length === 0}
-                  className={`icon-only-btn${rightPanelOpen && rightPanelTab === 'files' ? ' active' : ''}`}
-                  aria-label="Tệp & Diff"
-                  title="Tệp & Diff"
-                  onClick={() => handleSelectRightTab('files')}
-                >
-                  <IconFiles />
-                </button>
-                <button
-                  type="button"
-                  data-testid="open-terminal-btn"
-                  disabled={projects.length === 0}
-                  className={`icon-only-btn${rightPanelOpen && rightPanelTab === 'terminal' ? ' active' : ''}`}
-                  aria-label="Terminal"
-                  title="Terminal"
-                  onClick={() => handleSelectRightTab('terminal')}
-                >
-                  <IconTerminal />
-                </button>
-                <button
-                  type="button"
-                  data-testid="open-logs-btn"
-                  className={`icon-only-btn${rightPanelOpen && rightPanelTab === 'logs' ? ' active' : ''}`}
-                  aria-label="Nhật ký"
-                  title="Nhật ký"
-                  onClick={() => handleSelectRightTab('logs')}
-                >
-                  <IconLogs />
-                </button>
-              </>
+              <button
+                type="button"
+                data-testid="toggle-right-panel-btn"
+                className={`icon-only-btn${rightPanelOpen ? ' active' : ''}`}
+                aria-label="Đóng/mở bảng bên phải"
+                title="Đóng/mở bảng bên phải (Ctrl+\)"
+                onClick={() => setRightPanelOpen((prev) => !prev)}
+              >
+                <IconPanelRight />
+              </button>
             ) : null}
-
-            <button
-              type="button"
-              data-testid="theme-toggle-btn"
-              className="icon-only-btn"
-              aria-label={theme === 'dark' ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
-              title={theme === 'dark' ? 'Chuyển sang giao diện Sáng' : 'Chuyển sang giao diện Tối'}
-              onClick={toggleTheme}
-            >
-              {theme === 'dark' ? <IconSun /> : <IconMoon />}
-            </button>
-
-            <button
-              type="button"
-              data-testid="refresh-gateway-btn"
-              className={`pending-pill-btn${totalPendingCount > 0 ? ' has-pending' : ''}`}
-              onClick={() => {
-                void refreshGateway();
-                void refreshEvidence();
-                setActiveTab('work');
-              }}
-            >
-              Chờ duyệt ({totalPendingCount})
-            </button>
 
             <button
               type="button"
@@ -1069,30 +1127,17 @@ export function App() {
             >
               {killSwitchActive ? 'ĐANG BẬT DỪNG KHẨN CẤP (Mở lại)' : 'Dừng khẩn cấp'}
             </button>
-
-            {activeTab === 'workspace' ? (
-              <button
-                type="button"
-                data-testid="toggle-right-panel-btn"
-                className={`icon-only-btn${rightPanelOpen ? ' active' : ''}`}
-                aria-label="Đóng/mở bảng bên phải"
-                title="Đóng/mở bảng bên phải (Ctrl+\)"
-                onClick={() => setRightPanelOpen((prev) => !prev)}
-              >
-                <IconPanelRight />
-              </button>
-            ) : null}
           </div>
         </header>
 
         {!isBooting && connectionStatus?.tunnelStoppedByKillSwitch && !connectionStatus.tunnelRunning ? (
           <div data-testid="tunnel-killswitch-notice" className="notice-banner warn">
             <span>Tunnel đã tắt do Dừng khẩn cấp và không tự bật lại. Vào Kết nối để bật lại.</span>
-            {activeTab !== 'connections' ? (
+            {activeTab !== 'settings' || settingsSection !== 'connections' ? (
               <button
                 type="button"
                 className="btn-secondary"
-                onClick={() => handleSelectTab('connections')}
+                onClick={() => handleSelectSettingsSection('connections')}
               >
                 Mở Kết nối
               </button>
@@ -1131,7 +1176,11 @@ export function App() {
                 chatInput={chatInput}
                 isStreaming={isStreaming}
                 contextStatus={sessionContextStatus}
+                settings={settings}
                 onPickProjectsRoot={() => void handlePickProjectsRoot()}
+                onNewChat={handleNewChatShortcut}
+                onOpenFilesTab={() => handleSelectRightTab('files')}
+                onSelectChatProvider={handleSelectChatProvider}
                 onCompactHistory={async (mode) => {
                   if (!selectedSession) return;
                   const res = await window.governance.sessionCompactHistory({
@@ -1144,15 +1193,6 @@ export function App() {
                     setSessionContextStatus(res.contextStatus);
                   } else {
                     setError(`${res.code}: ${res.message}`);
-                  }
-                }}
-                onSelectProjectInComposer={(projectId) => {
-                  const existing = sessions.find((s) => s.projectId === projectId && !s.archived);
-                  if (existing) {
-                    setSelectedSessionId(existing.sessionId);
-                  } else {
-                    const proj = projects.find((p) => p.projectId === projectId);
-                    if (proj) void handleCreateSession(proj.projectId, proj.name);
                   }
                 }}
                 onChangePermissionMode={async (mode) => {
@@ -1257,131 +1297,131 @@ export function App() {
             </>
           ) : null}
 
-          {!isBooting && activeTab === 'projects' ? (
-            <div className="legacy-screen-scroll">
-              <ProjectsScreen
-                appState={appState}
-                projects={projects}
-                onPickProjectsRoot={() => void handlePickProjectsRoot()}
-                onCreateSession={(projectId, projectName) => void handleCreateSession(projectId, projectName)}
-                onRefreshTree={refreshTree}
-                onError={setError}
-              />
-            </div>
-          ) : null}
+          {!isBooting && activeTab === 'settings' ? (
+            <SettingsHubScreen
+              activeSection={settingsSection}
+              theme={theme}
+              projectsCount={projects.length}
+              totalPendingCount={totalPendingCount}
+              onSelectSection={handleSelectSettingsSection}
+              onToggleTheme={toggleTheme}
+              onBackToChat={() => setActiveTab('workspace')}
+            >
+              {settingsSection === 'models' && settings ? (
+                <SettingsScreen
+                  settings={settings}
+                  projects={projects}
+                  executorProviderInput={executorProviderInput}
+                  openaiBaseUrlInput={openaiBaseUrlInput}
+                  openaiModelInput={openaiModelInput}
+                  geminiBaseUrlInput={geminiBaseUrlInput}
+                  geminiModelInput={geminiModelInput}
+                  anthropicBaseUrlInput={anthropicBaseUrlInput}
+                  anthropicModelInput={anthropicModelInput}
+                  mcpBaseUrlInput={mcpBaseUrlInput}
+                  mcpToolInput={mcpToolInput}
+                  providerConfigMsg={providerConfigMsg}
+                  providerConfigError={providerConfigError}
+                  secretProviderId={secretProviderId}
+                  secretInput={secretInput}
+                  secretStatusMsg={secretStatusMsg}
+                  policyProjectId={policyProjectId}
+                  projectPolicy={projectPolicy}
+                  allowRulesInput={allowRulesInput}
+                  askRulesInput={askRulesInput}
+                  denyRulesInput={denyRulesInput}
+                  onSetSettings={setSettings}
+                  onSetExecutorProviderInput={setExecutorProviderInput}
+                  onSetOpenaiBaseUrlInput={setOpenaiBaseUrlInput}
+                  onSetOpenaiModelInput={setOpenaiModelInput}
+                  onSetGeminiBaseUrlInput={setGeminiBaseUrlInput}
+                  onSetGeminiModelInput={setGeminiModelInput}
+                  onSetAnthropicBaseUrlInput={setAnthropicBaseUrlInput}
+                  onSetAnthropicModelInput={setAnthropicModelInput}
+                  onSetMcpBaseUrlInput={setMcpBaseUrlInput}
+                  onSetMcpToolInput={setMcpToolInput}
+                  onSetProviderConfigError={setProviderConfigError}
+                  onSaveProviderSettings={handleSaveProviderSettings}
+                  onSetSecretProviderId={setSecretProviderId}
+                  onSetSecretInput={setSecretInput}
+                  onSaveSecret={handleSaveSecret}
+                  onUpdateGlobalMode={handleUpdateGlobalMode}
+                  onSetPolicyProjectId={setPolicyProjectId}
+                  onSetAllowRulesInput={setAllowRulesInput}
+                  onSetAskRulesInput={setAskRulesInput}
+                  onSetDenyRulesInput={setDenyRulesInput}
+                  onSaveProjectPolicy={handleSaveProjectPolicy}
+                  onError={setError}
+                />
+              ) : null}
 
-          {!isBooting && activeTab === 'connections' ? (
-            <div className="legacy-screen-scroll">
-              <ConnectionsScreen
-                connectionStatus={connectionStatus}
-                customPublicUrlInput={customPublicUrlInput}
-                onChangeCustomPublicUrlInput={setCustomPublicUrlInput}
-                onSetConnectionStatus={setConnectionStatus}
-                onRefreshConnection={refreshConnection}
-                onError={setError}
-              />
-            </div>
-          ) : null}
+              {settingsSection === 'projects' ? (
+                <ProjectsScreen
+                  appState={appState}
+                  projects={projects}
+                  onPickProjectsRoot={() => void handlePickProjectsRoot()}
+                  onCreateSession={(projectId, projectName) => void handleCreateSession(projectId, projectName)}
+                  onRefreshTree={refreshTree}
+                  onError={setError}
+                />
+              ) : null}
 
-          {!isBooting && activeTab === 'usage' ? (
-            <div className="legacy-screen-scroll">
-              <UsageScreen
-                summary={usageSummary}
-                onRefresh={() => void refreshUsageSummary()}
-              />
-            </div>
-          ) : null}
+              {settingsSection === 'connections' ? (
+                <ConnectionsScreen
+                  connectionStatus={connectionStatus}
+                  customPublicUrlInput={customPublicUrlInput}
+                  onChangeCustomPublicUrlInput={setCustomPublicUrlInput}
+                  onSetConnectionStatus={setConnectionStatus}
+                  onRefreshConnection={refreshConnection}
+                  onError={setError}
+                />
+              ) : null}
 
-          {!isBooting && activeTab === 'extensions' ? (
-            <div className="legacy-screen-scroll">
-              <ExtensionsScreen
-                projects={projects}
-                skills={installedSkills}
-                mcpServers={externalMcpServers}
-                onRefresh={refreshExtensions}
-                onError={setError}
-              />
-            </div>
-          ) : null}
+              {settingsSection === 'extensions' ? (
+                <ExtensionsScreen
+                  projects={projects}
+                  skills={installedSkills}
+                  mcpServers={externalMcpServers}
+                  onRefresh={refreshExtensions}
+                  onError={setError}
+                />
+              ) : null}
 
-          {!isBooting && activeTab === 'settings' && settings ? (
-            <div className="legacy-screen-scroll">
-              <SettingsScreen
-                settings={settings}
-                projects={projects}
-                executorProviderInput={executorProviderInput}
-                openaiBaseUrlInput={openaiBaseUrlInput}
-                openaiModelInput={openaiModelInput}
-                geminiBaseUrlInput={geminiBaseUrlInput}
-                geminiModelInput={geminiModelInput}
-                anthropicBaseUrlInput={anthropicBaseUrlInput}
-                anthropicModelInput={anthropicModelInput}
-                mcpBaseUrlInput={mcpBaseUrlInput}
-                mcpToolInput={mcpToolInput}
-                providerConfigMsg={providerConfigMsg}
-                providerConfigError={providerConfigError}
-                secretProviderId={secretProviderId}
-                secretInput={secretInput}
-                secretStatusMsg={secretStatusMsg}
-                policyProjectId={policyProjectId}
-                projectPolicy={projectPolicy}
-                allowRulesInput={allowRulesInput}
-                askRulesInput={askRulesInput}
-                denyRulesInput={denyRulesInput}
-                onSetSettings={setSettings}
-                onSetExecutorProviderInput={setExecutorProviderInput}
-                onSetOpenaiBaseUrlInput={setOpenaiBaseUrlInput}
-                onSetOpenaiModelInput={setOpenaiModelInput}
-                onSetGeminiBaseUrlInput={setGeminiBaseUrlInput}
-                onSetGeminiModelInput={setGeminiModelInput}
-                onSetAnthropicBaseUrlInput={setAnthropicBaseUrlInput}
-                onSetAnthropicModelInput={setAnthropicModelInput}
-                onSetMcpBaseUrlInput={setMcpBaseUrlInput}
-                onSetMcpToolInput={setMcpToolInput}
-                onSetProviderConfigError={setProviderConfigError}
-                onSaveProviderSettings={handleSaveProviderSettings}
-                onSetSecretProviderId={setSecretProviderId}
-                onSetSecretInput={setSecretInput}
-                onSaveSecret={handleSaveSecret}
-                onUpdateGlobalMode={handleUpdateGlobalMode}
-                onSetPolicyProjectId={setPolicyProjectId}
-                onSetAllowRulesInput={setAllowRulesInput}
-                onSetAskRulesInput={setAskRulesInput}
-                onSetDenyRulesInput={setDenyRulesInput}
-                onSaveProjectPolicy={handleSaveProjectPolicy}
-                onError={setError}
-              />
-            </div>
-          ) : null}
+              {settingsSection === 'usage' ? (
+                <UsageScreen
+                  summary={usageSummary}
+                  onRefresh={() => void refreshUsageSummary()}
+                />
+              ) : null}
 
-          {!isBooting && activeTab === 'work' ? (
-            <div className="legacy-screen-scroll">
-              <WorkScreen
-                totalPendingCount={totalPendingCount}
-                pendingApprovals={pendingApprovals}
-                pendingMerges={pendingMerges}
-                evidenceItems={evidenceItems}
-                onRefresh={() => {
-                  void refreshGateway();
-                  void refreshEvidence();
-                }}
-                onDecideApproval={async (approvalId, actionHash, approved) => {
-                  await window.governance.gatewayDecideApproval({
-                    approvalId,
-                    actionHash,
-                    approved,
-                  });
-                  await refreshGateway();
-                }}
-                onApproveMerge={async (mergeId, mergeHash) => {
-                  const res = await window.governance.worktreeApproveMerge({
-                    mergeId,
-                    mergeHash,
-                  });
-                  if (!res.ok) setError(`${res.code}: ${res.message}`);
-                }}
-              />
-            </div>
+              {settingsSection === 'work' ? (
+                <WorkScreen
+                  totalPendingCount={totalPendingCount}
+                  pendingApprovals={pendingApprovals}
+                  pendingMerges={pendingMerges}
+                  evidenceItems={evidenceItems}
+                  onRefresh={() => {
+                    void refreshGateway();
+                    void refreshEvidence();
+                  }}
+                  onDecideApproval={async (approvalId, actionHash, approved) => {
+                    await window.governance.gatewayDecideApproval({
+                      approvalId,
+                      actionHash,
+                      approved,
+                    });
+                    await refreshGateway();
+                  }}
+                  onApproveMerge={async (mergeId, mergeHash) => {
+                    const res = await window.governance.worktreeApproveMerge({
+                      mergeId,
+                      mergeHash,
+                    });
+                    if (!res.ok) setError(`${res.code}: ${res.message}`);
+                  }}
+                />
+              ) : null}
+            </SettingsHubScreen>
           ) : null}
         </div>
       </main>

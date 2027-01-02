@@ -1,6 +1,6 @@
 # Progress
 
-**Cập nhật:** 2027-01-01 · **Task tiếp theo:** Hoàn tất `V1.3` (`T80`–`T82`) — Dừng chờ Tech Lead review (chi tiết tại `reports/V1.3.md`)
+**Cập nhật:** 2027-01-02 · **Task tiếp theo:** Dừng sau `T83` — Chờ Tech Lead duyệt 3 ảnh khung UI mới (`C:\PROJECT\ui-review\01-chat.png`, `02-sidebar-menu.png`, `03-settings.png`) trước khi làm `T84`–`T85`
 
 - Phase 0: đã implement; TB-01..TB-11 đã qua review kỹ thuật; **T00 đã đạt toàn bộ trên Windows (`Microsoft Windows NT 10.0.26300.0`, Node `v24.16.0`) → Phase 0 nghiệm thu theo ADR-27.**
 - Baseline gốc: `a567ed3` (2026-12-27) → `97d3765` (T00) → `27592e7` (T01).
@@ -63,5 +63,6 @@
 | T78 | DONE | `16476c6` | Lịch sử công việc (`WorkScreen`) ghi rõ việc gì và danh sách file từ `payload`, tóm tắt diff dài trong hộp thoại native kèm danh sách file (`summarizeDiffForNativeDialog`), nút **"Xem đầy đủ diff"** với thanh nút duyệt luôn nhìn thấy, thêm `Mở màn Sử dụng` vào `Ctrl+K`, dọn mục giới hạn cũ trong `README.md`; `t78-ux-polish.test.ts` (`3/3`) đạt. |
 | T79 | DONE (DESIGN ONLY) | `e26aba7` | Viết tài liệu thiết kế `docs/DESIGN-EXTENSIONS.md` (MCP server `stdio`/`HTTP`, Skill `SKILL.md`, Plugin từ thư mục/Git, xem trước & xác nhận native, tool mặc định `Hỏi`, không truyền secret cho tiến trình ngoài, script skill không tự chạy, nêu rõ MCP `stdio` không bị sandbox) và `reports/V1.2.md`. **DỪNG chờ Tech Lead review.** |
 | T80 | DONE | `216470c` | Sửa `ExecutorLoop` luôn lưu mục tiêu, mọi lệnh gọi tool và kết quả vào `history` kể cả khi model chỉ trả `tool_calls` không có text (`T80-1` TDD đỏ → xanh), và cập nhật `docs/DESIGN-EXTENSIONS.md` theo review Tech Lead. |
-| T81 | DONE | `HEAD` | Thêm `DESKTOP_SCHEMA_VERSION = 7`, cài/xem trước/bật/tắt/xoá Skill cục bộ (`SKILL.md`, script không bao giờ tự chạy) và màn **Mở rộng** (`ExtensionsScreen`). |
-| T82 | DONE | `HEAD` | Thêm MCP Server ngoài (`HTTP` và `stdio` đường dẫn tuyệt đối, env sạch, cảnh báo DPAPI & không sandbox), tool mặc định `"Hỏi"` ở mọi chế độ kể cả `TURBO`, quyền gắn hash SHA-256 định nghĩa tool; Plugin từ Git để sau. |
+| T81 | DONE | `63fd11d` | Thêm `DESKTOP_SCHEMA_VERSION = 7`, cài/xem trước/bật/tắt/xoá Skill cục bộ (`SKILL.md`, script không bao giờ tự chạy) và màn **Mở rộng** (`ExtensionsScreen`). |
+| T82 | DONE | `63fd11d` | Thêm MCP Server ngoài (`HTTP` và `stdio` đường dẫn tuyệt đối, env sạch, cảnh báo DPAPI & không sandbox), tool mặc định `"Hỏi"` ở mọi chế độ kể cả `TURBO`, quyền gắn hash SHA-256 định nghĩa tool; Plugin từ Git để sau. |
+| T83 | DONE (CHỜ DUYỆT UI) | `HEAD` | Khung UI mới V2: thanh bên thu gọn với `Chat mới`, `Tìm`, chat nhóm theo project, menu `⋯` (đổi tên, ghim, lưu trữ, xoá giữ nguyên audit/evidence) và đáy chỉ giữ `Chờ duyệt` + `Cài đặt`; gom 6 mục vào `Cài đặt` (`SettingsHubScreen`) kèm ô tìm; thanh trên chat tối giản + ô nhập có `+`, quyền, chọn model, vòng context, panel phải mặc định đóng; cập nhật `ENGINEERING.md` & `TASKS.md`. Chụp `01-chat.png`, `02-sidebar-menu.png`, `03-settings.png` vào `C:\PROJECT\ui-review\` và **DỪNG**. |

@@ -33,6 +33,9 @@ interface WorkerRequest {
     | 'create-nested-session'
     | 'fork-session'
     | 'archive-session'
+    | 'rename-session'
+    | 'pin-session'
+    | 'delete-session'
     | 'get-settings'
     | 'update-global-settings'
     | 'save-provider-secret'
@@ -349,6 +352,33 @@ parentPort.on('message', (event) => {
         archived: Boolean(msg.payload?.archived),
       });
       parentPort.postMessage({ id: msg.id, ok: true, session });
+      return;
+    }
+
+    if (msg.type === 'rename-session') {
+      const session = desktopStore.renameSession({
+        sessionId: String(msg.payload?.sessionId ?? ''),
+        title: String(msg.payload?.title ?? ''),
+      });
+      parentPort.postMessage({ id: msg.id, ok: true, session });
+      return;
+    }
+
+    if (msg.type === 'pin-session') {
+      const session = desktopStore.pinSession({
+        sessionId: String(msg.payload?.sessionId ?? ''),
+        pinned: Boolean(msg.payload?.pinned),
+      });
+      parentPort.postMessage({ id: msg.id, ok: true, session });
+      return;
+    }
+
+    if (msg.type === 'delete-session') {
+      const res = desktopStore.deleteSession({
+        sessionId: String(msg.payload?.sessionId ?? ''),
+        ownerApproved: Boolean(msg.payload?.ownerApproved),
+      });
+      parentPort.postMessage({ id: msg.id, ok: true, ...res });
       return;
     }
 

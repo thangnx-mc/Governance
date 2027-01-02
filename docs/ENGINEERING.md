@@ -5,7 +5,7 @@
 2. Ghi kế hoạch ngắn: file sẽ sửa, test sẽ thêm.
 3. Viết test (gồm ít nhất một test từ chối cho phần liên quan bảo mật), rồi code.
 4. Chạy bộ lệnh chuẩn. Đạt thì commit `Txx: <mô tả>` và cập nhật PROGRESS.md.
-5. **Quy tắc hoàn thành (E2E thật):** Một tính năng chỉ được đánh dấu `DONE` khi có test E2E đi qua tiến trình thật (Electron App hoặc MCP server), không chỉ gọi class trực tiếp trong unit test.
+5. **Quy tắc hoàn thành (E2E thật):** Một tính năng chỉ được đánh dấu `DONE` khi Owner dùng được từ đầu tới cuối trên giao diện và có test E2E đúng luồng đó đi qua tiến trình thật (Electron App hoặc MCP server), không chỉ cài được hoặc gọi class trực tiếp trong unit test.
 
 ## Cổng phase (tự động)
 Qua phase khi đủ cả: mọi task đạt, bộ lệnh chuẩn exit 0, không test bị skip mới, không lỗi bảo mật đã biết mức High trở lên, có `reports/PHASE-<n>.md`. Đạt thì gắn tag `phase-<n>`, push, làm tiếp.

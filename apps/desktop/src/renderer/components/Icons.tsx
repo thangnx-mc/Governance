@@ -125,3 +125,31 @@ export function IconCheck({ size = 13 }: IconProps) {
     </svg>
   );
 }
+
+export function IconMore({ size = 14 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+      <circle cx="3.5" cy="8" r="1.3" />
+      <circle cx="8" cy="8" r="1.3" />
+      <circle cx="12.5" cy="8" r="1.3" />
+    </svg>
+  );
+}
+
+export function IconPin({ size = 12 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5.5 2.5h5l-1 4 2.5 2.5H4L6.5 6.5l-1-4Z" />
+      <line x1="8" y1="9" x2="8" y2="14" />
+    </svg>
+  );
+}
+
+export function IconArrowLeft({ size = 14 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <line x1="13" y1="8" x2="3.5" y2="8" />
+      <polyline points="7.5 4 3.5 8 7.5 12" />
+    </svg>
+  );
+}

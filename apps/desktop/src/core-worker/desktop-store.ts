@@ -36,7 +36,7 @@ import type {
   WorkspaceTreeResponse,
 } from '../shared/ipc-schema.ts';
 
-export const DESKTOP_SCHEMA_VERSION = 7;
+export const DESKTOP_SCHEMA_VERSION = 8;
 
 function normalizeCompare(p: string): string {
   const resolved = path.resolve(p);
@@ -334,6 +334,25 @@ export class DesktopStore {
         throw err;
       }
     }
+
+    if (currentVersion < 8) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        const cols = this.db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === 'pinned')) {
+          this.db.exec('ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;');
+        }
+        this.db.exec('PRAGMA user_version = 8;');
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    }
   }
 
   getProjectsRootDir(): string | null {
@@ -439,6 +458,7 @@ export class DesktopStore {
         ? String(r.permission_mode_source)
         : 'INHERITED_DEFAULT') as 'INHERITED_DEFAULT' | 'EXPLICIT_OVERRIDE',
       archived: Number(r.archived) === 1,
+      pinned: Number(r.pinned ?? 0) === 1,
       createdAtUtc: String(r.created_at_utc),
       updatedAtUtc: String(r.updated_at_utc),
     };
@@ -1007,6 +1027,61 @@ export class DesktopStore {
     return this.#mapSessionRow(this.#getSessionRow(input.sessionId)!);
   }
 
+  renameSession(input: { sessionId: string; title: string }): SessionRecord {
+    const existing = this.#getSessionRow(input.sessionId);
+    if (!existing) {
+      throw new Error(`SESSION_NOT_FOUND: ${input.sessionId}`);
+    }
+    const cleanTitle = input.title.trim();
+    if (!cleanTitle) {
+      throw new Error('INVALID_SESSION_TITLE: Tên hội thoại không được để trống.');
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare('UPDATE sessions SET title = ?, updated_at_utc = ? WHERE session_id = ?')
+      .run(cleanTitle, now, input.sessionId);
+    return this.#mapSessionRow(this.#getSessionRow(input.sessionId)!);
+  }
+
+  pinSession(input: { sessionId: string; pinned: boolean }): SessionRecord {
+    const existing = this.#getSessionRow(input.sessionId);
+    if (!existing) {
+      throw new Error(`SESSION_NOT_FOUND: ${input.sessionId}`);
+    }
+    const now = new Date().toISOString();
+    this.db
+      .prepare('UPDATE sessions SET pinned = ?, updated_at_utc = ? WHERE session_id = ?')
+      .run(input.pinned ? 1 : 0, now, input.sessionId);
+    return this.#mapSessionRow(this.#getSessionRow(input.sessionId)!);
+  }
+
+  deleteSession(input: { sessionId: string; ownerApproved: boolean }): { deleted: boolean; sessionId: string } {
+    if (!input.ownerApproved) {
+      throw new Error('OWNER_APPROVAL_REQUIRED: Cần xác nhận native để xoá hội thoại.');
+    }
+    const existing = this.#getSessionRow(input.sessionId);
+    if (!existing) {
+      return { deleted: false, sessionId: input.sessionId };
+    }
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db.prepare('UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?').run(input.sessionId);
+      this.db.prepare('UPDATE sessions SET forked_from_session_id = NULL WHERE forked_from_session_id = ?').run(input.sessionId);
+      this.db.prepare('DELETE FROM chat_messages WHERE session_id = ?').run(input.sessionId);
+      this.db.prepare('DELETE FROM sessions WHERE session_id = ?').run(input.sessionId);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+    // Audit logs (audit/security-audit.jsonl), evidence (evidence/*.json), and usage_events are intentionally preserved.
+    return { deleted: true, sessionId: input.sessionId };
+  }
+
   setProjectMcpApproved(projectId: string, approved: boolean): ProjectRecord {
     const existing = this.getProjectById(projectId);
     if (!existing) {
@@ -1040,7 +1115,7 @@ export class DesktopStore {
   getWorkspaceTree(): WorkspaceTreeResponse {
     const projects = this.scanProjectsRoot();
     const sessionRows = this.db
-      .prepare('SELECT * FROM sessions ORDER BY created_at_utc ASC')
+      .prepare('SELECT * FROM sessions ORDER BY pinned DESC, created_at_utc ASC')
       .all() as Array<Record<string, unknown>>;
     return {
       ok: true,

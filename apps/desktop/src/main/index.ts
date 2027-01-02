@@ -10,6 +10,7 @@ import {
   buildBrokerApprovalDialogOptions,
   buildCliAgentTurnDialogOptions,
   buildCreatePairingCodeDialogOptions,
+  buildDeleteSessionDialogOptions,
   buildExternalMcpToolAllowDialogOptions,
   buildExternalMcpToolCallDialogOptions,
   buildGatewayActionDialogOptions,
@@ -40,6 +41,7 @@ import {
   ConnectionStartMcpRequestSchema,
   CreateNestedSessionRequestSchema,
   CreateRootSessionRequestSchema,
+  DeleteSessionRequestSchema,
   EventBusQueryRequestSchema,
   EvidenceListRequestSchema,
   ExtensionAddMcpServerRequestSchema,
@@ -64,9 +66,11 @@ import {
   OrchestratorStopRequestSchema,
   PingCoreRequestSchema,
   ProjectSetMcpApprovalRequestSchema,
+  PinSessionRequestSchema,
   ProviderCheckHealthRequestSchema,
   ProviderListModelsRequestSchema,
   ReadProjectFileRequestSchema,
+  RenameSessionRequestSchema,
   ResetSessionPermissionModeRequestSchema,
   SaveProviderSecretRequestSchema,
   SendChatMessageRequestSchema,
@@ -444,6 +448,48 @@ function registerIpcHandlers(): void {
   );
   handleValidatedWorkerIpc(IPC_CHANNELS.FORK_SESSION, ForkSessionRequestSchema, 'fork-session');
   handleValidatedWorkerIpc(IPC_CHANNELS.ARCHIVE_SESSION, ArchiveSessionRequestSchema, 'archive-session');
+  handleValidatedWorkerIpc(IPC_CHANNELS.RENAME_SESSION, RenameSessionRequestSchema, 'rename-session');
+  handleValidatedWorkerIpc(IPC_CHANNELS.PIN_SESSION, PinSessionRequestSchema, 'pin-session');
+
+  ipcMain.handle(IPC_CHANNELS.DELETE_SESSION, async (event, rawReq: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      return { ok: false, code: 'UNTRUSTED_SENDER', message: 'Untrusted sender' } satisfies IpcErrorResponse;
+    }
+    const parsed = DeleteSessionRequestSchema.safeParse(rawReq);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_IPC_PAYLOAD',
+        message: parsed.error.issues.map((i) => i.message).join('; '),
+      } satisfies IpcErrorResponse;
+    }
+    try {
+      const sessRes = await callCoreWorker<{ ok: true; session: { title?: string } | null }>(
+        'get-session-by-id',
+        { payload: { sessionId: parsed.data.sessionId } },
+      );
+      const title = sessRes.session?.title ?? parsed.data.sessionId;
+      const confirmed = await confirmNativeDialog(
+        buildDeleteSessionDialogOptions({ sessionId: parsed.data.sessionId, title }),
+      );
+      if (!confirmed) {
+        return {
+          ok: false,
+          code: 'OWNER_DIALOG_CANCELLED',
+          message: 'Owner đã huỷ xoá hội thoại.',
+        } satisfies IpcErrorResponse;
+      }
+      return await callCoreWorker('delete-session', {
+        payload: { sessionId: parsed.data.sessionId, ownerApproved: true },
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'DELETE_SESSION_ERROR',
+        message: err instanceof Error ? err.message : String(err),
+      } satisfies IpcErrorResponse;
+    }
+  });
   ipcMain.handle(IPC_CHANNELS.GET_SETTINGS, async () => {
     try {
       return await callCoreWorker('get-settings');

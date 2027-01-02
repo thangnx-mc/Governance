@@ -395,3 +395,17 @@ export function buildExternalMcpToolCallDialogOptions(input: {
     approveLabel: 'Chạy tool MCP',
   });
 }
+
+export function buildDeleteSessionDialogOptions(input: {
+  readonly sessionId: string;
+  readonly title: string;
+}): NativeApprovalDialogOptions {
+  return buildApprovalDialogOptions({
+    title: `[Trong ứng dụng] Xoá hội thoại "${input.title}"`,
+    message: `Bạn có chắc muốn xoá hội thoại "${input.title}"?`,
+    detail:
+      `Phiên chat: ${input.title} (${input.sessionId})\n\n` +
+      'Lưu ý: Chỉ xoá lịch sử tin nhắn của hội thoại này. Nhật ký kiểm toán (audit) và bằng chứng (evidence) vẫn được giữ nguyên.',
+    approveLabel: 'Xoá hội thoại',
+  });
+}

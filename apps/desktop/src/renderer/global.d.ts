@@ -9,6 +9,7 @@ import type {
   ConnectionStatusSnapshot,
   CreateNestedSessionRequest,
   CreateRootSessionRequest,
+  DeleteSessionRequest,
   DiscoveredMcpTool,
   EventBusEnvelope,
   EventBusQueryRequest,
@@ -45,6 +46,7 @@ import type {
   PendingApprovalSummary,
   PingCoreRequest,
   PingCoreResponse,
+  PinSessionRequest,
   ProjectFileEntry,
   ProjectPolicyRecord,
   ProjectRecord,
@@ -55,6 +57,7 @@ import type {
   ProviderListModelsResult,
   ReadProjectFileRequest,
   RegisteredProviderSummary,
+  RenameSessionRequest,
   ResetSessionPermissionModeRequest,
   SaveProviderSecretRequest,
   SaveProviderSecretResponse,
@@ -100,6 +103,15 @@ export interface GovernanceBridge {
   archiveSession(
     req: ArchiveSessionRequest,
   ): Promise<{ ok: true; session: SessionRecord } | IpcErrorResponse>;
+  renameSession(
+    req: RenameSessionRequest,
+  ): Promise<{ ok: true; session: SessionRecord } | IpcErrorResponse>;
+  pinSession(
+    req: PinSessionRequest,
+  ): Promise<{ ok: true; session: SessionRecord } | IpcErrorResponse>;
+  deleteSession(
+    req: DeleteSessionRequest,
+  ): Promise<{ ok: true; deleted: boolean; sessionId: string } | IpcErrorResponse>;
   getSettings(): Promise<SettingsSnapshot | IpcErrorResponse>;
   updateGlobalSettings(
     req: UpdateGlobalSettingsRequest,
